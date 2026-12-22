@@ -1,6 +1,6 @@
 // Proves the three-package seam works as an assembled application, not just as units: a cordis.yml
 // booted through the real Loader mounts the Service Definition, the SQLite store, and this tool,
-// and the model-facing `codegraph` tool answers real operations from a real schema-v4 graph on disk.
+// and the model-facing `structgraph` tool answers real operations from a real schema-v4 graph on disk.
 import { access, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -8,17 +8,21 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
-import { CallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
-import AgentRegistry, { Inbox } from '@deepseek-ai/dsh-agent'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import Codegraph from 'dsh-plugin-codegraph-service'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import Structgraph from 'dsh-plugin-structgraph-service'
 import * as FsLocal from '@deepseek-ai/dsh-fs-local'
-import * as CodegraphSqlite from 'dsh-plugin-codegraph-sqlite'
-import * as CodegraphTreeSitter from 'dsh-plugin-codegraph-tree-sitter'
-import * as ToolCodegraph from 'dsh-plugin-codegraph-tool'
+import * as StructgraphSqlite from 'dsh-plugin-structgraph-sqlite'
+import * as StructgraphTreeSitter from 'dsh-plugin-structgraph-tree-sitter'
+import * as ToolStructgraph from 'dsh-plugin-structgraph-tool'
 import { seedProject } from '../../sqlite/tests/fixture.ts'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -64,15 +68,28 @@ const SEED = {
   ],
 }
 
+/** A Session face with identity, workspace, and an empty committed log for prompt projection reads. */
+function fakeSession(id: SessionId, cwd: string): Session {
+  return {
+    id,
+    header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd },
+    inheritedEventCount: 0,
+    seq: 0,
+    snapshotEvents: () => [],
+    eventAt: () => undefined,
+  } as unknown as Session
+}
+
 function agent(ctx: Context, cwd: string): Agent {
   const scope = ctx.plugin(() => {})
-  const id = SessionId('codegraph-loader-agent')
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd })
+  const id = SessionId('structgraph-loader-agent')
+  const session = fakeSession(id, cwd)
   const value: Agent = {
     id,
     options: {},
     session,
-    inbox: new Inbox(session, { inserted: () => {}, discarded: () => {}, claimed: () => {} }),
+    model: {} as Agent['model'],
+    inbox: {} as Agent['inbox'],
     status: 'idle',
     ctx: scope.ctx,
     followup: () => {},
@@ -100,15 +117,18 @@ function resultText(result: { content: { type: string; text?: string }[] }): str
 async function boot(projectRoot: string, toolConfigLines: readonly string[] = []): Promise<Context> {
   const configPath = join(projectRoot, 'cordis.yml')
   await writeFile(configPath, [
+    "- name: '@deepseek-ai/dsh-session-data'",
+    "- name: '@deepseek-ai/dsh-session-projection'",
     "- name: '@deepseek-ai/dsh-agent'",
     "- name: '@deepseek-ai/dsh-system-prompt'",
     "- name: '@deepseek-ai/dsh-tools'",
+    "- name: '@deepseek-ai/dsh-tool-registry-native'",
     "- name: '@deepseek-ai/dsh-fs-local'",
     '  config:',
     `    cwd: ${JSON.stringify(projectRoot)}`,
-    "- name: 'dsh-plugin-codegraph-service'",
-    "- name: 'dsh-plugin-codegraph-sqlite'",
-    "- name: 'dsh-plugin-codegraph-tool'",
+    "- name: 'dsh-plugin-structgraph-service'",
+    "- name: 'dsh-plugin-structgraph-sqlite'",
+    "- name: 'dsh-plugin-structgraph-tool'",
     ...toolConfigLines.length > 0 ? ['  config:', ...toolConfigLines] : [],
     '',
   ].join('\n'))
@@ -119,13 +139,16 @@ async function boot(projectRoot: string, toolConfigLines: readonly string[] = []
   await ctx.plugin(Loader)
   ctx.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
+    ['@deepseek-ai/dsh-session-data', SessionDataService],
+    ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
     ['@deepseek-ai/dsh-agent', AgentRegistry],
     ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
     ['@deepseek-ai/dsh-tools', ToolRuntime],
+    ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
     ['@deepseek-ai/dsh-fs-local', FsLocal],
-    ['dsh-plugin-codegraph-service', Codegraph],
-    ['dsh-plugin-codegraph-sqlite', CodegraphSqlite],
-    ['dsh-plugin-codegraph-tool', ToolCodegraph],
+    ['dsh-plugin-structgraph-service', Structgraph],
+    ['dsh-plugin-structgraph-sqlite', StructgraphSqlite],
+    ['dsh-plugin-structgraph-tool', ToolStructgraph],
   ])
   ctx.loader.internal = {
     version: 'v2',
@@ -140,16 +163,17 @@ async function boot(projectRoot: string, toolConfigLines: readonly string[] = []
 }
 
 async function call(ctx: Context, owner: Agent, args: Record<string, unknown>, id = 'call') {
-  return ctx.tools.execute({
+  const batch = await ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: ToolCallId(id), name: 'structgraph', arguments: JSON.stringify(args) }],
     signal: new AbortController().signal,
-    callId: CallId(id),
-    name: 'codegraph',
-    arguments: args,
     agent: owner,
   })
+  const [outcome] = batch.results
+  if (outcome === undefined) throw new Error('tool structgraph produced no result')
+  return outcome.result
 }
 
-describe('tool-codegraph real Loader composition through cordis.yml', () => {
+describe('tool-structgraph real Loader composition through cordis.yml', () => {
   it('answers structural questions from a graph on disk', async () => {
     root = await seedProject(SEED)
     const ctx = await boot(root)
@@ -227,7 +251,7 @@ describe('tool-codegraph real Loader composition through cordis.yml', () => {
 
     const result = await call(ctx, owner, { operation: 'status', project_path: '/nonexistent/project' })
     expect(result.isError).toBe(false)
-    expect(resultText(result)).toBe('No index for `/nonexistent/project`. Run codegraph_index to build one.')
+    expect(resultText(result)).toBe('No index for `/nonexistent/project`. Run structgraph_index to build one.')
   }, 30_000)
 
   it('fails loud on every other operation when no store indexes the requested project', async () => {
@@ -250,20 +274,23 @@ describe('tool-codegraph real Loader composition through cordis.yml', () => {
 async function bootWithIndexer(projectRoot: string): Promise<Context> {
   const configPath = join(projectRoot, 'cordis.yml')
   await writeFile(configPath, [
+    "- name: '@deepseek-ai/dsh-session-data'",
+    "- name: '@deepseek-ai/dsh-session-projection'",
     "- name: '@deepseek-ai/dsh-agent'",
     "- name: '@deepseek-ai/dsh-system-prompt'",
     "- name: '@deepseek-ai/dsh-tools'",
+    "- name: '@deepseek-ai/dsh-tool-registry-native'",
     "- name: '@deepseek-ai/dsh-fs-local'",
     '  config:',
     `    cwd: ${JSON.stringify(projectRoot)}`,
-    "- name: 'dsh-plugin-codegraph-service'",
-    "- name: 'dsh-plugin-codegraph-sqlite'",
-    "- name: 'dsh-plugin-codegraph-tree-sitter'",
+    "- name: 'dsh-plugin-structgraph-service'",
+    "- name: 'dsh-plugin-structgraph-sqlite'",
+    "- name: 'dsh-plugin-structgraph-tree-sitter'",
     '  config:',
     '    watch: false', // this test exercises Loader composition, not live watching
-    // The test drives `codegraph_index` by hand; a session-start build racing it for the same index
+    // The test drives `structgraph_index` by hand; a session-start build racing it for the same index
     // files is not what this composition is being asked about.
-    "- name: 'dsh-plugin-codegraph-tool'",
+    "- name: 'dsh-plugin-structgraph-tool'",
     '',
   ].join('\n'))
 
@@ -273,14 +300,17 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
   await ctx.plugin(Loader)
   ctx.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
+    ['@deepseek-ai/dsh-session-data', SessionDataService],
+    ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
     ['@deepseek-ai/dsh-agent', AgentRegistry],
     ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
     ['@deepseek-ai/dsh-tools', ToolRuntime],
+    ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
     ['@deepseek-ai/dsh-fs-local', FsLocal],
-    ['dsh-plugin-codegraph-service', Codegraph],
-    ['dsh-plugin-codegraph-sqlite', CodegraphSqlite],
-    ['dsh-plugin-codegraph-tree-sitter', CodegraphTreeSitter],
-    ['dsh-plugin-codegraph-tool', ToolCodegraph],
+    ['dsh-plugin-structgraph-service', Structgraph],
+    ['dsh-plugin-structgraph-sqlite', StructgraphSqlite],
+    ['dsh-plugin-structgraph-tree-sitter', StructgraphTreeSitter],
+    ['dsh-plugin-structgraph-tool', ToolStructgraph],
   ])
   ctx.loader.internal = {
     version: 'v2',
@@ -294,9 +324,9 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
   return ctx
 }
 
-describe('codegraph_index real Loader composition through cordis.yml', () => {
-  it('builds a real .codegraph/codegraph.db from source on disk, then answers a query', async () => {
-    root = await mkdtemp(join(tmpdir(), 'dsh-tool-codegraph-index-'))
+describe('structgraph_index real Loader composition through cordis.yml', () => {
+  it('builds a real .structgraph/structgraph.db from source on disk, then answers a query', async () => {
+    root = await mkdtemp(join(tmpdir(), 'dsh-tool-structgraph-index-'))
     await writeFile(join(root, 'app.ts'), [
       'export function main() {',
       '  helper()',
@@ -306,20 +336,21 @@ describe('codegraph_index real Loader composition through cordis.yml', () => {
     ].join('\n'))
     const ctx = await bootWithIndexer(root)
     const owner = agent(ctx, root)
-    const databasePath = join(root, '.codegraph', 'codegraph.db')
+    const databasePath = join(root, '.structgraph', 'structgraph.db')
 
     const before = await call(ctx, owner, { operation: 'status' }, 'before')
     expect(before.isError).toBe(false)
-    expect(resultText(before)).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
+    expect(resultText(before)).toBe(`No index for \`${root}\`. Run structgraph_index to build one.`)
     await expect(access(databasePath)).rejects.toThrow()
 
-    const indexResult = await ctx.tools.execute({
+    const indexBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: ToolCallId('index'), name: 'structgraph_index', arguments: '{}' }],
       signal: new AbortController().signal,
-      callId: CallId('index'),
-      name: 'codegraph_index',
-      arguments: {},
       agent: owner,
     })
+    const indexOutcome = indexBatch.results[0]
+    if (indexOutcome === undefined) throw new Error('tool structgraph_index produced no result')
+    const indexResult = indexOutcome.result
     expect(indexResult.isError).toBe(false)
     expect(resultText(indexResult)).toContain('files indexed')
 

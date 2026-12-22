@@ -1,5 +1,5 @@
 /**
- * Schema-v4 database writer: create the on-disk tables `dsh-plugin-codegraph-sqlite` reads —
+ * Schema-v4 database writer: create the on-disk tables `dsh-plugin-structgraph-sqlite` reads —
  * verbatim in structure, so the store and the external `codegraph` CLI stay able to open what this
  * package writes — and insert one indexing run's resolved graph.
  *
@@ -8,23 +8,23 @@
  * reader opening `databasePath` at any point either sees the complete previous graph or the complete
  * new one — never a window where the file exists with a fresh, empty schema and no rows yet, which a
  * naive "delete then recreate" leaves open between `CREATE TABLE` and the first `COMMIT`.
- * @module dsh-plugin-codegraph-tree-sitter/schema
+ * @module dsh-plugin-structgraph-tree-sitter/schema
  */
 
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
-import { INDEX_STATUS_RELATIVE_PATH } from 'dsh-plugin-codegraph-service'
-import type { IndexStatusFile } from 'dsh-plugin-codegraph-service'
+import { INDEX_STATUS_FILENAME } from 'dsh-plugin-structgraph-service'
+import type { StructgraphFileIssue, IndexEngineUsage, IndexStatusFile } from 'dsh-plugin-structgraph-service'
 import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from './resolve.ts'
 
-/** The schema version this package writes, matching the format `dsh-codegraph-sqlite` reads. */
+/** The schema version this package writes, matching the format `dsh-structgraph-sqlite` reads. */
 export const SCHEMA_VERSION = 4
 
 /**
  * DDL for every table this package writes. Structurally identical to the subset
- * `dsh-codegraph-sqlite` reads, plus `unresolved_refs`, which no store reads today — it exists so an
+ * `dsh-structgraph-sqlite` reads, plus `unresolved_refs`, which no store reads today — it exists so an
  * indexing run's conservative gaps are inspectable on disk, not only summarized in the run's report.
  */
 const SCHEMA = `
@@ -49,7 +49,12 @@ CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
 END;
 CREATE TABLE unresolved_refs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, file_path TEXT NOT NULL,
-  callee_name TEXT NOT NULL, line INTEGER, col INTEGER);
+  callee_name TEXT NOT NULL, line INTEGER, col INTEGER, likely_external INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE test_nodes (node_id TEXT PRIMARY KEY);
+CREATE TABLE test_files (path TEXT PRIMARY KEY);
+CREATE TABLE file_issues (
+  path TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, indexed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (path, reason));
 `
 
 /** One indexing run's complete output, ready to write. */
@@ -61,6 +66,10 @@ export interface WriteInput {
   /** Generated artifacts this run left out of the graph, carried into the status sidecar. */
   readonly filesMinified: number
   readonly indexedAt: number
+  /** Engine usage this run observed; omitted by callers that have no extraction telemetry. */
+  readonly engine?: IndexEngineUsage
+  /** Files this run skipped or excluded, with the reason and whether a graph entry exists. */
+  readonly issues?: readonly StructgraphFileIssue[]
 }
 
 /** Remove a database file and its WAL/SHM sidecars, tolerating any of the three being absent. */
@@ -106,7 +115,7 @@ async function lockHolderIsAlive(lockPath: string): Promise<boolean> {
  * Two runs used to be allowed to overlap (see writeStatusFile): each built its own
  * temporary file and the last rename won. That is safe for the file, but the loser's
  * status.json can then describe a graph the winner already replaced.
- * @param dir - the `.codegraph` directory, which must already exist.
+ * @param dir - the selected graph directory (`.structgraph`, or `.codegraph` in a legacy workspace), which must already exist.
  * @param work - the write to run while the lock is held.
  */
 async function withGraphLock(dir: string, work: () => Promise<void>): Promise<void> {
@@ -131,7 +140,7 @@ async function withGraphLock(dir: string, work: () => Promise<void>): Promise<vo
         continue
       }
       if (Date.now() - started > ACQUIRE_MS) {
-        throw new Error(`codegraph: another index run holds ${lockPath}`)
+        throw new Error(`structgraph: another index run holds ${lockPath}`)
       }
       await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
     }
@@ -182,12 +191,12 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
  * `rename`d over the real path, atomically on the same filesystem. A reader with a connection already
  * open on the old file keeps reading it (POSIX unlink semantics) until it reopens — that half of
  * freshness is the sqlite store's responsibility, not this writer's.
- * @param databasePath - absolute path of the `.codegraph/codegraph.db` file to (re)create.
+ * @param databasePath - absolute path of the selected graph database file to (re)create.
  * @param input - the run's resolved graph and per-file metadata.
  */
 export async function writeGraph(databasePath: string, input: WriteInput): Promise<void> {
   // The lock file lives beside the database, so its directory must exist before the lock can
-  // be created — the first index of a workspace has no `.codegraph/` yet.
+  // be created — the first index of a workspace has no graph directory yet.
   await mkdir(dirname(databasePath), { recursive: true })
   return withGraphLock(dirname(databasePath), () => writeGraphUnlocked(databasePath, input))
 }
@@ -203,19 +212,25 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
       db.exec('BEGIN')
       db.exec(SCHEMA)
       db.prepare('INSERT INTO schema_versions (version, applied_at, description) VALUES (?, ?, ?)')
-        .run(SCHEMA_VERSION, input.indexedAt, 'dsh-codegraph-tree-sitter')
+        .run(SCHEMA_VERSION, input.indexedAt, 'dsh-structgraph-tree-sitter')
 
       const insertNode = db.prepare(`INSERT INTO nodes
         (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column,
-         end_column, is_exported, is_async, is_static, decorators, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+         end_column, docstring, signature, visibility, is_exported, is_async, is_static, is_abstract,
+         decorators, type_parameters, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       for (const node of input.nodes) {
         insertNode.run(
           node.id, node.kind, node.name, node.qualifiedName, node.filePath, node.language,
           node.startLine, node.endLine, node.startColumn, node.endColumn,
-          node.isExported ? 1 : 0, node.isAsync ? 1 : 0, node.isStatic ? 1 : 0,
-          JSON.stringify(node.decorators), node.updatedAt,
+          node.docstring ?? null, node.signature ?? null, node.visibility ?? null,
+          node.isExported ? 1 : 0, node.isAsync ? 1 : 0, node.isStatic ? 1 : 0, node.isAbstract ? 1 : 0,
+          JSON.stringify(node.decorators ?? []), JSON.stringify(node.typeParameters ?? []), node.updatedAt,
         )
+      }
+      const markTestNode = db.prepare('INSERT OR IGNORE INTO test_nodes (node_id) VALUES (?)')
+      for (const node of input.nodes) {
+        if (node.isTest === true) markTestNode.run(node.id)
       }
 
       const insertEdge = db.prepare('INSERT INTO edges (source, target, kind, line, col, provenance) VALUES (?, ?, ?, ?, ?, ?)')
@@ -237,10 +252,18 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
           nodeCountByFile.get(file.path) ?? 0,
         )
       }
+      const markTestFile = db.prepare('INSERT OR IGNORE INTO test_files (path) VALUES (?)')
+      for (const node of input.nodes) {
+        if (node.kind === 'file' && node.isTest === true) markTestFile.run(node.filePath)
+      }
+      const insertIssue = db.prepare('INSERT OR REPLACE INTO file_issues (path, reason, detail, indexed) VALUES (?, ?, ?, ?)')
+      for (const issue of input.issues ?? []) {
+        insertIssue.run(issue.path, issue.reason, issue.detail ?? null, issue.indexed ? 1 : 0)
+      }
 
-      const insertUnresolved = db.prepare('INSERT INTO unresolved_refs (source, file_path, callee_name, line, col) VALUES (?, ?, ?, ?, ?)')
+      const insertUnresolved = db.prepare('INSERT INTO unresolved_refs (source, file_path, callee_name, line, col, likely_external) VALUES (?, ?, ?, ?, ?, ?)')
       for (const ref of input.unresolved) {
-        insertUnresolved.run(ref.source, ref.filePath, ref.calleeName, ref.line, ref.col)
+        insertUnresolved.run(ref.source, ref.filePath, ref.calleeName, ref.line, ref.col, ref.likelyExternal ? 1 : 0)
       }
 
       db.exec('COMMIT')
@@ -279,6 +302,7 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
     edgeCount: input.edges.length,
     unresolvedCount: input.unresolved.length,
     unresolvedLikelyInternalCount: input.unresolved.filter(ref => !ref.likelyExternal).length,
+    ...input.engine === undefined ? {} : { engine: input.engine },
   })
 }
 
@@ -288,7 +312,7 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
  *
  * The staging name is unique (`pid` plus a random UUID) and lives in the target's own directory, for
  * two reasons. Two runs on one workspace are allowed to overlap — a session-start build and an
- * explicit `codegraph_index`, or a watcher rebuild — and a shared fixed-name `.tmp` makes the loser's
+ * explicit `structgraph_index`, or a watcher rebuild — and a shared fixed-name `.tmp` makes the loser's
  * `rename` fail with ENOENT after the winner moved it, turning a harmless duplicate run into a failed
  * call. Same-directory is what makes the `rename` atomic: it is a metadata operation on one
  * filesystem, so a reader sees either the previous document or the new one, never a half-written one.
@@ -307,9 +331,9 @@ export async function writeJsonAtomically(target: string, value: unknown): Promi
  * Deliberately after the graph's own rename: a reader that sees this file can trust that the graph it
  * summarizes is already in place, which is what lets a prompt line report "336 files, built 12s ago"
  * without opening SQLite on every model request.
- * @param directory - the graph's directory (`.codegraph`).
+ * @param directory - the selected graph directory (`.structgraph`, or `.codegraph` for legacy workspaces).
  * @param status - this run's summary.
  */
 async function writeStatusFile(directory: string, status: IndexStatusFile): Promise<void> {
-  await writeJsonAtomically(join(directory, basename(INDEX_STATUS_RELATIVE_PATH)), status)
+  await writeJsonAtomically(join(directory, INDEX_STATUS_FILENAME), status)
 }

@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-codegraph",
+  "name": "dsh-plugin-structgraph",
   "version": "0.6.5",
-  "description": "Structural code intelligence for DeepSeek Harness — gives the agent codegraph and codegraph_index tools to find where a symbol is declared, what calls it, what a change reaches, and how one symbol reaches another, from a tree-sitter index it builds itself",
+  "description": "Structural code intelligence for DeepSeek Harness — gives the agent structgraph and structgraph_index tools to find where a symbol is declared, what calls it, what a change reaches, and how one symbol reaches another, from a tree-sitter index it builds itself",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -9,7 +9,7 @@
     "deepseek",
     "cordis",
     "cordis-plugin",
-    "codegraph",
+    "structgraph",
     "code-graph",
     "call-graph",
     "tree-sitter",
@@ -23,12 +23,15 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CC19990113/dsh-plugin-codegraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
     "directory": "packages/bundle"
   },
-  "homepage": "https://github.com/CC19990113/dsh-plugin-codegraph#readme",
-  "bugs": "https://github.com/CC19990113/dsh-plugin-codegraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
   "files": [
     "cordis.patch.yml"
   ],
@@ -42,10 +45,10 @@
     }
   },
   "dependencies": {
-    "dsh-plugin-codegraph-panel": "workspace:^",
-    "dsh-plugin-codegraph-service": "workspace:^",
-    "dsh-plugin-codegraph-sqlite": "workspace:^",
-    "dsh-plugin-codegraph-tool": "workspace:^",
-    "dsh-plugin-codegraph-tree-sitter": "workspace:^"
+    "dsh-plugin-structgraph-panel": "workspace:^",
+    "dsh-plugin-structgraph-service": "workspace:^",
+    "dsh-plugin-structgraph-sqlite": "workspace:^",
+    "dsh-plugin-structgraph-tool": "workspace:^",
+    "dsh-plugin-structgraph-tree-sitter": "workspace:^"
   }
 }

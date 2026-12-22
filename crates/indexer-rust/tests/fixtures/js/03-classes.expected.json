@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Base",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Foo extends Base",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -45,6 +55,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "x",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -62,6 +77,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": true,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "static y",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -79,6 +99,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "constructor()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -96,6 +121,11 @@
       "isExported": false,
       "isAsync": true,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "async load()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -111,6 +141,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Expr extends (class {})",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -126,6 +161,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Qualified extends ns.Base",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -141,6 +181,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "var topVar",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -160,5 +205,7 @@
       "targetName": "Base",
       "relation": "extends"
     }
-  ]
+  ],
+  "instantiations": [],
+  "typeReferences": []
 }

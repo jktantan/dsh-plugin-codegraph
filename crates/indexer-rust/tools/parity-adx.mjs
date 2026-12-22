@@ -11,7 +11,7 @@
  * Reports:
  *   1. parity: every file's Rust extraction `isDeepStrictEqual` to the JS one
  *   2. timing: JS parse / extract / pipeline vs the Rust addon call
- * and writes `/tmp/codegraph-adx-inputs.json` for `cargo run --release --example bench`.
+ * and writes `/tmp/structgraph-adx-inputs.json` for `cargo run --release --example bench`.
  */
 
 import { isDeepStrictEqual } from 'node:util'
@@ -32,7 +32,7 @@ const SUPPORTED = new Set(['typescript', 'tsx', 'javascript', 'jsx'])
 
 // The indexer's own defaults (`packages/tree-sitter/src/index.ts`).
 const walkConfig = {
-  exclude: ['node_modules', 'dist', 'build', 'coverage', '.git', '.codegraph'],
+  exclude: ['node_modules', 'dist', 'build', 'coverage', '.git', '.structgraph', '.codegraph'],
   respectGitignore: true,
   skipMinified: true,
   maxFileBytes: 2_000_000,
@@ -258,13 +258,13 @@ console.log(
 )
 
 writeFileSync(
-  '/tmp/codegraph-adx-inputs.json',
+  '/tmp/structgraph-adx-inputs.json',
   JSON.stringify(productionNative.map(file => ({ path: file.path, language: file.language, text: texts.get(file.path) }))),
 )
 writeFileSync(
-  '/tmp/codegraph-adx-everything.json',
+  '/tmp/structgraph-adx-everything.json',
   JSON.stringify(everythingNative.map(file => ({ path: file.path, language: file.language, text: texts.get(file.path) }))),
 )
-writeFileSync('/tmp/codegraph-adx-omitted.txt', `${omitted.join('\n')}\n`)
-console.log('wrote /tmp/codegraph-adx-inputs.json (production) and /tmp/codegraph-adx-everything.json + -omitted.txt')
+writeFileSync('/tmp/structgraph-adx-omitted.txt', `${omitted.join('\n')}\n`)
+console.log('wrote /tmp/structgraph-adx-inputs.json (production) and /tmp/structgraph-adx-everything.json + -omitted.txt')
 if (failures.length > 0) process.exitCode = 1

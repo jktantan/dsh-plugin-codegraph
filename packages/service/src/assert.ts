@@ -5,8 +5,8 @@
  * `@deepseek-ai/dsh-util-values` and stopped re-exporting it from the old location, which turns a
  * static `import { assertNever } from '@deepseek-ai/dsh-llm'` into a load-time failure — the whole
  * consumer plugin vanishes from the host instead of failing at one unreachable branch. Carrying the
- * three lines here keeps every codegraph package loadable across host versions instead of pinning one.
- * @module dsh-plugin-codegraph-service/assert
+ * three lines here keeps every structgraph package loadable across host versions instead of pinning one.
+ * @module dsh-plugin-structgraph-service/assert
  */
 
 /**

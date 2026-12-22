@@ -6,7 +6,7 @@
  * (not wildcard globs — the default set needs none), and every bound (`maxFileBytes`, `maxFiles`) is
  * a config field the deployment can retune rather than a constant, per the same-name entries this
  * package's `Config` exposes.
- * @module dsh-plugin-codegraph-tree-sitter/walk
+ * @module dsh-plugin-structgraph-tree-sitter/walk
  */
 
 import { createHash } from 'node:crypto'
@@ -23,8 +23,9 @@ import { languageFor } from './languages.ts'
 import type { LanguageSpec } from './languages.ts'
 import { isMinifiedName, looksMinified, measureText } from './minified.ts'
 import type { ExtractedFile } from './resolve.ts'
-import { extractWithRust, loadRustEngine } from './rust-engine.ts'
-import type { RustExtractInput } from './rust-engine.ts'
+import type { StructgraphFileIssue, IndexEngineUsage } from 'dsh-plugin-structgraph-service'
+import { extractWithRust, loadRustEngine, RUST_LANGUAGES } from './rust-engine.ts'
+import type { RustExtractInput, RustExtractionDiagnostics } from './rust-engine.ts'
 
 /**
  * Whether one directory entry is excluded from both the index and (for `watcher.ts`) the watch tree —
@@ -91,7 +92,7 @@ export interface WalkConfig {
   readonly respectGitignore: boolean
   /**
    * Reuse the extraction a previous run cached for every file whose content is unchanged, instead of
-   * reading and parsing it again. The cache lives under `<projectRoot>/.codegraph/cache`, is read
+ * reading and parsing it again. The cache lives under the selected layout's `cache/` directory (`.structgraph/cache` by default, `.codegraph/cache` in legacy workspaces), is read
    * through the host's filesystem seam (the `fs` argument to {@link walkAndExtract}), and is written
    * by the indexer after a run succeeds; a missing or unusable cache simply means every file is
    * parsed.
@@ -121,6 +122,17 @@ export interface WalkResult {
    * how much of the workspace was left out.
    */
   readonly filesReused: number
+  /**
+   * Which extractor(s) served the files freshly extracted in this walk. Cache-reused files are in
+   * {@link files} but were not extracted by either engine during this run, so they count as neither
+   * native nor fallback.
+   */
+  readonly engine: IndexEngineUsage
+  /**
+   * Paths this run excluded, skipped, or indexed with parse errors, each carrying the reason. Issues
+   * are ordered by path and reason so status/files answers are deterministic.
+   */
+  readonly issues: StructgraphFileIssue[]
 }
 
 /** One candidate file the directory scan found, not yet parsed. */
@@ -141,18 +153,27 @@ async function discover(
   projectRoot: string,
   config: WalkConfig,
   signal?: AbortSignal,
-): Promise<{ candidates: Candidate[]; overflow: number }> {
+): Promise<{ candidates: Candidate[]; overflow: number; issues: StructgraphFileIssue[] }> {
   const excluded = new Set(config.exclude)
   const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
   const candidates: Candidate[] = []
   let overflow = 0
+  const issues: StructgraphFileIssue[] = []
 
   async function scan(relativeDir: string): Promise<void> {
     signal?.throwIfAborted()
     const entries = await readdir(posix.join(projectRoot, relativeDir), { withFileTypes: true })
     for (const entry of entries) {
       const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
-      if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) continue
+      if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) {
+        issues.push({
+          path: entry.isDirectory() ? `${relativePath}/` : relativePath,
+          reason: 'excluded',
+          detail: excluded.has(entry.name) ? 'matched the exclude list' : 'matched .gitignore',
+          indexed: false,
+        })
+        continue
+      }
       if (entry.isDirectory()) {
         await scan(relativePath)
         continue
@@ -161,8 +182,22 @@ async function discover(
       const extension = posix.extname(entry.name)
       const spec = languageFor(extension)
       if (spec === undefined) continue
-      if (config.languages !== undefined && !config.languages.includes(spec.language)) continue
+      if (config.languages !== undefined && !config.languages.includes(spec.language)) {
+        issues.push({
+          path: relativePath,
+          reason: 'unsupported_language',
+          detail: `language '${spec.language}' is not enabled`,
+          indexed: false,
+        })
+        continue
+      }
       if (candidates.length >= config.maxFiles) {
+        issues.push({
+          path: relativePath,
+          reason: 'max_files',
+          detail: `maxFiles limit (${config.maxFiles}) reached`,
+          indexed: false,
+        })
         overflow++
         continue
       }
@@ -171,7 +206,7 @@ async function discover(
   }
 
   await scan('')
-  return { candidates, overflow }
+  return { candidates, overflow, issues }
 }
 
 /**
@@ -195,8 +230,8 @@ type CandidateOutcome =
   // The only way a candidate arrives already extracted is the parse cache, which is why this variant
   // carries no "was it reused" flag: it always was, and everything else waits as `pending`.
   | { readonly outcome: 'cached'; readonly file: ExtractedFile }
-  | { readonly outcome: 'minified' }
-  | { readonly outcome: 'skipped' }
+  | { readonly outcome: 'minified'; readonly detail: string }
+  | { readonly outcome: 'skipped'; readonly reason: 'too_large' | 'unreadable'; readonly detail: string }
   | { readonly outcome: 'pending'; readonly file: PendingFile }
 
 /**
@@ -222,6 +257,7 @@ function reusedFile(path: string, cached: CachedFile, stats: { readonly mtimeMs:
     contentHash: cached.contentHash,
     lineCount: cached.lineCount,
     extraction: cached.extraction,
+    ...cached.parseError === true ? { parseError: true } : {},
   }
 }
 
@@ -248,12 +284,16 @@ async function prepareCandidate(
   signal?: AbortSignal,
 ): Promise<CandidateOutcome> {
   // Checked before the stat and read: a `.min.` name settles it with no I/O at all.
-  if (config.skipMinified && isMinifiedName(candidate.path)) return { outcome: 'minified' }
+  if (config.skipMinified && isMinifiedName(candidate.path)) {
+    return { outcome: 'minified', detail: 'generated output: minified file name' }
+  }
   const stats = await stat(candidate.absolute)
-  if (stats.size > config.maxFileBytes) return { outcome: 'skipped' }
+  if (stats.size > config.maxFileBytes) {
+    return { outcome: 'skipped', reason: 'too_large', detail: `size ${stats.size} exceeds maxFileBytes ${config.maxFileBytes}` }
+  }
   const spec = languageFor(posix.extname(candidate.path))
   /* v8 ignore next 2 -- discover() only ever produces a candidate whose extension resolved to a spec. */
-  if (spec === undefined) return { outcome: 'skipped' }
+  if (spec === undefined) return { outcome: 'skipped', reason: 'unreadable', detail: 'no language specification' }
 
   // Verified before the parser is even created: this is the whole point of the cache — an unchanged
   // file costs one stat when stat verification is configured, and nothing beyond that.
@@ -277,7 +317,9 @@ async function prepareCandidate(
   text ??= await readFile(candidate.absolute, 'utf8')
   signal?.throwIfAborted()
   const shape = measureText(text)
-  if (config.skipMinified && looksMinified(candidate.path, shape)) return { outcome: 'minified' }
+  if (config.skipMinified && looksMinified(candidate.path, shape)) {
+    return { outcome: 'minified', detail: 'generated output: minified content' }
+  }
   // Everything above is filesystem policy; everything below is extraction, and extraction is the one
   // step that can run on the native engine — so this is exactly where the candidate waits for one.
   return {
@@ -300,7 +342,7 @@ async function prepareCandidate(
  * @param signal - aborts the parse.
  * @returns what the parser found.
  */
-async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<FileExtraction> {
+async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<{ extraction: FileExtraction; parseError: boolean }> {
   const parser = await createParser(file.spec)
   // Declared outside the `try` so the `finally` can free it: a `const` inside the `try` is not
   // in scope there, and the tree is where a parse keeps its memory.
@@ -310,8 +352,14 @@ async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<F
     tree = parser.parse(file.text)
     /* v8 ignore next 2 -- createParser() always assigns a language before returning; parse() returns
      * null only when the parser has none. */
-    if (tree === null) return { definitions: [], calls: [], imports: [], heritage: [] }
-    return extractFile(tree, file.spec)
+    if (tree === null) {
+      return {
+        extraction: { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] },
+        parseError: false,
+      }
+    }
+    // The optional access tolerates a parser stub whose tree has no root node; a real tree always does.
+    return { extraction: extractFile(tree, file.spec), parseError: tree.rootNode?.hasError === true }
   } finally {
     // The memory a parse holds lives in the tree, not the parser: a 362 KB source keeps tens of
     // megabytes of AST. Deleting only the parser leaked it for the life of the process -- measured
@@ -331,7 +379,7 @@ async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<F
  * @param extraction - what an extractor found in it.
  * @returns the file as the resolver, the parse cache, and the graph writer all expect it.
  */
-function extractedFile(file: PendingFile, extraction: FileExtraction): ExtractedFile {
+function extractedFile(file: PendingFile, extraction: FileExtraction, parseError = false): ExtractedFile {
   return {
     path: file.path,
     language: file.language,
@@ -340,6 +388,7 @@ function extractedFile(file: PendingFile, extraction: FileExtraction): Extracted
     contentHash: createHash('sha256').update(file.text).digest('hex'),
     lineCount: file.lineCount,
     extraction,
+    ...parseError ? { parseError: true } : {},
   }
 }
 
@@ -359,27 +408,84 @@ async function extractPending(
   pending: readonly PendingFile[],
   config: WalkConfig,
   signal?: AbortSignal,
-): Promise<ExtractedFile[]> {
-  if (pending.length === 0) return []
+): Promise<{ readonly files: ExtractedFile[]; readonly engine: IndexEngineUsage }> {
+  const requested = config.engine ?? 'auto'
+  const fallback = {
+    disabled: 0,
+    unavailable: 0,
+    callFailed: 0,
+    invalidResponse: 0,
+    declined: 0,
+    unsupportedLanguage: 0,
+  }
+  if (pending.length === 0) {
+    return { files: [], engine: { requested, actual: 'none', nativeFiles: 0, fallback } }
+  }
   // `'js'` never even loads the addon: the mode exists to run exactly the pre-engine code path.
   const engine = config.engine === 'js' ? undefined : loadRustEngine()
+  if (config.engine === 'js') {
+    fallback.disabled = pending.length
+    const entries = pending.map((file, index) => ({ index, file }))
+    const files = await extractWithJsFallback(entries, config, signal)
+    return { files, engine: { requested, actual: 'js', nativeFiles: 0, fallback } }
+  }
   // Every pending file is offered to the engine, including the languages it does not handle: it drops
   // those itself (`RUST_LANGUAGES`), so the walk never keeps a second copy of that list in sync.
+  const diagnostics: RustExtractionDiagnostics = {}
   const rusted = engine === undefined
     ? new Map<string, FileExtraction>()
-    : await extractWithRust(pending.map(toRustInput), engine) ?? new Map<string, FileExtraction>()
+    : await extractWithRust(pending.map(toRustInput), engine, diagnostics) ?? new Map<string, FileExtraction>()
   const extracted = new Array<ExtractedFile>(pending.length)
-  const fallback: { readonly index: number; readonly file: PendingFile }[] = []
+  const fallbackEntries: { readonly index: number; readonly file: PendingFile }[] = []
+  let nativeFiles = 0
   for (const [index, file] of pending.entries()) {
     const extraction = rusted.get(file.path)
     // A hit is the addon's extraction; a miss is this one path falling back, for any of the reasons
-    // `rust-engine.ts` documents — never a reason to distrust the batch.
-    if (extraction === undefined) fallback.push({ index, file })
-    else extracted[index] = extractedFile(file, extraction)
+    // `rust-engine.ts` documents — never a reason to distrust the batch. Each miss is attributed to
+    // exactly one cause so the status sidecar can tell a missing binary from a declined file.
+    if (extraction !== undefined) {
+      nativeFiles++
+      extracted[index] = extractedFile(file, extraction)
+      continue
+    }
+    fallbackEntries.push({ index, file })
+    if (!RUST_LANGUAGES.includes(file.language)) fallback.unsupportedLanguage++
+    else if (engine === undefined) fallback.unavailable++
+    else if (diagnostics.failure === 'call-failed') fallback.callFailed++
+    else if (diagnostics.failure === 'invalid-response') fallback.invalidResponse++
+    else fallback.declined++
   }
-  const parsed = await mapWithConcurrency(fallback, config.concurrency, async entry => ({
+  const parsed = await mapWithConcurrency(fallbackEntries, config.concurrency, async entry => ({
     index: entry.index,
-    file: extractedFile(entry.file, await extractWithJs(entry.file, signal)),
+    file: await (async () => {
+      const parsed = await extractWithJs(entry.file, signal)
+      return extractedFile(entry.file, parsed.extraction, parsed.parseError)
+    })(),
+  }))
+  for (const result of parsed) extracted[result.index] = result.file
+  const fallbackTotal = fallbackEntries.length
+  // Pending is non-empty here, so every file is either native or a fallback: zero native files
+  // means all JavaScript, and any native hit with no misses means all Rust. `none` was handled above.
+  const actual = nativeFiles === 0 ? 'js' : fallbackTotal === 0 ? 'rust' : 'mixed'
+  return { files: extracted, engine: { requested, actual, nativeFiles, fallback } }
+}
+
+/**
+ * Parse fallback paths with the JavaScript extractor in bounded concurrency, writing each result at
+ * its original pending index. Used for the `'js'` mode and for every file the addon missed.
+ */
+async function extractWithJsFallback(
+  entries: readonly { readonly index: number; readonly file: PendingFile }[],
+  config: WalkConfig,
+  signal?: AbortSignal,
+): Promise<ExtractedFile[]> {
+  const extracted = new Array<ExtractedFile>(entries.length)
+  const parsed = await mapWithConcurrency(entries, config.concurrency, async entry => ({
+    index: entry.index,
+    file: await (async () => {
+      const parsed = await extractWithJs(entry.file, signal)
+      return extractedFile(entry.file, parsed.extraction, parsed.parseError)
+    })(),
   }))
   for (const result of parsed) extracted[result.index] = result.file
   return extracted
@@ -446,18 +552,38 @@ export async function walkAndExtract(
   fs: ParseCacheFileSystem,
   signal?: AbortSignal,
 ): Promise<WalkResult> {
-  const { candidates, overflow } = await discover(projectRoot, config, signal)
+  const { candidates, overflow, issues } = await discover(projectRoot, config, signal)
   const cache = config.reuseParsedCache ? await readParseCache(fs, projectRoot) : new Map<string, CachedFile>()
-  const prepared = await mapWithConcurrency(candidates, config.concurrency, candidate => prepareCandidate(candidate, config, cache, signal))
+  const prepared = await mapWithConcurrency(candidates, config.concurrency, async (candidate): Promise<CandidateOutcome> => {
+    try {
+      return await prepareCandidate(candidate, config, cache, signal)
+    } catch (error) {
+      // An abort is the caller stopping the run, never a per-file readability fact.
+      if (signal?.aborted) throw error
+      return {
+        outcome: 'skipped',
+        reason: 'unreadable',
+        detail: error instanceof Error ? error.message : String(error),
+      }
+    }
+  })
   const pending: PendingFile[] = []
   let filesSkipped = overflow
   let filesMinified = 0
-  for (const result of prepared) {
-    if (result.outcome === 'skipped') filesSkipped++
-    else if (result.outcome === 'minified') filesMinified++
-    else if (result.outcome === 'pending') pending.push(result.file)
+  for (const [index, result] of prepared.entries()) {
+    /* v8 ignore next -- prepared holds one outcome per candidate, in the same order. */
+    const path = candidates[index]?.path ?? ''
+    if (result.outcome === 'skipped') {
+      filesSkipped++
+      issues.push({ path, reason: result.reason, detail: result.detail, indexed: false })
+    } else if (result.outcome === 'minified') {
+      filesMinified++
+      issues.push({ path, reason: 'minified', detail: result.detail, indexed: false })
+    } else if (result.outcome === 'pending') {
+      pending.push(result.file)
+    }
   }
-  const extracted = await extractPending(pending, config, signal)
+  const { files: extracted, engine } = await extractPending(pending, config, signal)
   // One pass in discovery order: a cache hit is already a record, a pending file takes the next record
   // `extractPending` produced. Which engine extracted a file therefore never shows in the ordering.
   const files: ExtractedFile[] = []
@@ -471,10 +597,17 @@ export async function walkAndExtract(
       /* v8 ignore next 2 -- extractPending() returns exactly one record per pending file, in order. */
       if (file === undefined) continue
       files.push(file)
+      if (file.parseError === true) {
+        issues.push({ path: file.path, reason: 'parse_error', detail: 'parser reported syntax errors', indexed: true })
+      }
       continue
     }
     files.push(result.file)
+    if (result.file.parseError === true) {
+      issues.push({ path: result.file.path, reason: 'parse_error', detail: 'parser reported syntax errors', indexed: true })
+    }
     filesReused++
   }
-  return { files, filesSkipped, filesMinified, filesReused }
+  issues.sort((left, right) => left.path.localeCompare(right.path) || left.reason.localeCompare(right.reason))
+  return { files, filesSkipped, filesMinified, filesReused, engine, issues }
 }

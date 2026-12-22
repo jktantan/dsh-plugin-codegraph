@@ -12,7 +12,7 @@
  *  - A notification is a directory-level invalidation with no filename, so attributing it to paths
  *    means re-listing that directory and diffing it against the previous listing, using the
  *    `version`/`size` the listing itself carries. That diff is what keeps a rebuild from being
- *    scheduled by a change this indexer excludes — notably a change to `.codegraph`, which is what
+ *    scheduled by a change this indexer excludes — notably a change to `.structgraph` or legacy `.codegraph`, which is what
  *    stops the watcher from rebuilding forever off its own graph write.
  *
  * `sync` is still always a full rebuild: the paths a debounce window collected are passed through but
@@ -34,7 +34,7 @@
  * directory plus `1` per direct file). Either one exceeded degrades the whole watcher rather than
  * silently covering only part of the tree, and the two report different codes so a caller can tell
  * which budget ran out.
- * @module dsh-plugin-codegraph-tree-sitter/watcher
+ * @module dsh-plugin-structgraph-tree-sitter/watcher
  */
 
 import { loadGitignore } from './gitignore.ts'
@@ -502,7 +502,7 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
           scheduleSync()
         }
         // An empty diff schedules nothing on purpose: that is how a change to an excluded entry —
-        // `.codegraph`'s own writes included — stops here instead of retriggering the rebuild that
+        // the graph directory's own writes included — stops here instead of retriggering the rebuild that
         // wrote it.
         if (!dirtyDirs.has(relativePath)) return
       }

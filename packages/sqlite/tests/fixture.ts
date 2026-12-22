@@ -22,6 +22,11 @@ CREATE TABLE edges (
 CREATE TABLE files (
   path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, language TEXT NOT NULL, size INTEGER NOT NULL,
   modified_at INTEGER NOT NULL, indexed_at INTEGER NOT NULL, node_count INTEGER DEFAULT 0, errors TEXT);
+CREATE TABLE test_nodes (node_id TEXT PRIMARY KEY);
+CREATE TABLE test_files (path TEXT PRIMARY KEY);
+CREATE TABLE file_issues (
+  path TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', indexed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (path, reason));
 CREATE VIRTUAL TABLE nodes_fts USING fts5(
   id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
 CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
@@ -40,9 +45,14 @@ interface SeedNode {
   language?: string
   startLine?: number
   endLine?: number
+  /** Zero-based start column; defaults to 0. */
+  startColumn?: number
+  /** Zero-based end column; defaults to 0. */
+  endColumn?: number
   signature?: string
   docstring?: string
   isExported?: boolean
+  isTest?: boolean
 }
 
 /** One edge to seed. */
@@ -51,6 +61,8 @@ interface SeedEdge {
   target: string
   kind: string
   line?: number
+  /** Zero-based column of the site; defaults to 0 whenever a line was given. */
+  column?: number
 }
 
 /** One indexed file to seed. */
@@ -68,6 +80,15 @@ interface SeedFile {
    * therefore always "missing" from a staleness check's point of view regardless of this value.
    */
   modifiedAt?: number
+  isTest?: boolean
+}
+
+/** One skipped/excluded/failed path recorded by an indexing run. */
+interface SeedIssue {
+  path: string
+  reason: string
+  detail?: string
+  indexed?: boolean
 }
 
 /** What a seeded project contains. */
@@ -75,6 +96,7 @@ export interface Seed {
   nodes?: SeedNode[]
   edges?: SeedEdge[]
   files?: SeedFile[]
+  issues?: SeedIssue[]
   /** Schema version to record; defaults to the supported one. */
   formatVersion?: number
 }
@@ -84,11 +106,11 @@ export interface Seed {
  * by {@link seedProject} for a fresh temp directory and directly by tests that need to replace the
  * graph at a root that already has one — e.g. to exercise a store's reaction to the file being swapped
  * out from under a connection it already opened.
- * @param root - an existing project root; `.codegraph/codegraph.db` there is replaced.
+ * @param root - an existing project root; `.structgraph/structgraph.db` there is replaced.
  * @param seed - the graph and files to write.
  */
 export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
-  await mkdir(join(root, '.codegraph'), { recursive: true })
+  await mkdir(join(root, '.structgraph'), { recursive: true })
   const path = join(root, DATABASE_RELATIVE_PATH)
   // A fresh file, distinct from whatever (if anything) was at this path before: this is the fixture's
   // stand-in for a real indexing run replacing the graph, which is what the tests using this on an
@@ -105,11 +127,12 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
     (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column,
      end_column, docstring, signature, visibility, is_exported, is_async, is_static, is_abstract,
      decorators, type_parameters, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, 0, 0, 0, NULL, NULL, 1)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, 0, NULL, NULL, 1)`)
   for (const node of seed.nodes ?? []) {
     insertNode.run(
       node.id, node.kind, node.name, node.qualifiedName ?? node.name, node.filePath,
       node.language ?? 'typescript', node.startLine ?? 1, node.endLine ?? (node.startLine ?? 1) + 2,
+      node.startColumn ?? 0, node.endColumn ?? 0,
       node.docstring ?? null, node.signature ?? null, node.isExported === true ? 1 : 0,
     )
   }
@@ -117,7 +140,13 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
   const insertEdge = db.prepare('INSERT INTO edges (source, target, kind, line, col) VALUES (?, ?, ?, ?, ?)')
   for (const edge of seed.edges ?? []) {
     // A relationship the indexer could not place carries neither coordinate.
-    insertEdge.run(edge.source, edge.target, edge.kind, edge.line ?? null, edge.line === undefined ? null : 0)
+    insertEdge.run(edge.source, edge.target, edge.kind, edge.line ?? null,
+      edge.column ?? (edge.line === undefined ? null : 0))
+  }
+
+  const insertTestNode = db.prepare('INSERT INTO test_nodes (node_id) VALUES (?)')
+  for (const node of seed.nodes ?? []) {
+    if (node.isTest === true) insertTestNode.run(node.id)
   }
 
   const insertFile = db.prepare(`INSERT INTO files
@@ -135,6 +164,12 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
       if (file.modifiedAt === undefined) modifiedAt = Math.ceil((await stat(absolute)).mtimeMs)
     }
     insertFile.run(file.path, file.language ?? 'typescript', file.size ?? 100, modifiedAt, file.nodeCount ?? 0)
+    if (file.isTest === true) db.prepare('INSERT INTO test_files (path) VALUES (?)').run(file.path)
+  }
+
+  const insertIssue = db.prepare('INSERT INTO file_issues (path, reason, detail, indexed) VALUES (?, ?, ?, ?)')
+  for (const issue of seed.issues ?? []) {
+    insertIssue.run(issue.path, issue.reason, issue.detail ?? '', issue.indexed === true ? 1 : 0)
   }
   db.close()
 }
@@ -145,7 +180,7 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
  * @returns the absolute project root.
  */
 export async function seedProject(seed: Seed): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-'))
   await writeGraphAt(root, seed)
   return root
 }

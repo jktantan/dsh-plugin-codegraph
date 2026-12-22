@@ -1,15 +1,15 @@
 {
-  "name": "dsh-plugin-codegraph-panel",
+  "name": "dsh-plugin-structgraph-panel",
   "version": "0.6.5",
-  "description": "Settings-page panel for dsh-plugin-codegraph: a 代码图谱 tab that shows one workspace's index status and can rebuild it. Browser half only — every number comes from the host's /dsh-plugin-codegraph/api/* routes.",
+  "description": "Session-composer status pill for dsh-plugin-structgraph: shows the current workspace's 图谱 index state with details and refresh/build actions. Browser half only — every number comes from the host's /dsh-plugin-structgraph/api/* routes.",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "cordis",
-    "codegraph",
+    "structgraph",
     "code-graph",
-    "settings",
+    "session-composer",
     "panel",
     "web-ui"
   ],
@@ -17,12 +17,15 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CC19990113/dsh-plugin-codegraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
     "directory": "packages/panel"
   },
-  "homepage": "https://github.com/CC19990113/dsh-plugin-codegraph#readme",
-  "bugs": "https://github.com/CC19990113/dsh-plugin-codegraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
   "main": "lib/host.js",
   "exports": {
     ".": {
@@ -43,7 +46,7 @@
     "client": {
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-conversation"
       ],
       "platform": "web"
     }

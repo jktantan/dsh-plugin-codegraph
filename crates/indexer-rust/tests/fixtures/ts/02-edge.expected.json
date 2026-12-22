@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const value",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "let uninitialized: number",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function outer()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -58,6 +73,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const y",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -73,6 +93,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Fields",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -90,6 +115,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "x",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -107,6 +137,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": true,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "static y",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -124,6 +159,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "#priv",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -141,6 +181,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "ordinary()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -156,6 +201,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "enum Color",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -173,6 +223,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "Red",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -190,6 +245,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "Blue",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -205,6 +265,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "enum Valued",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -222,6 +287,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "Green = 5",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -265,5 +335,7 @@
       "specifier": ""
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
 }

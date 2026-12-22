@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Foo",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Ext extends Base",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Multi extends Base implements IThing, IOther",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -58,6 +73,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Mixin extends mixin(Base)",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -73,6 +93,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Generic implements IThing<T>",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -88,6 +113,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "interface C extends A, B",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -103,6 +133,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "interface IThing",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -147,5 +182,7 @@
       "targetName": "B",
       "relation": "extends"
     }
-  ]
+  ],
+  "instantiations": [],
+  "typeReferences": []
 }

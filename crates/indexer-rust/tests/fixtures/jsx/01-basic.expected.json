@@ -13,10 +13,17 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function App()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
   "calls": [],
   "imports": [],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
 }

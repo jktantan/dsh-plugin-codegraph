@@ -1,99 +1,24 @@
 /**
- * 客户端半侧的单元测试。
+ * 会话底部图谱状态入口的客户端测试。
  *
- * `lib/client.js` 是给浏览器 `window.__ModuleLoader__` 的 CJS factory，不能用 import 加载，
- * 所以这里用 `node:vm` 跑它：沙箱里给一个假的 `window.__ModuleLoader__.load` 收 spec、
- * 假的 `localStorage`、假的 `console`，再给 `require("react")` 一个记录型的 React，
- * 用「hooks 数组 + 重新调用组件函数」模拟 useState 的更新。
- *
- * 组件本身不依赖真实 DOM：`React.createElement` 只造 `{ type, props, children }` 对象，
- * 因此「点击」就是直接调 `props.onClick()`，断言的是它发出的 fetch 与渲染出来的树。
+ * packages/panel 没有构建步骤：client.js 由宿主在浏览器里经 window.__ModuleLoader__.load 装入。
+ * 这里不拉起真实 React DOM，而是用 node:vm 执行同一个文件，提供一个只实现组件用到的那几个
+ * hook 的最小 React：useState/useRef/useEffect（带依赖比较与 cleanup）、createPortal。
+ * 测试手动 render、flushEffects，fetch 与 document 都是本文件内的假的实现。
  */
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-const here = dirname(fileURLToPath(import.meta.url))
-const CLIENT_PATH = resolve(here, '..', 'lib', 'client.js')
+const HERE = dirname(fileURLToPath(import.meta.url))
+const CLIENT_PATH = resolve(HERE, '../lib/client.js')
 const SOURCE = readFileSync(CLIENT_PATH, 'utf8')
+const API = '/dsh-plugin-structgraph/api'
 
-const STORAGE_KEY = 'codegraph.panel.root'
-const API = '/dsh-plugin-codegraph/api'
-
-type El = { type: string; props: Record<string, any>; children: any[] }
-
+type El = { type: any; props: Record<string, any>; children: any[] }
 type FetchCall = { url: string; init: any }
-
-interface FakeFetch {
-  fn: (url: string, init?: any) => Promise<any>
-  calls: FetchCall[]
-}
-
-/** 造一个记录型的 React：createElement 建裸树，useState 用 hooks 数组 + 重新渲染 */
-function createHarness() {
-  const hooks: unknown[] = []
-  /** Mount-time effects, collected but never run automatically — a test flushes them when it means to. */
-  const effects: Array<() => void> = []
-  let cursor = 0
-  const React = {
-    createElement(type: string, props: any, ...children: any[]) {
-      return { type, props: props ?? {}, children }
-    },
-    // The client only ever passes an empty dependency array (run once, after mount), so the stub
-    // records the effect per hook slot and leaves running it to the caller via `flushEffects`.
-    useEffect(effect: () => void) {
-      const index = cursor++
-      if (!(index in hooks)) {
-        hooks[index] = effect
-        effects.push(effect)
-      }
-    },
-    useState(initial: unknown) {
-      const index = cursor++
-      if (!(index in hooks)) {
-        hooks[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
-      }
-      const set = (next: unknown) => {
-        hooks[index] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(hooks[index]) : next
-      }
-      return [hooks[index], set]
-    },
-  }
-  return {
-    React,
-    mount(Component: any) {
-      return () => {
-        cursor = 0
-        return Component({})
-      }
-    },
-    /** Run every mount-time effect collected so far, in order. */
-    flushEffects() {
-      while (effects.length > 0) effects.shift()!()
-    },
-  }
-}
-
-function makeStorage(initial: Record<string, string> = {}) {
-  const data = new Map(Object.entries(initial))
-  const calls = { get: [] as string[], set: [] as Array<[string, string]> }
-  const storage = {
-    getItem(key: string) {
-      calls.get.push(key)
-      return data.has(key) ? data.get(key)! : null
-    },
-    setItem(key: string, value: string) {
-      calls.set.push([key, value])
-      data.set(key, value)
-    },
-    removeItem(key: string) {
-      data.delete(key)
-    },
-  }
-  return { storage, calls, data }
-}
 
 function jsonResponse(body: unknown, status = 200) {
   return {
@@ -103,7 +28,7 @@ function jsonResponse(body: unknown, status = 200) {
   }
 }
 
-function makeFetch(handler: (url: string, init: any) => any): FakeFetch {
+function makeFetch(handler: (url: string, init: any) => any) {
   const calls: FetchCall[] = []
   const fn = async (url: string, init?: any) => {
     calls.push({ url, init })
@@ -112,100 +37,43 @@ function makeFetch(handler: (url: string, init: any) => any): FakeFetch {
   return { fn, calls }
 }
 
-interface SetupOptions {
-  storage?: any
-  omitStorage?: boolean
-  registerThrows?: boolean
-  injectThrows?: boolean
-  console?: { warn: (...args: any[]) => void; error?: (...args: any[]) => void }
-}
-
-function setup(options: SetupOptions = {}) {
-  const harness = createHarness()
-  const loads: any[] = []
-  const storage = options.storage ?? makeStorage().storage
-  const consoleSpy = options.console ?? { warn: () => {} }
-  const sandbox: any = {
-    window: { __ModuleLoader__: { load: (spec: any) => loads.push(spec) } },
-    console: consoleSpy,
-  }
-  if (options.omitStorage !== true) sandbox.localStorage = storage
-  runInNewContext(SOURCE, sandbox, { filename: CLIENT_PATH })
-
-  const spec = loads[0]
-  const mod = spec.factory((name: string) => {
-    if (name === 'react') return harness.React
-    throw new Error('unexpected require: ' + name)
+function settle() {
+  return new Promise<void>((resolveSettle) => {
+    setTimeout(() => {
+      setTimeout(() => resolveSettle(), 0)
+    }, 0)
   })
-
-  const injectCalls: string[] = []
-  const injectResults: any[] = []
-  const registerCalls: any[] = []
-  const ctx = {
-    slots: {
-      inject(name: string, factory: () => any) {
-        injectCalls.push(name)
-        if (options.injectThrows) throw new Error('inject boom')
-        const result = factory()
-        injectResults.push(result)
-        return result
-      },
-      register(params: any, Component: any) {
-        if (options.registerThrows) throw new Error('register boom')
-        registerCalls.push({ params, Component })
-        return { dispose: () => {} }
-      },
-    },
-  }
-  mod.apply(ctx)
-
-  const registered = registerCalls[0]
-  return {
-    spec,
-    exports: mod,
-    sandbox,
-    storage,
-    injectCalls,
-    injectResults,
-    registerCalls,
-    params: registered && registered.params,
-    Component: registered && registered.Component,
-    render: registered ? harness.mount(registered.Component) : null,
-    /** Run the component's mount-time effects, as React would after committing. */
-    flushEffects: harness.flushEffects,
-  }
 }
 
-/** 深度遍历：数组/元素/文本都走一遍 */
-function walk(node: any, visit: (el: El) => void): void {
+function isEl(node: any): node is El {
+  return node !== null && typeof node === 'object' && typeof node.type !== 'undefined' && typeof node.props === 'object'
+}
+
+function walk(node: any, visit: (el: El) => void) {
   if (node === null || node === undefined) return
   if (Array.isArray(node)) {
     for (const child of node) walk(child, visit)
     return
   }
-  if (typeof node !== 'object') return
-  if (typeof node.type === 'string' && node.props) visit(node)
+  if (!isEl(node)) return
+  visit(node)
   for (const child of node.children ?? []) walk(child, visit)
 }
 
 function findAll(tree: any, predicate: (el: El) => boolean): El[] {
-  const hits: El[] = []
+  const out: El[] = []
   walk(tree, (el) => {
-    if (predicate(el)) hits.push(el)
+    if (predicate(el)) out.push(el)
   })
-  return hits
+  return out
 }
 
 function textOf(node: any): string {
-  if (node === null || node === undefined) return ''
-  if (typeof node === 'string') return node
-  if (typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(textOf).join(' ')
-  return textOf(node.children)
-}
-
-function findInput(tree: any): El {
-  return findAll(tree, (el) => el.type === 'input')[0]
+  if (node === null || node === undefined || node === false) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).filter(Boolean).join(' ')
+  if (isEl(node)) return textOf(node.children)
+  return ''
 }
 
 function buttons(tree: any): El[] {
@@ -213,9 +81,29 @@ function buttons(tree: any): El[] {
 }
 
 function buttonByText(tree: any, label: string): El {
-  const hit = buttons(tree).find((el) => textOf(el).trim() === label)
-  if (!hit) throw new Error('没有找到按钮：' + label + '，当前有：' + buttons(tree).map(textOf).join('|'))
+  const hit = buttons(tree).find((button) => textOf(button) === label)
+  if (!hit) throw new Error('未找到按钮：' + label + '；现有：' + buttons(tree).map(textOf).join(' | '))
   return hit
+}
+
+function pillOf(tree: any): El {
+  const hit = findAll(tree, (el) => el.type === 'button' && el.props['aria-haspopup'] === 'dialog')[0]
+  if (!hit) throw new Error('未找到图谱状态胶囊')
+  return hit
+}
+
+function anchorOf(tree: any): El {
+  const hit = findAll(tree, (el) => el.props['data-composer-stat'] === 'structgraph')[0]
+  if (!hit) throw new Error('未找到图谱状态入口')
+  return hit
+}
+
+function dialogOf(tree: any): El | undefined {
+  return findAll(tree, (el) => el.props.role === 'dialog')[0]
+}
+
+function toneOf(tree: any): string {
+  return String(anchorOf(tree).props['data-structgraph-state'])
 }
 
 const STATUS = {
@@ -232,447 +120,689 @@ const STATUS = {
   ],
 }
 
+const RICH_STATUS = {
+  ...STATUS,
+  engine: {
+    requested: 'auto',
+    actual: 'mixed',
+    nativeFiles: 4,
+    fallback: {
+      disabled: 0,
+      unavailable: 1,
+      callFailed: 0,
+      invalidResponse: 2,
+      declined: 0,
+      unsupportedLanguage: 0,
+    },
+  },
+}
+
+function okBody(status: any = STATUS, extra: any = {}) {
+  return { ok: true, root: '/tmp/ws', status, staleFileCount: 0, staleFileCountTruncated: false, failure: null, ...extra }
+}
+
+function missingBody(extra: any = {}) {
+  return {
+    ok: false,
+    root: '/tmp/ws',
+    reason: 'missing',
+    message: '这个工作区还没有索引，先跑一次 structgraph_index',
+    failure: null,
+    ...extra,
+  }
+}
+
+interface SetupOptions {
+  sessionId?: string
+  cwd?: string | null
+  registerThrows?: boolean
+  injectThrows?: boolean
+}
+
+function setup(options: SetupOptions = {}) {
+  const sessionId = options.sessionId ?? 'session-1'
+  const sessionState: any = { ids: [sessionId], byId: {}, phase: 'ready', projectionsBySession: {} }
+  const initialCwd = options.cwd === undefined ? '/tmp/ws' : options.cwd
+  sessionState.byId[sessionId] = initialCwd === null ? { id: sessionId } : { id: sessionId, cwd: initialCwd }
+  const useSessions = (selector: (state: any) => any) => selector(sessionState)
+
+  const warnings: any[][] = []
+  const consoleSpy = { warn: (...args: any[]) => warnings.push(args) }
+
+  const hooks: any[] = []
+  const effectSlots: Array<{ deps?: any[]; cleanup?: () => void } | undefined> = []
+  let pendingEffects = new Map<number, { effect: () => any; deps?: any[] }>()
+  let cursor = 0
+  const portalCalls: Array<{ node: any; container: any }> = []
+
+  const React = {
+    createElement(type: any, props: any, ...children: any[]) {
+      return { type, props: props ?? {}, children }
+    },
+    useState(initial: any) {
+      const index = cursor++
+      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial
+      const set = (next: any) => {
+        hooks[index] = typeof next === 'function' ? next(hooks[index]) : next
+      }
+      return [hooks[index], set]
+    },
+    useRef(initial: any) {
+      const index = cursor++
+      if (!(index in hooks)) hooks[index] = { current: initial }
+      return hooks[index]
+    },
+    useEffect(effect: () => any, deps?: any[]) {
+      const index = cursor++
+      const previous = effectSlots[index]
+      const previousDeps = previous ? previous.deps : undefined
+      const same =
+        !!previous &&
+        Array.isArray(previousDeps) &&
+        Array.isArray(deps) &&
+        previousDeps.length === deps.length &&
+        deps.every((dep: any, depIndex: number) => Object.is(dep, previousDeps[depIndex]))
+      if (!same) pendingEffects.set(index, { effect, deps })
+    },
+  }
+  const ReactDOM = {
+    createPortal(node: any, container: any) {
+      portalCalls.push({ node, container })
+      return node
+    },
+  }
+
+  const listeners = new Map<string, Set<(event: any) => void>>()
+  const doc: any = {
+    body: { tagName: 'BODY' },
+    addEventListener(type: string, fn: any) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type)!.add(fn)
+    },
+    removeEventListener(type: string, fn: any) {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatch(type: string, event: any) {
+      for (const fn of Array.from(listeners.get(type) ?? [])) fn(event)
+    },
+    listenerCount(type: string) {
+      return listeners.get(type)?.size ?? 0
+    },
+  }
+  const win: any = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    __ModuleLoader__: {
+      load(spec: any) {
+        loads.push(spec)
+      },
+    },
+  }
+  const loads: any[] = []
+  const sandbox: any = { window: win, document: doc, console: consoleSpy }
+  runInNewContext(SOURCE, sandbox, { filename: CLIENT_PATH })
+  if (loads.length !== 1) throw new Error('期望客户端刚好注册一次模块，实际 ' + loads.length)
+  const spec = loads[0]
+  const requireFn = (name: string) => {
+    if (name === 'react') return React
+    if (name === 'react-dom') return ReactDOM
+    throw new Error('测试 harness 不认识模块 ' + name)
+  }
+  const mod = spec.factory(requireFn)
+
+  const injectCalls: string[] = []
+  const injectResults: any[] = []
+  const registerCalls: Array<{ params: any; component: any }> = []
+  const ctx = {
+    slots: {
+      inject(name: string, factory: () => any) {
+        injectCalls.push(name)
+        if (options.injectThrows) throw new Error('inject failed')
+        const result = factory()
+        injectResults.push(result)
+        return result
+      },
+      register(params: any, component: any) {
+        if (options.registerThrows) throw new Error('register failed')
+        registerCalls.push({ params, component })
+        return () => {}
+      },
+    },
+  }
+  mod.apply(ctx)
+  const Component = registerCalls[0] ? registerCalls[0].component : null
+
+  function render() {
+    cursor = 0
+    return Component ? Component({ sessionId, useSessions }) : null
+  }
+
+  function flushEffects() {
+    const batch = Array.from(pendingEffects.entries()).sort((a, b) => a[0] - b[0])
+    pendingEffects = new Map()
+    for (const [index, entry] of batch) {
+      const previous = effectSlots[index]
+      if (previous && typeof previous.cleanup === 'function') previous.cleanup()
+      const cleanup = entry.effect()
+      effectSlots[index] = { deps: entry.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+    }
+  }
+
+  return {
+    spec,
+    module: mod,
+    sandbox,
+    window: win,
+    document: doc,
+    sessionState,
+    setCwd(value: string | null | undefined) {
+      if (value === null || value === undefined) delete sessionState.byId[sessionId].cwd
+      else sessionState.byId[sessionId].cwd = value
+    },
+    injectCalls,
+    injectResults,
+    registerCalls,
+    params: registerCalls[0] ? registerCalls[0].params : undefined,
+    Component,
+    render,
+    flushEffects,
+    portalCalls,
+    warnings,
+  }
+}
+
+type App = ReturnType<typeof setup>
+
+async function boot(app: App) {
+  let tree = app.render()
+  app.flushEffects()
+  await settle()
+  tree = app.render()
+  return tree
+}
+
+async function openPanel(app: App, tree: any) {
+  await pillOf(tree).props.onClick()
+  tree = app.render()
+  app.flushEffects()
+  await settle()
+  return app.render()
+}
+
 describe('客户端模块契约', () => {
-  it('通过 window.__ModuleLoader__.load 注册一个 factory，导出 name/inject/apply', () => {
+  it('只用 conversation.composer.dock 插槽注册列表项，不再碰 settings.section', () => {
     const app = setup()
-    expect(app.spec.id).toBe('dsh-plugin-codegraph-panel')
-    expect(typeof app.spec.factory).toBe('function')
-    expect(app.exports.name).toBe('codegraph-panel-client')
-    expect(app.exports.inject).toEqual(['slots'])
-    expect(typeof app.exports.apply).toBe('function')
-  })
-
-  it('注册 settings.section：name/id/order/label 都对，组件是函数', () => {
-    const app = setup()
-    expect(app.injectCalls).toEqual(['settings.section'])
-    expect(app.registerCalls).toHaveLength(1)
-    expect(app.params.name).toBe('settings.section')
-    expect(app.params.id).toBe('codegraph')
-    expect(app.params.order).toBe(30)
-    expect(typeof app.params.label).toBe('function')
-    expect(app.params.label()).toBe('代码图谱')
+    expect(app.spec.id).toBe('dsh-plugin-structgraph-panel')
+    expect(app.module.name).toBe('structgraph-panel-client')
+    expect(app.module.inject).toContain('slots')
+    expect(typeof app.module.apply).toBe('function')
+    expect(app.injectCalls).toEqual(['conversation.composer.dock'])
+    expect(app.params).toMatchObject({ name: 'conversation.composer.dock', id: 'structgraph', order: 2 })
     expect(typeof app.Component).toBe('function')
+    expect(app.injectCalls).not.toContain('settings.section')
+    expect(JSON.stringify(app.params)).not.toContain('settings.section')
   })
 
-  it('register 抛错时只 warn，不把异常抛回宿主', () => {
-    const warn = vi.fn()
-    const app = setup({ registerThrows: true, console: { warn } })
-    expect(app.registerCalls).toHaveLength(0)
-    expect(app.injectResults).toEqual([null])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(String(warn.mock.calls[0][0])).toContain('注册 settings.section 失败')
+  it('注册抛错只记录警告，不拖垮宿主', () => {
+    const app = setup({ registerThrows: true })
+    expect(app.warnings.length).toBe(1)
+    expect(String(app.warnings[0][0])).toContain('注册 conversation.composer.dock 失败')
   })
 
-  it('slots.inject 抛错时只 warn，不把异常抛回宿主', () => {
-    const warn = vi.fn()
-    const app = setup({ injectThrows: true, console: { warn } })
-    expect(app.registerCalls).toHaveLength(0)
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(String(warn.mock.calls[0][0])).toContain('注入 settings.section 失败')
+  it('注入抛错只记录警告，不拖垮宿主', () => {
+    const app = setup({ injectThrows: true })
+    expect(app.warnings.length).toBe(1)
+    expect(String(app.warnings[0][0])).toContain('注入 conversation.composer.dock 失败')
   })
 })
 
-describe('设置页组件', () => {
-  it('初始渲染：标题、路径输入框（带 localStorage 里的旧值）、两个按钮', () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const tree = app.render()
-
-    expect(tree.type).toBe('div')
-    expect(textOf(tree)).toContain('代码图谱')
-    expect(findInput(tree).props.value).toBe('/tmp/ws')
-    expect(buttons(tree).map((el) => textOf(el).trim())).toEqual(['刷新', '重建索引'])
-    expect(storage.calls.get).toContain(STORAGE_KEY)
-  })
-
-  it('没有存过路径时输入框为空，填路径会写回 localStorage', () => {
-    const storage = makeStorage()
-    const app = setup({ storage: storage.storage })
-    let tree = app.render()
-    expect(findInput(tree).props.value).toBe('')
-
-    findInput(tree).props.onChange({ target: { value: '/tmp/工程 a' } })
-    tree = app.render()
-    expect(findInput(tree).props.value).toBe('/tmp/工程 a')
-    expect(storage.calls.set).toContainEqual([STORAGE_KEY, '/tmp/工程 a'])
-  })
-
-  it('打开面板就自动读一次：空路径不带 root，宿主解析出的路径回填输入框', async () => {
-    const app = setup()
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true, root: '/Users/me/project', status: STATUS }))
+describe('会话底部图谱状态胶囊', () => {
+  it('默认按当前会话 cwd 读取：读取中 → 最新（绿色），不再接受手输目录', async () => {
+    const app = setup({ cwd: '/tmp/工程 a' })
+    const fetchMock = makeFetch(() => jsonResponse(okBody()))
     app.sandbox.fetch = fetchMock.fn
 
-    app.render()
+    let tree = app.render()
+    expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+    expect(toneOf(tree)).toBe('muted')
     app.flushEffects()
-    await new Promise(resolve => setTimeout(resolve, 0))
-    const tree = app.render()
-
-    // 不带 root：请求就是 `…/state`，由宿主回答当前会话的工作区，用户不用先抄一遍路径
-    expect(fetchMock.calls.map(call => call.url)).toEqual([API + '/state'])
-    // 解析结果回填，之后的刷新与重建直接用它
-    let inputValue = ''
-    walk(tree, el => {
-      if (inputValue === '' && el.type === 'input' && typeof el.props.value === 'string') inputValue = el.props.value
-    })
-    expect(inputValue).toBe('/Users/me/project')
-  })
-
-  it('路径为空时点「刷新」不发请求，只提示填路径', async () => {
-    const app = setup()
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
-
-    expect(fetchMock.calls).toHaveLength(0)
-    expect(textOf(tree)).toContain('填一个工作区路径')
-  })
-
-  it('路径只有空白也算没填', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '   ' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
-
-    expect(fetchMock.calls).toHaveLength(0)
-    expect(textOf(tree)).toContain('填一个工作区路径')
-  })
-
-  it('刷新：GET state?root=<编码后的路径>，并把 status 各字段渲染出来', async () => {
-    const root = '/tmp/工程 a'
-    const storage = makeStorage({ [STORAGE_KEY]: root })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true, status: STATUS }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
-
-    expect(fetchMock.calls).toHaveLength(1)
-    expect(fetchMock.calls[0].url).toBe(API + '/state?root=' + encodeURIComponent(root))
+    expect(fetchMock.calls[0].url).toBe(API + '/state?root=' + encodeURIComponent('/tmp/工程 a'))
     expect(fetchMock.calls[0].init).toBeUndefined()
 
-    const text = textOf(tree)
-    expect(text).toContain('文件')
-    expect(text).toContain('12')
-    expect(text).toContain('声明 34')
-    expect(text).toContain('关系 56')
+    await settle()
+    tree = app.render()
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    expect(toneOf(tree)).toBe('ok')
+    expect(findAll(tree, (el) => el.type === 'input')).toHaveLength(0)
+    expect(findAll(tree, (el) => el.props.readOnly === true)).toHaveLength(0)
+  })
+
+  it('会话工作区切换后按新的 cwd 重新读取', async () => {
+    const app = setup({ cwd: '/tmp/a' })
+    const fetchMock = makeFetch((url) => {
+      if (url.includes(encodeURIComponent('/tmp/b'))) return jsonResponse(okBody({ ...STATUS, nodeCount: 50 }))
+      return jsonResponse(okBody())
+    })
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    app.setCwd('/tmp/b')
+    tree = app.render()
+    app.flushEffects()
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([
+      API + '/state?root=' + encodeURIComponent('/tmp/a'),
+      API + '/state?root=' + encodeURIComponent('/tmp/b'),
+    ])
+    await settle()
+    tree = app.render()
+    expect(textOf(pillOf(tree))).toBe('图谱 50 符号')
+    expect(toneOf(tree)).toBe('ok')
+  })
+
+  it('没有会话工作区时不请求，显示灰色未建立，弹层说明原因且不给操作', async () => {
+    const app = setup({ cwd: null })
+    const fetchMock = makeFetch(() => jsonResponse(okBody()))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(fetchMock.calls).toHaveLength(0)
+    expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+    expect(toneOf(tree)).toBe('muted')
+
+    tree = await openPanel(app, tree)
+    const dialog = dialogOf(tree)!
+    expect(dialog).toBeTruthy()
+    expect(textOf(dialog)).toContain('没有工作区')
+    expect(buttons(dialog)).toHaveLength(0)
+    expect(fetchMock.calls).toHaveLength(0)
+  })
+
+  it.each([
+    ['missing', '这个工作区还没有索引，先跑一次 structgraph_index'],
+    ['legacy', '这个工作区的索引由旧版本构建，没有可读的状态摘要；先跑一次 structgraph_index 重建'],
+  ])('未建图（%s）：灰色「图谱 未建立」，弹层显示路径与说明并提供「建立图谱」', async (reason, message) => {
+    const app = setup()
+    const fetchMock = makeFetch(() =>
+      jsonResponse({ ok: false, root: '/tmp/ws', reason, message, failure: null }, 404),
+    )
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+    expect(toneOf(tree)).toBe('muted')
+
+    tree = await openPanel(app, tree)
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('/tmp/ws')
+    expect(textOf(dialog)).toContain(message)
+    expect(buttons(dialog).map(textOf)).toContain('建立图谱')
+    expect(buttons(dialog).map(textOf)).not.toContain('刷新索引')
+  })
+
+  it.each([
+    ['missing', '这个工作区还没有索引，先跑一次 structgraph_index'],
+    ['legacy', '这个工作区的索引由旧版本构建，没有可读的状态摘要；先跑一次 structgraph_index 重建'],
+  ])('旧宿主 404（无 reason）也能从消息识别 %s 并显示未建立', async (_kind, message) => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({ ok: false, root: '/tmp/ws', message }, 404))
+    app.sandbox.fetch = fetchMock.fn
+
+    const tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+    expect(toneOf(tree)).toBe('muted')
+  })
+
+  it.each([
+    [false, 3, '图谱 34 符号 · 3 文件待更新', '待更新文件 3'],
+    [true, 4, '图谱 34 符号 · ≥4 文件待更新', '待更新文件 ≥4'],
+  ])('过期状态显示黄色并带待更新文件（truncated=%s）', async (truncated, count, label, staleRow) => {
+    const app = setup()
+    const fetchMock = makeFetch(() =>
+      jsonResponse(okBody(STATUS, { staleFileCount: count, staleFileCountTruncated: truncated })),
+    )
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe(label)
+    expect(toneOf(tree)).toBe('warn')
+
+    tree = await openPanel(app, tree)
+    expect(textOf(dialogOf(tree)!)).toContain(staleRow)
+  })
+
+  it('旧路由响应没有 stale/failure 字段时仍显示最新，待更新文件显示占位', async () => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({ ok: true, root: '/tmp/ws', status: STATUS }))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    expect(toneOf(tree)).toBe('ok')
+
+    tree = await openPanel(app, tree)
+    expect(textOf(dialogOf(tree)!)).toContain('待更新文件 —')
+  })
+
+  it('有索引但存在更新的失败记录：红色「图谱 失败」，弹层显示最近失败原因与来源', async () => {
+    const app = setup()
+    const failure = { failedAt: STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
+    const fetchMock = makeFetch(() =>
+      jsonResponse(okBody(STATUS, { staleFileCount: 3, failure })),
+    )
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+
+    tree = await openPanel(app, tree)
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('最近失败原因')
+    expect(textOf(dialog)).toContain('Error: disk full')
+    expect(textOf(dialog)).toContain('自动索引')
+    expect(textOf(dialog)).toMatch(/索引时间\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
+    expect(buttons(dialog).map(textOf)).toContain('刷新索引')
+  })
+
+  it('未建图且存在最近失败：红色「图谱 失败」，弹层显示失败并提供「建立图谱」', async () => {
+    const app = setup()
+    const failure = { failedAt: Date.now(), message: 'Error: no permissions', source: 'watch' }
+    const fetchMock = makeFetch(() =>
+      jsonResponse(missingBody({ message: '还没有索引', failure }), 404),
+    )
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+
+    tree = await openPanel(app, tree)
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('最近失败原因')
+    expect(textOf(dialog)).toContain('Error: no permissions')
+    expect(textOf(dialog)).toContain('文件监听')
+    expect(buttons(dialog).map(textOf)).toContain('建立图谱')
+  })
+
+  it('早于索引时间的旧失败记录不会把最新索引显示成失败', async () => {
+    const app = setup()
+    const failure = { failedAt: STATUS.indexedAt - 60_000, message: 'Error: old failure', source: 'auto' }
+    const fetchMock = makeFetch(() => jsonResponse(okBody(STATUS, { failure })))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    expect(toneOf(tree)).toBe('ok')
+
+    tree = await openPanel(app, tree)
+    expect(textOf(dialogOf(tree)!)).not.toContain('最近失败原因')
+    expect(textOf(dialogOf(tree)!)).not.toContain('Error: old failure')
+  })
+
+  it('状态文件读取失败（unreadable）显示红色失败与原因，并提供「刷新索引」', async () => {
+    const app = setup()
+    const message = '读取索引状态失败：EACCES'
+    const fetchMock = makeFetch(() =>
+      jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unreadable', message, failure: null }, 500),
+    )
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+
+    tree = await openPanel(app, tree)
+    expect(textOf(dialogOf(tree)!)).toContain(message)
+    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('刷新索引')
+  })
+
+  it.each([
+    ['网络错误', () => { throw new Error('network down') }, '请求失败：network down'],
+    ['HTTP 错误', () => ({ ok: false, status: 503, json: async () => ({}) }), 'HTTP 503'],
+    ['响应不是 JSON', () => ({ ok: true, status: 200, json: async () => { throw new Error('bad json') } }), '宿主没有返回索引状态'],
+  ])('请求异常（%s）显示红色失败，弹层显示原因', async (_name, handler, message) => {
+    const app = setup()
+    const fetchMock = makeFetch(() => handler())
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+
+    tree = await openPanel(app, tree)
+    expect(textOf(dialogOf(tree)!)).toContain(message)
+    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('刷新索引')
+  })
+})
+
+describe('图谱弹层', () => {
+  it('点击胶囊打开 portal 到 document.body 的弹层，显示真实字段与只读工作区；再次点击收起', async () => {
+    const root = '/tmp/工程 a'
+    const app = setup({ cwd: root })
+    const fetchMock = makeFetch(() => jsonResponse(okBody(RICH_STATUS)))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(dialogOf(tree)).toBeUndefined()
+    expect(pillOf(tree).props['aria-expanded']).toBe(false)
+    expect(fetchMock.calls).toHaveLength(1)
+
+    await pillOf(tree).props.onClick()
+    tree = app.render()
+    app.flushEffects()
+    await settle()
+    tree = app.render()
+    const dialog = dialogOf(tree)!
+    expect(dialog).toBeTruthy()
+    expect(pillOf(tree).props['aria-expanded']).toBe(true)
+    expect(app.portalCalls).toHaveLength(1)
+    expect(app.portalCalls[0].container).toBe(app.document.body)
+    expect(app.portalCalls[0].node).toBe(dialog)
+    expect(fetchMock.calls).toHaveLength(2)
+    expect(findAll(tree, (el) => el.type === 'input')).toHaveLength(0)
+
+    const text = textOf(dialog)
+    expect(text).toContain('代码图谱')
+    expect(text).toContain('当前工作区')
+    expect(text).toContain(root)
+    expect(text).toContain('索引时间')
+    expect(text).toContain('文件 12')
+    expect(text).toContain('符号 34')
+    expect(text).toContain('边 56')
     expect(text).toContain('未解析 7')
     expect(text).toContain('疑似内部缺口 2')
     expect(text).toContain('跳过生成文件 3')
-    expect(text).toContain('索引时间')
-    expect(text).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
-    expect(text).toContain('语言分布')
-    expect(text).toContain('typescript 9')
-    expect(text).toContain('javascript 3')
-  })
+    expect(text).toContain('待更新文件 0')
+    expect(text).toContain('抽取引擎 auto → mixed')
+    expect(text).toContain('Rust 抽取 4')
+    expect(text).toContain('JS 回退 3')
+    expect(text).toContain('回退原因 原生不可用 1 · 响应无效 2')
+    expect(text).toContain('语言分布 typescript 9 javascript 3')
+    expect(buttons(dialog).map(textOf)).toContain('刷新索引')
+    expect(findAll(dialog, (el) => el.props.readOnly === true)).toHaveLength(0)
+    expect(findAll(dialog, (el) => el.props.contentEditable === true)).toHaveLength(0)
 
-  it('刷新：status 没有 languages 时不出「语言分布」这一行', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const status = { ...STATUS, languages: undefined }
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true, status }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
+    await pillOf(tree).props.onClick()
     tree = app.render()
-
-    expect(textOf(tree)).toContain('文件 12')
-    expect(textOf(tree)).not.toContain('语言分布')
+    expect(dialogOf(tree)).toBeUndefined()
+    expect(pillOf(tree).props['aria-expanded']).toBe(false)
+    expect(app.portalCalls).toHaveLength(1)
   })
 
-  it('刷新失败（body.ok=false）显示后端 message，不抛', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() =>
-      jsonResponse({ ok: false, message: '这个工作区还没有索引，先跑一次 codegraph_index' }),
-    )
-    app.sandbox.fetch = fetchMock.fn
+  it('按 Escape 关闭弹层并移除 document 监听', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody())).fn
+    let tree = await boot(app)
+    tree = await openPanel(app, tree)
+    expect(dialogOf(tree)).toBeTruthy()
+    expect(app.document.listenerCount('keydown')).toBe(1)
+    expect(app.document.listenerCount('pointerdown')).toBe(1)
 
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
+    app.document.dispatch('keydown', { key: 'Escape' })
     tree = app.render()
-
-    expect(textOf(tree)).toContain('这个工作区还没有索引，先跑一次 codegraph_index')
-    expect(buttonByText(tree, '刷新').props.disabled).toBe(false)
+    expect(dialogOf(tree)).toBeUndefined()
+    app.flushEffects()
+    expect(app.document.listenerCount('keydown')).toBe(0)
+    expect(app.document.listenerCount('pointerdown')).toBe(0)
   })
 
-  it('刷新失败（HTTP 500 且没有 message）显示 HTTP 状态码', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => ({
-      ok: false,
-      status: 500,
-      json: async () => {
-        throw new Error('不是 JSON')
-      },
-    }))
-    app.sandbox.fetch = fetchMock.fn
+  it('在弹层外按下鼠标也会关闭，并在收起时移除监听', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody())).fn
+    let tree = await boot(app)
+    tree = await openPanel(app, tree)
+    expect(dialogOf(tree)).toBeTruthy()
+    expect(app.document.listenerCount('pointerdown')).toBe(1)
 
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
+    app.document.dispatch('pointerdown', { target: { tagName: 'DIV' } })
     tree = app.render()
-
-    expect(textOf(tree)).toContain('HTTP 500')
+    expect(dialogOf(tree)).toBeUndefined()
+    app.flushEffects()
+    expect(app.document.listenerCount('pointerdown')).toBe(0)
+    expect(app.document.listenerCount('keydown')).toBe(0)
   })
+})
 
-  it('刷新时网络异常收敛成错误文本，不冒泡', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => {
-      throw new Error('network down')
-    })
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await expect(buttonByText(tree, '刷新').props.onClick()).resolves.toBeUndefined()
-    tree = app.render()
-
-    expect(textOf(tree)).toContain('请求失败：network down')
-  })
-
-  it('fetch 抛的不是 Error 对象时也能收敛成错误文本', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => {
-      throw 'boom'
-    })
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
-
-    expect(textOf(tree)).toContain('请求失败：boom')
-  })
-
-  it('200 但不是 JSON：不崩，提示宿主没返回状态', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => ({
-      ok: true,
-      status: 200,
-      json: async () => {
-        throw new Error('not json')
-      },
-    }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
-
-    expect(textOf(tree)).toContain('宿主没有返回索引状态')
-  })
-
-  it('重建索引：POST reindex、body 带 root，成功后显示 message 并顺手刷新状态', async () => {
-    const root = '/tmp/ws'
-    const storage = makeStorage({ [STORAGE_KEY]: root })
-    const app = setup({ storage: storage.storage })
+describe('刷新索引与建立图谱', () => {
+  it('刷新索引：POST 当前 root，构建中显示并禁止重复点击，成功后重读状态', async () => {
+    const app = setup()
+    let rebuilt = false
+    let releasePost: (value: any) => void = () => {}
+    const postPromise = new Promise((resolvePost) => { releasePost = resolvePost })
     const fetchMock = makeFetch((url) => {
-      if (url === API + '/reindex') return jsonResponse({ ok: true, message: '已重建：12 文件 / 34 符号' })
-      return jsonResponse({ ok: true, status: STATUS })
-    })
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '重建索引').props.onClick()
-    tree = app.render()
-
-    expect(fetchMock.calls).toHaveLength(2)
-    expect(fetchMock.calls[0].url).toBe(API + '/reindex')
-    expect(fetchMock.calls[0].init.method).toBe('POST')
-    expect(fetchMock.calls[0].init.headers).toEqual({ 'content-type': 'application/json' })
-    expect(fetchMock.calls[0].init.body).toBe(JSON.stringify({ root }))
-    expect(fetchMock.calls[1].url).toBe(API + '/state?root=' + encodeURIComponent(root))
-
-    const text = textOf(tree)
-    expect(text).toContain('已重建：12 文件 / 34 符号')
-    expect(text).toContain('文件 12')
-  })
-
-  it('重建索引失败：显示错误、按钮恢复可用、不抛', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => jsonResponse({ ok: false, message: '这个工作区正在重建' }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '重建索引').props.onClick()
-    tree = app.render()
-
-    expect(fetchMock.calls).toHaveLength(1)
-    expect(textOf(tree)).toContain('这个工作区正在重建')
-    expect(buttonByText(tree, '重建索引').props.disabled).toBe(false)
-  })
-
-  it('重建成功但宿主没给 message 时用默认文案', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    await buttonByText(tree, '重建索引').props.onClick()
-    tree = app.render()
-
-    expect(textOf(tree)).toContain('已重建索引')
-  })
-
-  it('请求进行中：按钮禁用、文案变「刷新中…」，重复点击被忽略', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    let resolveFetch: (value: any) => void = () => {}
-    const fetchMock = makeFetch(
-      () =>
-        new Promise((resolve) => {
-          resolveFetch = resolve
-        }),
-    )
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    const pending = buttonByText(tree, '刷新').props.onClick()
-
-    // onClick 同步跑到 await 前：busy 已置位、fetch 已发出
-    expect(fetchMock.calls).toHaveLength(1)
-    tree = app.render()
-    expect(buttonByText(tree, '刷新中…').props.disabled).toBe(true)
-    expect(buttonByText(tree, '重建索引').props.disabled).toBe(true)
-    expect(textOf(tree)).toContain('读取状态中…')
-
-    // 用新的（busy 非 null 的）渲染结果再点一次，应当被忽略
-    await buttonByText(tree, '刷新中…').props.onClick()
-    await buttonByText(tree, '重建索引').props.onClick()
-    expect(fetchMock.calls).toHaveLength(1)
-
-    resolveFetch(jsonResponse({ ok: true, status: STATUS }))
-    await pending
-    tree = app.render()
-    expect(buttonByText(tree, '刷新').props.disabled).toBe(false)
-    expect(textOf(tree)).toContain('文件 12')
-  })
-
-  it('重建进行中：文案变「重建中…」并提示等待，完成后恢复', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    let resolveFirst: (value: any) => void = () => {}
-    let requestCount = 0
-    const fetchMock = makeFetch(() => {
-      requestCount += 1
-      if (requestCount === 1) {
-        return new Promise((resolve) => {
-          resolveFirst = resolve
+      if (url === API + '/reindex') {
+        return postPromise.then((response) => {
+          rebuilt = true
+          return response
         })
       }
-      return jsonResponse({ ok: true, message: '已重建索引' })
+      return Promise.resolve(jsonResponse(rebuilt ? okBody({ ...STATUS, nodeCount: 50 }) : okBody()))
     })
     app.sandbox.fetch = fetchMock.fn
 
-    let tree = app.render()
-    const pending = buttonByText(tree, '重建索引').props.onClick()
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    tree = await openPanel(app, tree)
+    expect(dialogOf(tree)).toBeTruthy()
+    const callsBefore = fetchMock.calls.length
 
-    expect(fetchMock.calls).toHaveLength(1)
+    const pending = buttonByText(dialogOf(tree)!, '刷新索引').props.onClick()
     tree = app.render()
-    expect(buttonByText(tree, '重建中…').props.disabled).toBe(true)
-    expect(textOf(tree)).toContain('重建索引中，稍等…')
+    expect(textOf(pillOf(tree))).toBe('图谱 构建中…')
+    expect(toneOf(tree)).toBe('muted')
+    expect(textOf(dialogOf(tree)!)).toContain('正在构建图谱')
+    const building = buttonByText(dialogOf(tree)!, '构建中…')
+    expect(building.props.disabled).toBe(true)
+    expect(fetchMock.calls.length).toBe(callsBefore + 1)
 
-    resolveFirst(jsonResponse({ ok: true, message: '已重建：12 文件' }))
+    await building.props.onClick()
+    expect(fetchMock.calls.length).toBe(callsBefore + 1)
+
+    releasePost(jsonResponse({ ok: true, message: '已重建：12 文件 / 50 符号' }))
     await pending
     tree = app.render()
-    expect(buttonByText(tree, '重建索引').props.disabled).toBe(false)
-    expect(textOf(tree)).toContain('已重建：12 文件')
+    expect(textOf(pillOf(tree))).toBe('图谱 50 符号')
+    expect(toneOf(tree)).toBe('ok')
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('已重建：12 文件 / 50 符号')
+    expect(textOf(dialog)).toContain('符号 50')
+    expect(buttonByText(dialog, '刷新索引').props.disabled).toBe(false)
+
+    const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
+    expect(posts).toHaveLength(1)
+    expect(posts[0].init.method).toBe('POST')
+    expect(posts[0].init.headers['content-type']).toBe('application/json')
+    expect(JSON.parse(posts[0].init.body)).toEqual({ root: '/tmp/ws' })
   })
 
-  it('输入框回车触发刷新，其它键不触发', async () => {
-    const root = '/tmp/ws'
-    const storage = makeStorage({ [STORAGE_KEY]: root })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true, status: STATUS }))
-    app.sandbox.fetch = fetchMock.fn
-
-    let tree = app.render()
-    const preventDefault = vi.fn()
-    await findInput(tree).props.onKeyDown({ key: 'Enter', preventDefault })
-    expect(preventDefault).toHaveBeenCalledTimes(1)
-    expect(fetchMock.calls).toHaveLength(1)
-    expect(fetchMock.calls[0].url).toBe(API + '/state?root=' + encodeURIComponent(root))
-
-    tree = app.render()
-    const preventDefaultAgain = vi.fn()
-    await findInput(tree).props.onKeyDown({ key: 'a', preventDefault: preventDefaultAgain })
-    expect(preventDefaultAgain).not.toHaveBeenCalled()
-    expect(fetchMock.calls).toHaveLength(1)
-  })
-
-  it('路径为空时点「重建索引」同样只提示，不发 POST', async () => {
+  it('刷新索引失败：保留错误、重读失败记录，显示红色失败并允许重试', async () => {
     const app = setup()
-    const fetchMock = makeFetch(() => jsonResponse({ ok: true }))
+    let failed = false
+    const failure = { failedAt: STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
+    const fetchMock = makeFetch((url) => {
+      if (url === API + '/reindex') {
+        failed = true
+        return jsonResponse({ ok: false, message: 'Error: disk full' }, 500)
+      }
+      return jsonResponse(failed ? okBody(STATUS, { failure }) : okBody())
+    })
     app.sandbox.fetch = fetchMock.fn
 
-    let tree = app.render()
-    await buttonByText(tree, '重建索引').props.onClick()
+    let tree = await boot(app)
+    tree = await openPanel(app, tree)
+    await buttonByText(dialogOf(tree)!, '刷新索引').props.onClick()
     tree = app.render()
 
-    expect(fetchMock.calls).toHaveLength(0)
-    expect(textOf(tree)).toContain('填一个工作区路径')
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('Error: disk full')
+    expect(textOf(dialog)).toContain('最近失败原因')
+    expect(textOf(dialog)).toContain('自动索引')
+    expect(buttonByText(dialog, '刷新索引').props.disabled).toBe(false)
+    expect(textOf(pillOf(tree))).not.toContain('构建中')
   })
 
-  it('status 字段缺失或类型不对时按 0 / — 兜底，不崩', async () => {
-    const storage = makeStorage({ [STORAGE_KEY]: '/tmp/ws' })
-    const app = setup({ storage: storage.storage })
-    const fetchMock = makeFetch(() =>
-      jsonResponse({
-        ok: true,
-        status: { indexedAt: 0, filesIndexed: '不是数字', languages: [{}] },
-      }),
-    )
+  it('未建图时提供「建立图谱」：POST 当前 root，成功后变为已有索引并显示刷新入口', async () => {
+    const app = setup()
+    let built = false
+    const fetchMock = makeFetch((url) => {
+      if (url === API + '/reindex') {
+        built = true
+        return jsonResponse({ ok: true, message: '已建立图谱：12 文件 / 34 符号' })
+      }
+      if (built) return jsonResponse(okBody())
+      return jsonResponse(missingBody(), 404)
+    })
     app.sandbox.fetch = fetchMock.fn
 
-    let tree = app.render()
-    await buttonByText(tree, '刷新').props.onClick()
-    tree = app.render()
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+    tree = await openPanel(app, tree)
+    const dialog = dialogOf(tree)!
+    expect(buttonByText(dialog, '建立图谱')).toBeTruthy()
 
-    const text = textOf(tree)
-    expect(text).toContain('文件 0')
-    expect(text).toContain('声明 0')
-    expect(text).toContain('索引时间 —')
-    expect(text).toContain('? 0')
+    await buttonByText(dialog, '建立图谱').props.onClick()
+    tree = app.render()
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    expect(toneOf(tree)).toBe('ok')
+    const after = dialogOf(tree)!
+    expect(textOf(after)).toContain('已建立图谱：12 文件 / 34 符号')
+    expect(buttonByText(after, '刷新索引')).toBeTruthy()
+    expect(buttons(after).map(textOf)).not.toContain('建立图谱')
+
+    const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
+    expect(posts).toHaveLength(1)
+    expect(JSON.parse(posts[0].init.body)).toEqual({ root: '/tmp/ws' })
   })
 
-  it('localStorage 读写都抛错时组件仍能渲染和交互', () => {
-    const storage = {
-      getItem() {
-        throw new Error('denied')
-      },
-      setItem() {
-        throw new Error('denied')
-      },
-    }
-    const app = setup({ storage })
-    let tree = app.render()
-    expect(findInput(tree).props.value).toBe('')
+  it('建立图谱失败：显示失败原因、重读失败记录，胶囊变红并可再次尝试', async () => {
+    const app = setup()
+    let failed = false
+    const failure = { failedAt: Date.now(), message: 'Error: 磁盘已满', source: 'tool' }
+    const fetchMock = makeFetch((url) => {
+      if (url === API + '/reindex') {
+        failed = true
+        return jsonResponse({ ok: false, message: '错误：磁盘已满' }, 500)
+      }
+      if (failed) return jsonResponse(missingBody({ message: '还没有索引', failure }), 404)
+      return jsonResponse(missingBody(), 404)
+    })
+    app.sandbox.fetch = fetchMock.fn
 
-    findInput(tree).props.onChange({ target: { value: '/tmp/x' } })
+    let tree = await boot(app)
+    tree = await openPanel(app, tree)
+    await buttonByText(dialogOf(tree)!, '建立图谱').props.onClick()
     tree = app.render()
-    expect(findInput(tree).props.value).toBe('/tmp/x')
-  })
 
-  it('完全没有 localStorage 时也能渲染、输入不报错', () => {
-    const app = setup({ omitStorage: true })
-    let tree = app.render()
-    expect(findInput(tree).props.value).toBe('')
-
-    findInput(tree).props.onChange({ target: { value: '/tmp/x' } })
-    tree = app.render()
-    expect(findInput(tree).props.value).toBe('/tmp/x')
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+    const dialog = dialogOf(tree)!
+    expect(textOf(dialog)).toContain('错误：磁盘已满')
+    expect(textOf(dialog)).toContain('最近失败原因')
+    expect(textOf(dialog)).toContain('Error: 磁盘已满')
+    expect(textOf(dialog)).toContain('工具调用')
+    expect(buttonByText(dialog, '建立图谱').props.disabled).toBe(false)
   })
 })

@@ -33,6 +33,11 @@ pub struct RawDefinition {
     pub is_exported: bool,
     pub is_async: bool,
     pub is_static: bool,
+    pub is_abstract: bool,
+    pub visibility: Option<String>,
+    pub signature: Option<String>,
+    pub docstring: Option<String>,
+    pub type_parameters: Vec<String>,
     pub decorators: Vec<String>,
 }
 
@@ -65,6 +70,27 @@ pub struct RawHeritageRef {
     pub relation: String,
 }
 
+/// One `new Foo(...)` construction site, before class resolution.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawInstantiation {
+    pub source_key: Option<String>,
+    pub callee_name: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// One type reference, before class/interface/type-alias/enum resolution.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RawTypeReference {
+    pub source_key: Option<String>,
+    pub target_name: String,
+    pub line: usize,
+    pub column: usize,
+    pub relation: String,
+}
+
 /// Everything one file's walk produced.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +99,8 @@ pub struct FileExtraction {
     pub calls: Vec<RawCall>,
     pub imports: Vec<RawImport>,
     pub heritage: Vec<RawHeritageRef>,
+    pub instantiations: Vec<RawInstantiation>,
+    pub type_references: Vec<RawTypeReference>,
 }
 
 impl FileExtraction {
@@ -82,6 +110,8 @@ impl FileExtraction {
             calls: Vec::new(),
             imports: Vec::new(),
             heritage: Vec::new(),
+            instantiations: Vec::new(),
+            type_references: Vec::new(),
         }
     }
 }
@@ -95,15 +125,233 @@ enum ScopeKind {
     Other,
 }
 
+/// The four ECMAScript language labels the addon supports.
+fn is_ecmascript(language: &str) -> bool {
+    matches!(language, "typescript" | "tsx" | "javascript" | "jsx")
+}
+
+/// Whether two syntax nodes cover the exact same source span.
+fn same_span(left: Option<&Node>, right: &Node) -> bool {
+    matches!(left, Some(left) if left.start_byte() == right.start_byte() && left.end_byte() == right.end_byte())
+}
+
+/// The declaration's direct `type_parameters` child, if the grammar gives it one.
+fn type_parameters_node<'t>(node: &Node<'t>) -> Option<Node<'t>> {
+    rules::named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "type_parameters")
+}
+
+/// Declared type parameter texts, e.g. `["T extends Foo", "U"]`; empty outside ECMAScript.
+fn ecmascript_type_parameters(source: &SourceText, node: &Node, language: &str) -> Vec<String> {
+    if !is_ecmascript(language) {
+        return Vec::new();
+    }
+    let Some(parameters) = type_parameters_node(node) else {
+        return Vec::new();
+    };
+    rules::named_children(&parameters)
+        .into_iter()
+        .map(|child| source.node_text(&child).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Names bound by a node's own `type_parameters` child, for skipping in-scope type references.
+fn ecmascript_type_parameter_names(source: &SourceText, node: &Node, language: &str) -> Vec<String> {
+    if !is_ecmascript(language) {
+        return Vec::new();
+    }
+    let Some(parameters) = type_parameters_node(node) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for parameter in rules::named_children(&parameters) {
+        if let Some(name) = parameter.child_by_field_name("name") {
+            names.push(source.node_text(&name).to_string());
+        }
+    }
+    names
+}
+
+/// Declaration header text for an ECMAScript definition, never including its body or initializer.
+fn ecmascript_signature(source: &SourceText, node: &Node, language: &str) -> Option<String> {
+    if !is_ecmascript(language) {
+        return None;
+    }
+    let mut anchor = *node;
+    if node.kind() == "variable_declarator" {
+        if let Some(parent) = node.parent() {
+            if parent.kind() == "lexical_declaration" || parent.kind() == "variable_declaration" {
+                let declarators = rules::named_children(&parent)
+                    .into_iter()
+                    .filter(|child| child.kind() == "variable_declarator")
+                    .count();
+                if declarators == 1 {
+                    anchor = if parent.parent().map(|grandparent| grandparent.kind()) == Some("export_statement") {
+                        parent.parent().unwrap_or(parent)
+                    } else {
+                        parent
+                    };
+                }
+            }
+        }
+    } else if node.parent().map(|parent| parent.kind()) == Some("export_statement") {
+        anchor = node.parent().unwrap_or(*node);
+    }
+    let mut end = anchor.end_byte();
+    let mut strip: Option<&str> = None;
+    if matches!(node.kind(), "variable_declarator" | "public_field_definition" | "field_definition") {
+        if let Some(value) = node.child_by_field_name("value") {
+            if matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+                if let Some(body) = value.child_by_field_name("body") {
+                    end = body.start_byte();
+                    if value.kind() == "arrow_function" {
+                        strip = Some("arrow");
+                    }
+                } else {
+                    end = value.start_byte();
+                }
+            } else {
+                end = value.start_byte();
+                strip = Some("assign");
+            }
+        }
+    } else if matches!(
+        node.kind(),
+        "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+    ) {
+        if let Some(body) = node.child_by_field_name("body") {
+            end = body.start_byte();
+        }
+    }
+    if end < anchor.start_byte() {
+        end = anchor.start_byte();
+    }
+    let mut text = source.text_between(anchor.start_byte(), end).trim();
+    if strip == Some("arrow") {
+        let without = text.trim_end();
+        if let Some(rest) = without.strip_suffix("=>") {
+            text = rest.trim_end();
+        }
+    } else if strip == Some("assign") {
+        let without = text.trim_end();
+        if let Some(rest) = without.strip_suffix('=') {
+            text = rest.trim_end();
+        }
+    }
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Clean a JSDoc block comment into plain text lines.
+fn clean_doc_comment(comment: &str) -> Option<String> {
+    let mut body = comment.strip_prefix("/**").unwrap_or(comment);
+    if let Some(stripped) = body.strip_suffix("*/") {
+        body = stripped;
+    }
+    let lines: Vec<String> = body
+        .split('\n')
+        .map(|raw| {
+            let trimmed = raw.trim();
+            let line = if let Some(rest) = trimmed.strip_prefix('*') {
+                rest.strip_prefix(' ').unwrap_or(rest)
+            } else {
+                trimmed
+            };
+            line.trim_end().to_string()
+        })
+        .collect();
+    let text = lines.join("\n");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// The cleaned JSDoc block immediately preceding an ECMAScript declaration.
+fn ecmascript_docstring(source: &SourceText, node: &Node, language: &str) -> Option<String> {
+    if !is_ecmascript(language) {
+        return None;
+    }
+    let mut anchor = *node;
+    if node.kind() == "variable_declarator" {
+        if let Some(parent) = node.parent() {
+            if parent.kind() == "lexical_declaration" || parent.kind() == "variable_declaration" {
+                let declarators = rules::named_children(&parent)
+                    .into_iter()
+                    .filter(|child| child.kind() == "variable_declarator")
+                    .count();
+                if declarators == 1 {
+                    anchor = if parent.parent().map(|grandparent| grandparent.kind()) == Some("export_statement") {
+                        parent.parent().unwrap_or(parent)
+                    } else {
+                        parent
+                    };
+                } else {
+                    anchor = *node;
+                }
+            }
+        }
+    } else if node.parent().map(|parent| parent.kind()) == Some("export_statement") {
+        anchor = node.parent().unwrap_or(*node);
+    }
+    let Some(comment) = anchor.prev_named_sibling() else {
+        return None;
+    };
+    if comment.kind() != "comment" {
+        return None;
+    }
+    let text = source.node_text(&comment);
+    if !text.starts_with("/**") {
+        return None;
+    }
+    clean_doc_comment(text)
+}
+
+/// Explicit visibility keyword on an ECMAScript declaration, or `None`.
+fn declaration_visibility(source: &SourceText, node: &Node, language: &str) -> Option<String> {
+    if !is_ecmascript(language) {
+        return None;
+    }
+    rules::named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "accessibility_modifier")
+        .map(|child| source.node_text(&child).to_string())
+}
+
+/// Whether an ECMAScript declaration carries an explicit `abstract` marker.
+fn declaration_is_abstract(source: &SourceText, node: &Node) -> bool {
+    node.kind().starts_with("abstract_")
+        || rules::has_keyword_child(source, node, "abstract")
+        || rules::named_children(node)
+            .iter()
+            .any(|child| source.node_text(child) == "abstract")
+}
+
 struct Walker<'a> {
     source: &'a SourceText<'a>,
     definitions: Vec<RawDefinition>,
     calls: Vec<RawCall>,
     imports: Vec<RawImport>,
     heritage: Vec<RawHeritageRef>,
+    instantiations: Vec<RawInstantiation>,
+    type_references: Vec<RawTypeReference>,
     container_names: Vec<String>,
     container_keys: Vec<Option<String>>,
     scope_kinds: Vec<ScopeKind>,
+    type_param_scopes: Vec<Vec<String>>,
     common_js_exports: HashSet<String>,
 }
 
@@ -115,9 +363,12 @@ impl<'a> Walker<'a> {
             calls: Vec::new(),
             imports: Vec::new(),
             heritage: Vec::new(),
+            instantiations: Vec::new(),
+            type_references: Vec::new(),
             container_names: Vec::new(),
             container_keys: vec![None],
             scope_kinds: vec![ScopeKind::Module],
+            type_param_scopes: Vec::new(),
             common_js_exports,
         }
     }
@@ -128,6 +379,8 @@ impl<'a> Walker<'a> {
             calls: self.calls,
             imports: self.imports,
             heritage: self.heritage,
+            instantiations: self.instantiations,
+            type_references: self.type_references,
         }
     }
 
@@ -146,6 +399,24 @@ impl<'a> Walker<'a> {
             if let Some(name_node) = rules::visit_name_node(node, rule) {
                 self.capture(node, spec, rule, &name_node);
                 return;
+            }
+        }
+
+        if is_ecmascript(&spec.language) {
+            if node.kind() == "new_expression" {
+                if let Some(constructor) = node.child_by_field_name("constructor") {
+                    if constructor.kind() == "identifier" {
+                        let start = node.start_position();
+                        self.instantiations.push(RawInstantiation {
+                            source_key: self.container_keys.last().cloned().flatten(),
+                            callee_name: self.source.node_text(&constructor).to_string(),
+                            line: start.row + 1,
+                            column: self.source.utf16_column(start.row, start.column),
+                        });
+                    }
+                }
+            } else if node.kind() == "type_identifier" {
+                self.record_type_reference(node);
             }
         }
 
@@ -197,8 +468,16 @@ impl<'a> Walker<'a> {
         if enters_bare_function_scope {
             self.scope_kinds.push(ScopeKind::Other);
         }
+        let own_type_params = ecmascript_type_parameter_names(self.source, node, &spec.language);
+        let pushed_type_params = !own_type_params.is_empty();
+        if pushed_type_params {
+            self.type_param_scopes.push(own_type_params);
+        }
         for child in rules::named_children(node) {
             self.visit(&child, spec);
+        }
+        if pushed_type_params {
+            self.type_param_scopes.pop();
         }
         if enters_bare_function_scope {
             self.scope_kinds.pop();
@@ -224,6 +503,12 @@ impl<'a> Walker<'a> {
         let parent_key = self.container_keys.last().cloned().flatten();
         let name = self.source.node_text(name_node).to_string();
         let kind = rule.kind.clone();
+        let is_abstract = declaration_is_abstract(self.source, node);
+        let visibility = declaration_visibility(self.source, node, &spec.language);
+        let signature = ecmascript_signature(self.source, node, &spec.language);
+        let docstring = ecmascript_docstring(self.source, node, &spec.language);
+        let type_parameters = ecmascript_type_parameters(self.source, node, &spec.language);
+        let captured_type_params = ecmascript_type_parameter_names(self.source, node, &spec.language);
 
         self.definitions.push(RawDefinition {
             key: key.clone(),
@@ -244,6 +529,11 @@ impl<'a> Walker<'a> {
             ),
             is_async: rules::has_keyword_child(self.source, node, "async"),
             is_static: rules::has_keyword_child(self.source, node, "static"),
+            is_abstract,
+            visibility,
+            signature,
+            docstring,
+            type_parameters,
             decorators: Vec::new(),
         });
 
@@ -263,12 +553,86 @@ impl<'a> Walker<'a> {
             "namespace" => ScopeKind::Module,
             _ => ScopeKind::Other,
         });
+        self.type_param_scopes.push(captured_type_params);
         for child in rules::named_children(node) {
             self.visit(&child, spec);
         }
+        self.type_param_scopes.pop();
         self.scope_kinds.pop();
         self.container_keys.pop();
         self.container_names.pop();
+    }
+
+    /// Record one ECMAScript `type_identifier` as a type reference unless it is a name being
+    /// declared, a type parameter in scope, part of a qualified name, or a heritage clause.
+    fn record_type_reference(&mut self, node: &Node) {
+        let name = self.source.node_text(node);
+        if self
+            .type_param_scopes
+            .iter()
+            .any(|scope| scope.iter().any(|bound| bound == name))
+        {
+            return;
+        }
+        let Some(parent) = node.parent() else {
+            return;
+        };
+        if parent.kind() == "nested_type_identifier" {
+            return;
+        }
+        if parent.kind() == "type_parameter"
+            && same_span(parent.child_by_field_name("name").as_ref(), node)
+        {
+            return;
+        }
+        if matches!(
+            parent.kind(),
+            "interface_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration"
+                | "type_alias_declaration"
+                | "enum_declaration"
+        ) && same_span(parent.child_by_field_name("name").as_ref(), node)
+        {
+            return;
+        }
+        let mut ancestor = Some(parent);
+        while let Some(current) = ancestor {
+            if matches!(
+                current.kind(),
+                "implements_clause" | "extends_type_clause" | "extends_clause"
+            ) {
+                return;
+            }
+            ancestor = current.parent();
+        }
+        let mut relation = "references";
+        let mut annotation = Some(parent);
+        while let Some(current) = annotation {
+            if current.kind() == "type_annotation" {
+                break;
+            }
+            annotation = current.parent();
+        }
+        if let Some(annotation) = annotation {
+            if let Some(owner) = annotation.parent() {
+                if matches!(
+                    owner.kind(),
+                    "variable_declarator" | "public_field_definition"
+                ) && same_span(owner.child_by_field_name("type").as_ref(), &annotation)
+                {
+                    relation = "type_of";
+                }
+            }
+        }
+        let start = node.start_position();
+        self.type_references.push(RawTypeReference {
+            source_key: self.container_keys.last().cloned().flatten(),
+            target_name: name.to_string(),
+            line: start.row + 1,
+            column: self.source.utf16_column(start.row, start.column),
+            relation: relation.to_string(),
+        });
     }
 }
 

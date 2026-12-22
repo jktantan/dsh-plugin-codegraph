@@ -1,4 +1,4 @@
-import { chmod, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -8,8 +8,8 @@ import type { ParseCacheFileSystem } from '../src/cache.ts'
 import { DEFAULT_EXCLUDE } from '../src/index.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import type { WalkResult } from '../src/walk.ts'
-import { installRustEngineForTests } from '../src/rust-engine.ts'
-import { writeProject } from './fixture.ts'
+import { installRustEngineForTests, loadRustEngine } from '../src/rust-engine.ts'
+import { writeDirectoryLink, writeProject } from './fixture.ts'
 
 /**
  * The host backend the indexer mounts in production, over the real disk: the parse cache reaches its
@@ -35,6 +35,12 @@ const BASE = {
   reuseParsedCache: false,
   cacheVerify: 'stat' as const,
 }
+
+/** The real artifact, absent on a checkout without a built addon; only the unavailable test depends on it. */
+const REAL_NATIVE_ADDON = loadRustEngine()
+
+/** A well-formed empty extraction, as the addon's wire contract returns it. */
+const EMPTY_EXTRACTION = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
 
 /** The same walk, but reading and writing the parse cache the way the indexer does. */
 const REUSE = { ...BASE, reuseParsedCache: true }
@@ -70,7 +76,7 @@ describe('walkAndExtract', () => {
 
   it('names the build and working-copy directories in the default exclude list', () => {
     // A default nobody asserts is a default that can be dropped by an unrelated edit.
-    for (const name of ['node_modules', 'dist', 'build', 'coverage', '.git', '.codegraph', 'target', '.scratch', 'vendor']) {
+    for (const name of ['node_modules', 'dist', 'build', 'coverage', '.git', '.structgraph', 'target', '.scratch', 'vendor']) {
       expect(DEFAULT_EXCLUDE).toContain(name)
     }
   })
@@ -118,9 +124,9 @@ describe('walkAndExtract', () => {
     expect(files.map(file => file.path)).toEqual(['a.ts'])
   })
 
-  it('skips a directory entry that is neither a file nor a directory (a symlink)', async () => {
+  it('skips a directory entry that is neither a file nor a directory (a link)', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
-    await symlink(`${root}/a.ts`, `${root}/link.ts`)
+    await writeDirectoryLink(join(root, 'link.ts'))
     const { files } = await walkAndExtract(root, BASE, fs)
     expect(files.map(file => file.path)).toEqual(['a.ts'])
   })
@@ -190,7 +196,7 @@ describe('walkAndExtract', () => {
 })
 
 describe('walkAndExtract engine modes', () => {
-  it('produces exactly the same result on `js` as on the default `auto`', async () => {
+  it('extracts the same files on `js` and default `auto`, differing only in engine usage', async () => {
     const root = await writeProject({
       'src/a.ts': "import { b } from './b'\nexport function a() { return b() }\n",
       'src/b.ts': 'export function b() { return 1 }\n',
@@ -198,13 +204,140 @@ describe('walkAndExtract engine modes', () => {
     })
     const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
     const auto = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
-    // The engine choice is invisible in the result — same files, same order, same extractions.
-    expect(auto).toStrictEqual(js)
+    // The engine choice is invisible in the extractions — same files, same order — while each run
+    // truthfully records what it requested and which files it handed to the addon.
+    expect(auto.files).toStrictEqual(js.files)
+    expect(auto.filesSkipped).toBe(js.filesSkipped)
+    expect(auto.filesMinified).toBe(js.filesMinified)
+    expect(auto.filesReused).toBe(js.filesReused)
+    expect(js.engine).toStrictEqual({
+      requested: 'js', actual: 'js', nativeFiles: 0,
+      fallback: { disabled: 3, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+    })
+    expect(auto.engine.requested).toBe('auto')
+  })
+
+  it('reports actual none when no file reached extraction', async () => {
+    const root = await writeProject({ 'notes.txt': 'not a parsed language\n' })
+    const { engine } = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
+    expect(engine).toStrictEqual({
+      requested: 'auto', actual: 'none', nativeFiles: 0,
+      fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+    })
+  })
+
+  it('credits every answered file to Rust and requests rust', async () => {
+    const root = await writeProject({ 'a.ts': 'export const a = 1\n', 'b.tsx': 'export const b = 2\n' })
+    const called = vi.fn(async (inputs: { path: string }[]) => JSON.stringify({
+      results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })), supported: ['typescript'],
+    }))
+    installRustEngineForTests({ extractWorkspace: called })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(called).toHaveBeenCalledTimes(1)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'rust', nativeFiles: 2,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+      // The addon's answer wins for both, so neither extraction carries the JS parser's declarations.
+      expect(files.map(file => file.extraction)).toStrictEqual([EMPTY_EXTRACTION, EMPTY_EXTRACTION])
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it('attributes a per-path miss to declined while keeping the answered Rust files', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
+    installRustEngineForTests({
+      extractWorkspace: async inputs => JSON.stringify({
+        results: inputs.filter(input => input.path === 'a.ts').map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
+        supported: ['typescript'],
+      }),
+    })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'mixed', nativeFiles: 1,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 1, unsupportedLanguage: 0 },
+      })
+      expect(files.find(file => file.path === 'a.ts')?.extraction).toStrictEqual(EMPTY_EXTRACTION)
+      expect(files.find(file => file.path === 'b.ts')?.extraction.definitions.map(definition => definition.name)).toEqual(['b'])
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it('attributes a thrown batch call to callFailed and parses every file in JS', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    installRustEngineForTests({ extractWorkspace: () => { throw new Error('boom') } })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 1, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+      expect(files[0]?.extraction.definitions.map(definition => definition.name)).toEqual(['a'])
+    } finally {
+      installRustEngineForTests(undefined)
+      error.mockRestore()
+    }
+  })
+
+  it('attributes an unparsable addon answer to invalidResponse and falls back to JS', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    installRustEngineForTests({ extractWorkspace: async () => 'not json' })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
+      expect(engine).toStrictEqual({
+        requested: 'auto', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 1, declined: 0, unsupportedLanguage: 0 },
+      })
+      expect(files[0]?.extraction.definitions.map(definition => definition.name)).toEqual(['a'])
+    } finally {
+      installRustEngineForTests(undefined)
+      error.mockRestore()
+    }
+  })
+
+  it('attributes a supported miss for a language outside the native set to unsupportedLanguage', async () => {
+    const root = await writeProject({ 'a.py': 'def a():\n    return 1\n', 'b.ts': 'export function b() {}\n' })
+    installRustEngineForTests({ extractWorkspace: async inputs => JSON.stringify({
+      results: inputs.filter(input => input.path === 'b.ts').map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
+      supported: ['typescript'],
+    }) })
+    try {
+      // The Python file is outside RUST_LANGUAGES, so it is classified unsupported even while a
+      // native engine is installed; the addon only ever sees the TypeScript file.
+      const { engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'mixed', nativeFiles: 1,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 1 },
+      })
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it.skipIf(REAL_NATIVE_ADDON !== undefined)('attributes a supported miss to unavailable when no addon is installed', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE }, fs)
+      expect(engine).toStrictEqual({
+        requested: 'auto', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+      expect(files[0]?.extraction.definitions.map(definition => definition.name)).toEqual(['a'])
+    } finally {
+      error.mockRestore()
+    }
   })
 
   it('never consults the native engine on `js`', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() { return 1 }\n' })
-    const called = vi.fn(() => JSON.stringify({ results: [], supported: [] }))
+    const called = vi.fn(async () => JSON.stringify({ results: [], supported: [] }))
     installRustEngineForTests({ extractWorkspace: called })
     try {
       const { files } = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
@@ -217,7 +350,7 @@ describe('walkAndExtract engine modes', () => {
 
   it('always parses a language the native engine does not handle with extractFile', async () => {
     const root = await writeProject({ 'a.py': 'def a():\n    return 1\n' })
-    installRustEngineForTests({ extractWorkspace: () => JSON.stringify({ results: [], supported: [] }) })
+    installRustEngineForTests({ extractWorkspace: async () => JSON.stringify({ results: [], supported: [] }) })
     try {
       const { files } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
       expect(files[0]?.extraction.definitions.map(definition => definition.name)).toEqual(['a'])
@@ -377,5 +510,90 @@ describe('walkAndExtract parse cache', () => {
     const second = await walkAndExtract(root, BASE, fs)
     expect(second.filesReused).toBe(0)
     expect(declaredNames(second, 'a.ts')).toEqual(['a'])
+  })
+
+  it('records why files were excluded, skipped, minified, or failed to parse', async () => {
+    const root = await writeProject({
+      '.gitignore': 'generated/\n',
+      'src/ok.ts': 'export function ok() {}\n',
+      'src/broken.ts': 'export function broken( {\n',
+      'src/small.min.js': 'export function tiny() {}\n',
+      'src/huge.ts': `export function big() { ${'x'.repeat(200)} }\n`,
+      'generated/out.ts': 'export function g() {}\n',
+      'node_modules/dep/index.ts': 'export function ignored() {}\n',
+    })
+    const result = await walkAndExtract(root, { ...BASE, maxFileBytes: 80 }, fs)
+    expect(result.files.map(file => file.path).sort()).toEqual(['src/broken.ts', 'src/ok.ts'])
+    expect(result.files.find(file => file.path === 'src/broken.ts')?.parseError).toBe(true)
+    const byReason = (reason: string) => result.issues.filter(issue => issue.reason === reason).map(issue => issue.path).sort()
+    expect(byReason('parse_error')).toEqual(['src/broken.ts'])
+    expect(byReason('minified')).toEqual(['src/small.min.js'])
+    expect(byReason('too_large')).toEqual(['src/huge.ts'])
+    expect(byReason('excluded')).toContain('node_modules/')
+    expect(byReason('excluded')).toContain('generated/')
+  })
+
+  it('records files whose language is filtered out and paths beyond maxFiles', async () => {
+    const root = await writeProject({
+      'src/a.ts': 'export function a() {}\n',
+      'src/b.ts': 'export function b() {}\n',
+      'src/c.ts': 'export function c() {}\n',
+      'tool.py': 'def tool():\n    pass\n',
+    })
+    const result = await walkAndExtract(root, { ...BASE, languages: ['python'], maxFiles: 1 }, fs)
+    expect(result.files.map(file => file.path)).toEqual(['tool.py'])
+    expect(result.issues).toContainEqual(expect.objectContaining({ path: 'src/a.ts', reason: 'unsupported_language', indexed: false }))
+    expect(result.issues).toContainEqual(expect.objectContaining({ path: 'src/b.ts', reason: 'unsupported_language', indexed: false }))
+
+    const limited = await walkAndExtract(root, { ...BASE, maxFiles: 1 }, fs)
+    expect(limited.files).toHaveLength(1)
+    const overflow = limited.issues.filter(issue => issue.reason === 'max_files').map(issue => issue.path).sort()
+    expect(overflow).toEqual(['src/b.ts', 'src/c.ts', 'tool.py'])
+  })
+
+  it('persists parse_error through the parse cache', async () => {
+    const root = await writeProject({ 'src/broken.ts': 'export function broken( {\n' })
+    const first = await walkAndExtract(root, { ...REUSE, cacheVerify: 'stat' }, fs)
+    expect(first.files[0]?.parseError).toBe(true)
+    await writeParseCache(fs, root, first.files)
+
+    const second = await walkAndExtract(root, { ...REUSE, cacheVerify: 'stat' }, fs)
+    expect(second.filesReused).toBe(1)
+    expect(second.files[0]?.parseError).toBe(true)
+    expect(second.issues).toContainEqual(expect.objectContaining({ path: 'src/broken.ts', reason: 'parse_error', indexed: true }))
+  })
+
+  it('rethrows a read failure after the caller aborts instead of reporting it unreadable', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
+    let checks = 0
+    const signal = {
+      get aborted() { return checks > 0 },
+      throwIfAborted() {
+        checks += 1
+        if (checks > 1) throw new Error('walk aborted')
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal
+    await expect(walkAndExtract(root, BASE, fs, signal)).rejects.toThrow('walk aborted')
+  })
+
+  it('breaks an equal-path tie in the issue list by reason', async () => {
+    const root = await writeProject({
+      'a.min.js': 'export function a() {}\n',
+      'b.ts': `export function b() { ${'x'.repeat(200)} }\n`,
+    })
+    const original = String.prototype.localeCompare
+    const compare = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other: string) {
+      if ((this === 'a.min.js' && other === 'b.ts') || (this === 'b.ts' && other === 'a.min.js')) return 0
+      return original.call(this, other)
+    })
+    try {
+      const result = await walkAndExtract(root, { ...BASE, maxFileBytes: 80 }, fs)
+      expect(result.files).toEqual([])
+      expect(result.issues.map(issue => issue.reason)).toEqual(['minified', 'too_large'])
+    } finally {
+      compare.mockRestore()
+    }
   })
 })

@@ -28,7 +28,7 @@ vi.mock('../src/grammar.ts', () => ({
 vi.mock('../src/extract.ts', () => ({
   extractFile: () => {
     if (state.throwOnExtract) throw new Error('extract failed')
-    return { definitions: [], calls: [], imports: [], heritage: [] }
+  return { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
   },
 }))
 

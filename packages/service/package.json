@@ -1,14 +1,14 @@
 {
-  "name": "dsh-plugin-codegraph-service",
+  "name": "dsh-plugin-structgraph-service",
   "version": "0.6.5",
-  "description": "Service Definition for the DeepSeek Harness code-graph capability seam (ctx.codegraph): a graph-store and graph-indexer provider registry with per-query, order-independent selection over eight normalized structural queries",
+  "description": "Service Definition for the DeepSeek Harness code-graph capability seam (ctx.structgraph): a graph-store and graph-indexer provider registry with per-query, order-independent selection over eight normalized structural queries",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "cordis",
     "cordis-plugin",
-    "codegraph",
+    "structgraph",
     "code-graph",
     "code-intelligence",
     "ai-agent",
@@ -18,12 +18,15 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CC19990113/dsh-plugin-codegraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
     "directory": "packages/service"
   },
-  "homepage": "https://github.com/CC19990113/dsh-plugin-codegraph#readme",
-  "bugs": "https://github.com/CC19990113/dsh-plugin-codegraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
@@ -46,15 +49,14 @@
     "provenance": true
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.1",
-    "@deepseek-ai/dsh-brand": ">=0.1.0-rc.6",
-    "@deepseek-ai/dsh-invariants": ">=0.1.0-rc.6",
-    "@deepseek-ai/dsh-llm": ">=0.1.0-rc.6"
+    "@deepseek-ai/cordis": ">=4.2.1",
+    "@deepseek-ai/dsh-brand": "^0.3.0-rc.4",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.4"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-brand": "0.1.0-rc.6",
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-brand": "0.3.0-rc.4",
     "@deepseek-ai/dsh-invariants": "0.1.0-rc.6",
-    "@deepseek-ai/dsh-llm": "0.1.0-rc.6"
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.4"
   }
 }

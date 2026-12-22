@@ -1,7 +1,7 @@
 // Real source trees on disk, written to a temp directory: every test exercises the actual
 // tree-sitter grammars and the actual filesystem walk, so a grammar version bump that renames a node
 // type fails a test instead of quietly emptying the graph.
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -11,11 +11,23 @@ import { join } from 'node:path'
  * @returns the absolute project root.
  */
 export async function writeProject(files: Record<string, string>): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-tree-sitter-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-tree-sitter-'))
   for (const [path, content] of Object.entries(files)) {
     const absolute = join(root, path)
     await mkdir(join(absolute, '..'), { recursive: true })
     await writeFile(absolute, content)
   }
   return root
+}
+
+/**
+ * Create a directory entry that is neither a file nor a directory, for the walker's skip branch.
+ * On POSIX a plain symlink to an empty directory is enough. Windows only grants symlink creation
+ * to elevated or Developer-Mode sessions, so there the same Dirent shape comes from a directory
+ * junction: a reparse point Node reports as a symbolic link, creatable without any privilege.
+ * @param linkPath - absolute path of the entry to create.
+ */
+export async function writeDirectoryLink(linkPath: string): Promise<void> {
+  const target = await mkdtemp(join(tmpdir(), 'dsh-structgraph-link-'))
+  await symlink(target, linkPath, process.platform === 'win32' ? 'junction' : undefined)
 }

@@ -8,20 +8,13 @@
  *
  * Nothing here is authoritative: the file is a cache of one run's summary, the graph is the truth. A
  * missing file therefore means "describing it would take a query" — never "there is no index".
- * @module dsh-plugin-codegraph-tool/status-hint
+ * @module dsh-plugin-structgraph-tool/status-hint
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import {
-  INDEX_FAILURE_RELATIVE_PATH,
-  INDEX_STATUS_RELATIVE_PATH,
-  INDEX_WATCH_STATE_RELATIVE_PATH,
-} from 'dsh-plugin-codegraph-service'
-import type { IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from 'dsh-plugin-codegraph-service'
-
-/** Path of the graph itself, relative to a project root — used only to tell "never indexed" apart. */
-const GRAPH_RELATIVE_PATH = '.codegraph/codegraph.db'
+import { graphPaths } from 'dsh-plugin-structgraph-service'
+import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from 'dsh-plugin-structgraph-service'
+import { engineUsageText, engineValue } from './engine-usage.ts'
 
 /**
  * Read an indexing run's persisted summary.
@@ -31,7 +24,7 @@ const GRAPH_RELATIVE_PATH = '.codegraph/codegraph.db'
 export function readIndexStatus(projectRoot: string): IndexStatusFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(join(projectRoot, INDEX_STATUS_RELATIVE_PATH), 'utf8'))
+    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).status, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON: all three mean "no summary to trust", which the caller renders
     // as the weaker statement rather than as an error. A prompt line must never fail an assembly.
@@ -51,9 +44,62 @@ export function readIndexStatus(projectRoot: string): IndexStatusFile | undefine
     || nodeCount === undefined || edgeCount === undefined || unresolvedCount === undefined
     || unresolvedLikelyInternalCount === undefined
   ) return undefined
+  const engine = readEngineUsage(record['engine'])
   return {
     indexedAt, filesIndexed, filesMinified, nodeCount, edgeCount, unresolvedCount, unresolvedLikelyInternalCount,
+    ...engine === undefined ? {} : { engine },
   }
+}
+
+/**
+ * Validate the optional engine block without making the core status unavailable when it is malformed.
+ * A status file written before engine telemetry existed has no such block; that is valid and simply
+ * reports no engine rather than an invented one.
+ * @param value - the `engine` field as read off disk.
+ * @returns the validated usage, or `undefined` when absent or malformed.
+ */
+function readEngineUsage(value: unknown): IndexEngineUsage | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  const requested = record['requested']
+  const actual = record['actual']
+  if (!isEngineMode(requested) || !isActualEngine(actual)) return undefined
+  const nativeFiles = numberField(record, 'nativeFiles')
+  const rawFallback = record['fallback']
+  if (nativeFiles === undefined || typeof rawFallback !== 'object' || rawFallback === null) return undefined
+  const fallbackRecord = rawFallback as Record<string, unknown>
+  const counts = [
+    numberField(fallbackRecord, 'disabled'),
+    numberField(fallbackRecord, 'unavailable'),
+    numberField(fallbackRecord, 'callFailed'),
+    numberField(fallbackRecord, 'invalidResponse'),
+    numberField(fallbackRecord, 'declined'),
+    numberField(fallbackRecord, 'unsupportedLanguage'),
+  ]
+  if (counts.some(count => count === undefined)) return undefined
+  return {
+    requested,
+    actual,
+    nativeFiles,
+    fallback: {
+      disabled: counts[0]!,
+      unavailable: counts[1]!,
+      callFailed: counts[2]!,
+      invalidResponse: counts[3]!,
+      declined: counts[4]!,
+      unsupportedLanguage: counts[5]!,
+    },
+  }
+}
+
+/** Whether a persisted requested-engine value is one this plugin writes. */
+function isEngineMode(value: unknown): value is IndexEngineUsage['requested'] {
+  return value === 'auto' || value === 'js' || value === 'rust'
+}
+
+/** Whether a persisted actual-engine value is one this plugin writes. */
+function isActualEngine(value: unknown): value is IndexEngineUsage['actual'] {
+  return value === 'rust' || value === 'mixed' || value === 'js' || value === 'none'
 }
 
 /**
@@ -61,7 +107,7 @@ export function readIndexStatus(projectRoot: string): IndexStatusFile | undefine
  *
  * A synchronous small read, unlike every other `status` input: the reason an index is missing is most
  * valuable exactly when no store can answer, and that is the one answer which must never fail.
- * Shared by the model-facing `status` operation and `/codegraph status`, which both owe the same
+ * Shared by the model-facing `status` operation and `/structgraph status`, which both owe the same
  * explanation for an absent — or newly stale — index.
  * @param projectRoot - absolute project root.
  * @returns the record as written, or undefined when there is none to report.
@@ -69,7 +115,7 @@ export function readIndexStatus(projectRoot: string): IndexStatusFile | undefine
 export function readIndexFailureFile(projectRoot: string): IndexFailureFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(join(projectRoot, INDEX_FAILURE_RELATIVE_PATH), 'utf8'))
+    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).failure, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON: all three mean "no recorded reason", which the callers render
     // as the weaker statement rather than as an error. A status answer must never fail on this.
@@ -123,7 +169,7 @@ export function formatIndexedAt(indexedAt: number): string {
 export function readWatchState(projectRoot: string): IndexWatchStateFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(join(projectRoot, INDEX_WATCH_STATE_RELATIVE_PATH), 'utf8'))
+    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).watchState, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON. A prompt line must never fail an assembly over a hint.
     return undefined
@@ -142,7 +188,7 @@ export function readWatchState(projectRoot: string): IndexWatchStateFile | undef
 /**
  * One sentence saying automatic rebuilding is off, or `''` when it is running (or never recorded).
  *
- * A prompt line, not an error: the model reads it before deciding whether a `codegraph_index` call is
+ * A prompt line, not an error: the model reads it before deciding whether a `structgraph_index` call is
  * needed, which is exactly the decision a silently degraded watcher used to hide.
  * @param projectRoot - absolute workspace root.
  * @returns the degradation sentence, or an empty string when there is nothing to warn about.
@@ -155,7 +201,7 @@ export function watchStateHint(projectRoot: string): string {
   // up. A record without a code still says the half that matters.
   const reason = state.code === undefined ? '' : ` Reasons code: ${state.code}.`
   return `Live rebuilding is NOT running for ${projectRoot}: watching stopped, so edits will not refresh the `
-    + `graph on their own — run codegraph_index after changes.${reason}`
+    + `graph on their own — run structgraph_index after changes.${reason}`
 }
 
 /**
@@ -171,7 +217,7 @@ export function watchStateHint(projectRoot: string): string {
  */
 export function indexStatusHint(projectRoot: string | undefined): string {
   if (projectRoot === undefined) {
-    return 'This session has no workspace bound, so codegraph needs an explicit project_path on every call.'
+    return 'This session has no workspace bound, so structgraph needs an explicit project_path on every call.'
   }
   const warning = watchStateHint(projectRoot)
   const summary = indexStatusSummary(projectRoot)
@@ -187,19 +233,20 @@ function indexStatusSummary(projectRoot: string): string {
   const status = readIndexStatus(projectRoot)
   if (status !== undefined) {
     const skipped = status.filesMinified === 0 ? '' : ` ${status.filesMinified} generated files were left out.`
+    const engine = status.engine === undefined ? '' : ` ${engineUsageText(engineValue(status.engine))}`
     return `The code graph for ${projectRoot} was built ${formatIndexedAt(status.indexedAt)} from ${status.filesIndexed} files: `
-      + `${status.nodeCount} declarations, ${status.edgeCount} relationships.${skipped}`
+      + `${status.nodeCount} declarations, ${status.edgeCount} relationships.${skipped}${engine}`
   }
-  if (existsSync(join(projectRoot, GRAPH_RELATIVE_PATH))) {
-    return `A code graph exists for ${projectRoot} but predates this plugin's status summary — call codegraph status for its size and freshness.`
+  if (existsSync(graphPaths(projectRoot).database)) {
+    return `A code graph exists for ${projectRoot} but predates this plugin's status summary — call structgraph status for its size and freshness.`
   }
-  return `No code graph exists for ${projectRoot} yet. Call codegraph_index once to build one; queries fail until then.`
+  return `No code graph exists for ${projectRoot} yet. Call structgraph_index once to build one; queries fail until then.`
 }
 
 /**
- * The session workspace a prompt assembly is running for.
- * @param context - the assembly context the host passes to a section's `text` function (`{ agent, scope, signal }`).
- * @returns the agent's session workspace root, or `undefined` when the session has none.
+ * The id of the agent that invoked a tool or produced a host lifecycle payload.
+ * @param context - a tool execution or `agent/created` payload carrying the private `agent` field.
+ * @returns the agent id, or `undefined` when the payload has none.
  */
 export function agentIdOf(context: unknown): string | undefined {
   const agent = (context as { agent?: { id?: unknown } } | undefined)?.agent
@@ -207,8 +254,24 @@ export function agentIdOf(context: unknown): string | undefined {
   return typeof id === 'string' && id !== '' ? id : undefined
 }
 
+/**
+ * The session a prompt assembly is running for. The public `AssembleContext` exposes `session`
+ * (not the private `agent` the runtime used to pass), so the prompt's per-conversation state is
+ * keyed by the session id that the context actually carries.
+ * @param context - the assembly context (`{ session, scope, signal }`) or an invocation's session.
+ * @returns the session id, or `undefined` when the context has none.
+ */
+export function sessionIdOf(context: unknown): string | undefined {
+  const id = (context as { session?: { id?: unknown } } | undefined)?.session?.id
+  return typeof id === 'string' && id.trim() !== '' ? id : undefined
+}
+
+/**
+ * The workspace a prompt assembly or command invocation is running for.
+ * @param context - the public assembly context, or the `session` of a command invocation.
+ * @returns the session workspace root, or `undefined` when the session has none.
+ */
 export function workspaceOf(context: unknown): string | undefined {
-  const agent = (context as { agent?: { session?: { header?: { cwd?: unknown } } } } | undefined)?.agent
-  const cwd = agent?.session?.header?.cwd
+  const cwd = (context as { session?: { header?: { cwd?: unknown } } } | undefined)?.session?.header?.cwd
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : undefined
 }

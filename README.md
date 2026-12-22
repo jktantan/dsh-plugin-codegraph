@@ -1,15 +1,15 @@
-# dsh-plugin-codegraph
+# dsh-plugin-structgraph
 
 English | [中文](README.zh.md)
 
-[![dshfind](https://dshfind.com/api/badge/CC19990113/dsh-plugin-codegraph?lang=zh)](https://dshfind.com/zh/plugins/CC19990113/dsh-plugin-codegraph?ref=badge)
+[![dshfind](https://dshfind.com/api/badge/jktantan/dsh-plugin-structgraph?lang=zh)](https://dshfind.com/zh/plugins/jktantan/dsh-plugin-structgraph?ref=badge)
 
 Structural code intelligence for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`).
 
-Gives the agent two tools — `codegraph` and `codegraph_index` — so it can ask **where is this declared**, **who calls it**, **what breaks if I change it**, and **how does one symbol reach another**, answered from a pre-built index instead of from text search.
+Gives the agent two tools — `structgraph` and `structgraph_index` — so it can ask **where is this declared**, **who calls it**, **what breaks if I change it**, and **how does one symbol reach another**, answered from a pre-built index instead of from text search.
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-codegraph
+dsh plugin --profile <name> add dsh-plugin-structgraph
 ```
 
 ## Why
@@ -25,7 +25,7 @@ A symbol graph answers all of it from one cheap lookup. This plugin ships both h
 
 Two tools, deliberately separate.
 
-### `codegraph` — ten read-only operations
+### `structgraph` — ten read-only operations
 
 | Operation | Answers | Required |
 |---|---|---|
@@ -40,42 +40,47 @@ Two tools, deliberately separate.
 | `explore` | Several related declarations with their source | `query` |
 | `context` | Everything relevant to a task | `task` |
 
-The tool also reports its own state into the system prompt. Every prompt assembly carries one line describing the workspace's index — how many files, declarations and relationships it holds, when it was built, and how many generated artifacts were left out — or, when there is none, that `codegraph_index` has to run first. That line is a section whose text is a function, re-evaluated per request by the host; nothing is spent on a `status` round-trip to learn it.
+The tool also reports its own state into the system prompt. Every prompt assembly carries one line describing the workspace's index — how many files, declarations and relationships it holds, when it was built, and how many generated artifacts were left out — or, when there is none, that `structgraph_index` has to run first. That line is a section whose text is a function, re-evaluated per request by the host; nothing is spent on a `status` round-trip to learn it.
 
-**Re-indexing parses only what changed.** Every successful run leaves the extraction it produced for each file in `.codegraph/cache/`; the next run — a second `codegraph_index`, or a watch rebuild after one edit — confirms each file by its recorded modification time and size and reuses its extraction instead of reading and parsing it again. On a 337-file workspace measured here, a repeat run cost 45 ms against 991 ms for the first. Edges and call resolution are still rebuilt over the whole graph every time, deliberately: the rule that resolves a call by a workspace-unique name is global, so a symbol added in one file can invalidate edges pointing at another that never changed. `cacheVerify: 'hash'` trades that speed for correctness when a checkout can restore an older file without moving its mtime.
+**Re-indexing parses only what changed.** Every successful run leaves the extraction it produced for each file in `.structgraph/cache/` (or the legacy `.codegraph/cache/` in an existing workspace); the next run — a second `structgraph_index`, or a watch rebuild after one edit — confirms each file by its recorded modification time and size and reuses its extraction instead of reading and parsing it again. On a 337-file workspace measured here, a repeat run cost 45 ms against 991 ms for the first. Edges and call resolution are still rebuilt over the whole graph every time, deliberately: the rule that resolves a call by a workspace-unique name is global, so a symbol added in one file can invalidate edges pointing at another that never changed. `cacheVerify: 'hash'` trades that speed for correctness when a checkout can restore an older file without moving its mtime.
 
-**A large workspace indexes in the background.** `codegraph_index` estimates the job from the previous run's summary: at or past `backgroundIndexThreshold` files it hands the run to the host's job registry and returns a job id immediately, instead of holding a tool call open for minutes. `job_output <id>` reads the report; `job_kill <id>` stops it. Small workspaces keep the synchronous path, so the common case never pays for a job round-trip. Set `backgroundIndex: true` or `false` to override the estimate.
+**A large workspace indexes in the background.** `structgraph_index` estimates the job from the previous run's summary: at or past `backgroundIndexThreshold` files it hands the run to the host's job registry and returns a job id immediately, instead of holding a tool call open for minutes. `job_output <id>` reads the report; `job_kill <id>` stops it. Small workspaces keep the synchronous path, so the common case never pays for a job round-trip. Set `backgroundIndex: true` or `false` to override the estimate.
 
-**A new session starts with an index.** When an agent is created for a workspace that has no index yet, the plugin starts one in the background through the host's job registry, so the first structural question already has a graph to answer from instead of spending three round trips on `status` → `codegraph_index` → retry. A workspace that already has an index is left alone (the watcher maintains it), and a host without a job registry skips the auto-build rather than blocking session creation.
+**A new session starts with an index.** When an agent is created for a workspace that has no index yet, the plugin starts one in the background through the host's job registry, so the first structural question already has a graph to answer from instead of spending three round trips on `status` → `structgraph_index` → retry. A workspace that already has an index is left alone (the watcher maintains it), and a host without a job registry skips the auto-build rather than blocking session creation.
 
 **Chinese task descriptions get English candidates.** `context` ranks by identifier overlap, and a task written in Chinese names no identifiers — measured on a React admin workspace, 「修改报表页的分页与筛选参数」 returned nothing at all. A built-in table now maps frequent Chinese development words to identifier candidates (报表 → `report`, 分页 → `page`/`pageSize`/`pagination`, 筛选 → `filter`/`search`, …) and appends them after the literal terms; the same task now leads with `report`, `page`, `filter`, `param`. `contextSynonyms` extends the table per deployment.
 
 **It says so, once, when the registry has a newer release.** A plugin cannot upgrade itself — it lives in a profile's dependency tree, and rewriting that tree is the host's job. So it does the next best thing: after one of its tools runs, it checks the registry in the background and, when the published version is newer than the running one, appends a notice to the next step of the conversation, where both the model and the user can see it. Three details keep it from turning into noise: the check only ever happens *after* a tool was used, so nothing arrives out of nowhere; a release is announced once, with `notifiedVersion` persisted so a desktop restart does not replay it; and checks run at most every six hours, while an unreachable registry, a timeout, or an unwritable state file all mean "nothing to report" rather than an error. The registry follows npm's own resolution order — `npm_config_registry`, then `registry=` in the user's `~/.npmrc`, then npm's public default — so a machine behind a mirror checks the mirror it actually installs from. `updateCheck: false` turns the whole thing off, and `updateCheckIntervalMs` changes the interval.
 
-### `codegraph_index` — build or refresh the graph
+### `structgraph_index` — build or refresh the graph
 
-Separate from `codegraph` rather than an eleventh operation, because indexing a large workspace takes minutes while a query takes milliseconds, and a tool's timeout budget is fixed per registration. Folding them together would force one budget that is either too tight for a real build or too loose to catch a hung query.
+Separate from `structgraph` rather than an eleventh operation, because indexing a large workspace takes minutes while a query takes milliseconds, and a tool's timeout budget is fixed per registration. Folding them together would force one budget that is either too tight for a real build or too loose to catch a hung query.
 
 Indexing is always explicit. No query ever triggers it implicitly: a `callers` call that silently took four minutes would be indistinguishable, to the model, from a hung tool.
 
-When no index exists, `status` answers plainly rather than failing — it says there is no index and names `codegraph_index` as the fix. Every other operation fails loudly instead, so an unindexed workspace is never mistaken for an empty one.
+When no index exists, `status` answers plainly rather than failing — it says there is no index and names `structgraph_index` as the fix. Every other operation fails loudly instead, so an unindexed workspace is never mistaken for an empty one.
 
-## Interoperability with the `codegraph` CLI
+## Workspace layout and interoperability with the `codegraph` CLI
 
-The on-disk format is **not ours**. This plugin reads and writes **schema version 4 at `<projectRoot>/.codegraph/codegraph.db`** — the same path and format that [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) writes.
+This plugin uses **schema version 4**, the format originated by [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph). Its owned files are selected per workspace by one rule:
+
+- **Existing `.codegraph/` directory:** the whole legacy layout stays in use — `.codegraph/codegraph.db`, `status.json`, `last-error.json`, `watch-state.json`, and `cache/extractions.json`. Nothing is migrated and nothing is written to `.structgraph/`.
+- **No `.codegraph/` directory:** the plugin uses `.structgraph/structgraph.db` and the same named sidecars under `.structgraph/`. This is the layout for a new workspace.
+
+Both layouts hold the same schema-v4 graph. The external `codegraph` CLI reads and writes `.codegraph/codegraph.db`, so a workspace it already indexed is picked up as-is by the legacy rule; a CLI index in an existing `.codegraph/` directory stays readable by both tools. A new `.structgraph/` workspace is not auto-discovered by that CLI — compatibility here is format-level and preserves existing workspaces, not a shared default path.
 
 That means:
 
-- **Already using the `codegraph` CLI?** Its index is picked up as-is. Mount the plugin, skip `codegraph_index` entirely, and query.
-- **Indexed with this plugin?** The CLI still reads it.
-- There is never a second, disagreeing graph for one workspace.
+- **Already using the `codegraph` CLI?** Its `.codegraph/` index is picked up as-is. Mount the plugin, skip `structgraph_index` entirely, and query.
+- **Existing `.codegraph/` workspace indexed by this plugin?** The CLI still reads it: no migration, no second database.
+- **New workspace?** The plugin writes `.structgraph/structgraph.db`. Use `structgraph_index` to keep it current, or create `.codegraph/` with the CLI before the plugin's first index if you need the CLI's automatic discovery.
 
 ## Why not just spawn the CLI
 
 A plugin can wrap `@colbymchenry/codegraph`'s own CLI instead of reimplementing the store and indexer: `spawn` it as a subprocess, expose each of its commands as a separate tool, done in an afternoon. This plugin chose not to, for three concrete reasons:
 
 - **No second thing to install.** Shelling out to a CLI means the host needs that binary on `PATH`, at a version the plugin was actually tested against — an extra install step, and an extra way for the two to drift out of sync. `npm install` is the whole story here; the indexer and store run in-process.
-- **Fewer tools, not more.** Every tool's schema rides along in the system prompt on every turn, whether or not it gets called that turn. Ten single-purpose tools (one per CLI subcommand) cost more of that budget, every turn, than the two this plugin exposes — `codegraph`'s `operation` field is a dispatch, not a compromise.
+- **Fewer tools, not more.** Every tool's schema rides along in the system prompt on every turn, whether or not it gets called that turn. Ten single-purpose tools (one per CLI subcommand) cost more of that budget, every turn, than the two this plugin exposes — `structgraph`'s `operation` field is a dispatch, not a compromise.
 - **The parse cache is incremental; the edges are not.** "Sync only the changed files" sounds obviously faster, but the rule this graph resolves calls by — one unique name wins workspace-wide — is global: adding a symbol in file A that collides with one already indexed from file B should invalidate edges that point at B, even though B never changed. A parser that reparses only the touched files *and patches in their own new edges* has no way to notice that. So this plugin splits the two: each file's extraction is cached and reused (**991 ms → 45 ms** on a 337-file workspace), while edges are rebuilt over the whole graph on every run. Reparsing everything was the wrong thing to save; re-resolving everything is cheap.
 
 ## Language coverage
@@ -94,14 +99,14 @@ Eighteen languages, all bundled — no per-language setup, and grammars load laz
 | Kotlin | `.kt` `.kts` | Swift | `.swift` |
 | Dart | `.dart` | Scala | `.scala` `.sc` |
 
-The **store is format-bound, not language-bound**: a graph the `codegraph` CLI built over languages this indexer does not parse stays fully queryable. For anything outside the table above, index with the CLI and query through this plugin.
+The **store is format-bound, not language-bound**: a schema-v4 graph the `codegraph` CLI built in a legacy `.codegraph/` workspace stays fully queryable, even for languages this indexer does not parse. For anything outside the table above, index with the CLI in such a workspace and query through this plugin.
 
 ## Auto-indexing
 
 Three things keep the graph current without you asking:
 
 - **A new session starts with a current index.** Open a session in a workspace that has never been indexed — or whose index is more than ten minutes old — and the plugin starts a background build for it. That refresh is also what restarts the file watcher after a host restart, since watching only begins once a successful index has established a baseline; without it a restarted host would sit on the previous process's graph indefinitely.
-- **Watching is on by default.** Every in-scope directory is watched through the host's filesystem seam, and a debounced change triggers a rebuild. An empty change set schedules nothing, so the plugin's own `.codegraph` writes never loop.
+- **Watching is on by default.** Every in-scope directory is watched through the host's filesystem seam, and a debounced change triggers a rebuild. An empty change set schedules nothing, so the plugin's own writes to `.structgraph/` (or legacy `.codegraph/`) never loop.
 - **Re-indexing parses only what changed.** Each run persists its per-file extraction; the next one confirms each file by mtime+size (or a SHA-256, under `cacheVerify: 'hash'`) and reuses it. Measured on a 337-file workspace: **991 ms for the first run, 45 ms for every run after** — and a watch rebuild after one edit costs about the same as reusing everything else.
 
 Two more things keep it *correct* rather than just current: committed build output (a checked-in `dist/` tree) is skipped by shape so its mangled names never pollute resolution, and a large workspace's first index moves to a background job instead of holding a tool call open.
@@ -110,10 +115,10 @@ Two more things keep it *correct* rather than just current: committed build outp
 
 Five things you do not get from a CLI an agent shells out to:
 
-1. **No second runtime.** `dsh plugin add dsh-plugin-codegraph` is the whole install — no binary on `PATH`, no MCP server to wire, no version to keep in sync with the plugin.
+1. **No second runtime.** `dsh plugin add dsh-plugin-structgraph` is the whole install — no binary on `PATH`, no MCP server to wire, no version to keep in sync with the plugin.
 2. **An index that starts itself.** Opening a session in an unindexed workspace builds one in the background, and every change after that is picked up by a watcher.
 3. **A model that knows the state of what it is querying.** Every request's prompt carries how large the index is, when it was built, and how many generated files were skipped — for free, instead of a `status` round-trip.
-4. **Entry points for a human.** `/codegraph status|index|files`, and a settings panel with a rebuild button. Neither spends a model turn.
+4. **Entry points for a human.** `/structgraph status|index|files`, and a clickable graph status pill in the session composer's statistics row. Neither spends a model turn.
 5. **Re-indexes that are cheap.** A parse cache makes a repeat run 991 ms → 45 ms on a 337-file workspace, so "just re-index before you answer" stops being an expensive habit.
 
 ## Compared with the `codegraph` CLI
@@ -122,15 +127,15 @@ The CLI is the origin of the on-disk format this plugin reads and writes, and it
 
 | | This plugin | [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) |
 |---|---|---|
-| **Shape** | A DSH plugin: two tools, a `/codegraph` command, a settings panel, and a prompt section | An MCP server plus a CLI you install and wire into each agent |
-| **Install** | `dsh plugin add dsh-plugin-codegraph` — no second runtime, no MCP config | Install the CLI, run its setup to wire the MCP server per agent, then `codegraph init` per project |
+| **Shape** | A DSH plugin: two tools, a `/structgraph` command, a session status pill, and a prompt section | An MCP server plus a CLI you install and wire into each agent |
+| **Install** | `dsh plugin add dsh-plugin-structgraph` — no second runtime, no MCP config | Install the CLI, run its setup to wire the MCP server per agent, then `codegraph init` per project |
 | **First index** | Automatic: opening a session in an unindexed workspace starts one | Explicit `codegraph init` per project |
-| **Index state** | One line in the prompt on every request (size, age, skipped artifacts) plus a settings panel | Ask its MCP tool |
+| **Index state** | One line in the prompt on every request (size, age, skipped artifacts) plus a session status pill | Ask its MCP tool |
 | **Re-index cost** | Parse cache — 991 ms → 45 ms on a 337-file workspace | Not measured here |
 | **Background indexing** | Past ~1000 files the run becomes a `ctx.jobs` job | Not measured here |
 | **Committed bundles** | Skipped by shape (`.min.`, or an average line > 500 chars) | Not measured here |
 | **Languages** | 18 bundled grammars | 40+, including ArkTS, Vue, Svelte, Solidity, Terraform |
-| **On-disk format** | Schema v4 — the CLI's own path and format | Schema v4 (origin) |
+| **On-disk format** | Schema v4 at `.structgraph/structgraph.db`; legacy `.codegraph/` workspaces keep `.codegraph/codegraph.db` | Schema v4 at `.codegraph/codegraph.db` (origin) |
 
 What this plugin adds is not a better graph — it is the same graph, delivered where DSH can act on it: no second process, no MCP plumbing, a state line the model reads for free, a human command, and a UI.
 
@@ -153,9 +158,9 @@ Three details worth knowing:
 
 **It no longer freezes the host.** Before 0.6.0 `extractWorkspace` was a synchronous export: the napi call waited on the whole batch on the JS thread, and rayon only made that wait shorter, never optional. Auto-indexing runs inside the renderer, so that wait was the whole UI — opening a historical conversation could take the desktop down, and a sample of the main thread put 2415 of 2415 frames in `uv_fs_stat` at 47% CPU. The call is an `AsyncTask` now: the work goes to libuv's thread pool and the caller awaits a promise. Across one 1480-file, 644 ms call the event loop ticked 53 times, worst delay 12 ms.
 
-**The binaries now arrive with npm.** Five platform packages (`dsh-plugin-codegraph-indexer-*`) are published as this package's `optionalDependencies`, and npm's `os`/`cpu` fields pull exactly the one this machine can `dlopen` — no more copying a `.node` into the package by hand. When it cannot be had (a pruned install, a mirror missing the package, an unsupported platform) the JS path still answers.
+**The binaries now arrive with npm.** Five platform packages (`dsh-plugin-structgraph-indexer-*`) are published as this package's `optionalDependencies`, and npm's `os`/`cpu` fields pull exactly the one this machine can `dlopen` — no more copying a `.node` into the package by hand. When it cannot be had (a pruned install, a mirror missing the package, an unsupported platform) the JS path still answers.
 
-`packages/tree-sitter/tests/rust-parity.spec.ts` asserts the two engines produce **byte-identical** extractions on every fixture, and on a real workspace when `CODEGRAPH_PARITY_WORKSPACE` is set.
+`packages/tree-sitter/tests/rust-parity.spec.ts` asserts the two engines produce **byte-identical** extractions on every fixture, and on a real workspace when `STRUCTGRAPH_PARITY_WORKSPACE` is set.
 
 **Coverage and next.** Four languages today. Python, Go, Java, C/C++, Rust, C# and the rest still go through the JS extractor, which keeps working unchanged; each new language needs its own Rust-side special cases plus a parity run before it ships. The five-platform binaries are built by the `build-native` matrix in `.github/workflows/publish.yml`; the build details — especially the `npx -p @napi-rs/cli napi` invocation and the toolchain traps — live in [`crates/indexer-rust/README.md`](crates/indexer-rust/README.md).
 
@@ -167,37 +172,37 @@ The same-file tier applies to bare calls only. A member call (`x.map()`) names a
 
 That last rule is deliberate. The model acts on `callers` output, so a confidently wrong caller sends it to edit the wrong file, while a missing caller merely sends it back to text search. The index report's `unresolved_count` is not, by itself, that gap's size — a type-free resolver was never going to settle a member call (`x.map()`) or a name already imported from elsewhere, and those dominate the total in a typical workspace. `unresolved_likely_internal_count` is the subset worth judging completeness by: bare, undeclared names that were structurally plausible workspace calls.
 
-## Command and panel
+## Command and status pill
 
 Two human-facing surfaces over the same index, for when you would rather not ask the model:
 
-- **`/codegraph [status|index|files <pattern>]`** — report the current workspace's index, rebuild it, or list indexed files. `status` is the default.
-- **Settings → 代码图谱** — a panel showing the workspace's index state (files, declarations, relationships, unresolved counts, when it was built, how many generated artifacts were skipped), with a path box and a rebuild button. Its data comes from the plugin's own `/dsh-plugin-codegraph/api/state` and `/api/reindex` endpoints, which read nothing but `<root>/.codegraph/status.json` and never expose arbitrary files.
+- **`/structgraph [status|index|files <pattern>]`** — report the current workspace's index, rebuild it, or list indexed files. `status` is the default.
+- **The status pill in the session composer's statistics row** — sits beside the token and cache-hit statistics and always uses the current session's workspace, with no path box. Collapsed, it reads **图谱 N 符号** (green) and adds **· M 文件待更新** (yellow) when files have changed, **图谱 未建立** (grey), **图谱 构建中…** (grey), or **图谱 失败** (red). Clicking it opens a dialog with the read-only workspace path, when the index was built, file/symbol/edge counts, files waiting to be re-indexed, the extraction engine, and the latest recorded failure. It offers **刷新索引** and, before the first index exists, **建立图谱**. Its data comes from the plugin's own `/dsh-plugin-structgraph/api/state?root=<abs path>` and `/api/reindex` endpoints. They read only the chosen layout's status sidecar (`<root>/.structgraph/status.json`, or `<root>/.codegraph/status.json` for a legacy workspace) and `last-error.json`, and never expose arbitrary files. This replaces the old **Settings → 代码图谱** tab and its manually entered path.
 
 ## Install
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-codegraph
+dsh plugin --profile <name> add dsh-plugin-structgraph
 ```
 
-That one command is the whole install: it fetches the package and reconciles the profile's manifest for you, appending `dsh-plugin-codegraph` to `dsh.profile.bundles`. There is no JSON to edit by hand. Afterwards, `$DSH_HOME/profiles/<name>/package.json` — `$DSH_HOME` defaults to `~/.dsh` — reads like this, shown here so you can check it rather than write it:
+That one command is the whole install: it fetches the package and reconciles the profile's manifest for you, appending `dsh-plugin-structgraph` to `dsh.profile.bundles`. There is no JSON to edit by hand. Afterwards, `$DSH_HOME/profiles/<name>/package.json` — `$DSH_HOME` defaults to `~/.dsh` — reads like this, shown here so you can check it rather than write it:
 
 ```jsonc
 {
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "dsh-plugin-codegraph"]
+      "bundles": ["@deepseek-ai/dsh-base", "dsh-plugin-structgraph"]
     }
   }
 }
 ```
 
-To confirm the four plugins mounted without spending an API key, run `dsh --profile <name> --dump-default-config`; they appear grouped under a `# == dsh-plugin-codegraph` heading.
+To confirm the five plugins mounted without spending an API key, run `dsh --profile <name> --dump-default-config`; they appear grouped under a `# == dsh-plugin-structgraph` heading.
 
-The bundle mounts all four plugins in one layer. Retune any of them from the profile's own `cordis.patch.yml`, addressing rows by the ids the bundle declares (`codegraph`, `codegraph-sqlite`, `codegraph-tree-sitter`, `codegraph-tool`):
+The bundle mounts all five plugins in one layer. Retune any of them from the profile's own `cordis.patch.yml`, addressing rows by the ids the bundle declares (`structgraph`, `structgraph-sqlite`, `structgraph-tree-sitter`, `structgraph-tool`, `structgraph-panel`):
 
 ```yaml
-- id: codegraph-tree-sitter
+- id: structgraph-tree-sitter
   config:
     languages: ['typescript', 'tsx']
     exclude: ['node_modules', 'dist', 'vendor']
@@ -206,7 +211,7 @@ The bundle mounts all four plugins in one layer. Retune any of them from the pro
     engine: auto # auto | js | rust — prefer the native addon where it applies
     watch: true # the default; shown for clarity — set false to keep indexing purely explicit
 
-- id: codegraph-tool
+- id: structgraph-tool
   config:
     maxLimit: 50
     indexTimeoutMs: 600000
@@ -218,17 +223,18 @@ Installing the bundle is enough; these are listed for anyone composing by hand.
 
 | Package | Role |
 |---|---|
-| [`dsh-plugin-codegraph`](packages/bundle) | The bundle — depends on the four below and ships the patch layer |
-| [`dsh-plugin-codegraph-service`](packages/service) | Service Definition: `ctx.codegraph`, the provider registries, the query vocabulary |
-| [`dsh-plugin-codegraph-sqlite`](packages/sqlite) | Service Provider: read-only SQLite store over the on-disk graph |
-| [`dsh-plugin-codegraph-tree-sitter`](packages/tree-sitter) | Service Provider: the tree-sitter indexer that writes that graph |
-| [`dsh-plugin-codegraph-tool`](packages/tool) | Consumer: the model-facing tools, their bounds, and their rendering |
+| [`dsh-plugin-structgraph`](packages/bundle) | The bundle — depends on the five below and ships the patch layer |
+| [`dsh-plugin-structgraph-service`](packages/service) | Service Definition: `ctx.structgraph`, the provider registries, the query vocabulary |
+| [`dsh-plugin-structgraph-sqlite`](packages/sqlite) | Service Provider: read-only SQLite store over the on-disk graph |
+| [`dsh-plugin-structgraph-tree-sitter`](packages/tree-sitter) | Service Provider: the tree-sitter indexer that writes that graph |
+| [`dsh-plugin-structgraph-tool`](packages/tool) | Consumer: the model-facing tools, their bounds, and their rendering |
+| [`dsh-plugin-structgraph-panel`](packages/panel) | Client bundle: the session-composer status pill and its details dialog over the tool package's panel routes |
 
 The split is not ceremony. The seam carries no source text and performs no filesystem access, so a store needs no filesystem capability at all; retrieving a declaration's code composes a graph query with a `ctx.fs` read in the consumer, which is the only role that can reach a remote workspace's files.
 
 ## Known limits
 
-- **Watching is on by default, and it goes through the host's filesystem seam.** A successful `codegraph_index` starts watching that root automatically: one watch per in-scope directory, opened through `ctx.fs.watch` rather than `node:fs` directly, so a workspace a backend serves from another execution world is watched where it actually lives. The seam's change callback carries no filename, so a rebuild is triggered by re-listing the watched directories and diffing them against the previous snapshot; an empty diff schedules nothing, which is what keeps the indexer's own `.codegraph` writes from rebuilding forever. A backend that cannot watch degrades to explicit indexing with a logged reason instead of failing the plugin. Set `watch: false` to keep indexing purely explicit instead. It's overridden back off on a WSL2 kernel watching a path mounted in from the Windows host (`/mnt/<drive>/...`), since inotify doesn't reliably deliver events over that mount; `CODEGRAPH_FORCE_WATCH=1` and `CODEGRAPH_NO_WATCH=1` override that default either way. Whether or not watching is on, `status` still reports how many indexed files have gone stale — modified or removed since the last run — found by statting the filesystem directly, so a caller can always tell a trustworthy index from a drifted one instead of assuming the best.
+- **Watching is on by default, and it goes through the host's filesystem seam.** A successful `structgraph_index` starts watching that root automatically: one watch per in-scope directory, opened through `ctx.fs.watch` rather than `node:fs` directly, so a workspace a backend serves from another execution world is watched where it actually lives. The seam's change callback carries no filename, so a rebuild is triggered by re-listing the watched directories and diffing them against the previous snapshot; an empty diff schedules nothing, which is what keeps the indexer's own graph-directory writes (`.structgraph/`, or `.codegraph/` in a legacy workspace) from rebuilding forever. A backend that cannot watch degrades to explicit indexing with a logged reason instead of failing the plugin. Set `watch: false` to keep indexing purely explicit instead. It's overridden back off on a WSL2 kernel watching a path mounted in from the Windows host (`/mnt/<drive>/...`), since inotify doesn't reliably deliver events over that mount; `STRUCTGRAPH_FORCE_WATCH=1` and `STRUCTGRAPH_NO_WATCH=1` override that default either way. Whether or not watching is on, `status` still reports how many indexed files have gone stale — modified or removed since the last run — found by statting the filesystem directly, so a caller can always tell a trustworthy index from a drifted one instead of assuming the best.
 - **Git hooks and worktree detection ship as library functions only** — `installGitHooks`/`uninstallGitHooks` (a `post-checkout`/`post-merge`/`post-commit`/`post-rewrite` hook running a command of your choosing, for environments where live watching isn't available) and `detectWorktree` (whether a root is a linked `git worktree`, and where its main repository lives). Neither is wired into plugin load or exposed as a model-visible tool: `.git/hooks/*` is shared, ambient state this package doesn't own, so installing it is left to a caller's own init script, never automatic.
 - **Exclusion unions the built-in default directories with the project's own `.gitignore`.** Build output that lands outside `node_modules`/`dist`/`build`/`coverage` (a `lib` a TypeScript project compiles to, say) is almost always gitignored too, and indexing it alongside its own source would hand call resolution two same-named declarations of one symbol to pick between arbitrarily. Only a practical subset of gitignore syntax is understood — no `**`, character classes, or per-directory `.gitignore` files. Turn it off with `respectGitignore: false`.
 - **Committed build output is left out by shape, not by `.gitignore`.** Some deployments commit `dist/` so a server can serve it straight from the repository, which makes it neither gitignored nor named in `exclude`. Those files are still bundler output: a workspace sampled here had 25 such files that contributed 90% of the declarations, 86% of the edges, and 92% of the unresolved call sites in a graph that otherwise described 335 source files — and their mangled one-letter names collided with real symbols, making the unique-name rule refuse calls it could have settled. `skipMinified` (default on) skips a file whose path carries a `.min.` segment, or whose average line length is past 500 characters — roughly 7× the widest average found in hand-written source — and reports the count as `files_minified`. It is a heuristic, not a build-system integration: naming the artifact directory in `exclude` is still the exact fix, and `skipMinified: false` indexes such files anyway.
@@ -238,13 +244,15 @@ The split is not ceremony. The seam carries no source text and performs no files
 
 ## Credits
 
-The on-disk graph format — schema version 4 at `.codegraph/codegraph.db` — originates with [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) (MIT), a local-first code-intelligence tool for AI agents. This plugin adopts that format deliberately so the two remain mutually readable; the indexer, store, and tool here are independent implementations written against the DeepSeek Harness plugin model.
+This project is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). The original copyright notice — `Copyright (c) 2026 CC ZHAO` — and the MIT license text remain intact in [LICENSE](LICENSE); this fork is distributed under the same MIT License.
+
+The on-disk graph format — schema version 4 at `.codegraph/codegraph.db` — originates with [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) (MIT), a local-first code-intelligence tool for AI agents. This plugin adopts that format deliberately: existing `.codegraph/` workspaces stay readable by both tools, while new workspaces live in `.structgraph/`. The indexer, store, and tool here are independent implementations written against the DeepSeek Harness plugin model.
 
 Built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and [Cordis](https://github.com/cordiverse/cordis).
 
 ## Feedback
 
-Questions or need support? Open an [issue](https://github.com/CC19990113/dsh-plugin-codegraph/issues).
+Questions or need support? Open an [issue](https://github.com/jktantan/dsh-plugin-structgraph/issues).
 
 ## Releasing
 

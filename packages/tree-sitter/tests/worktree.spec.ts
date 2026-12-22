@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { detectWorktree, execGit } from '../src/worktree.ts'
 import type {
@@ -202,7 +202,7 @@ describe('execGit', () => {
 describe('detectWorktree', () => {
   it('reports the main working tree (not a worktree) when git-dir equals git-common-dir', async () => {
     const info = await detectWorktree('/fake/main-repo-1', fixedExec('/fake/main-repo-1\n.git\n.git\n'))
-    expect(info).toEqual({ isWorktree: false, toplevel: '/fake/main-repo-1' })
+    expect(info).toEqual({ isWorktree: false, toplevel: resolve('/fake/main-repo-1') })
   })
 
   it('reports a linked worktree and resolves the main repo root when git-dir differs', async () => {
@@ -210,8 +210,8 @@ describe('detectWorktree', () => {
     const info = await detectWorktree('/fake/wt-1', fixedExec(output))
     expect(info).toEqual({
       isWorktree: true,
-      toplevel: '/fake/wt-1',
-      mainRepoRoot: '/fake/main-repo-2',
+      toplevel: resolve('/fake/wt-1'),
+      mainRepoRoot: resolve('/fake/main-repo-2'),
     })
   })
 
@@ -244,7 +244,7 @@ describe('detectWorktree', () => {
   })
 
   it('detects a real linked worktree created with `git worktree add`', async () => {
-    const stage = await mkdtemp(join(tmpdir(), 'dsh-codegraph-worktree-'))
+    const stage = await mkdtemp(join(tmpdir(), 'dsh-structgraph-worktree-'))
     const mainRoot = join(stage, 'main')
     const worktreeRoot = join(stage, 'wt')
     await mkdir(mainRoot, { recursive: true })
@@ -260,10 +260,12 @@ describe('detectWorktree', () => {
     // Derive the expected main-repo root through git's own canonicalization too, rather than
     // comparing against `mainRoot` verbatim — sidesteps any symlink normalization (e.g. macOS's
     // /tmp -> /private/tmp) git itself applies that a literal string comparison would trip over.
-    const expectedMainRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    // detectWorktree resolves git's answers with `node:path`, which on Windows turns the forward
+    // slashes git prints into native backslashes — normalize the expectation the same way.
+    const expectedMainRoot = resolve(execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd: mainRoot,
       encoding: 'utf8',
-    }).trim()
+    }).trim())
 
     const info = await detectWorktree(worktreeRoot, execGit(realPort()))
     expect(info?.isWorktree).toBe(true)
@@ -274,7 +276,7 @@ describe('detectWorktree', () => {
   })
 
   it('treats a real non-repository directory as "not a worktree" through the real port', async () => {
-    const notARepo = await mkdtemp(join(tmpdir(), 'dsh-codegraph-no-git-'))
+    const notARepo = await mkdtemp(join(tmpdir(), 'dsh-structgraph-no-git-'))
     const exec = execGit(realPort())
     await expect(exec(['rev-parse', '--show-toplevel'], notARepo)).rejects.toThrow(/exited with code 128/)
     expect(await detectWorktree(notARepo, exec)).toBeUndefined()

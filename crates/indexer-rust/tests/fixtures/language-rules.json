@@ -29,6 +29,16 @@
         "nameField": "name"
       },
       {
+        "nodeType": "abstract_class_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_method_signature",
+        "kind": "method",
+        "nameField": "name"
+      },
+      {
         "nodeType": "variable_declarator",
         "kind": "function",
         "nameField": "name",
@@ -121,6 +131,16 @@
       {
         "nodeType": "class_declaration",
         "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_class_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_method_signature",
+        "kind": "method",
         "nameField": "name"
       },
       {
@@ -221,6 +241,16 @@
         "nameField": "name"
       },
       {
+        "nodeType": "abstract_class_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_method_signature",
+        "kind": "method",
+        "nameField": "name"
+      },
+      {
         "nodeType": "variable_declarator",
         "kind": "function",
         "nameField": "name",
@@ -287,6 +317,16 @@
       {
         "nodeType": "class_declaration",
         "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_class_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "abstract_method_signature",
+        "kind": "method",
         "nameField": "name"
       },
       {

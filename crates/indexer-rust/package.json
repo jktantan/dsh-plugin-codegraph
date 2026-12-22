@@ -1,8 +1,9 @@
 {
-  "name": "dsh-plugin-codegraph-indexer",
+  "name": "dsh-plugin-structgraph-indexer",
   "version": "0.1.0",
   "private": true,
-  "description": "Native tree-sitter extraction engine for dsh-plugin-codegraph",
+  "license": "MIT",
+  "description": "Native tree-sitter extraction engine for dsh-plugin-structgraph",
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
@@ -11,8 +12,8 @@
     "index.d.ts"
   ],
   "napi": {
-    "binaryName": "codegraph-indexer",
-    "packageName": "dsh-plugin-codegraph-indexer",
+    "binaryName": "structgraph-indexer",
+    "packageName": "dsh-plugin-structgraph-indexer",
     "targets": [
       "aarch64-apple-darwin",
       "x86_64-apple-darwin",

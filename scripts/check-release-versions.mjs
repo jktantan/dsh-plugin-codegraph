@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Release version gate: one version for every package a release publishes.
+ * Release gate: one version for every package a release publishes, and the
+ * license files every published package tarball must ship.
  *
  * The shape of a release differs per repo, so nothing here is hardcoded: the
  * published packages are discovered
@@ -26,12 +27,24 @@
  * That is a shape, not an exemption: if the repo has no addons, there is nothing
  * to pin.
  *
+ * The license half of the gate is repo-shape driven too:
+ *
+ *   - the root LICENSE is the canonical MIT text; every published JS package and
+ *     every native platform package ships a byte-identical copy, so the original
+ *     copyright notice and permission text cannot silently drift
+ *   - native crate roots ship the source THIRD-PARTY-NOTICES; each platform
+ *     package ships the same file and names it in `files`, because npm does not
+ *     auto-include a notices file the way it auto-includes LICENSE
+ *   - crate package.json and Cargo.toml [package] declare `license = "MIT"`
+ *   - every registry crate in a native crate's Cargo.lock is named in
+ *     THIRD-PARTY-NOTICES, so a new dependency cannot ship unnoted
+ *
  * Deliberately dependency-free and YAML-parser-free: both generated files are
  * scanned line by line. A parser dependency inside a release gate is a worse
  * trade than a few dozen lines of regex, and the blocks read here are short and
  * fixed in shape.
  *
- * Usage: node scripts/check-release-versions.mjs
+ * Usage: node scripts/check-release-versions.mjs [repo-root]
  * Exit 0 prints one line `ok <version>`; any mismatch prints every problem and
  * sets exit code 1.
  */
@@ -40,10 +53,16 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const REPO_ROOT = resolve(process.argv[2] ?? resolve(dirname(fileURLToPath(import.meta.url)), '..'))
 const WORKSPACE_FILE = 'pnpm-workspace.yaml'
 const LOCKFILE = 'pnpm-lock.yaml'
 const EXCLUDE_KEY = 'minimumReleaseAgeExclude'
+const LICENSE_FILE = 'LICENSE'
+const NOTICES_FILE = 'THIRD-PARTY-NOTICES'
+const MIT_MARKERS = [
+  'Permission is hereby granted, free of charge',
+  'THE SOFTWARE IS PROVIDED "AS IS"',
+]
 
 const problems = []
 
@@ -226,6 +245,218 @@ function readLockfileOptionalSpecifiers(importer) {
   return specifiers
 }
 
+/** Lines that carry a copyright notice, trimmed; empty when there are none. */
+function copyrightLinesOf(text) {
+  return text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => /^copyright\b/i.test(line))
+}
+
+/** The [package] table of a Cargo.toml, as text (empty when absent). */
+function cargoPackageSection(text) {
+  let inPackage = false
+  const lines = []
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[([^\]]+)\]\s*$/.exec(line)
+    if (header !== null) {
+      inPackage = header[1].trim() === 'package'
+      continue
+    }
+    if (inPackage) lines.push(line)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * The registry packages recorded in a Cargo.lock, as `{name, version}` pairs.
+ * The local crate and path/git sources are not third-party registry dependencies.
+ */
+function lockedRegistryPackages(text) {
+  const packages = []
+  for (const block of text.split(/^\[\[package\]\]\s*$/m).slice(1)) {
+    const name = /^name\s*=\s*"([^"]+)"\s*$/m.exec(block)
+    const version = /^version\s*=\s*"([^"]+)"\s*$/m.exec(block)
+    const source = /^source\s*=\s*"([^"]+)"\s*$/m.exec(block)
+    if (name === null || version === null || source === null || !source[1].startsWith('registry+')) continue
+    packages.push({ name: name[1], version: version[1] })
+  }
+  return packages
+}
+
+/** A literal for use inside a RegExp built from package names and versions. */
+function escapeRegExp(text) {
+  return text.replace(/[^A-Za-z0-9_]/g, '\\$&')
+}
+
+/** Whether a numbered component entry names exactly `name version`. */
+function noticeListsPackage(text, name, version) {
+  const entry = new RegExp('^[0-9]+[.] ' + escapeRegExp(name) + ' ' + escapeRegExp(version) + '\\s*$', 'm')
+  return entry.test(text)
+}
+
+function checkMitLicenseField(manifestPath, manifest) {
+  if (manifest.license !== 'MIT') {
+    complain(`${manifestPath}: "license" must be "MIT" (found ${JSON.stringify(manifest.license)})`)
+  }
+}
+
+/**
+ * One package's LICENSE must exist and be the canonical root LICENSE byte for
+ * byte: that is what keeps the original copyright line and the MIT permission
+ * text intact. Without a canonical file (already complained about) fall back to
+ * checking the text markers so a broken copy is still reported.
+ */
+function checkLicenseCopy(relativeDir, canonicalLicense) {
+  const file = `${relativeDir}/${LICENSE_FILE}`
+  let bytes
+  try {
+    bytes = readFileSync(join(REPO_ROOT, file))
+  } catch (error) {
+    complain(`${file}: cannot be read (${error.code ?? error.message}) — every published package must ship the MIT LICENSE`)
+    return
+  }
+  if (canonicalLicense !== undefined) {
+    if (!bytes.equals(canonicalLicense)) {
+      complain(`${file}: differs from the root ${LICENSE_FILE} — shipped copies must preserve the original MIT text and copyright notice`)
+    }
+    return
+  }
+  const text = bytes.toString('utf8')
+  if (copyrightLinesOf(text).length === 0) complain(`${file}: has no Copyright line`)
+  for (const marker of MIT_MARKERS) if (!text.includes(marker)) complain(`${file}: missing the MIT license wording "${marker}"`)
+}
+
+/** Whether a manifest `files` whitelist lets one package-root file into the tarball. */
+function filesWhitelistAllows(files, name) {
+  return files.some(entry => typeof entry === 'string' && (entry.replace(/^\.\//, '') === name || entry === '*'))
+}
+
+/** A tolerant manifest read for files the version pass already reported on. */
+function readJsonQuietly(relativePath) {
+  try {
+    const value = JSON.parse(readFileSync(join(REPO_ROOT, relativePath), 'utf8'))
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function checkLicenseCompliance(jsPackages) {
+  let canonicalLicense
+  try {
+    canonicalLicense = readFileSync(join(REPO_ROOT, LICENSE_FILE))
+  } catch (error) {
+    complain(`${LICENSE_FILE}: cannot be read (${error.code ?? error.message}) — the canonical MIT license is required`)
+  }
+  if (canonicalLicense !== undefined) {
+    const text = canonicalLicense.toString('utf8')
+    if (copyrightLinesOf(text).length === 0) {
+      complain(`${LICENSE_FILE}: has no Copyright line — the original copyright notice must be preserved`)
+    }
+    for (const marker of MIT_MARKERS) {
+      if (!text.includes(marker)) complain(`${LICENSE_FILE}: missing the MIT license wording "${marker}"`)
+    }
+  }
+
+  for (const entry of jsPackages) {
+    if (entry.manifest !== undefined) checkMitLicenseField(entry.manifestPath, entry.manifest)
+    checkLicenseCopy(entry.dir, canonicalLicense)
+  }
+
+  for (const crate of childDirs('crates')) {
+    const crateDir = `crates/${crate}`
+    const npmDir = `${crateDir}/npm`
+    const targets = childDirs(npmDir).filter(target => existsSync(join(REPO_ROOT, npmDir, target, 'package.json')))
+    if (targets.length === 0) continue
+
+    const crateManifestPath = `${crateDir}/package.json`
+    if (existsSync(join(REPO_ROOT, crateManifestPath))) {
+      const manifest = readManifest(crateManifestPath)
+      if (manifest !== undefined) checkMitLicenseField(crateManifestPath, manifest)
+    } else {
+      complain(`${crateManifestPath}: missing — the native crate package must declare its license`)
+    }
+
+    const cargoPath = `${crateDir}/Cargo.toml`
+    let cargoText
+    try {
+      cargoText = readFileSync(join(REPO_ROOT, cargoPath), 'utf8')
+    } catch (error) {
+      complain(`${cargoPath}: cannot be read (${error.code ?? error.message}) — [package] must declare license = "MIT"`)
+    }
+    if (cargoText !== undefined
+      && !cargoPackageSection(cargoText).split(/\r?\n/).some(line => /^\s*license\s*=\s*"MIT"\s*$/.test(line))) {
+      complain(`${cargoPath}: [package] must declare license = "MIT"`)
+    }
+
+    checkLicenseCopy(crateDir, canonicalLicense)
+
+    const noticesPath = `${crateDir}/${NOTICES_FILE}`
+    let notices
+    try {
+      notices = readFileSync(join(REPO_ROOT, noticesPath))
+    } catch (error) {
+      complain(`${noticesPath}: cannot be read (${error.code ?? error.message}) — the native crate must ship THIRD-PARTY-NOTICES`)
+    }
+    if (notices !== undefined) {
+      const text = notices.toString('utf8')
+      if (text.trim() === '') complain(`${noticesPath}: is empty`)
+      if (!text.includes('tree-sitter')) complain(`${noticesPath}: does not mention the bundled tree-sitter dependencies`)
+      if (!text.includes('Copyright')) complain(`${noticesPath}: lists no copyright notices`)
+      if (!text.includes('Permission is hereby granted, free of charge')) complain(`${noticesPath}: does not include the MIT license text`)
+
+      const cargoLockPath = `${crateDir}/Cargo.lock`
+      let cargoLock
+      try {
+        cargoLock = readFileSync(join(REPO_ROOT, cargoLockPath), 'utf8')
+      } catch (error) {
+        complain(`${cargoLockPath}: cannot be read (${error.code ?? error.message}) — THIRD-PARTY-NOTICES must cover the locked native dependencies`)
+      }
+      if (cargoLock !== undefined) {
+        const locked = lockedRegistryPackages(cargoLock)
+        if (locked.length === 0) complain(`${cargoLockPath}: lists no registry dependencies for ${noticesPath} to cover`)
+        for (const dependency of locked) {
+          if (!noticeListsPackage(text, dependency.name, dependency.version)) {
+            complain(`${noticesPath}: does not list locked dependency ${dependency.name} ${dependency.version} from ${cargoLockPath}`)
+          }
+        }
+      }
+    }
+
+    for (const target of targets) {
+      const platformDir = `${npmDir}/${target}`
+      const manifestPath = `${platformDir}/package.json`
+      const manifest = readJsonQuietly(manifestPath)
+      if (manifest !== undefined) checkMitLicenseField(manifestPath, manifest)
+      checkLicenseCopy(platformDir, canonicalLicense)
+
+      const targetNoticesPath = `${platformDir}/${NOTICES_FILE}`
+      let targetNotices
+      try {
+        targetNotices = readFileSync(join(REPO_ROOT, targetNoticesPath))
+      } catch (error) {
+        complain(`${targetNoticesPath}: cannot be read (${error.code ?? error.message}) — the platform package must ship THIRD-PARTY-NOTICES`)
+      }
+      if (targetNotices !== undefined && notices !== undefined && !targetNotices.equals(notices)) {
+        complain(`${targetNoticesPath}: differs from ${noticesPath} — every platform package must ship the same notices as the crate root`)
+      }
+
+      if (manifest !== undefined && manifest.files !== undefined) {
+        if (!Array.isArray(manifest.files)) {
+          complain(`${manifestPath}: "files" must be an array when present`)
+        } else {
+          for (const name of [LICENSE_FILE, NOTICES_FILE]) {
+            if (!filesWhitelistAllows(manifest.files, name)) {
+              complain(`${manifestPath}: "files" must include "${name}" so the npm tarball ships it`)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 function main() {
   // --- the published JS packages: one shared version ------------------------
   const jsPackages = childDirs('packages')
@@ -373,6 +604,9 @@ function main() {
       }
     }
   }
+
+  // --- license files every release tarball must ship ------------------------
+  checkLicenseCompliance(jsPackages)
 
   // --- the workspace root stays unpublished ---------------------------------
   const rootManifest = readManifest('package.json')

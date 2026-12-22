@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const foo",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const empty",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const zero",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -58,6 +73,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const two",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -73,6 +93,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const dyn",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -88,6 +113,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function thing()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -103,6 +133,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function bar()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -118,6 +153,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function whole()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -133,6 +173,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "let x",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -218,5 +263,7 @@
       "specifier": "./sideeffect"
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
 }

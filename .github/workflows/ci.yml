@@ -20,7 +20,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Release version gate
+      - name: Release version and license gate
         run: node scripts/check-release-versions.mjs
 
       - name: Typecheck
@@ -28,3 +28,35 @@ jobs:
 
       - name: Test
         run: pnpm run test:coverage
+
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Rust unit and fixture parity tests
+        working-directory: crates/indexer-rust
+        run: cargo test
+
+      - name: Build native addon
+        working-directory: crates/indexer-rust
+        run: npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
+
+      - name: Native addon contract check
+        run: node crates/indexer-rust/tools/check-addon.mjs
+
+      - name: Native parity is mandatory
+        env:
+          STRUCTGRAPH_REQUIRE_NATIVE: '1'
+        run: pnpm vitest run packages/tree-sitter/tests/rust-parity.spec.ts

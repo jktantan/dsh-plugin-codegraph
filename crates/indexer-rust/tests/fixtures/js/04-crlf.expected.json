@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "function crlfOne()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const crlfArrow = x",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class CrlfClass",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -60,6 +75,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "method()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -87,5 +107,7 @@
     }
   ],
   "imports": [],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
 }

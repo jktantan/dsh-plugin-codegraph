@@ -15,19 +15,19 @@ const FILE: ExtractedFile = {
   modifiedAt: NOW,
   contentHash: 'deadbeef',
   lineCount: 3,
-  extraction: { definitions: [], calls: [], imports: [], heritage: [] },
+  extraction: { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] },
 }
 
 const NODES: GraphNode[] = [
   {
     id: 'file:a.ts', kind: 'file', name: 'a.ts', qualifiedName: 'a.ts', filePath: 'a.ts', language: 'typescript',
     startLine: 1, endLine: 3, startColumn: 0, endColumn: 0, isExported: false, isAsync: false, isStatic: false,
-    decorators: [], updatedAt: NOW,
+    isAbstract: false, visibility: null, signature: null, docstring: null, typeParameters: [], decorators: [], updatedAt: NOW,
   },
   {
     id: 'a.ts:1:0', kind: 'function', name: 'foo', qualifiedName: 'a.ts::foo', filePath: 'a.ts', language: 'typescript',
     startLine: 1, endLine: 2, startColumn: 0, endColumn: 1, isExported: true, isAsync: true, isStatic: true,
-    decorators: ['staticmethod'], updatedAt: NOW,
+    isAbstract: true, visibility: 'protected', signature: 'function foo<T>(value: T): T', docstring: 'Return the given value.', typeParameters: ['T extends object'], decorators: ['staticmethod'], updatedAt: NOW,
   },
 ]
 
@@ -40,8 +40,8 @@ const UNRESOLVED: UnresolvedRef[] = [
 ]
 
 async function tempDatabasePath(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-tree-sitter-schema-'))
-  return join(root, '.codegraph', 'codegraph.db')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-tree-sitter-schema-'))
+  return join(root, '.structgraph', 'structgraph.db')
 }
 
 describe('writeGraph', () => {
@@ -66,8 +66,25 @@ describe('writeGraph', () => {
       { content_hash: string; node_count: number }
     // The file node itself is not counted; only the one declaration node is.
     expect(file).toEqual({ content_hash: 'deadbeef', node_count: 1 })
-    const decorators = db.prepare('SELECT decorators FROM nodes WHERE id = ?').get('a.ts:1:0') as { decorators: string }
-    expect(JSON.parse(decorators.decorators)).toEqual(['staticmethod'])
+    const contract = db.prepare(
+      'SELECT docstring, signature, visibility, is_abstract, decorators, type_parameters FROM nodes WHERE id = ?',
+    ).get('a.ts:1:0') as {
+      docstring: string | null; signature: string | null; visibility: string | null
+      is_abstract: number; decorators: string; type_parameters: string
+    }
+    expect(contract).toEqual({
+      docstring: 'Return the given value.', signature: 'function foo<T>(value: T): T', visibility: 'protected',
+      is_abstract: 1, decorators: JSON.stringify(['staticmethod']), type_parameters: JSON.stringify(['T extends object']),
+    })
+    const fileNode = db.prepare(
+      'SELECT docstring, signature, visibility, is_abstract, decorators, type_parameters FROM nodes WHERE id = ?',
+    ).get('file:a.ts') as {
+      docstring: string | null; signature: string | null; visibility: string | null
+      is_abstract: number; decorators: string; type_parameters: string
+    }
+    expect(fileNode).toEqual({
+      docstring: null, signature: null, visibility: null, is_abstract: 0, decorators: '[]', type_parameters: '[]',
+    })
     db.close()
   })
 
@@ -77,6 +94,10 @@ describe('writeGraph', () => {
     const db = new DatabaseSync(path, { readOnly: true })
     const match = db.prepare("SELECT id FROM nodes_fts WHERE nodes_fts MATCH 'foo'").get() as { id: string }
     expect(match.id).toBe('a.ts:1:0')
+    const documented = db.prepare("SELECT id FROM nodes_fts WHERE nodes_fts MATCH 'given'").get() as { id: string }
+    expect(documented.id).toBe('a.ts:1:0')
+    const signed = db.prepare("SELECT id FROM nodes_fts WHERE nodes_fts MATCH 'function'").get() as { id: string }
+    expect(signed.id).toBe('a.ts:1:0')
     db.close()
   })
 
@@ -123,7 +144,7 @@ describe('writeGraph', () => {
   })
 
   it('lets two runs on one workspace overlap without failing on the status sidecar', async () => {
-    // A session-start build and an explicit `codegraph_index` are allowed to race. The graph itself
+    // A session-start build and an explicit `structgraph_index` are allowed to race. The graph itself
     // stages under a unique name, so the only shared file was `status.json` — and a fixed
     // `status.json.tmp` made the loser's rename fail with ENOENT after the winner moved it, turning a
     // harmless duplicate run into a failed tool call.
@@ -136,7 +157,7 @@ describe('writeGraph', () => {
     expect(results.map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
     const entries = await readdir(dirname(path))
     // Nothing of either run is left staged, and exactly one sidecar remains — whichever finished last.
-    expect(entries.sort()).toEqual(['codegraph.db', 'status.json'])
+    expect(entries.sort()).toEqual(['status.json', 'structgraph.db'])
     const db = new DatabaseSync(path, { readOnly: true })
     try {
       expect(db.prepare('SELECT count(*) AS c FROM nodes').get()).toEqual({ c: 2 })
@@ -152,7 +173,44 @@ describe('writeGraph', () => {
     await expect(writeGraph(path, { files: [FILE], nodes: duplicateNodes, edges: [], unresolved: [], filesMinified: 0, indexedAt: NOW + 1 }))
       .rejects.toThrow()
     const entries = await readdir(dirname(path))
-    expect(entries.sort()).toEqual(['codegraph.db', 'status.json'])
+    expect(entries.sort()).toEqual(['status.json', 'structgraph.db'])
+  })
+
+  it('defaults legacy optional columns and records test and issue rows', async () => {
+    const path = await tempDatabasePath()
+    const withoutOptionals = (node: GraphNode, extra: Partial<GraphNode>): GraphNode => {
+      const copy = { ...node, ...extra } as Record<string, unknown>
+      delete copy.decorators
+      delete copy.typeParameters
+      return copy as unknown as GraphNode
+    }
+    const nodes = [
+      withoutOptionals(NODES[0]!, { isTest: true }),
+      withoutOptionals(NODES[1]!, { isTest: true }),
+    ]
+    await writeGraph(path, {
+      files: [FILE], nodes, edges: EDGES, unresolved: [], filesMinified: 0, indexedAt: NOW,
+      issues: [
+        { path: 't.ts', reason: 'excluded', indexed: true },
+        { path: 'u.ts', reason: 'too_large', detail: 'big', indexed: false },
+      ],
+    })
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT decorators, type_parameters FROM nodes WHERE id = ?').get('a.ts:1:0')).toEqual({
+        decorators: '[]', type_parameters: '[]',
+      })
+      expect(db.prepare('SELECT node_id FROM test_nodes ORDER BY node_id').all()).toEqual([
+        { node_id: 'a.ts:1:0' }, { node_id: 'file:a.ts' },
+      ])
+      expect(db.prepare('SELECT path FROM test_files').all()).toEqual([{ path: 'a.ts' }])
+      expect(db.prepare('SELECT path, reason, detail, indexed FROM file_issues ORDER BY path').all()).toEqual([
+        { path: 't.ts', reason: 'excluded', detail: null, indexed: 1 },
+        { path: 'u.ts', reason: 'too_large', detail: 'big', indexed: 0 },
+      ])
+    } finally {
+      db.close()
+    }
   })
 })
 
@@ -160,7 +218,7 @@ describe('writeGraph lock', () => {
   const input = (indexedAt: number) =>
     ({ files: [FILE], nodes: NODES, edges: EDGES, unresolved: UNRESOLVED, filesMinified: 0, indexedAt })
 
-  /** A temp database path whose `.codegraph` directory already exists, plus that directory. */
+  /** A temp database path whose `.structgraph` directory already exists, plus that directory. */
   async function preparedPath(): Promise<{ path: string; dir: string; lockPath: string }> {
     const path = await tempDatabasePath()
     const dir = dirname(path)
@@ -174,7 +232,7 @@ describe('writeGraph lock', () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '999999')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
+    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
   })
 
   it('treats an empty lock file as a dead holder', async () => {
@@ -182,14 +240,14 @@ describe('writeGraph lock', () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
+    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
   })
 
   it('treats a non-positive pid as a dead holder', async () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '-1')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
+    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
   })
 
   it('waits for a live holder instead of stealing its lock', async () => {

@@ -5,7 +5,8 @@
  * says the graph is more precise than text search, but a repository-wide `grep` is the reflex, and a
  * grep result conflates declarations with the comments, strings and same-named symbols around them.
  * This module nudges at the one moment it matters — right before a model request whose user input
- * asks where something is declared, who calls it, or what a change would reach.
+ * asks where something is declared, who calls it, what a change would reach, or asks for a code
+ * edit/refactor.
  *
  * Three rules keep it from becoming noise:
  *
@@ -13,11 +14,11 @@
  *   other plugins carry the user role too; matching their text would let the reminder trigger itself.
  *   Only a message whose `source.kind` is `user` is read.
  * - **Once per conversation, and never after the tool was used.** A conversation that already called
- *   `codegraph` has demonstrated it knows the tool.
+ *   `structgraph` has demonstrated it knows the tool.
  * - **It rides the admission waterfall, never blocks it.** The listener answers only after `next()`
  *   resolved, appends to a batch that is already being sent, and returns a rejected decision
  *   untouched.
- * @module dsh-plugin-codegraph-tool/structure-hint
+ * @module dsh-plugin-structgraph-tool/structure-hint
  */
 
 import { randomUUID } from 'node:crypto'
@@ -25,11 +26,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import { agentIdOf } from './status-hint.ts'
 
 /** `source.kind` of the reminder message, so a later step can tell it apart from real user input. */
-export const STRUCTURE_HINT_SOURCE_KIND = 'codegraph-hint'
+export const STRUCTURE_HINT_SOURCE_KIND = 'structgraph-hint'
 
 /**
- * Words that make a question about where code lives or what reaches it. Matched as substrings
- * against the user's own text.
+ * Words that make a question about where code lives, what reaches it, or a request to edit code.
+ * Matched as substrings against the user's own text.
  *
  * Deliberately broad for the same reason the session index's list is: a false positive costs one
  * short sentence once per conversation, while a miss sends the model to grep a repository for a name
@@ -52,10 +53,50 @@ export const STRUCTURE_QUESTION_TERMS: readonly string[] = [
   '哪些地方用',
   '哪里用到',
   '哪个文件',
+  '修改',
+  '重构',
+  '实现',
+  '修复',
+  '编辑',
+  '改动',
+  '改代码',
+  '改一下',
+  '重写',
+  '改掉',
+  '补全',
+  '新增',
+  '添加',
+  '删除',
+  '移除',
+  '优化',
+  '替换',
+  '重命名',
+  '改名',
+  '拆分',
+  '调整',
+  '迁移',
+  '升级',
+  '去掉',
+  '补上',
   'where is',
   'who calls',
   'callers of',
   'callees of',
+  'refactor',
+  'implement',
+  'modify',
+  'rewrite',
+  'rename',
+  'edit ',
+  'fix ',
+  'update ',
+  'change ',
+  'add ',
+  'remove ',
+  'delete ',
+  'replace ',
+  'migrate ',
+  'upgrade ',
 ]
 
 /**
@@ -78,9 +119,11 @@ export interface StructureHintMessage {
 
 /** The reminder text. One short paragraph: it is read by a model that already has the system prompt. */
 export const STRUCTURE_HINT_TEXT =
-  '[代码图谱提醒] 这是结构性代码问题。先用 codegraph 查索引而不是直接 grep：search 找声明、'
-  + 'node 看调用方与被调用方、impact 看改动影响范围、trace 看两点之间的调用链；'
-  + '工作区还没建索引时先调 codegraph_index。'
+  '[代码图谱提醒] 这是结构性或改码任务。动手前先用 structgraph 查索引而不是直接 grep：'
+  + 'search/node 找声明与调用方、outline/symbol_at 定位文件某处、impact 看调用点与路径、trace 看调用链；'
+  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。工作区还没建索引时先调 structgraph_index。'
+  + '改完文件后先调 structgraph_index 刷新索引，再重新查询；若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
+  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
 
 /**
  * The per-conversation bookkeeping a {@link registerStructureHint} listener keeps.
@@ -89,7 +132,7 @@ export const STRUCTURE_HINT_TEXT =
  * already reached the graph, which is what turns the reminder off for the rest of it.
  */
 export interface StructureHintState {
-  /** Agents that already called the `codegraph` tool. */
+  /** Agents that already called the `structgraph` tool. */
   readonly usedBy: Set<string>
   /** Agents that already received the reminder. */
   readonly hintedTo: Set<string>
@@ -166,7 +209,7 @@ export function buildStructureHint(): StructureHintMessage {
     source: {
       kind: STRUCTURE_HINT_SOURCE_KIND,
       form: 'notice',
-      summary: 'codegraph: 结构性问题先查代码图谱',
+      summary: 'structgraph: 结构性问题先查代码图谱',
     },
   }
 }

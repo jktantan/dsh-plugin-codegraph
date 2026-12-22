@@ -13,6 +13,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export interface Props",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export const Counter: FC<Props> = ({ title, count = 0 })",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export default function App()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -74,5 +89,22 @@
       "specifier": "react"
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": [
+    {
+      "sourceKey": "5:13",
+      "targetName": "FC",
+      "line": 6,
+      "column": 22,
+      "relation": "type_of"
+    },
+    {
+      "sourceKey": "5:13",
+      "targetName": "Props",
+      "line": 6,
+      "column": 25,
+      "relation": "type_of"
+    }
+  ]
 }

@@ -3,8 +3,8 @@ import { assertNever } from '../src/assert.ts'
 
 describe('assertNever', () => {
   it('throws naming the union it was called for', () => {
-    expect(() => assertNever('stray' as never, 'codegraph operation')).toThrow(
-      'unreachable variant in codegraph operation: "stray"',
+    expect(() => assertNever('stray' as never, 'structgraph operation')).toThrow(
+      'unreachable variant in structgraph operation: "stray"',
     )
   })
 

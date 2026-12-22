@@ -8,31 +8,36 @@ const HOOK_NAMES = ['post-checkout', 'post-merge', 'post-commit', 'post-rewrite'
 
 /** A fresh, empty `.git/hooks`-shaped directory for one test — never a real git repository. */
 async function freshHooksDir(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'dsh-codegraph-git-hooks-'))
+  return mkdtemp(join(tmpdir(), 'dsh-structgraph-git-hooks-'))
 }
 
 describe('installGitHooks', () => {
   it('creates every hook fresh, executable, with a shebang and the marker block', async () => {
     const hooksDir = await freshHooksDir()
-    const result = await installGitHooks({ hooksDir, command: 'codegraph_index --quiet' })
+    const result = await installGitHooks({ hooksDir, command: 'structgraph_index --quiet' })
     expect(result.installed).toEqual(HOOK_NAMES)
     for (const hookName of HOOK_NAMES) {
       const path = join(hooksDir, hookName)
       const content = await readFile(path, 'utf8')
       expect(content.startsWith('#!/bin/sh\n')).toBe(true)
       expect(content).toContain(HOOK_MARKER_BEGIN)
-      expect(content).toContain('codegraph_index --quiet')
+      expect(content).toContain('structgraph_index --quiet')
       expect(content).toContain(HOOK_MARKER_END)
-      const mode = (await stat(path)).mode & 0o777
-      expect(mode & 0o111).not.toBe(0) // executable by someone
+      // Windows has no POSIX permission bits to inspect: chmod(0o755) leaves the read-only flag
+      // alone and the mode reads back as 0o666. The executable-bit contract is therefore checked
+      // only where the platform can represent it.
+      if (process.platform !== 'win32') {
+        const mode = (await stat(path)).mode & 0o777
+        expect(mode & 0o111).not.toBe(0) // executable by someone
+      }
     }
   })
 
   it('is idempotent: installing twice over the same command leaves the file unchanged', async () => {
     const hooksDir = await freshHooksDir()
-    await installGitHooks({ hooksDir, command: 'codegraph_index' })
+    await installGitHooks({ hooksDir, command: 'structgraph_index' })
     const firstContent = await readFile(join(hooksDir, 'post-commit'), 'utf8')
-    const result = await installGitHooks({ hooksDir, command: 'codegraph_index' })
+    const result = await installGitHooks({ hooksDir, command: 'structgraph_index' })
     const secondContent = await readFile(join(hooksDir, 'post-commit'), 'utf8')
     expect(secondContent).toBe(firstContent)
     expect(result.installed).toEqual(HOOK_NAMES)
@@ -53,7 +58,7 @@ describe('installGitHooks', () => {
     const hooksDir = await freshHooksDir()
     const priorContent = '#!/bin/sh\nnpx lint-staged\n'
     await writeFile(join(hooksDir, 'post-commit'), priorContent, 'utf8')
-    await installGitHooks({ hooksDir, command: 'codegraph_index' })
+    await installGitHooks({ hooksDir, command: 'structgraph_index' })
     const content = await readFile(join(hooksDir, 'post-commit'), 'utf8')
     expect(content).toContain('npx lint-staged')
     expect(content).toContain(HOOK_MARKER_BEGIN)
@@ -64,9 +69,9 @@ describe('installGitHooks', () => {
     const hooksDir = await freshHooksDir()
     const priorContent = '#!/bin/sh\nnpx lint-staged' // no trailing newline
     await writeFile(join(hooksDir, 'post-commit'), priorContent, 'utf8')
-    await installGitHooks({ hooksDir, command: 'codegraph_index' })
+    await installGitHooks({ hooksDir, command: 'structgraph_index' })
     const content = await readFile(join(hooksDir, 'post-commit'), 'utf8')
-    expect(content).toBe(`${priorContent}\n${HOOK_MARKER_BEGIN}\ncodegraph_index\n${HOOK_MARKER_END}\n`)
+    expect(content).toBe(`${priorContent}\n${HOOK_MARKER_BEGIN}\nstructgraph_index\n${HOOK_MARKER_END}\n`)
   })
 })
 
@@ -75,7 +80,7 @@ describe('uninstallGitHooks', () => {
     const hooksDir = await freshHooksDir()
     const priorContent = '#!/bin/sh\nnpx lint-staged\n'
     await writeFile(join(hooksDir, 'post-commit'), priorContent, 'utf8')
-    await installGitHooks({ hooksDir, command: 'codegraph_index' })
+    await installGitHooks({ hooksDir, command: 'structgraph_index' })
     const result = await uninstallGitHooks({ hooksDir })
     expect(result.removed).toEqual(HOOK_NAMES)
     const content = await readFile(join(hooksDir, 'post-commit'), 'utf8')

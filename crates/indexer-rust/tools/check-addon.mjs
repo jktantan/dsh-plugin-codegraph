@@ -20,9 +20,9 @@ const addon = createRequire(import.meta.url)(join(artifacts, addonFile))
 const rules = readFileSync(join(crateRoot, 'tests', 'fixtures', 'language-rules.json'), 'utf8')
 
 const checks = []
-function check(name, run) {
+async function check(name, run) {
   try {
-    run()
+    await run()
     checks.push(`ok   ${name}`)
   } catch (error) {
     checks.push(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`)
@@ -30,8 +30,8 @@ function check(name, run) {
   }
 }
 
-check('empty batch answers an empty result list plus supported languages', () => {
-  const answer = JSON.parse(addon.extractWorkspace([], rules))
+await check('empty batch answers an empty result list plus supported languages', async () => {
+  const answer = JSON.parse(await addon.extractWorkspace([], rules))
   if (!isDeepStrictEqual(Object.keys(answer), ['results', 'supported'])) {
     throw new Error(`unexpected top-level keys ${JSON.stringify(Object.keys(answer))}`)
   }
@@ -41,21 +41,24 @@ check('empty batch answers an empty result list plus supported languages', () =>
   }
 })
 
-check('a supported file yields exactly the four extraction fields', () => {
+await check('a supported file yields exactly the six extraction fields', async () => {
   const text = 'export function foo() { return bar() }\n'
-  const answer = JSON.parse(addon.extractWorkspace([{ path: 'a.ts', language: 'typescript', text }], rules))
+  const answer = JSON.parse(await addon.extractWorkspace([{ path: 'a.ts', language: 'typescript', text }], rules))
   const result = answer.results[0]
   if (!isDeepStrictEqual(Object.keys(result), ['path', 'extraction'])) {
     throw new Error(`unexpected result keys ${JSON.stringify(Object.keys(result))}`)
   }
   if (result.path !== 'a.ts') throw new Error('path not echoed')
-  if (!isDeepStrictEqual(Object.keys(result.extraction), ['definitions', 'calls', 'imports', 'heritage'])) {
+  if (!isDeepStrictEqual(Object.keys(result.extraction), [
+    'definitions', 'calls', 'imports', 'heritage', 'instantiations', 'typeReferences',
+  ])) {
     throw new Error(`unexpected extraction keys ${JSON.stringify(Object.keys(result.extraction))}`)
   }
   const definition = result.extraction.definitions[0]
   if (!isDeepStrictEqual(Object.keys(definition), [
     'key', 'parentKey', 'kind', 'name', 'container', 'startLine', 'endLine',
-    'startColumn', 'endColumn', 'isExported', 'isAsync', 'isStatic', 'decorators',
+    'startColumn', 'endColumn', 'isExported', 'isAsync', 'isStatic', 'isAbstract',
+    'visibility', 'signature', 'docstring', 'typeParameters', 'decorators',
   ])) {
     throw new Error(`unexpected definition keys ${JSON.stringify(Object.keys(definition))}`)
   }
@@ -72,8 +75,8 @@ check('a supported file yields exactly the four extraction fields', () => {
   }
 })
 
-check('an unsupported input language is skipped, not an error', () => {
-  const answer = JSON.parse(addon.extractWorkspace([
+await check('an unsupported input language is skipped, not an error', async () => {
+  const answer = JSON.parse(await addon.extractWorkspace([
     { path: 'a.py', language: 'python', text: 'def foo(): pass\n' },
     { path: 'b.ts', language: 'typescript', text: 'export const x = 1\n' },
   ], rules))
@@ -82,8 +85,8 @@ check('an unsupported input language is skipped, not an error', () => {
   }
 })
 
-check('a file whose parse has errors is omitted so the JS side can fall back', () => {
-  const answer = JSON.parse(addon.extractWorkspace([
+await check('a file whose parse has errors is omitted so the JS side can fall back', async () => {
+  const answer = JSON.parse(await addon.extractWorkspace([
     { path: 'broken.ts', language: 'typescript', text: 'function broken( {\n  const = ;\n}\n' },
     { path: 'ok.ts', language: 'typescript', text: 'export const ok = 1\n' },
   ], rules))
@@ -96,10 +99,10 @@ check('a file whose parse has errors is omitted so the JS side can fall back', (
   }
 })
 
-check('malformed rulesJson rejects instead of crashing the process', () => {
+await check('malformed rulesJson rejects instead of crashing the process', async () => {
   let threw = false
   try {
-    addon.extractWorkspace([{ path: 'a.ts', language: 'typescript', text: 'const a = 1\n' }], 'not json')
+    await addon.extractWorkspace([{ path: 'a.ts', language: 'typescript', text: 'const a = 1\n' }], 'not json')
   } catch (error) {
     threw = true
     if (!String(error).includes('rulesJson')) throw new Error(`unexpected error ${String(error)}`)
@@ -107,8 +110,8 @@ check('malformed rulesJson rejects instead of crashing the process', () => {
   if (!threw) throw new Error('expected a rejected call')
 })
 
-check('UTF-16 columns match the JS extractor on non-ASCII lines', () => {
-  const answer = JSON.parse(addon.extractWorkspace([{
+await check('UTF-16 columns match the JS extractor on non-ASCII lines', async () => {
+  const answer = JSON.parse(await addon.extractWorkspace([{
     path: 'u.ts',
     language: 'typescript',
     text: 'const 变量 = foo(1)\n',

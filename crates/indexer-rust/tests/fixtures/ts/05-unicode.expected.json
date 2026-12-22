@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const 变量",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const smile",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export function 处理(输入: string): string",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -58,6 +73,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "const greeting",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -73,6 +93,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class 服务",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -90,6 +115,11 @@
       "isExported": false,
       "isAsync": true,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "async 执行(): Promise<void>",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -117,5 +147,15 @@
     }
   ],
   "imports": [],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": [
+    {
+      "sourceKey": "11:2",
+      "targetName": "Promise",
+      "line": 12,
+      "column": 14,
+      "relation": "references"
+    }
+  ]
 }

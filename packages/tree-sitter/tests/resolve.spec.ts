@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { resolveWorkspace } from '../src/resolve.ts'
 import type { ExtractedFile } from '../src/resolve.ts'
-import type { RawCall, RawDefinition, RawHeritageRef, RawImport } from '../src/extract.ts'
+import type { FileExtraction, RawCall, RawDefinition, RawHeritageRef, RawImport } from '../src/extract.ts'
 
 const NOW = 1700000000000
 
@@ -17,6 +17,12 @@ function def(overrides: Partial<RawDefinition> & Pick<RawDefinition, 'key' | 'na
     isExported: true,
     isAsync: false,
     isStatic: false,
+    isAbstract: false,
+    visibility: null,
+    signature: null,
+    docstring: null,
+    typeParameters: [],
+    decorators: [],
     ...overrides,
   }
 }
@@ -35,7 +41,7 @@ function file(
     modifiedAt: NOW,
     contentHash: 'hash',
     lineCount: 10,
-    extraction: { definitions, calls, imports, heritage },
+    extraction: { definitions, calls, imports, heritage, instantiations: [], typeReferences: [] },
   }
 }
 
@@ -495,5 +501,56 @@ describe('resolveWorkspace', () => {
       const graph = resolveWorkspace(files, NOW)
       expect(graph.edges.filter(edge => edge.kind === 'extends')).toEqual([])
     })
+  })
+})
+
+describe('test marking', () => {
+  it('marks files under test paths and test-named or decorated functions as test nodes', () => {
+    const files = [
+      file('src/__tests__/helpers.ts', [def({ key: '1:0', name: 'makeUser' })]),
+      file('tests/math.spec.ts', [
+        def({ key: '1:0', name: 'addsNumbers', kind: 'function' }),
+        def({ key: '2:0', name: 'testAdds', kind: 'function', startLine: 2 }),
+        def({ key: '3:0', name: 'checksPytest', kind: 'function', startLine: 3, decorators: ['pytest.mark.parametrize'] }),
+      ]),
+      file('src/math.ts', [def({ key: '1:0', name: 'addsNumbers', kind: 'function' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const test = (id: string) => graph.nodes.find(node => node.id === id)?.isTest
+    expect(test('file:src/__tests__/helpers.ts')).toBe(true)
+    expect(test('src/__tests__/helpers.ts:1:0')).toBe(true)
+    expect(test('tests/math.spec.ts:1:0')).toBe(true)
+    expect(test('tests/math.spec.ts:2:0')).toBe(true)
+    expect(test('tests/math.spec.ts:3:0')).toBe(true)
+    expect(test('file:src/math.ts')).toBe(false)
+    expect(test('src/math.ts:1:0')).toBe(false)
+  })
+})
+
+describe('influence edge defaults', () => {
+  it('links file-level type references and instantiations when the source key is null', () => {
+    const widget = def({ key: '1:0', name: 'Widget', kind: 'class' })
+    const service = def({ key: '2:0', name: 'Service', kind: 'class', startLine: 2 })
+    const consumer = file('b.ts', [])
+    consumer.extraction.typeReferences = [
+      { sourceKey: null, targetName: 'Widget', line: 1, column: 0, relation: 'references' },
+    ]
+    consumer.extraction.instantiations = [
+      { sourceKey: null, calleeName: 'Service', line: 2, column: 0 },
+    ]
+    const graph = resolveWorkspace([file('a.ts', [widget, service]), consumer], NOW)
+    expect(graph.edges).toContainEqual({
+      source: 'file:b.ts', target: 'a.ts:1:0', kind: 'references', line: 1, col: 0, provenance: 'tree-sitter',
+    })
+    expect(graph.edges).toContainEqual({
+      source: 'file:b.ts', target: 'a.ts:2:0', kind: 'instantiates', line: 2, col: 0, provenance: 'tree-sitter',
+    })
+  })
+
+  it('treats an extraction without the optional influence arrays as having none', () => {
+    const legacy = file('c.ts', [def({ key: '1:0', name: 'Legacy' })])
+    legacy.extraction = { definitions: legacy.extraction.definitions, calls: [], imports: [], heritage: [] } as unknown as FileExtraction
+    const graph = resolveWorkspace([legacy], NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'references' || edge.kind === 'instantiates')).toEqual([])
   })
 })

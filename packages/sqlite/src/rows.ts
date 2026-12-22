@@ -1,13 +1,13 @@
 /**
  * Durable-boundary mapping from SQLite rows to seam records. Every value crossing this module comes
  * from a file an independently versioned indexer wrote, so each field is checked before it becomes a
- * typed record; a row that violates the format fails loud as `CODEGRAPH_MALFORMED_INDEX` rather than
+ * typed record; a row that violates the format fails loud as `STRUCTGRAPH_MALFORMED_INDEX` rather than
  * reaching a consumer as a plausible-looking wrong value.
- * @module dsh-plugin-codegraph-sqlite/rows
+ * @module dsh-plugin-structgraph-sqlite/rows
  */
 
-import { CodegraphError, CodegraphNodeId } from 'dsh-plugin-codegraph-service'
-import type { CodegraphEdge, CodegraphFile, CodegraphNode } from 'dsh-plugin-codegraph-service'
+import { StructgraphError, StructgraphNodeId } from 'dsh-plugin-structgraph-service'
+import type { StructgraphEdge, StructgraphFile, StructgraphNode } from 'dsh-plugin-structgraph-service'
 
 /** One `nodes` row as `node:sqlite` returns it, before validation. */
 export type NodeRow = Record<string, unknown>
@@ -22,7 +22,7 @@ export type NodeRow = Record<string, unknown>
 function text(row: NodeRow, column: string, what: string): string {
   const value = row[column]
   if (typeof value !== 'string') {
-    throw new CodegraphError(`${what} has a non-text "${column}"`, 'CODEGRAPH_MALFORMED_INDEX')
+    throw new StructgraphError(`${what} has a non-text "${column}"`, 'STRUCTGRAPH_MALFORMED_INDEX')
   }
   return value
 }
@@ -39,7 +39,7 @@ function integer(row: NodeRow, column: string, what: string): number {
   if (typeof value === 'number') return value
   // A stored INTEGER outside the safe range never reaches here: `node:sqlite` raises a RangeError
   // while reading the row, because this store opens connections without bigint reads.
-  throw new CodegraphError(`${what} has a non-integer "${column}"`, 'CODEGRAPH_MALFORMED_INDEX')
+  throw new StructgraphError(`${what} has a non-integer "${column}"`, 'STRUCTGRAPH_MALFORMED_INDEX')
 }
 
 /**
@@ -53,7 +53,7 @@ function optionalText(row: NodeRow, column: string, what: string): string | unde
   const value = row[column]
   if (value === null || value === undefined || value === '') return undefined
   if (typeof value !== 'string') {
-    throw new CodegraphError(`${what} has a non-text "${column}"`, 'CODEGRAPH_MALFORMED_INDEX')
+    throw new StructgraphError(`${what} has a non-text "${column}"`, 'STRUCTGRAPH_MALFORMED_INDEX')
   }
   return value
 }
@@ -97,20 +97,20 @@ function stringArray(row: NodeRow, column: string, what: string): readonly strin
   } catch {
     // Only JSON.parse runs in the try; any throw here is a syntax error in the stored text, which
     // is exactly the malformed-index case reported below.
-    throw new CodegraphError(`${what} has an unparseable "${column}"`, 'CODEGRAPH_MALFORMED_INDEX')
+    throw new StructgraphError(`${what} has an unparseable "${column}"`, 'STRUCTGRAPH_MALFORMED_INDEX')
   }
   if (!Array.isArray(parsed) || parsed.some(entry => typeof entry !== 'string')) {
-    throw new CodegraphError(`${what} has a non-string-array "${column}"`, 'CODEGRAPH_MALFORMED_INDEX')
+    throw new StructgraphError(`${what} has a non-string-array "${column}"`, 'STRUCTGRAPH_MALFORMED_INDEX')
   }
   return parsed as string[]
 }
 
 /**
- * Build a {@link CodegraphNode} from a `nodes` row.
+ * Build a {@link StructgraphNode} from a `nodes` row.
  * @param row - the raw row, selected with every `nodes` column present.
  * @returns the validated node record.
  */
-export function toNode(row: NodeRow): CodegraphNode {
+export function toNode(row: NodeRow): StructgraphNode {
   const what = 'a graph node'
   const id = text(row, 'id', what)
   const named = `graph node "${id}"`
@@ -118,7 +118,7 @@ export function toNode(row: NodeRow): CodegraphNode {
   const signature = optionalText(row, 'signature', named)
   const visibility = optionalText(row, 'visibility', named)
   return {
-    id: CodegraphNodeId(id),
+    id: StructgraphNodeId(id),
     kind: text(row, 'kind', named),
     name: text(row, 'name', named),
     qualifiedName: text(row, 'qualified_name', named),
@@ -138,24 +138,25 @@ export function toNode(row: NodeRow): CodegraphNode {
     decorators: stringArray(row, 'decorators', named),
     typeParameters: stringArray(row, 'type_parameters', named),
     updatedAt: integer(row, 'updated_at', named),
+    ...flag(row, 'is_test') ? { isTest: true } : {},
   }
 }
 
 /**
- * Build a {@link CodegraphEdge} from an `edges` row selected with the `edge_` column prefix that
+ * Build a {@link StructgraphEdge} from an `edges` row selected with the `edge_` column prefix that
  * {@link toNode} joins avoid colliding with.
  * @param row - the raw row carrying `edge_source`, `edge_target`, `edge_kind`, `edge_line`,
  * `edge_col`, and `edge_provenance`.
  * @returns the validated edge record.
  */
-export function toEdge(row: NodeRow): CodegraphEdge {
+export function toEdge(row: NodeRow): StructgraphEdge {
   const what = 'a graph edge'
   const line = optionalInteger(row, 'edge_line', what)
   const column = optionalInteger(row, 'edge_col', what)
   const provenance = optionalText(row, 'edge_provenance', what)
   return {
-    source: CodegraphNodeId(text(row, 'edge_source', what)),
-    target: CodegraphNodeId(text(row, 'edge_target', what)),
+    source: StructgraphNodeId(text(row, 'edge_source', what)),
+    target: StructgraphNodeId(text(row, 'edge_target', what)),
     kind: text(row, 'edge_kind', what),
     ...line === undefined ? {} : { line },
     ...column === undefined ? {} : { column },
@@ -164,11 +165,11 @@ export function toEdge(row: NodeRow): CodegraphEdge {
 }
 
 /**
- * Build a {@link CodegraphFile} from a `files` row.
+ * Build a {@link StructgraphFile} from a `files` row.
  * @param row - the raw row, selected with every `files` column present.
  * @returns the validated file record.
  */
-export function toFile(row: NodeRow): CodegraphFile {
+export function toFile(row: NodeRow): StructgraphFile {
   const path = text(row, 'path', 'an indexed file')
   const named = `indexed file "${path}"`
   return {
@@ -178,5 +179,6 @@ export function toFile(row: NodeRow): CodegraphFile {
     nodeCount: integer(row, 'node_count', named),
     modifiedAt: integer(row, 'modified_at', named),
     indexedAt: integer(row, 'indexed_at', named),
+    ...flag(row, 'is_test') ? { isTest: true } : {},
   }
 }

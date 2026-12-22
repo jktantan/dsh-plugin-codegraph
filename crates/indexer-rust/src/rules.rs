@@ -59,6 +59,11 @@ impl<'a> SourceText<'a> {
         node.utf8_text(self.bytes).unwrap_or("")
     }
 
+    /// A byte range of the source, for declaration-header and doc-comment slices.
+    pub fn text_between(&self, start_byte: usize, end_byte: usize) -> &'a str {
+        self.text.get(start_byte..end_byte).unwrap_or("")
+    }
+
     /// One line's text, without its trailing newline.
     fn line(&self, row: usize) -> &'a str {
         let Some(&start) = self.line_starts.get(row) else {

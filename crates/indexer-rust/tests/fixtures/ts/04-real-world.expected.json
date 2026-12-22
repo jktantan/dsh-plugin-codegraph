@@ -13,6 +13,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export interface User",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export type UserId = string",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -43,6 +53,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "enum Role",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -60,6 +75,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "Admin = 'admin'",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -77,6 +97,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "User = 'user'",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -92,6 +117,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "@Injectable({ providedIn: 'root' })\nexport class UserService",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -109,6 +139,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": true,
+      "isAbstract": false,
+      "visibility": "private",
+      "signature": "private static instance: UserService",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -126,6 +161,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "readonly baseUrl",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -143,6 +183,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "#cache",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -160,6 +205,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "constructor(private readonly http: HttpClient)",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -177,6 +227,11 @@
       "isExported": false,
       "isAsync": true,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "async fetchUser(id: UserId): Promise<User>",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -194,6 +249,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": true,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "static create(http: HttpClient): UserService",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -209,6 +269,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export function makeService(http: HttpClient): UserService",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -224,6 +289,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export default class AppModule",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -269,5 +339,98 @@
       "specifier": "rxjs"
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [
+    {
+      "sourceKey": "13:2",
+      "calleeName": "Map",
+      "line": 14,
+      "column": 11
+    },
+    {
+      "sourceKey": "25:2",
+      "calleeName": "UserService",
+      "line": 27,
+      "column": 11
+    }
+  ],
+  "typeReferences": [
+    {
+      "sourceKey": "11:2",
+      "targetName": "UserService",
+      "line": 12,
+      "column": 27,
+      "relation": "type_of"
+    },
+    {
+      "sourceKey": "13:2",
+      "targetName": "User",
+      "line": 14,
+      "column": 27,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "15:2",
+      "targetName": "HttpClient",
+      "line": 16,
+      "column": 37,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "17:2",
+      "targetName": "UserId",
+      "line": 18,
+      "column": 22,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "17:2",
+      "targetName": "Promise",
+      "line": 18,
+      "column": 31,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "17:2",
+      "targetName": "User",
+      "line": 18,
+      "column": 39,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "17:2",
+      "targetName": "User",
+      "line": 21,
+      "column": 37,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "25:2",
+      "targetName": "HttpClient",
+      "line": 26,
+      "column": 22,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "25:2",
+      "targetName": "UserService",
+      "line": 26,
+      "column": 35,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "30:7",
+      "targetName": "HttpClient",
+      "line": 31,
+      "column": 34,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "30:7",
+      "targetName": "UserService",
+      "line": 31,
+      "column": 47,
+      "relation": "references"
+    }
+  ]
 }

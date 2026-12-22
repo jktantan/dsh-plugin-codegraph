@@ -21,11 +21,12 @@
  * imports (a known external origin the specifier just didn't resolve) — both real code that was never a
  * candidate for a workspace edge, as against a bare, undeclared name, which is the actual gap this
  * resolver's conservative rule leaves behind.
- * @module dsh-plugin-codegraph-tree-sitter/resolve
+ * @module dsh-plugin-structgraph-tree-sitter/resolve
  */
 
 import { posix } from 'node:path'
 import type { FileExtraction, RawImport } from './extract.ts'
+import { isTestDefinition, isTestPath } from './test-detection.ts'
 
 /** One file's extraction, positioned in the workspace. */
 export interface ExtractedFile {
@@ -39,6 +40,8 @@ export interface ExtractedFile {
   /** Total line count, for the synthetic file node's span. */
   readonly lineCount: number
   readonly extraction: FileExtraction
+  /** True when the source parse tree contained syntax errors. */
+  readonly parseError?: boolean
 }
 
 /** One resolved graph node — a file or a declaration. */
@@ -56,10 +59,22 @@ export interface GraphNode {
   readonly isExported: boolean
   readonly isAsync: boolean
   readonly isStatic: boolean
+  /** Explicit abstract declaration marker. */
+  readonly isAbstract: boolean
+  /** Explicit visibility keyword written on the declaration, or `null`. */
+  readonly visibility: string | null
+  /** Declaration header signature text, or `null` when unavailable. */
+  readonly signature: string | null
+  /** Cleaned JSDoc text attached to the declaration, or `null`. */
+  readonly docstring: string | null
+  /** Declared type parameter texts (ECMAScript), empty otherwise. */
+  readonly typeParameters: readonly string[]
   /** Decorator names applied to this declaration — see `RawDefinition.decorators`. Empty for a file
    * node and for every declaration this package does not currently extract decorators from. */
   readonly decorators: readonly string[]
   readonly updatedAt: number
+  /** Whether this is a test file or a test declaration. */
+  readonly isTest: boolean
 }
 
 /** One resolved graph edge. */
@@ -163,7 +178,7 @@ function pythonRelativeBase(fromDir: string, specifier: string): string | undefi
 function mustGet<K, V>(map: ReadonlyMap<K, V>, key: K): V {
   const value = map.get(key)
   /* v8 ignore next 2 -- every call site inserts `key` earlier in this same resolution pass. */
-  if (value === undefined) throw new Error(`codegraph-tree-sitter: resolve.ts expected a value for ${String(key)}`)
+  if (value === undefined) throw new Error(`structgraph-tree-sitter: resolve.ts expected a value for ${String(key)}`)
   return value
 }
 
@@ -215,6 +230,28 @@ function buildTypeNameIndex(nodesByFile: ReadonlyMap<string, GraphNode[]>): Map<
   return index
 }
 
+/** Node kinds a `type_of`/`references` edge may land on. */
+const TYPE_REFERENCE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type_alias', 'enum'])
+/** Node kinds a `new` expression may instantiate. */
+const INSTANTIATION_KINDS: ReadonlySet<string> = new Set(['class'])
+
+/** A workspace name index restricted to `kinds`, for type/instantiation edges that must not hit values. */
+function buildKindNameIndex(
+  nodesByFile: ReadonlyMap<string, GraphNode[]>,
+  kinds: ReadonlySet<string>,
+): Map<string, GraphNode[]> {
+  const index = new Map<string, GraphNode[]>()
+  for (const nodes of nodesByFile.values()) {
+    for (const node of nodes) {
+      if (!kinds.has(node.kind)) continue
+      const existing = index.get(node.name)
+      if (existing === undefined) index.set(node.name, [node])
+      else existing.push(node)
+    }
+  }
+  return index
+}
+
 /** One file's import bindings resolved to a workspace file, keyed by the local name they bind. */
 interface FileImportBindings {
   readonly byLocalName: ReadonlyMap<string, { readonly targetFile: string; readonly importedName: string }>
@@ -256,6 +293,7 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
   for (const file of files) {
     const id = `file:${file.path}`
     fileNodeId.set(file.path, id)
+    const testFile = isTestPath(file.path)
     const fileNode: GraphNode = {
       id,
       kind: 'file',
@@ -270,8 +308,14 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
       isExported: false,
       isAsync: false,
       isStatic: false,
+      isAbstract: false,
+      visibility: null,
+      signature: null,
+      docstring: null,
+      typeParameters: [],
       decorators: [],
       updatedAt: now,
+      isTest: testFile,
     }
     nodes.push(fileNode)
 
@@ -319,7 +363,7 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
           // plausible-looking edge is how a nesting bug survives unnoticed. Record it with the exact
           // position, which is what a reader needs to find the declaration.
           console.error(
-            `codegraph-tree-sitter: ${file.path}:${String(def.startLine)}:${String(def.startColumn)} `
+            `structgraph-tree-sitter: ${file.path}:${String(def.startLine)}:${String(def.startColumn)} `
               + `${def.name} names a parentKey (${String(def.parentKey)}) that is not open; `
               + 'falling back to the file node',
           )
@@ -342,8 +386,14 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
         isExported: def.isExported,
         isAsync: def.isAsync,
         isStatic: def.isStatic,
+        isAbstract: def.isAbstract,
+        visibility: def.visibility,
+        signature: def.signature,
+        docstring: def.docstring,
+        typeParameters: def.typeParameters,
         decorators: def.decorators,
         updatedAt: now,
+        isTest: testFile || isTestDefinition(def.name, def.decorators),
       })
       edges.push({ source: parentId, target: nodeId, kind: 'contains', provenance: 'tree-sitter' })
     }
@@ -354,6 +404,8 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
 
   const nameIndex = buildNameIndex(nodesByFile)
   const typeNameIndex = buildTypeNameIndex(nodesByFile)
+  const typeReferenceNameIndex = buildKindNameIndex(nodesByFile, TYPE_REFERENCE_KINDS)
+  const classInstantiationNameIndex = buildKindNameIndex(nodesByFile, INSTANTIATION_KINDS)
   const unresolved: UnresolvedRef[] = []
 
   for (const file of files) {
@@ -385,6 +437,23 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
       if (resolved === undefined) continue
       edges.push({ source: mustGet(keyToId, ref.sourceKey), target: resolved, kind: ref.relation, provenance: 'tree-sitter' })
     }
+
+    const fileNodes = mustGet(nodesByFile, file.path)
+    const localTypeByName = indexByName(fileNodes.filter(node => TYPE_REFERENCE_KINDS.has(node.kind)))
+    for (const ref of file.extraction.typeReferences ?? []) {
+      const sourceId = ref.sourceKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, ref.sourceKey)
+      const resolved = resolveName(ref.targetName, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+      if (resolved === undefined || resolved === sourceId) continue
+      edges.push({ source: sourceId, target: resolved, kind: ref.relation, line: ref.line, col: ref.column, provenance: 'tree-sitter' })
+    }
+
+    const localClassByName = indexByName(fileNodes.filter(node => node.kind === 'class'))
+    for (const site of file.extraction.instantiations ?? []) {
+      const sourceId = site.sourceKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, site.sourceKey)
+      const resolved = resolveName(site.calleeName, bindings, nodesByFile, localClassByName, classInstantiationNameIndex, INSTANTIATION_KINDS)
+      if (resolved === undefined || resolved === sourceId) continue
+      edges.push({ source: sourceId, target: resolved, kind: 'instantiates', line: site.line, col: site.column, provenance: 'tree-sitter' })
+    }
   }
 
   return { nodes, edges, unresolved }
@@ -411,10 +480,12 @@ function resolveName(
   nodesByFile: ReadonlyMap<string, GraphNode[]>,
   localByName: ReadonlyMap<string, GraphNode[]> | undefined,
   nameIndex: ReadonlyMap<string, GraphNode[]>,
+  allowedKinds?: ReadonlySet<string>,
 ): string | undefined {
   const bound = bindings.byLocalName.get(calleeName)
   if (bound !== undefined) {
-    const targetNodes = mustGet(nodesByFile, bound.targetFile)
+    const allTargetNodes = mustGet(nodesByFile, bound.targetFile)
+    const targetNodes = allowedKinds === undefined ? allTargetNodes : allTargetNodes.filter(node => allowedKinds.has(node.kind))
     const candidates = bound.importedName === 'default'
       ? targetNodes.filter(node => node.isExported)
       : targetNodes.filter(node => node.name === bound.importedName)

@@ -1,0 +1,23 @@
+# dsh-plugin-structgraph-indexer-darwin-x64
+
+Native tree-sitter extraction engine for [dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph) on macOS on Intel (`darwin` + `x64`).
+
+It is installed automatically as an optional dependency of `dsh-plugin-structgraph-tree-sitter`; do not depend on it directly. When no prebuilt addon matches the host, the plugin falls back to its JavaScript extractor.
+
+## Contents
+
+- `structgraph-indexer.darwin-x64.node` — the compiled napi addon for this platform.
+- [LICENSE](LICENSE) — the MIT License with the original copyright notice `Copyright (c) 2026 CC ZHAO`.
+- [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) — copyright notices and license texts for the 60 Rust crates pinned in the repository's `Cargo.lock` (the addon's full dependency set, including build-time and proc-macro crates).
+
+## Source and support
+
+dsh-plugin-structgraph is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). Source, documentation and the issue tracker are at [jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph).
+
+## Author
+
+CC ZHAO
+
+## License
+
+[MIT](LICENSE)

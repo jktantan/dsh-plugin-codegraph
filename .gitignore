@@ -9,6 +9,9 @@ coverage/
 *.tsbuildinfo
 .DS_Store
 .codegraph/
+.structgraph/
+# Local meow-memory database (per-workspace, not for commit).
+.dsh-meow/
 
 # Generated at publish time from the root README (see .github/workflows/publish.yml).
 packages/bundle/README.md

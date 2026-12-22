@@ -14,10 +14,10 @@
  * is parsed again, so losing it costs time and never correctness. That is what lets
  * {@link readParseCache} swallow every failure and {@link writeParseCache} tolerate a workspace this
  * process may not write to.
- * @module dsh-plugin-codegraph-tree-sitter/cache
+ * @module dsh-plugin-structgraph-tree-sitter/cache
  */
 
-import { join } from 'node:path'
+import { EXTRACTION_CACHE_RELATIVE_PATH, graphPaths } from 'dsh-plugin-structgraph-service'
 import type { FileExtraction } from './extract.ts'
 import type { ExtractedFile } from './resolve.ts'
 
@@ -27,10 +27,10 @@ import type { ExtractedFile } from './resolve.ts'
  * entry would otherwise be reused as if it were current, and the graph would silently keep the old
  * shape.
  */
-export const EXTRACTION_CACHE_VERSION = 1
+export const EXTRACTION_CACHE_VERSION = 3
 
-/** Path of the parse cache, relative to a project root. */
-export const EXTRACTION_CACHE_RELATIVE_PATH = '.codegraph/cache/extractions.json'
+/** Path of the parse cache in the current layout. Use {@link graphPaths} for a real workspace. */
+export { EXTRACTION_CACHE_RELATIVE_PATH }
 
 /**
  * One resolved filesystem target — the opaque identity `ctx.fs` hands back and every other call
@@ -108,6 +108,8 @@ export interface CachedFile {
   readonly language: string
   /** The extraction itself. */
   readonly extraction: FileExtraction
+  /** Whether the parser reported syntax errors for this content. */
+  readonly parseError?: boolean
 }
 
 /** The on-disk document this module writes and reads. */
@@ -127,10 +129,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Whether `value` is a usable extraction. Deliberately shallow past the four arrays: those are what
+ * Whether `value` is a usable extraction. Deliberately shallow past the arrays: those are what
  * `resolveWorkspace` indexes into, and the only expected producer is this package's own writer.
  * @param value - the value to test.
- * @returns whether it has the four collections an extraction consists of.
+ * @returns whether it has every collection an extraction consists of.
  */
 function isFileExtraction(value: unknown): value is FileExtraction {
   return isRecord(value)
@@ -138,6 +140,8 @@ function isFileExtraction(value: unknown): value is FileExtraction {
     && Array.isArray(value.calls)
     && Array.isArray(value.imports)
     && Array.isArray(value.heritage)
+    && Array.isArray(value.instantiations)
+    && Array.isArray(value.typeReferences)
 }
 
 /**
@@ -153,6 +157,7 @@ function isCachedFile(value: unknown): value is CachedFile {
     && typeof value.lineCount === 'number'
     && typeof value.language === 'string'
     && isFileExtraction(value.extraction)
+    && (value.parseError === undefined || typeof value.parseError === 'boolean')
 }
 
 /**
@@ -167,7 +172,7 @@ function isCachedFile(value: unknown): value is CachedFile {
  * @returns the cached extractions keyed by project-relative path, empty when none can be trusted.
  */
 export async function readParseCache(fs: ParseCacheFileSystem, projectRoot: string): Promise<Map<string, CachedFile>> {
-  const cachePath = join(projectRoot, EXTRACTION_CACHE_RELATIVE_PATH)
+  const cachePath = graphPaths(projectRoot).cache
   let raw: string
   try {
     const target = await fs.resolve(cachePath)
@@ -240,10 +245,11 @@ export async function writeParseCache(
         lineCount: file.lineCount,
         language: file.language,
         extraction: file.extraction,
+        ...file.parseError === true ? { parseError: true } : {},
       }
     }
     const document: ParseCacheDocument = { cacheVersion: EXTRACTION_CACHE_VERSION, files: entries }
-    const target = await fs.resolve(join(projectRoot, EXTRACTION_CACHE_RELATIVE_PATH))
+    const target = await fs.resolve(graphPaths(projectRoot).cache)
     await fs.writeText(target, JSON.stringify(document))
   } catch {
     // See above: an unusable cache location only means the next run parses everything again.

@@ -16,8 +16,8 @@ interface ExtractInput {
   readonly language: 'typescript' | 'tsx' | 'javascript' | 'jsx'
   readonly text: string
 }
-declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): string
-// => JSON: { results: [{ path, extraction: { definitions, calls, imports, heritage } }], supported: string[] }
+declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): Promise<string>
+// => JSON: { results: [{ path, extraction: { definitions, calls, imports, heritage, instantiations, typeReferences } }], supported: string[] }
 ```
 
 - `rulesJson` is `LANGUAGE_TABLE`'s `LanguageSpec[]` for the four supported languages — the
@@ -32,7 +32,7 @@ declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): st
   itself; the graph then records one interpretation per file instead of two different
   recoveries. `examples/parse-errors` proves the omitted set is exactly the Rust-side
   parse-error set.
-- Every `extraction` object has exactly the four `FileExtraction` fields, in the JS
+- Every `extraction` object has exactly the six `FileExtraction` fields, in the JS
   declaration order, with `null` (never a missing key) for `parentKey`/`callerKey` when
   there is no enclosing definition.
 - Malformed `rulesJson` rejects. A Rust panic becomes a rejected call (the whole body runs
@@ -45,8 +45,14 @@ declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): st
 ```sh
 cd crates/indexer-rust
 npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
-# => artifacts/codegraph-indexer.<platform>-<arch>.node (+ generated index.js/index.d.ts)
+# => artifacts/structgraph-indexer.<suffix>.node (+ generated index.js/index.d.ts)
 ```
+
+The suffix is the published platform suffix: `darwin-arm64`, `darwin-x64`,
+`linux-x64-gnu`, `linux-arm64-gnu`, or `win32-x64-msvc`. The workflow in
+`.github/workflows/publish.yml` stages the artifact under that name into the matching
+`npm/<suffix>/` package, whose `main` and `files` entries use it, and the tree-sitter loader's
+checkout candidates use `nativeArtifactName(...)` so they agree with the packaged `main`.
 
 `target/` and `artifacts/` are gitignored: building the addon is a local/CI step, not a
 committed artifact.
@@ -75,7 +81,7 @@ Two environment facts this command depends on, both verified on this host:
 cd crates/indexer-rust
 cargo test                                                     # unit + fixture parity
 node --experimental-strip-types tools/gen-expected.mjs         # regenerate expectations from JS
-node --experimental-strip-types tools/check-addon.mjs          # contract assertions on the built .node
+node tools/check-addon.mjs                                      # contract assertions on the built .node
 node --experimental-strip-types tools/parity-adx.mjs [root]    # real-workspace parity + timing
 cargo run --release --example bench -- <inputs.json> <rules.json>   # parse/extract/serialize split
 ```

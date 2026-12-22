@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           dir="crates/indexer-rust/npm/${{ matrix.suffix }}"
           mkdir -p "$dir"
-          cp "crates/indexer-rust/artifacts/codegraph-indexer.${{ matrix.suffix }}.node" "$dir/"
+          cp "crates/indexer-rust/artifacts/structgraph-indexer.${{ matrix.suffix }}.node" "$dir/"
           ls -l "$dir"
 
       - uses: actions/upload-artifact@v4
@@ -115,6 +115,11 @@ jobs:
               echo "::warning::$pkg has no binary and will not be published; that platform falls back to the JS engine"
             fi
           done
+
+      # npm forbids re-using a version, so every version/license invariant must hold before
+      # the first `npm publish`. The same gate runs in ci.yml.
+      - name: Release version and license gate
+        run: node scripts/check-release-versions.mjs
 
       # Platform packages go first, before the install: the main packages name them as optional
       # dependencies, so a frozen install cannot resolve until those packages exist on the registry.

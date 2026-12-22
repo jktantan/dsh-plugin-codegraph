@@ -5,7 +5,7 @@
  * The caller of a call node is the nearest enclosing definition, or the file itself when the call sits
  * at module top level — the on-disk format records it that way, and a third of the call edges in a
  * real workspace are of exactly this shape.
- * @module dsh-plugin-codegraph-tree-sitter/extract
+ * @module dsh-plugin-structgraph-tree-sitter/extract
  */
 
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter'
@@ -33,6 +33,16 @@ export interface RawDefinition {
   readonly isExported: boolean
   readonly isAsync: boolean
   readonly isStatic: boolean
+  /** Explicit declaration-level abstract marker (`abstract class`, `abstract method`, ...). */
+  readonly isAbstract: boolean
+  /** Explicit visibility keyword (ECMAScript `accessibility_modifier`, Java/C#/PHP/Kotlin/Swift/Scala/Rust/Zig modifier), or `null` when the declaration carries none. Never inferred from naming conventions or language defaults. */
+  readonly visibility: string | null
+  /** Source-text signature of the declaration's header (without its body), or `null` when the language does not extract one yet. */
+  readonly signature: string | null
+  /** Cleaned doc comment immediately preceding the declaration (an ECMAScript JSDoc block), or `null`. */
+  readonly docstring: string | null
+  /** Declared type parameter texts, e.g. [`T extends Foo`]; only ECMAScript extracts these today. */
+  readonly typeParameters: readonly string[]
   /**
    * Decorator names applied to this declaration — recorded as descriptive metadata only, never
    * resolved to an edge (a decorator can be an arbitrary call, e.g. `@app.route('/x')`, with no
@@ -81,12 +91,35 @@ export interface RawHeritageRef {
   readonly relation: 'extends' | 'implements'
 }
 
+/** One `new Foo(...)` construction site, before class resolution. */
+export interface RawInstantiation {
+  /** The enclosing definition's {@link RawDefinition.key}, or `null` at module top level. */
+  readonly sourceKey: string | null
+  /** The constructor's bare identifier name; member/qualified constructors are never recorded. */
+  readonly calleeName: string
+  readonly line: number
+  readonly column: number
+}
+
+/** One type reference, before class/interface/type-alias/enum resolution. */
+export interface RawTypeReference {
+  /** The enclosing definition's {@link RawDefinition.key}, or `null` at module top level. */
+  readonly sourceKey: string | null
+  readonly targetName: string
+  readonly line: number
+  readonly column: number
+  /** `type_of` when the reference is a variable/field's own type annotation; otherwise `references`. */
+  readonly relation: 'type_of' | 'references'
+}
+
 /** Everything one file's walk produced. */
 export interface FileExtraction {
   readonly definitions: RawDefinition[]
   readonly calls: RawCall[]
   readonly imports: RawImport[]
   readonly heritage: RawHeritageRef[]
+  readonly instantiations: RawInstantiation[]
+  readonly typeReferences: RawTypeReference[]
 }
 
 /** A node's named children, with the `null` slots `web-tree-sitter` reserves for missing nodes dropped. */
@@ -1647,6 +1680,178 @@ function extractHeritage(node: SyntaxNode, kind: string, sourceKey: string, lang
   return ecmascriptClassHeritage(node, sourceKey)
 }
 
+/** Whether two syntax nodes cover the exact same source span. */
+function sameSpan(left: SyntaxNode | null, right: SyntaxNode): boolean {
+  return left !== null && left.startIndex === right.startIndex && left.endIndex === right.endIndex
+}
+
+/** The declaration's direct `type_parameters` child, if the grammar gives it one. */
+function typeParametersNode(node: SyntaxNode): SyntaxNode | undefined {
+  return namedChildren(node).find(child => child.type === 'type_parameters')
+}
+
+/** Declared type parameter texts, e.g. `['T extends Foo', 'U']`; empty outside ECMAScript. */
+function ecmascriptTypeParameters(node: SyntaxNode, language: string): string[] {
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return []
+  const parameters = typeParametersNode(node)
+  if (parameters === undefined) return []
+  return namedChildren(parameters).map(child => child.text.trim()).filter(text => text !== '')
+}
+
+/** Names bound by a node's own `type_parameters` child, for skipping in-scope type references. */
+function ecmascriptTypeParameterNames(node: SyntaxNode, language: string): string[] {
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return []
+  const parameters = typeParametersNode(node)
+  if (parameters === undefined) return []
+  const names: string[] = []
+  for (const parameter of namedChildren(parameters)) {
+    const name = parameter.childForFieldName('name')
+    if (name !== null) names.push(name.text)
+  }
+  return names
+}
+
+/** Node types whose declaration header ends where their `body` field begins. */
+const ECMASCRIPT_SIGNATURE_BODY_TYPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'method_definition',
+  'class_declaration',
+  'abstract_class_declaration',
+  'interface_declaration',
+  'enum_declaration',
+])
+
+/** Node types whose declaration header ends before a function-valued `value` field's body. */
+const ECMASCRIPT_FUNCTION_VALUE_TYPES: ReadonlySet<string> = new Set([
+  'arrow_function',
+  'function_expression',
+  'generator_function',
+])
+
+/**
+ * The declaration header text for an ECMAScript definition, never including a function/method/class
+ * body or an initializer expression. Exported declarations include the `export` keyword when the
+ * declaration is the sole declarator of its statement, so the signature reads like the source line.
+ * Returns `null` for an empty header or for any non-ECMAScript language.
+ */
+function ecmascriptSignature(node: SyntaxNode, language: string): string | null {
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return null
+  let anchor = node
+  if (node.type === 'variable_declarator' && node.parent !== null
+    && (node.parent.type === 'lexical_declaration' || node.parent.type === 'variable_declaration')) {
+    const declaration = node.parent
+    const declarators = namedChildren(declaration).filter(child => child.type === 'variable_declarator')
+    if (declarators.length === 1) {
+      anchor = declaration.parent?.type === 'export_statement' ? declaration.parent : declaration
+    }
+  } else if (node.parent?.type === 'export_statement') {
+    anchor = node.parent
+  }
+  let end = anchor.endIndex
+  let strip: 'arrow' | 'assign' | null = null
+  if (node.type === 'variable_declarator' || node.type === 'public_field_definition' || node.type === 'field_definition') {
+    const value = node.childForFieldName('value')
+    if (value !== null) {
+      if (ECMASCRIPT_FUNCTION_VALUE_TYPES.has(value.type)) {
+        const body = value.childForFieldName('body')
+        if (body !== null) {
+          end = body.startIndex
+          if (value.type === 'arrow_function') strip = 'arrow'
+        } else {
+          end = value.startIndex
+        }
+      } else {
+        end = value.startIndex
+        strip = 'assign'
+      }
+    }
+  } else if (ECMASCRIPT_SIGNATURE_BODY_TYPES.has(node.type)) {
+    const body = node.childForFieldName('body')
+    if (body !== null) end = body.startIndex
+  }
+  /* v8 ignore next -- a body/value is always inside its declaration anchor. */
+  if (end < anchor.startIndex) end = anchor.startIndex
+  let text = anchor.text.slice(0, end - anchor.startIndex).trim()
+  if (strip === 'arrow') text = text.replace(/\s*=>\s*$/, '').trim()
+  else if (strip === 'assign') text = text.replace(/\s*=\s*$/, '').trim()
+  return text === '' ? null : text
+}
+
+/** Clean a JSDoc block comment into plain text lines. Mirrored byte-for-byte by the Rust extractor. */
+function cleanDocComment(comment: string): string | null {
+  let body = comment.slice(3)
+  if (body.endsWith('*/')) body = body.slice(0, -2)
+  const lines = body.split('\n').map(raw => {
+    let line = raw.trim()
+    if (line.startsWith('*')) {
+      line = line.slice(1)
+      if (line.startsWith(' ')) line = line.slice(1)
+    }
+    return line.trimEnd()
+  })
+  const text = lines.join('\n').trim()
+  return text === '' ? null : text
+}
+
+/**
+ * The cleaned JSDoc block immediately preceding an ECMAScript declaration, or `null`. The anchor is
+ * the exported statement (or the sole declarator's enclosing lexical declaration) when applicable,
+ * because the comment sits before `export`, not before the inner declaration node.
+ */
+function ecmascriptDocstring(node: SyntaxNode, language: string): string | null {
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return null
+  let anchor = node
+  if (node.type === 'variable_declarator' && node.parent !== null
+    && (node.parent.type === 'lexical_declaration' || node.parent.type === 'variable_declaration')) {
+    const declaration = node.parent
+    const declarators = namedChildren(declaration).filter(child => child.type === 'variable_declarator')
+    if (declarators.length === 1) {
+      anchor = declaration.parent?.type === 'export_statement' ? declaration.parent : declaration
+    } else {
+      anchor = node
+    }
+  } else if (node.parent?.type === 'export_statement') {
+    anchor = node.parent
+  }
+  const comment = anchor.previousNamedSibling
+  if (comment === null || comment === undefined || comment.type !== 'comment') return null
+  if (!comment.text.startsWith('/**')) return null
+  return cleanDocComment(comment.text)
+}
+
+/** Explicit visibility keyword on a declaration, per language's own modifier shape; `null` if absent. */
+function declarationVisibility(node: SyntaxNode, language: string): string | null {
+  if (ECMASCRIPT_LANGUAGES.has(language)) {
+    return namedChildren(node).find(child => child.type === 'accessibility_modifier')?.text ?? null
+  }
+  const keyword = (keywords: readonly string[], has: (keyword: string) => boolean): string | null => {
+    for (const candidate of keywords) if (has(candidate)) return candidate
+    return null
+  }
+  switch (language) {
+    case 'java': return keyword(['private', 'protected', 'public'], k => javaHasModifier(node, k))
+    case 'csharp': return keyword(['private', 'protected', 'public', 'internal'], k => csharpHasModifier(node, k))
+    case 'php': return keyword(['private', 'protected', 'public'], k => phpHasVisibility(node, k))
+    case 'rust': return namedChildren(node).find(child => child.type === 'visibility_modifier')?.text ?? null
+    case 'kotlin': return keyword(['private', 'protected', 'internal', 'public'], k => kotlinHasVisibility(node, k))
+    case 'swift': return keyword(['private', 'fileprivate', 'internal', 'protected', 'public', 'open'], k => kotlinHasVisibility(node, k))
+    case 'scala': return keyword(['private', 'protected', 'public'], k => scalaHasModifier(node, k))
+    case 'zig': return hasKeywordChild(node, 'pub') ? 'pub' : null
+    default: return null
+  }
+}
+
+/** Whether a declaration carries an explicit `abstract` marker in its language's modifier shape. */
+function declarationIsAbstract(node: SyntaxNode, language: string): boolean {
+  if (node.type.startsWith('abstract_') || hasKeywordChild(node, 'abstract')) return true
+  if (namedChildren(node).some(child => child.text === 'abstract')) return true
+  if (language === 'java') return javaHasModifier(node, 'abstract')
+  if (language === 'csharp') return csharpHasModifier(node, 'abstract')
+  if (language === 'scala') return scalaHasModifier(node, 'abstract')
+  return false
+}
+
 /**
  * Extract every definition, call, and import from one parsed file.
  * @param tree - the file's parsed syntax tree.
@@ -1658,8 +1863,11 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
   const calls: RawCall[] = []
   const imports: RawImport[] = []
   const heritage: RawHeritageRef[] = []
+  const instantiations: RawInstantiation[] = []
+  const typeReferences: RawTypeReference[] = []
   const containerNames: string[] = []
   const containerKeys: (string | null)[] = [null]
+  const typeParamScopes: string[][] = []
   const commonJsExports = ECMASCRIPT_LANGUAGES.has(spec.language) ? commonJsExportedNames(tree.rootNode) : EMPTY_NAME_SET
   // Tracks whether the node currently being visited sits at module top level, directly inside a class
   // body, or inside a function/method body — see `DefinitionRule.scopeRestricted` and
@@ -1728,6 +1936,11 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
             : spec.language === 'csharp' ? csharpHasModifier(node, 'static')
             : spec.language === 'php' ? phpHasStaticModifier(node)
             : hasKeywordChild(node, 'static'),
+          isAbstract: declarationIsAbstract(node, spec.language),
+          visibility: declarationVisibility(node, spec.language),
+          signature: ecmascriptSignature(node, spec.language),
+          docstring: ecmascriptDocstring(node, spec.language),
+          typeParameters: ecmascriptTypeParameters(node, spec.language),
           decorators: pythonDecorators(node, spec.language),
         })
         heritage.push(...extractHeritage(node, kind, key, spec.language))
@@ -1738,11 +1951,30 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         // (`namespace`) is scoped like the module top level it nests, not like a function body — a
         // `scopeRestricted` `const`/`static` rule must still fire directly inside one.
         scopeKinds.push(kind === 'class' || kind === 'struct' ? 'class' : kind === 'namespace' ? 'module' : 'other')
+        const capturedTypeParams = ecmascriptTypeParameterNames(node, spec.language)
+        typeParamScopes.push(capturedTypeParams)
         for (const child of namedChildren(node)) visit(child)
+        typeParamScopes.pop()
         scopeKinds.pop()
         containerKeys.pop()
         containerNames.pop()
         return
+      }
+    }
+
+    if (ECMASCRIPT_LANGUAGES.has(spec.language)) {
+      if (node.type === 'new_expression') {
+        const constructor = node.childForFieldName('constructor')
+        if (constructor !== null && constructor.type === 'identifier') {
+          instantiations.push({
+            sourceKey: containerKeys[containerKeys.length - 1] ?? null,
+            calleeName: constructor.text,
+            line: node.startPosition.row + 1,
+            column: node.startPosition.column,
+          })
+        }
+      } else if (node.type === 'type_identifier') {
+        recordTypeReference(node)
       }
     }
 
@@ -1820,12 +2052,49 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
     // in its body is still function-local, so its scope must flip to `'other'` here regardless.
     const entersBareFunctionScope = spec.bareFunctionScopeTypes.includes(node.type)
     if (entersBareFunctionScope) scopeKinds.push('other')
+    const ownTypeParams = ecmascriptTypeParameterNames(node, spec.language)
+    if (ownTypeParams.length > 0) typeParamScopes.push(ownTypeParams)
     for (const child of namedChildren(node)) visit(child)
+    if (ownTypeParams.length > 0) typeParamScopes.pop()
     if (entersBareFunctionScope) scopeKinds.pop()
   }
 
+  /** Record one ECMAScript `type_identifier` as a type reference unless it is a name being declared,
+   * a type parameter in scope, part of a qualified name, or a heritage clause (already an edge). */
+  function recordTypeReference(node: SyntaxNode): void {
+    const name = node.text
+    if (typeParamScopes.some(scope => scope.includes(name))) return
+    const parent = node.parent
+    if (parent === null) return
+    if (parent.type === 'nested_type_identifier') return
+    if (parent.type === 'type_parameter' && sameSpan(parent.childForFieldName('name'), node)) return
+    if ((parent.type === 'interface_declaration' || parent.type === 'class_declaration'
+      || parent.type === 'abstract_class_declaration' || parent.type === 'type_alias_declaration'
+      || parent.type === 'enum_declaration') && sameSpan(parent.childForFieldName('name'), node)) return
+    for (let ancestor: SyntaxNode | null = parent; ancestor !== null; ancestor = ancestor.parent) {
+      if (ancestor.type === 'implements_clause' || ancestor.type === 'extends_type_clause' || ancestor.type === 'extends_clause') return
+    }
+    let relation: RawTypeReference['relation'] = 'references'
+    let annotation: SyntaxNode | null = parent
+    while (annotation !== null && annotation.type !== 'type_annotation') annotation = annotation.parent
+    if (annotation !== null) {
+      const owner = annotation.parent
+      if (owner !== null && (owner.type === 'variable_declarator' || owner.type === 'public_field_definition')
+        && sameSpan(owner.childForFieldName('type'), annotation)) {
+        relation = 'type_of'
+      }
+    }
+    typeReferences.push({
+      sourceKey: containerKeys[containerKeys.length - 1] ?? null,
+      targetName: name,
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+      relation,
+    })
+  }
+
   visit(tree.rootNode)
-  return { definitions, calls, imports, heritage }
+  return { definitions, calls, imports, heritage, instantiations, typeReferences }
 }
 
 /** Dispatch import extraction to the language family that owns `node`'s syntax. */

@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::time::Instant;
 
-use dsh_plugin_codegraph_indexer::{extract_file, parse_rules, LanguageSpec};
+use dsh_plugin_structgraph_indexer::{extract_file, parse_rules, LanguageSpec};
 use serde::Deserialize;
 use tree_sitter::{Language, Parser};
 

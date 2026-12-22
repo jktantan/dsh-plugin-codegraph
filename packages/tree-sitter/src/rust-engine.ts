@@ -11,7 +11,7 @@
  * The addon never touches the filesystem: it takes every file's text as an input and answers with
  * JSON. That keeps the seam honest — filesystem policy (mtime, minified skips, cache reuse) stays in
  * `walk.ts`, and this module only turns text into {@link FileExtraction}s.
- * @module dsh-plugin-codegraph-tree-sitter/rust-engine
+ * @module dsh-plugin-structgraph-tree-sitter/rust-engine
  */
 
 import { createRequire } from 'node:module'
@@ -59,6 +59,18 @@ export interface RustEngine {
   extractWorkspace(inputs: RustExtractInput[], rulesJson: string): Promise<string>
 }
 
+/** Why a native batch could not contribute any extraction. */
+export type RustExtractionFailure = 'call-failed' | 'invalid-response'
+
+/**
+ * Out-parameter filled by {@link extractWithRust} so the walk can attribute its JavaScript fallback
+ * to a cause without changing the map-or-undefined return contract callers already rely on.
+ */
+export interface RustExtractionDiagnostics {
+  /** Set when a call rejected, or its answer was not the documented JSON shape. */
+  failure?: RustExtractionFailure
+}
+
 /** Options for {@link loadRustEngine}. */
 export interface LoadRustEngineOptions {
   /**
@@ -83,7 +95,7 @@ const require = createRequire(import.meta.url)
  */
 export function nativePackageName(platform: string, arch: string): string | undefined {
   const suffix = NATIVE_PACKAGES[`${platform}-${arch}`]
-  return suffix === undefined ? undefined : `dsh-plugin-codegraph-indexer-${suffix}`
+  return suffix === undefined ? undefined : `dsh-plugin-structgraph-indexer-${suffix}`
 }
 
 /**
@@ -99,6 +111,23 @@ const NATIVE_PACKAGES: Record<string, string> = {
   'linux-x64': 'linux-x64-gnu',
   'linux-arm64': 'linux-arm64-gnu',
   'win32-x64': 'win32-x64-msvc',
+}
+
+/**
+ * The artifact filename napi builds for one platform, including its ABI suffix.
+ *
+ * The packaged addon's `main` uses this same full suffix (for example
+ * `structgraph-indexer.linux-x64-gnu.node`), and the publish workflow stages the artifact under it.
+ * The checkout layouts under `artifacts/` must use it too, or a local native build would never be
+ * found even though the installed platform package resolves through its manifest. Platforms with no
+ * published build keep the plain `platform-arch` spelling.
+ * @param platform - `process.platform`.
+ * @param arch - `process.arch`.
+ * @returns the `.node` filename, without a directory.
+ */
+export function nativeArtifactName(platform: string, arch: string): string {
+  const suffix = NATIVE_PACKAGES[`${platform}-${arch}`] ?? `${platform}-${arch}`
+  return `structgraph-indexer.${suffix}.node`
 }
 
 /**
@@ -141,7 +170,7 @@ export function nativePackageModulePath(
  * @returns absolute paths to try, in order.
  */
 export function modulePathsFor(base: string, fromPackage: string | undefined): string[] {
-  const artifact = `codegraph-indexer.${process.platform}-${process.arch}.node`
+  const artifact = nativeArtifactName(process.platform, process.arch)
   return [
     fileURLToPath(new URL(`../artifacts/${artifact}`, base)),
     fileURLToPath(new URL(`../../../crates/indexer-rust/artifacts/${artifact}`, base)),
@@ -181,7 +210,7 @@ let reportedFailure = false
 function reportUnavailable(reason: string): void {
   if (reportedFailure) return
   reportedFailure = true
-  console.error(`codegraph-tree-sitter: Rust extraction unavailable (${reason}); falling back to the JavaScript extractor`)
+  console.error(`structgraph-tree-sitter: Rust extraction unavailable (${reason}); falling back to the JavaScript extractor`)
 }
 
 /** Whether `value` is a plain object, which is all the JSON and module shapes checked here ever are. */
@@ -271,31 +300,45 @@ function rustRulesJson(): string {
 export async function extractWithRust(
   files: readonly RustExtractInput[],
   engine: RustEngine | undefined,
+  diagnostics?: RustExtractionDiagnostics,
 ): Promise<Map<string, FileExtraction> | undefined> {
   const supported = files.filter(file => RUST_LANGUAGES.includes(file.language))
   if (supported.length === 0) return new Map()
   if (engine === undefined) return undefined
   const extractions = new Map<string, FileExtraction>()
-  try {
-    for (let start = 0; start < supported.length; start += RUST_BATCH_SIZE) {
-      const batch = supported.slice(start, start + RUST_BATCH_SIZE)
-      // Awaited one batch at a time: the addon already parses a batch across every core, so
-      // overlapping batches would only compete for the same threads while multiplying the text held
-      // in flight.
-      const answer: unknown = JSON.parse(await engine.extractWorkspace(batch, rustRulesJson()))
-      if (!isRecord(answer) || !Array.isArray(answer.results)) return undefined
-      for (const entry of answer.results) {
-        // A malformed entry is treated as a path the addon did not answer for: the caller falls back
-        // for it, and a bad answer for one file never costs the rest of the batch its extraction.
-        if (!isRecord(entry) || typeof entry.path !== 'string' || !isRecord(entry.extraction)) continue
-        // The wire shape is `FileExtraction` field for field — camelCase `Raw*` fields, arrays of the
-        // same objects — which `rust-parity.spec.ts` pins with `toStrictEqual` against `extractFile`.
-        extractions.set(entry.path, (entry as unknown as { readonly extraction: FileExtraction }).extraction)
-      }
+  for (let start = 0; start < supported.length; start += RUST_BATCH_SIZE) {
+    const batch = supported.slice(start, start + RUST_BATCH_SIZE)
+    // Awaited one batch at a time: the addon already parses a batch across every core, so
+    // overlapping batches would only compete for the same threads while multiplying the text held
+    // in flight.
+    let raw: string
+    try {
+      raw = await engine.extractWorkspace(batch, rustRulesJson())
+    } catch (error) {
+      if (diagnostics !== undefined) diagnostics.failure = 'call-failed'
+      reportUnavailable(`extractWorkspace failed: ${String(error)}`)
+      return undefined
     }
-  } catch (error) {
-    reportUnavailable(`extractWorkspace failed: ${String(error)}`)
-    return undefined
+    let answer: unknown
+    try {
+      answer = JSON.parse(raw)
+    } catch (error) {
+      if (diagnostics !== undefined) diagnostics.failure = 'invalid-response'
+      reportUnavailable(`extractWorkspace failed: ${String(error)}`)
+      return undefined
+    }
+    if (!isRecord(answer) || !Array.isArray(answer.results)) {
+      if (diagnostics !== undefined) diagnostics.failure = 'invalid-response'
+      return undefined
+    }
+    for (const entry of answer.results) {
+      // A malformed entry is treated as a path the addon did not answer for: the caller falls back
+      // for it, so a bad answer for one file never costs the rest of the batch its extraction.
+      if (!isRecord(entry) || typeof entry.path !== 'string' || !isRecord(entry.extraction)) continue
+      // The wire shape is `FileExtraction` field for field — camelCase `Raw*` fields, arrays of the
+      // same objects — which `rust-parity.spec.ts` pins with `toStrictEqual` against `extractFile`.
+      extractions.set(entry.path, (entry as unknown as { readonly extraction: FileExtraction }).extraction)
+    }
   }
   return extractions
 }

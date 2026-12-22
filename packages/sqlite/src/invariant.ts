@@ -1,16 +1,16 @@
 /**
- * Package-owned invariant companion for `dsh-plugin-codegraph-sqlite`.
- * @module dsh-plugin-codegraph-sqlite/invariant
+ * Package-owned invariant companion for `dsh-plugin-structgraph-sqlite`.
+ * @module dsh-plugin-structgraph-sqlite/invariant
  */
 
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = 'dsh-plugin-codegraph-sqlite'
+const PACKAGE_NAME = 'dsh-plugin-structgraph-sqlite'
 
 /** Cordis companion plugin name. */
-export const name = 'codegraph-sqlite-invariant'
+export const name = 'structgraph-sqlite-invariant'
 /** Service required before the companion can reserve package ownership. */
 export const inject = ['invariants']
 

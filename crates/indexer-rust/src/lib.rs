@@ -79,7 +79,7 @@ impl Task for ExtractTask {
             Ok(Err(message)) => Err(napi::Error::new(napi::Status::GenericFailure, message)),
             Err(panic) => Err(napi::Error::new(
                 napi::Status::GenericFailure,
-                format!("codegraph indexer panicked: {}", panic_message(&panic)),
+                format!("structgraph indexer panicked: {}", panic_message(&panic)),
             )),
         }
     }

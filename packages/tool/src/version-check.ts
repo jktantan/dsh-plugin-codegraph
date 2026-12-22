@@ -26,7 +26,7 @@
  * `@deepseek-ai/dsh-llm`: `dsh-llm` moves exports between minor releases (see this repo's CLAUDE.md),
  * and this module needs one shape the host documents as merge-extensible. A static import of a named
  * export that later moves takes the whole plugin out of the host; four lines of local typing do not.
- * @module dsh-plugin-codegraph-tool/version-check
+ * @module dsh-plugin-structgraph-tool/version-check
  */
 
 import { randomUUID } from 'node:crypto'
@@ -73,7 +73,7 @@ export interface UpdateNoticeMessage {
 
 /** Collaborators a {@link UpdateChecker} needs; every one is injectable so tests need no network. */
 export interface UpdateCheckerOptions {
-  /** The npm package this plugin ships as, e.g. `dsh-plugin-codegraph`. */
+  /** The npm package this plugin ships as, e.g. `dsh-plugin-structgraph`. */
   readonly packageName: string
   /**
    * Version of the running build. Read from the package's own `package.json` by the caller rather
@@ -413,7 +413,7 @@ function buildNotice(
 ): UpdateNoticeMessage {
   const text = [
     `[${packageName} 有新版本] 当前运行 ${currentVersion}，npm 上最新为 ${latest}。`,
-    `升级方式：在 DSH 插件的 profile 目录执行 pnpm add ${packageName}@latest，然后重启 DSH。`,
+    `升级方式：在 DSH 的「插件」页面更新 ${packageName}；更新后若提示需要重启，重启 DSH。`,
     '这条提示由插件自动发出，同一版本只提醒一次。',
   ].join('')
   return {
@@ -481,6 +481,11 @@ export function writeStateFile(file: string, state: UpdateState): void {
 /**
  * Where this plugin remembers its last check: beside the host's other per-user state, so it outlives
  * the profile a package happens to be installed in.
+ *
+ * This module deliberately uses `node:fs` for its own manifest and this state file, rather than
+ * `ctx.fs`: the file lives outside every workspace, and a session's workspace confinement must not
+ * decide whether the plugin can remember a check. The state is a disposable cache — every failure
+ * already degrades to an in-memory check and a possible repeat notice after restart.
  *
  * `~/.dsh` is the host's own directory and is writable in every deployment this plugin runs in; a
  * failure to create or write the file is already handled by the caller, and simply means the notice

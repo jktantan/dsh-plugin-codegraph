@@ -1,7 +1,8 @@
 /**
- * SQLite graph store for `ctx.codegraph`. One plugin instance registers one store that answers every
+ * SQLite graph store for `ctx.structgraph`. One plugin instance registers one store that answers every
  * seam operation from the on-disk knowledge graph an external `codegraph` indexer writes to
- * `<projectRoot>/.codegraph/codegraph.db`, opening each project read-only and keeping a bounded set
+ * `<projectRoot>/.codegraph/codegraph.db`, or `.structgraph/structgraph.db` in a new workspace,
+ * opening each project read-only and keeping a bounded set
  * of connections warm.
  *
  * The store is host-local by construction: `node:sqlite` opens a path on the machine running the
@@ -10,22 +11,22 @@
  * reporting availability from `ctx.fs` would claim a root the store then fails to open.
  *
  * Namespace plugin (named exports, no default export). Lifecycle is effect-scoped: disposal
- * unregisters from `ctx.codegraph` first, then closes every open connection.
- * @module dsh-plugin-codegraph-sqlite
+ * unregisters from `ctx.structgraph` first, then closes every open connection.
+ * @module dsh-plugin-structgraph-sqlite
  */
 
 import { access } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { assertNever, CodegraphStoreId } from 'dsh-plugin-codegraph-service'
+import { assertNever, StructgraphStoreId } from 'dsh-plugin-structgraph-service'
 import type {
-  CodegraphRequest,
-  CodegraphResultFor,
-  CodegraphStoreProvider,
-} from 'dsh-plugin-codegraph-service'
-import type {} from 'dsh-plugin-codegraph-service'
+  StructgraphRequest,
+  StructgraphResultFor,
+  StructgraphStoreProvider,
+} from 'dsh-plugin-structgraph-service'
+import type {} from 'dsh-plugin-structgraph-service'
 import { GraphPool, databasePath } from './database.ts'
-import { files, impact, node, relations, search, status, trace } from './queries.ts'
+import { changed, files, impact, node, outline, relations, search, status, symbolAt, tests, trace, unresolved } from './queries.ts'
 import { walkImpact, walkTrace } from './traverse.ts'
 
 export {
@@ -36,17 +37,17 @@ export {
   openGraph,
 } from './database.ts'
 export { toEdge, toFile, toNode } from './rows.ts'
-export { ftsPhrase, likeAnywhere } from './sql.ts'
+export { escapeLike, ftsPhrase, likeAnywhere, normalizeScope } from './sql.ts'
 export { walkImpact, walkTrace, type ImpactHit, type ImpactWalk, type Step, type TraceWalk } from './traverse.ts'
 
 /** Cordis plugin name for loader diagnostics. */
-export const name = 'codegraph-sqlite'
+export const name = 'structgraph-sqlite'
 
 /** Services required by this plugin. */
-export const inject = ['codegraph']
+export const inject = ['structgraph']
 
 /** Default branded identity this store reserves on the seam. */
-export const DEFAULT_STORE_ID = 'codegraph-sqlite'
+export const DEFAULT_STORE_ID = 'structgraph-sqlite'
 
 /** Default number of project databases kept open at once. */
 export const DEFAULT_MAX_OPEN_DATABASES = 4
@@ -60,7 +61,7 @@ export const DEFAULT_MAX_STALENESS_CHECKS = 2_000
 /** Plugin configuration: store identity and the bounds the seam's requests cannot express. */
 export interface Config {
   /**
-   * Branded identity to reserve on `ctx.codegraph`. Give each instance its own id when mounting
+   * Branded identity to reserve on `ctx.structgraph`. Give each instance its own id when mounting
    * more than one, so a duplicate registration fails at load instead of shadowing the first store.
    */
   storeId?: string
@@ -94,7 +95,7 @@ type ResolvedConfig = Required<Config>
 
 /**
  * Register the SQLite graph store.
- * @param ctx - the plugin context (must inject `codegraph`).
+ * @param ctx - the plugin context (must inject `structgraph`).
  * @param config - the resolved plugin configuration.
  */
 export function apply(ctx: Context, config: Config): void {
@@ -104,8 +105,8 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxStalenessChecks', resolved.maxStalenessChecks)
 
   const pool = new GraphPool(resolved.maxOpenDatabases)
-  const store: CodegraphStoreProvider = {
-    id: CodegraphStoreId(resolved.storeId),
+  const store: StructgraphStoreProvider = {
+    id: StructgraphStoreId(resolved.storeId),
     async indexes(projectRoot) {
       try {
         await access(databasePath(projectRoot))
@@ -117,7 +118,7 @@ export function apply(ctx: Context, config: Config): void {
         return false
       }
     },
-    query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
+    query<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
       return Promise.resolve(run(pool, resolved, request))
     },
   }
@@ -128,8 +129,8 @@ export function apply(ctx: Context, config: Config): void {
     yield () => {
       pool.close()
     }
-    yield ctx.codegraph.registerStore(store)
-  }, 'codegraph-sqlite')
+    yield ctx.structgraph.registerStore(store)
+  }, 'structgraph-sqlite')
 }
 
 /**
@@ -139,34 +140,46 @@ export function apply(ctx: Context, config: Config): void {
  * @param request - the normalized seam request.
  * @returns the result member matching `request.operation`.
  */
-function run<R extends CodegraphRequest>(
+function run<R extends StructgraphRequest>(
   pool: GraphPool,
   config: ResolvedConfig,
   request: R,
-): CodegraphResultFor<R> {
+): StructgraphResultFor<R> {
   const db = pool.acquire(request.projectRoot)
   try {
     switch (request.operation) {
       case 'search':
-        return search(db, request) as CodegraphResultFor<R>
+        return search(db, request) as StructgraphResultFor<R>
       case 'node':
-        return node(db, request) as CodegraphResultFor<R>
+        return node(db, request) as StructgraphResultFor<R>
       case 'callers':
       case 'callees':
-        return relations(db, request) as CodegraphResultFor<R>
+        return relations(db, request) as StructgraphResultFor<R>
       case 'impact':
         return impact(db, request, (origin, depth) =>
-          walkImpact(db, origin, depth, config.maxTraversalNodes)) as CodegraphResultFor<R>
+          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
+      case 'changed':
+        return changed(db, request, (origin, depth) =>
+          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
+      case 'tests':
+        return tests(db, request, (origin, depth) =>
+          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
       case 'trace':
         return trace(db, request, (from, to, maxDepth, maxPaths) =>
-          walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as CodegraphResultFor<R>
+          walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as StructgraphResultFor<R>
+      case 'outline':
+        return outline(db, request) as StructgraphResultFor<R>
+      case 'symbol_at':
+        return symbolAt(db, request) as StructgraphResultFor<R>
+      case 'unresolved':
+        return unresolved(db, request) as StructgraphResultFor<R>
       case 'files':
-        return files(db, request) as CodegraphResultFor<R>
+        return files(db, request) as StructgraphResultFor<R>
       case 'status':
-        return status(db, request.projectRoot, config.maxStalenessChecks) as CodegraphResultFor<R>
+        return status(db, request.projectRoot, config.maxStalenessChecks) as StructgraphResultFor<R>
       /* v8 ignore next -- exhaustive over the seam's closed operation union; unreachable. */
       default:
-        return assertNever(request, 'codegraph-sqlite request')
+        return assertNever(request, 'structgraph-sqlite request')
     }
   } finally {
     // Every operation above is synchronous, so the connection goes back the moment the
@@ -184,6 +197,6 @@ function run<R extends CodegraphRequest>(
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
 function assertPositiveInteger(field: string, value: number): void {
   if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`codegraph-sqlite: ${field} must be a positive integer`)
+    throw new Error(`structgraph-sqlite: ${field} must be a positive integer`)
   }
 }

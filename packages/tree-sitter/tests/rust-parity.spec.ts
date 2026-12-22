@@ -7,12 +7,12 @@
  * pass its own tests. The fallback cases run everywhere regardless, because they are about what
  * happens when the addon is missing, broken, or declines a file — the behaviour every deployment
  * depends on, whether or not it has an artifact at all.
- * @module dsh-plugin-codegraph-tree-sitter/tests/rust-parity
+ * @module dsh-plugin-structgraph-tree-sitter/tests/rust-parity
  */
 
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -22,14 +22,23 @@ import { createParser } from '../src/grammar.ts'
 import { extractFile } from '../src/extract.ts'
 import type { FileExtraction } from '../src/extract.ts'
 import { languageFor } from '../src/languages.ts'
-import { candidateModulePaths, extractWithRust, modulePathsFor, installRustEngineForTests, loadRustEngine, nativePackageModulePath, nativePackageName, RUST_BATCH_SIZE } from '../src/rust-engine.ts'
-import type { RustEngine, RustExtractInput } from '../src/rust-engine.ts'
+import { candidateModulePaths, extractWithRust, modulePathsFor, installRustEngineForTests, loadRustEngine, nativeArtifactName, nativePackageModulePath, nativePackageName, RUST_BATCH_SIZE } from '../src/rust-engine.ts'
+import type { RustEngine, RustExtractInput, RustExtractionDiagnostics } from '../src/rust-engine.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import type { WalkConfig } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
 
 /** The addon, loaded once for the whole file — `undefined` when this checkout has no artifact. */
 const addon = loadRustEngine()
+
+/** CI's native job sets this: a missing or unloadable addon must fail there instead of skipping. */
+const REQUIRE_NATIVE = process.env.STRUCTGRAPH_REQUIRE_NATIVE === '1'
+
+describe('native addon requirement', () => {
+  it.runIf(REQUIRE_NATIVE)('loads the addon the native job built', () => {
+    expect(addon, 'STRUCTGRAPH_REQUIRE_NATIVE=1 but no addon could be loaded').toBeDefined()
+  })
+})
 
 /** This repository's root, three directories above this test file. */
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
@@ -83,6 +92,10 @@ export abstract class Base<T> extends Parent implements Shape, Other {
   area() { return 0 }
 }
 
+/**
+ * Sum the parts.
+ * Returns the total.
+ */
 export function standalone(a: number, b = 2, ...rest: string[]) {
   class Inner { nested() { return standalone(1) } }
   return path.join('a', 'b') + readFile + defaultThing + b + rest.length
@@ -145,10 +158,10 @@ const STRICT_FILES = Object.keys(FIXTURE).filter(path => path !== 'src/broken.ts
 /**
  * An extra workspace to check `auto` against `js` over, when one is named in the environment. The
  * three-file divergence that motivated this check lives in a workspace this repository does not
- * contain, so a run against it has to be opt-in: `CODEGRAPH_PARITY_WORKSPACE=/path/to/repo pnpm test`.
+ * contain, so a run against it has to be opt-in: `STRUCTGRAPH_PARITY_WORKSPACE=/path/to/repo pnpm test`.
  * Unset (the default, and CI) skips the case instead of failing on a checkout that lacks the dir.
  */
-const PARITY_WORKSPACE = process.env['CODEGRAPH_PARITY_WORKSPACE']
+const PARITY_WORKSPACE = process.env['STRUCTGRAPH_PARITY_WORKSPACE']
 
 /**
  * Real files from this repository, one per package that ships TypeScript plus the one hand-written
@@ -202,13 +215,13 @@ function rustInputs(files: Record<string, string>): RustExtractInput[] {
  * @returns the module's absolute path.
  */
 async function writeModule(source: string): Promise<string> {
-  const path = join(tmpdir(), `codegraph-rust-engine-${process.pid}-${Math.random().toString(36).slice(2)}.cjs`)
+  const path = join(tmpdir(), `structgraph-rust-engine-${process.pid}-${Math.random().toString(36).slice(2)}.cjs`)
   await writeFile(path, source)
   return path
 }
 
 /** One extraction the fake addons below answer with: structurally valid, and empty on purpose. */
-const EMPTY_EXTRACTION: FileExtraction = { definitions: [], calls: [], imports: [], heritage: [] }
+const EMPTY_EXTRACTION: FileExtraction = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -223,7 +236,7 @@ describe('rust-engine availability', () => {
     vi.resetModules()
     const fresh = await import('../src/rust-engine.ts')
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const modulePath = join(tmpdir(), `codegraph-absent-${process.pid}`, 'codegraph-indexer.node')
+    const modulePath = join(tmpdir(), `structgraph-absent-${process.pid}`, 'structgraph-indexer.node')
     expect(fresh.loadRustEngine({ modulePath })).toBeUndefined()
     // Second call: a failed path is remembered, so no second `require` and no second log.
     expect(fresh.loadRustEngine({ modulePath })).toBeUndefined()
@@ -260,7 +273,7 @@ describe('rust-engine fallback', () => {
   })
 
   it('never calls the addon for a language it does not handle', async () => {
-    const called = vi.fn<RustEngine['extractWorkspace']>(() => '{}')
+    const called = vi.fn<RustEngine['extractWorkspace']>(async () => '{}')
     const rusted = await extractWithRust([{ path: 'a.py', language: 'python', text: 'x = 1\n' }], fakeEngine(called))
     expect(rusted?.size).toBe(0)
     expect(called).not.toHaveBeenCalled()
@@ -269,7 +282,11 @@ describe('rust-engine fallback', () => {
   it('treats unparsable JSON, and JSON of the wrong shape, as no extraction at all', async () => {
     const inputs = rustInputs({ 'a.ts': 'export const a = 1\n' })
     for (const answer of ['not json', 'null', '{}', '{"results":42}']) {
-      expect(await extractWithRust(inputs, fakeEngine(() => answer)), answer).toBeUndefined()
+      const diagnostics: RustExtractionDiagnostics = {}
+      expect(await extractWithRust(inputs, fakeEngine(async () => answer), diagnostics), answer).toBeUndefined()
+      expect(diagnostics.failure, answer).toBe('invalid-response')
+      // The out-parameter is optional: callers that only need the verdict still get `undefined`.
+      expect(await extractWithRust(inputs, fakeEngine(async () => answer)), answer).toBeUndefined()
     }
   })
 
@@ -285,7 +302,7 @@ describe('rust-engine fallback', () => {
       ],
       supported: ['typescript'],
     })
-    const rusted = await extractWithRust(rustInputs({ 'kept.ts': 'export const a = 1\n' }), fakeEngine(() => answer))
+    const rusted = await extractWithRust(rustInputs({ 'kept.ts': 'export const a = 1\n' }), fakeEngine(async () => answer))
     expect([...(rusted?.keys() ?? [])]).toEqual(['kept.ts'])
     expect(rusted?.get('kept.ts')).toStrictEqual(EMPTY_EXTRACTION)
   })
@@ -294,12 +311,15 @@ describe('rust-engine fallback', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const inputs = rustInputs({ 'a.ts': 'export const a = 1\n' })
     const engine = fakeEngine(() => { throw new Error('boom') })
+    const diagnostics: RustExtractionDiagnostics = {}
+    expect(await extractWithRust(inputs, engine, diagnostics)).toBeUndefined()
+    expect(diagnostics.failure).toBe('call-failed')
     expect(await extractWithRust(inputs, engine)).toBeUndefined()
   })
 
   it('splits a large batch at RUST_BATCH_SIZE and merges every answer', async () => {
     const sizes: number[] = []
-    const engine = fakeEngine((inputs) => {
+    const engine = fakeEngine(async (inputs) => {
       sizes.push(inputs.length)
       return JSON.stringify({ results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })), supported: [] })
     })
@@ -318,7 +338,7 @@ describe('walk fallback', () => {
       'b.ts': 'export function b() { return 1 }\n',
     })
     installRustEngineForTests({
-      extractWorkspace: inputs => JSON.stringify({
+      extractWorkspace: async inputs => JSON.stringify({
         results: inputs.filter(input => input.path === 'a.ts').map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
         supported: ['typescript'],
       }),
@@ -349,6 +369,14 @@ describe('walk fallback', () => {
       const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
       expect(rust.files).toStrictEqual(js.files)
       expect(rust.files[0]?.extraction.definitions.length).toBeGreaterThan(0)
+      expect(rust.engine).toStrictEqual({
+        requested: 'rust', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 1, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+      expect(js.engine).toStrictEqual({
+        requested: 'js', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 1, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
     } finally {
       installRustEngineForTests(undefined)
     }
@@ -374,18 +402,36 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
     })
     const auto = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
     const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
-    // Strict on purpose, unlike the per-path presence check above: whether the addon answers for this
-    // file or declines it, what the user sees must be exactly the `js` result. That is the whole point
-    // of declining per path instead of failing a batch — and it makes a regression on either side
-    // visible here, which a "declines or agrees" allowance would let through.
-    expect(auto).toStrictEqual(js)
+    // Strict on purpose for the extraction: the addon declines the parse-error file and answers the
+    // clean one, so what is indexed must be exactly the `js` result. The engine usage is the one
+    // thing that differs, and it says which path fell back and why.
+    expect(auto.files).toStrictEqual(js.files)
+    expect(auto.filesSkipped).toBe(js.filesSkipped)
+    expect(auto.filesMinified).toBe(js.filesMinified)
+    expect(auto.filesReused).toBe(js.filesReused)
+    expect(auto.engine).toStrictEqual({
+      requested: 'auto', actual: 'mixed', nativeFiles: 1,
+      fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 1, unsupportedLanguage: 0 },
+    })
+    expect(js.engine).toStrictEqual({
+      requested: 'js', actual: 'js', nativeFiles: 0,
+      fallback: { disabled: 2, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+    })
     expect(auto.files.map(file => file.path)).toEqual(['src/broken.ts', 'src/ok.ts'])
   })
 
   it.skipIf(PARITY_WORKSPACE === undefined)('produces an identical walk result over an external workspace', async () => {
     const auto = await walkAndExtract(PARITY_WORKSPACE ?? '', { ...BASE, engine: 'auto' }, fs)
     const js = await walkAndExtract(PARITY_WORKSPACE ?? '', { ...BASE, engine: 'js' }, fs)
-    expect(auto).toStrictEqual(js)
+    expect(auto.files).toStrictEqual(js.files)
+    expect(auto.filesSkipped).toBe(js.filesSkipped)
+    expect(auto.filesMinified).toBe(js.filesMinified)
+    expect(auto.filesReused).toBe(js.filesReused)
+    expect(auto.engine.requested).toBe('auto')
+    expect(js.engine.requested).toBe('js')
+    // Declines vary with the workspace's syntax, so only the invariant is asserted here: every file
+    // is attributed to exactly one outcome, and a path the JS engine parsed alone is not native.
+    expect(auto.engine.nativeFiles).toBe(auto.files.length - Object.values(auto.engine.fallback).reduce((a, b) => a + b, 0))
   })
 
   it("matches on this repository's own source files", async () => {
@@ -409,9 +455,15 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
     const root = await writeProject(FIXTURE)
     const auto = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
     const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
-    // Every field is compared, `filesReused` included: no cache is involved in this walk, so the
-    // engine choice must be invisible in the whole result, not just in the extractions.
-    expect(auto).toStrictEqual(js)
+    // Every extraction field is compared, `filesReused` included: no cache is involved in this walk,
+    // so the engine choice must be invisible in the indexed files, not just in the declarations.
+    expect(auto.files).toStrictEqual(js.files)
+    expect(auto.filesSkipped).toBe(js.filesSkipped)
+    expect(auto.filesMinified).toBe(js.filesMinified)
+    expect(auto.filesReused).toBe(js.filesReused)
+    expect(auto.engine.requested).toBe('auto')
+    expect(auto.engine.nativeFiles).toBeGreaterThan(0)
+    expect(js.engine.actual).toBe('js')
     // Same files, same order — a declined path falling back must not reorder or drop anything.
     expect(auto.files.map(file => file.path)).toEqual(js.files.map(file => file.path))
     expect(auto.files).toHaveLength(Object.keys(FIXTURE).length)
@@ -420,11 +472,11 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
 
 describe('optional native package resolution', () => {
   it('names one package per published platform, and nothing for the rest', () => {
-    expect(nativePackageName('darwin', 'arm64')).toBe('dsh-plugin-codegraph-indexer-darwin-arm64')
-    expect(nativePackageName('darwin', 'x64')).toBe('dsh-plugin-codegraph-indexer-darwin-x64')
-    expect(nativePackageName('linux', 'x64')).toBe('dsh-plugin-codegraph-indexer-linux-x64-gnu')
-    expect(nativePackageName('linux', 'arm64')).toBe('dsh-plugin-codegraph-indexer-linux-arm64-gnu')
-    expect(nativePackageName('win32', 'x64')).toBe('dsh-plugin-codegraph-indexer-win32-x64-msvc')
+    expect(nativePackageName('darwin', 'arm64')).toBe('dsh-plugin-structgraph-indexer-darwin-arm64')
+    expect(nativePackageName('darwin', 'x64')).toBe('dsh-plugin-structgraph-indexer-darwin-x64')
+    expect(nativePackageName('linux', 'x64')).toBe('dsh-plugin-structgraph-indexer-linux-x64-gnu')
+    expect(nativePackageName('linux', 'arm64')).toBe('dsh-plugin-structgraph-indexer-linux-arm64-gnu')
+    expect(nativePackageName('win32', 'x64')).toBe('dsh-plugin-structgraph-indexer-win32-x64-msvc')
     // A platform this project publishes no build for must answer nothing rather than guess a name.
     expect(nativePackageName('freebsd', 'x64')).toBeUndefined()
   })
@@ -436,14 +488,28 @@ describe('optional native package resolution', () => {
     expect(nativePackageModulePath('freebsd', 'x64', () => { throw new Error('must not be called') })).toBeUndefined()
   })
 
+  it('uses the published ABI suffix for local artifacts as well as packages', () => {
+    expect(nativeArtifactName('darwin', 'arm64')).toBe('structgraph-indexer.darwin-arm64.node')
+    expect(nativeArtifactName('darwin', 'x64')).toBe('structgraph-indexer.darwin-x64.node')
+    expect(nativeArtifactName('linux', 'x64')).toBe('structgraph-indexer.linux-x64-gnu.node')
+    expect(nativeArtifactName('linux', 'arm64')).toBe('structgraph-indexer.linux-arm64-gnu.node')
+    expect(nativeArtifactName('win32', 'x64')).toBe('structgraph-indexer.win32-x64-msvc.node')
+    expect(nativeArtifactName('freebsd', 'x64')).toBe('structgraph-indexer.freebsd-x64.node')
+  })
+
   it('offers the package path last, after both local layouts', () => {
     const base = import.meta.url
     // The two local layouts always come first, whether or not this machine happens to have the
     // optional package installed (passing `undefined` falls back to the real resolution).
     const paths = modulePathsFor(base, '/scratch/addon.node')
     expect(paths).toHaveLength(3)
-    expect(paths[0]).toContain('packages/tree-sitter/artifacts')
-    expect(paths[1]).toContain('crates/indexer-rust/artifacts')
+    // Built with `join`, not a POSIX literal: on Windows the same layout is separated by backslashes.
+    expect(paths[0]).toContain(join('packages', 'tree-sitter', 'artifacts'))
+    expect(paths[1]).toContain(join('crates', 'indexer-rust', 'artifacts'))
+    // A checkout build has the same ABI suffix as the platform package's `main`.
+    const artifact = nativeArtifactName(process.platform, process.arch)
+    expect(basename(paths[0])).toBe(artifact)
+    expect(basename(paths[1])).toBe(artifact)
     // Last, not first: a checkout's own build and a hand-copied artifact stay preferred.
     expect(paths[2]).toBe('/scratch/addon.node')
     // Without an optional package the answer is the two local layouts and nothing else.

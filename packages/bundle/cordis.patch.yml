@@ -1,4 +1,4 @@
-# The dsh-plugin-codegraph bundle patch: mounts the whole code-graph capability
+# The dsh-plugin-structgraph bundle patch: mounts the whole code-graph capability
 # as ONE layer over an existing dsh profile.
 #
 # Row order carries no load semantics — activation is service-availability
@@ -8,24 +8,31 @@
 # indexer or lowering `maxLimit` on the tool.
 
 - insert:
-    # Service Definition: publishes ctx.codegraph, the store/indexer registries,
+    # Service Definition: publishes ctx.structgraph, the store/indexer registries,
     # and the eight normalized graph queries. Carries no store of its own.
-    - id: codegraph
-      name: 'dsh-plugin-codegraph-service'
+    - id: structgraph
+      name: 'dsh-plugin-structgraph-service'
 
-    # Service Provider (read): serves queries from .codegraph/codegraph.db.
+    # Service Provider (read): serves queries from the workspace's graph
+    # (.structgraph/structgraph.db by default, .codegraph/codegraph.db in legacy layouts).
     # Claims a project root only when that file already exists.
-    - id: codegraph-sqlite
-      name: 'dsh-plugin-codegraph-sqlite'
+    - id: structgraph-sqlite
+      name: 'dsh-plugin-structgraph-sqlite'
 
     # Service Provider (write): builds that same schema-v4 file with
     # web-tree-sitter. Registers ONLY an indexer, never a store, so the seam's
     # one-claimant-per-root rule stays intact.
-    - id: codegraph-tree-sitter
-      name: 'dsh-plugin-codegraph-tree-sitter'
+    - id: structgraph-tree-sitter
+      name: 'dsh-plugin-structgraph-tree-sitter'
 
-    # Consumer: the model-facing `codegraph` and `codegraph_index` tools plus
-    # their system-prompt section, the `/codegraph` command, and the small HTTP
-    # surface the settings panel reads.
-    - id: codegraph-tool
-      name: 'dsh-plugin-codegraph-tool'
+    # Consumer: the model-facing `structgraph` and `structgraph_index` tools plus
+    # their system-prompt section, the `/structgraph` command, and the small HTTP
+    # surface the session-composer status pill reads.
+    - id: structgraph-tool
+      name: 'dsh-plugin-structgraph-tool'
+
+    # Client bundle: the graph status pill in the conversation.composer.dock row.
+    # Its browser half reads the HTTP routes structgraph-tool already provides,
+    # so it needs no host row.
+    - id: structgraph-panel
+      name: 'dsh-plugin-structgraph-panel'

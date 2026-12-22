@@ -1,16 +1,16 @@
 /**
- * Package-owned invariant companion for `dsh-plugin-codegraph-service`.
- * @module dsh-plugin-codegraph-service/invariant
+ * Package-owned invariant companion for `dsh-plugin-structgraph-service`.
+ * @module dsh-plugin-structgraph-service/invariant
  */
 
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = 'dsh-plugin-codegraph-service'
+const PACKAGE_NAME = 'dsh-plugin-structgraph-service'
 
 /** Cordis companion plugin name. */
-export const name = 'codegraph-invariant'
+export const name = 'structgraph-invariant'
 /** Service required before the companion can reserve package ownership. */
 export const inject = ['invariants']
 

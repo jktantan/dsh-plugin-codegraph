@@ -13,6 +13,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export function Counter()",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,11 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export function List({ items })",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     }
   ],
@@ -61,5 +71,7 @@
       "specifier": "react"
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
 }

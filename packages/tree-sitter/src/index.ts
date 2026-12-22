@@ -1,12 +1,13 @@
 /**
- * Self-built code-graph indexer for `ctx.codegraph`. Parses a workspace with `web-tree-sitter` and
- * `tree-sitter-wasms` and writes schema version 4 to `<projectRoot>/.codegraph/codegraph.db` — the
- * same path and format `dsh-plugin-codegraph-sqlite` reads and the external `codegraph` CLI
- * writes, so a workspace this package indexes becomes queryable through the existing store with no
- * second graph format to disagree with the first.
+ * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and
+ * `tree-sitter-wasms` and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
+ * or `.codegraph/codegraph.db` when the workspace already has the legacy `.codegraph/` directory —
+ * the same format `dsh-plugin-structgraph-sqlite` reads and the external `codegraph` CLI writes, so
+ * a workspace this package indexes becomes queryable through the existing store with no second
+ * graph format to disagree with the first.
  *
- * Registers **only an indexer**, never a store: `ctx.codegraph.index()` runs this package, and
- * `ctx.codegraph.query()` is answered by whichever store claims the root afterward. Indexing never
+ * Registers **only an indexer**, never a store: `ctx.structgraph.index()` runs this package, and
+ * `ctx.structgraph.query()` is answered by whichever store claims the root afterward. Indexing never
  * runs implicitly from a query — it is a caller-initiated, potentially multi-minute operation, kept
  * out of the seam's read-only query path on purpose.
  *
@@ -17,7 +18,7 @@
  *
  * A workspace with no index yet is also indexed automatically the first time a session is created in
  * it (`agent/created`), through the host's background-job registry when the composition has one. The
- * graph is most useful on the first `codegraph` query, and a session that starts in an unindexed
+ * graph is most useful on the first `structgraph` query, and a session that starts in an unindexed
  * workspace is exactly the moment a caller would otherwise have to ask for a build by hand. This
  * never runs synchronously inside the event dispatch: creating an agent must not wait on a
  * multi-minute parse, and an index is an optimization, never a precondition for starting work.
@@ -25,7 +26,7 @@
  * Namespace plugin (named exports, no default export). Grammars load lazily, one per language, on
  * first sight of a matching file, and stay cached for the process — never eagerly for every grammar
  * this package ships with.
- * @module dsh-plugin-codegraph-tree-sitter
+ * @module dsh-plugin-structgraph-tree-sitter
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -34,17 +35,18 @@ import { dirname, join, posix } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
-  CodegraphIndexerId,
-  INDEX_FAILURE_RELATIVE_PATH,
-  INDEX_STATUS_RELATIVE_PATH,
-  INDEX_WATCH_STATE_RELATIVE_PATH,
-} from 'dsh-plugin-codegraph-service'
+  StructgraphIndexerId,
+  DATABASE_RELATIVE_PATH,
+  GRAPH_DIRECTORY,
+  LEGACY_GRAPH_DIRECTORY,
+  graphPaths,
+} from 'dsh-plugin-structgraph-service'
 import type {
-  CodegraphIndexer,
-  CodegraphIndexReport,
+  StructgraphIndexer,
+  StructgraphIndexReport,
   IndexFailureFile,
   IndexWatchStateFile,
-} from 'dsh-plugin-codegraph-service'
+} from 'dsh-plugin-structgraph-service'
 import { LANGUAGE_TABLE, languageFor } from './languages.ts'
 import { isExcluded, walkAndExtract } from './walk.ts'
 import type { EngineMode } from './walk.ts'
@@ -105,21 +107,20 @@ export { HOOK_MARKER_BEGIN, HOOK_MARKER_END, installGitHooks, uninstallGitHooks 
 export type { GitHooksOptions } from './git-hooks.ts'
 
 /** Cordis plugin name for loader diagnostics. */
-export const name = 'codegraph-tree-sitter'
+export const name = 'structgraph-tree-sitter'
 
 /** Services required by this plugin. */
-export const inject = ['codegraph', 'fs']
+export const inject = ['structgraph', 'fs']
 
-/** Path of the on-disk graph this package writes, relative to a project root. */
-export const DATABASE_RELATIVE_PATH = '.codegraph/codegraph.db'
+/** Path of the on-disk graph in the current layout. Use {@link graphPaths} for a real workspace. */
+export { DATABASE_RELATIVE_PATH }
 
 /** Default branded identity this indexer reserves on the seam. */
-export const DEFAULT_INDEXER_ID = 'codegraph-tree-sitter'
+export const DEFAULT_INDEXER_ID = 'structgraph-tree-sitter'
 
 /**
- * Directory segments never descended into by default. Includes this package's own `.codegraph`
- * output — without it, a watcher would treat its own `writeGraph()` as an in-scope change and
- * rebuild forever.
+ * Directory segments never descended into by default. Includes both on-disk layout directories —
+ * without them, a watcher would treat its own `writeGraph()` as an in-scope change and rebuild forever.
  *
  * `target` is here for a reason that cost real file descriptors to learn: this plugin is developed
  * in its own repository, and `crates/indexer-rust/target/` holds thousands of cargo artefacts
@@ -135,7 +136,8 @@ export const DEFAULT_EXCLUDE = [
   'build',
   'coverage',
   '.git',
-  '.codegraph',
+  LEGACY_GRAPH_DIRECTORY,
+  GRAPH_DIRECTORY,
   'target',
   '.scratch',
   'vendor',
@@ -212,7 +214,7 @@ export const DEFAULT_AUTO_INDEX_TIMEOUT_MS = 15 * 60 * 1000
 /** Plugin configuration: the indexer's identity and every deployment-varying bound on a run. */
 export interface Config {
   /**
-   * Branded identity to reserve on `ctx.codegraph`. Give each instance its own id when mounting more
+   * Branded identity to reserve on `ctx.structgraph`. Give each instance its own id when mounting more
    * than one, so a duplicate registration fails at load instead of shadowing the first indexer.
    */
   indexerId?: string
@@ -281,7 +283,7 @@ export interface Config {
    *
    * Overridden off by default on a WSL2 kernel watching a path mounted in from the Windows host
    * (`/mnt/<drive>/...`), since inotify does not reliably deliver events over that 9P mount — see
-   * `watch-policy.ts`. Set `CODEGRAPH_FORCE_WATCH=1` to watch there anyway, or `CODEGRAPH_NO_WATCH=1`
+   * `watch-policy.ts`. Set `STRUCTGRAPH_FORCE_WATCH=1` to watch there anyway, or `STRUCTGRAPH_NO_WATCH=1`
    * to force watching off everywhere regardless of this option.
    */
   watch?: boolean
@@ -311,7 +313,8 @@ export interface Config {
    * Does not need the host's `jobs` service: the build never runs synchronously inside session
    * creation, it runs as a plain background promise, so a composition without background jobs still
    * indexes. A failure is reported through `console.error` and recorded in
-   * `.codegraph/last-error.json` for the `status` operation to explain.
+   * the layout's `last-error.json` (`.structgraph/last-error.json`, or `.codegraph/last-error.json`
+   * for a legacy workspace) for the `status` operation to explain.
    */
   /** Cap on candidate source files a session-start scan may find before it declines to index. */
   autoIndexMaxFiles?: number
@@ -331,7 +334,10 @@ export interface Config {
   autoIndexTimeoutMs?: number
 }
 
-export const Config: z<Config> = z.object({
+// Keep the exported schema typed by the plugin's resolved Config while tolerating newer
+// schemastery releases whose defaulted fields infer SchemaOutput<string> (string | Volatile<string>)
+// even though a resolved plugin config is always plain data. The cast is type-only.
+export const Config = z.object({
   indexerId: z.string().default(DEFAULT_INDEXER_ID),
   languages: z.array(z.string()).default([...new Set(LANGUAGE_TABLE.map(spec => spec.language))]),
   exclude: z.array(z.string()).default(DEFAULT_EXCLUDE),
@@ -352,13 +358,13 @@ export const Config: z<Config> = z.object({
   autoIndexOnSession: z.boolean().default(true),
   autoRefreshAfterMs: z.number().default(DEFAULT_AUTO_REFRESH_AFTER_MS),
   autoIndexTimeoutMs: z.number().default(DEFAULT_AUTO_INDEX_TIMEOUT_MS),
-})
+}) as unknown as z<Config>
 
 type ResolvedConfig = Required<Config>
 
 /**
  * Register the tree-sitter indexer.
- * @param ctx - the plugin context (must inject `codegraph` and `fs`).
+ * @param ctx - the plugin context (must inject `structgraph` and `fs`).
  * @param config - the resolved plugin configuration.
  */
 export function apply(ctx: Context, config: Config): void {
@@ -420,7 +426,7 @@ export function apply(ctx: Context, config: Config): void {
    *
    * The watcher-degradation fact is the one this plugin used to have nowhere to put: the status
    * sidecar belongs to the indexing run and only ever describes a graph that exists, while watching
-   * starts after that run and can stop long afterwards. `.codegraph/watch-state.json` is its own
+   * starts after that run and can stop long afterwards. `watch-state.json` is its own
    * file, written through the same atomic replace, so both readers (the prompt line and `status`)
    * see it without either one racing the indexer.
    *
@@ -438,12 +444,12 @@ export function apply(ctx: Context, config: Config): void {
         // recreate the very directory the user deleted, leaving an empty one behind. The state it
         // would have recorded describes a watcher nobody can use any more.
         if (!existsSync(root)) return
-        const target = join(root, INDEX_WATCH_STATE_RELATIVE_PATH)
+        const target = graphPaths(root).watchState
         await mkdir(dirname(target), { recursive: true })
         await writeJsonAtomically(target, state)
       })
       .catch((error: unknown) => {
-        console.error(`codegraph-tree-sitter: could not record the watch state for ${root}: ${describeFailure(error)}`)
+        console.error(`structgraph-tree-sitter: could not record the watch state for ${root}: ${describeFailure(error)}`)
       })
     watchStateWrites.set(root, next)
   }
@@ -473,8 +479,8 @@ export function apply(ctx: Context, config: Config): void {
       // exactly like one where it does.
       onDegraded: (reason) => {
         console.error(
-          `codegraph-tree-sitter: file watching for "${projectRoot}" stopped permanently (${reason.code}); ` +
-          'the index will no longer refresh on its own — run codegraph_index manually to update it.',
+          `structgraph-tree-sitter: file watching for "${projectRoot}" stopped permanently (${reason.code}); ` +
+          'the index will no longer refresh on its own — run structgraph_index manually to update it.',
         )
         recordWatchState(projectRoot, { watching: false, code: reason.code, at: Date.now() })
       },
@@ -488,8 +494,8 @@ export function apply(ctx: Context, config: Config): void {
     watcher.start()
   }
 
-  const indexer: CodegraphIndexer = {
-    id: CodegraphIndexerId(resolved.indexerId),
+  const indexer: StructgraphIndexer = {
+    id: StructgraphIndexerId(resolved.indexerId),
     async canIndex(projectRoot) {
       try {
         return (await stat(projectRoot)).isDirectory()
@@ -508,7 +514,7 @@ export function apply(ctx: Context, config: Config): void {
         ensureWatching(projectRoot)
         return report
       } catch (error) {
-        // One entry point for every explicit build: `codegraph_index` and the `/codegraph index`
+        // One entry point for every explicit build: `structgraph_index` and the `/structgraph index`
         // command both reach the seam here. An automatic run passes through too, but records its own
         // 'auto' label afterwards, so the final record names the path that actually asked.
         // An abort is not a failure of the workspace: the tool's cancel and the plugin's unload both
@@ -537,8 +543,8 @@ export function apply(ctx: Context, config: Config): void {
         ctx, resolved, lastAutoRun, autoIndexInFlight, autoIndexControllers, payload, ensureWatching,
       ))
     }
-    yield ctx.codegraph.registerIndexer(indexer)
-  }, 'codegraph-tree-sitter')
+    yield ctx.structgraph.registerIndexer(indexer)
+  }, 'structgraph-tree-sitter')
 }
 
 /**
@@ -604,7 +610,7 @@ function isHarnessHome(root: string): boolean {
  * settlement back to the owning agent: the host injects a completion notice into the next step and,
  * under its default `wakeup` delivery, opens a turn on an idle one. An automatic index nobody asked
  * for must not appear in the transcript or start a reply of its own, so this runs as a plain
- * background promise. The explicit `codegraph_index` tool still registers a job — there a caller is
+ * background promise. The explicit `structgraph_index` tool still registers a job — there a caller is
  * waiting for the id.
  *
  * Refreshing a stale index is what restarts the file watcher after a host restart: watching only
@@ -670,7 +676,7 @@ function autoIndexOnSession(
     // Nothing in the block above throws for a payload-shaped agent: the only ways here are the host's
     // own event bus or a path helper, which a unit test cannot arrange without mocking `node:fs`.
     /* v8 ignore next */
-    console.error(`codegraph-tree-sitter: automatic indexing for a new session failed: ${String(error)}`)
+    console.error(`structgraph-tree-sitter: automatic indexing for a new session failed: ${String(error)}`)
   }
 }
 
@@ -683,7 +689,7 @@ function autoIndexOnSession(
  *
  * A run that fails now also leaves {@link INDEX_FAILURE_RELATIVE_PATH} beside the graph, and a run that
  * exceeds {@link Config.autoIndexTimeoutMs} is aborted and recorded as such. Both exist for the same
- * reason: the user's only view of an automatic run is `codegraph status`, and "no index" without a
+ * reason: the user's only view of an automatic run is `structgraph status`, and "no index" without a
  * reason sent them looking for a bug in their workspace rather than in the run.
  * @param ctx - the plugin context.
  * @param root - absolute workspace path.
@@ -725,14 +731,14 @@ async function runAutomaticIndex(
     const oversized = await exceedsAutoIndexLimit(root, config, controller.signal)
     if (oversized !== undefined) {
       console.error(
-        `codegraph-tree-sitter: skipped automatic indexing of ${root}: it holds at least ${String(oversized)} ` +
+        `structgraph-tree-sitter: skipped automatic indexing of ${root}: it holds at least ${String(oversized)} ` +
           `candidate source files, past the ${String(config.autoIndexMaxFiles)}-file session-start limit. ` +
-          'Run codegraph_index yourself if you want a graph for it.',
+          'Run structgraph_index yourself if you want a graph for it.',
       )
       return
     }
     // A successful index is what starts file watching, inside `indexer.index`.
-    await ctx.codegraph.index(root, controller.signal)
+    await ctx.structgraph.index(root, controller.signal)
   } catch (error) {
     // An abort that did not come from the deadline is the plugin unloading: nobody is waiting for this
     // graph any more, so it is not a workspace failure and gets neither a log line nor a record.
@@ -742,7 +748,7 @@ async function runAutomaticIndex(
     const message = timedOut
       ? `automatic index timed out after ${String(timeoutMs)}ms`
       : describeFailure(error)
-    console.error(`codegraph-tree-sitter: automatic index for ${root} failed: ${message}`)
+    console.error(`structgraph-tree-sitter: automatic index for ${root} failed: ${message}`)
     await writeIndexFailure(root, 'auto', message)
   } finally {
     clearTimeout(timer)
@@ -811,7 +817,7 @@ async function exceedsAutoIndexLimit(
  */
 function readStatusIndexedAt(root: string): number | undefined {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(root, INDEX_STATUS_RELATIVE_PATH), 'utf8'))
+    const parsed: unknown = JSON.parse(readFileSync(graphPaths(root).status, 'utf8'))
     if (typeof parsed !== 'object' || parsed === null) return undefined
     const indexedAt = (parsed as { indexedAt?: unknown }).indexedAt
     return typeof indexedAt === 'number' && Number.isFinite(indexedAt) ? indexedAt : undefined
@@ -858,8 +864,8 @@ async function runIndex(
   config: ResolvedConfig,
   fs: ParseCacheFileSystem,
   signal?: AbortSignal,
-): Promise<CodegraphIndexReport> {
-  const { files, filesSkipped, filesMinified, filesReused } = await walkAndExtract(projectRoot, {
+): Promise<StructgraphIndexReport> {
+  const { files, filesSkipped, filesMinified, filesReused, engine, issues } = await walkAndExtract(projectRoot, {
     exclude: config.exclude,
     respectGitignore: config.respectGitignore,
     skipMinified: config.skipMinified,
@@ -877,15 +883,15 @@ async function runIndex(
   const graph = resolveWorkspace(files, indexedAt)
   signal?.throwIfAborted()
 
-  const databasePath = join(projectRoot, DATABASE_RELATIVE_PATH)
-  await writeGraph(databasePath, {
-    files, nodes: graph.nodes, edges: graph.edges, unresolved: graph.unresolved, filesMinified, indexedAt,
+  const paths = graphPaths(projectRoot)
+  await writeGraph(paths.database, {
+    files, nodes: graph.nodes, edges: graph.edges, unresolved: graph.unresolved, filesMinified, indexedAt, engine, issues,
   })
 
   // The graph is back, so the recorded reason for its absence is no longer true. Cleared here rather
   // than in `index()` because the watch path reaches this function without going through it; the
   // deletion tolerates absence, which is the common case on a healthy workspace.
-  await rm(join(projectRoot, INDEX_FAILURE_RELATIVE_PATH), { force: true })
+  await rm(paths.failure, { force: true })
 
   // Only after the graph is in place: the cache records the extractions this run actually committed,
   // so a run that failed before writing its graph leaves the previous cache — and the mtimes it was
@@ -909,15 +915,16 @@ async function runIndex(
     unresolvedCount: graph.unresolved.length,
     unresolvedLikelyInternalCount: graph.unresolved.filter(ref => !ref.likelyExternal).length,
     languages,
+    engine,
   }
 }
 
 /**
- * Record why a run failed beside the graph, so a later `codegraph status` can explain an absent index.
+ * Record why a run failed beside the graph, so a later `structgraph status` can explain an absent index.
  *
  * Best-effort by design: the run has already failed, and a diagnostic that cannot be written must not
- * replace that failure with a different one. `mkdir` is recursive because `.codegraph` itself may not
- * exist yet — a run that failed early never got as far as creating it. The record itself goes through
+ * replace that failure with a different one. `mkdir` is recursive because the graph directory itself
+ * may not exist yet — a run that failed early never got as far as creating it. The record itself goes through
  * {@link writeJsonAtomically}: `status` reads this file synchronously while another run may be
  * rewriting it, and a reader must never see a half-written record.
  * @param root - absolute workspace path.
@@ -934,14 +941,14 @@ async function writeIndexFailure(
     // A root that does not exist is not a workspace: writing the record there would create the very
     // directory the failed run reported as missing. Only the console line covers that case.
     if (!existsSync(root)) return
-    const target = join(root, INDEX_FAILURE_RELATIVE_PATH)
+    const target = graphPaths(root).failure
     await mkdir(dirname(target), { recursive: true })
     await writeJsonAtomically(target, failure)
   } catch (error) {
-    // A read-only workspace, or a file where `.codegraph` belongs. The caller still sees the original
+    // A read-only workspace, or a file where the graph directory belongs. The caller still sees the original
     // failure — this record was only ever a diagnostic, never a precondition for reporting anything —
     // but a diagnostic that could not be written is itself worth one line rather than silence.
-    console.error(`codegraph-tree-sitter: could not record the indexing failure for ${root}: ${describeFailure(error)}`)
+    console.error(`structgraph-tree-sitter: could not record the indexing failure for ${root}: ${describeFailure(error)}`)
   }
 }
 
@@ -961,6 +968,6 @@ function describeFailure(reason: unknown): string {
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
 function assertPositiveInteger(field: string, value: number): void {
   if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`codegraph-tree-sitter: ${field} must be a positive integer`)
+    throw new Error(`structgraph-tree-sitter: ${field} must be a positive integer`)
   }
 }

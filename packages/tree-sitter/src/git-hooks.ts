@@ -6,22 +6,22 @@
  * Deliberately just a library function, never wired into plugin load or exposed as a model-visible
  * tool: `.git/hooks/*` is shared, ambient state that outlives this plugin and can collide with a
  * user's other tooling (husky, lint-staged, ...) — installing it automatically, or letting a model
- * decide to install it, is a materially bigger blast radius than the `.codegraph/` cache this package
+ * decide to install it, is a materially bigger blast radius than the graph cache this package
  * otherwise owns outright. A caller wires this in deliberately, from their own init script.
  *
  * Resolving *which* `hooksDir` to use — including the "worktrees share one hooks directory" case — is
  * the caller's job, composed from {@link detectWorktree} in `worktree.ts`; this module only ever
  * touches the one directory path it is given.
- * @module dsh-plugin-codegraph-tree-sitter/git-hooks
+ * @module dsh-plugin-structgraph-tree-sitter/git-hooks
  */
 
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** Marks the start of this package's block inside a hook script. */
-export const HOOK_MARKER_BEGIN = '# >>> dsh-plugin-codegraph sync >>>'
+export const HOOK_MARKER_BEGIN = '# >>> dsh-plugin-structgraph sync >>>'
 /** Marks the end of this package's block inside a hook script. */
-export const HOOK_MARKER_END = '# <<< dsh-plugin-codegraph sync <<<'
+export const HOOK_MARKER_END = '# <<< dsh-plugin-structgraph sync <<<'
 
 /** The git hook names this module installs into: every point a working tree can change via git. */
 const HOOK_NAMES = ['post-checkout', 'post-merge', 'post-commit', 'post-rewrite'] as const

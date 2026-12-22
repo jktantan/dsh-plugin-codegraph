@@ -3,14 +3,14 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Codegraph, { CodegraphNodeId } from 'dsh-plugin-codegraph-service'
-import type { CodegraphError } from 'dsh-plugin-codegraph-service'
-import * as CodegraphSqlite from '../src/index.ts'
+import Structgraph, { StructgraphNodeId } from 'dsh-plugin-structgraph-service'
+import type { StructgraphError } from 'dsh-plugin-structgraph-service'
+import * as StructgraphSqlite from '../src/index.ts'
 import { DATABASE_RELATIVE_PATH, GraphPool, databasePath, openGraph } from '../src/database.ts'
 import { toEdge, toFile, toNode } from '../src/rows.ts'
-import { ftsPhrase, likeAnywhere } from '../src/sql.ts'
+import { ftsPhrase, likeAnywhere, normalizeScope } from '../src/sql.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
-import { files, impact, node, relations, search, status, trace } from '../src/queries.ts'
+import { changed, files, impact, node, relations, search, status, tests as testsQuery, trace } from '../src/queries.ts'
 import { seedProject, writeGraphAt } from './fixture.ts'
 
 const roots: string[] = []
@@ -62,14 +62,14 @@ describe('graph database', () => {
     const root = await project({})
     await rm(databasePath(root))
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_UNAVAILABLE' }),
+      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_UNAVAILABLE' }),
     )
   })
 
   it('refuses a graph written in another format version', async () => {
     const root = await project({ formatVersion: 3 })
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_UNSUPPORTED_FORMAT' }),
+      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_UNSUPPORTED_FORMAT' }),
     )
   })
 
@@ -79,7 +79,7 @@ describe('graph database', () => {
     db.exec('DELETE FROM schema_versions')
     db.close()
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_MALFORMED_INDEX' }),
+      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_MALFORMED_INDEX' }),
     )
   })
 
@@ -97,13 +97,17 @@ describe('graph database', () => {
     pool.close()
     expect(() => b.prepare('SELECT 1')).toThrow(/not open/)
     expect(() => pool.acquire(first)).toThrow(
-      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_DISPOSED' }),
+      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_DISPOSED' }),
     )
   })
 })
 
 describe('connection identity', () => {
-  it('reopens once the graph on disk is replaced, closing the stale connection', async () => {
+  // These two cases model POSIX unlink semantics: a file can be replaced or removed while a
+  // connection to the old inode stays open. Windows refuses both (EBUSY) until every handle is
+  // closed, so the pool can never be caught holding the superseded file there; the Windows
+  // contract is the store's close-then-forget lifecycle, pinned by the test below.
+  it.skipIf(process.platform === 'win32')('reopens once the graph on disk is replaced, closing the stale connection', async () => {
     const root = await project(SEED)
     const pool = new GraphPool(4)
     const original = pool.acquire(root)
@@ -123,7 +127,7 @@ describe('connection identity', () => {
     pool.close()
   })
 
-  it('keeps serving the cached connection when the path is transiently unstatable', async () => {
+  it.skipIf(process.platform === 'win32')('keeps serving the cached connection when the path is transiently unstatable', async () => {
     const root = await project(SEED)
     const pool = new GraphPool(4)
     const original = pool.acquire(root)
@@ -134,6 +138,23 @@ describe('connection identity', () => {
 
     expect(pool.acquire(root) === original).toBe(true)
     expect(() => original.prepare('SELECT 1')).not.toThrow()
+    pool.close()
+  })
+
+  it.skipIf(process.platform !== 'win32')('reopens after the store forgets its handle, the only way Windows lets the graph be replaced', async () => {
+    const root = await project(SEED)
+    const pool = new GraphPool(4)
+    const original = pool.acquire(root)
+
+    // The store's query path closes and forgets its connection in `finally` (see sqlite/src/index.ts);
+    // without that release the fixture's unlink fails EBUSY and the writer cannot install a new graph.
+    pool.forget(root)
+    await writeGraphAt(root, { nodes: [{ id: 'fn:only', kind: 'function', name: 'only', filePath: 'src/only.ts' }] })
+
+    const reopened = pool.acquire(root)
+    expect(reopened === original).toBe(false)
+    expect(() => original.prepare('SELECT 1')).toThrow(/not open/)
+    expect(node(reopened, { operation: 'node', ...AT(root), symbol: 'only', limit: 5 }).node).not.toBeNull()
     pool.close()
   })
 })
@@ -190,6 +211,14 @@ describe('query text escaping', () => {
 
   it('escapes LIKE wildcards so they match literally', () => {
     expect(likeAnywhere('a_b%c\\d')).toBe('%a\\_b\\%c\\\\d%')
+  })
+
+  it('normalizes a project-relative scope and drops whole-project spellings', () => {
+    expect(normalizeScope(undefined)).toBeUndefined()
+    expect(normalizeScope('')).toBeUndefined()
+    expect(normalizeScope('./')).toBeUndefined()
+    expect(normalizeScope('.')).toBeUndefined()
+    expect(normalizeScope('./src\\util///')).toBe('src/util')
   })
 })
 
@@ -299,7 +328,7 @@ describe('graph queries', () => {
   it('stops a trace sweep at its visit budget', async () => {
     const root = await project(SEED)
     const db = openGraph(root)
-    const paths = walkTrace(db, CodegraphNodeId('fn:main'), CodegraphNodeId('fn:orphan'), 5, 3, 1)
+    const paths = walkTrace(db, StructgraphNodeId('fn:main'), StructgraphNodeId('fn:orphan'), 5, 3, 1)
     expect(paths).toEqual([])
     db.close()
   })
@@ -339,6 +368,171 @@ describe('graph queries', () => {
     expect(emptyStatus.staleFileCount).toBe(0)
     expect(emptyStatus.staleFileCountTruncated).toBe(false)
     emptyDb.close()
+  })
+})
+
+/** One production declaration, one production caller and one test caller of it. */
+const TEST_SEED = {
+  nodes: [
+    { id: 'file:lib', kind: 'file', name: 'lib.ts', qualifiedName: 'src/lib.ts', filePath: 'src/lib.ts' },
+    { id: 'fn:target', kind: 'function', name: 'target', filePath: 'src/lib.ts', isExported: true },
+    { id: 'fn:prodCaller', kind: 'function', name: 'prodCaller', filePath: 'src/app.ts' },
+    { id: 'file:app', kind: 'file', name: 'app.ts', qualifiedName: 'src/app.ts', filePath: 'src/app.ts' },
+    { id: 'file:test', kind: 'file', name: 'lib.test.ts', qualifiedName: 'tests/lib.test.ts', filePath: 'tests/lib.test.ts', isTest: true },
+    { id: 'fn:testCaller', kind: 'function', name: 'testCaller', filePath: 'tests/lib.test.ts', isTest: true },
+  ],
+  edges: [
+    { source: 'file:lib', target: 'fn:target', kind: 'contains' },
+    { source: 'file:app', target: 'fn:prodCaller', kind: 'contains' },
+    { source: 'fn:prodCaller', target: 'fn:target', kind: 'calls', line: 2 },
+    { source: 'file:test', target: 'fn:testCaller', kind: 'contains' },
+    { source: 'fn:testCaller', target: 'fn:target', kind: 'calls', line: 4 },
+  ],
+  files: [
+    { path: 'src/lib.ts', nodeCount: 1 },
+    { path: 'src/app.ts', nodeCount: 1 },
+    { path: 'tests/lib.test.ts', nodeCount: 1, isTest: true },
+  ],
+}
+
+const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: string, depth: number) =>
+  walkImpact(db, origin, depth, 100)
+
+describe('test awareness and change surface', () => {
+  it('exposes test markers on nodes and files', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    expect(node(db, { operation: 'node', ...AT(root), symbol: 'testCaller', limit: 5 }).node?.isTest).toBe(true)
+    expect(node(db, { operation: 'node', ...AT(root), symbol: 'target', limit: 5 }).node?.isTest).toBeUndefined()
+    const listed = files(db, { operation: 'files', ...AT(root), limit: 10 })
+    expect(listed.files.find(file => file.path === 'tests/lib.test.ts')?.isTest).toBe(true)
+    expect(listed.files.find(file => file.path === 'src/lib.ts')?.isTest).toBeUndefined()
+    db.close()
+  })
+
+  it('distinguishes test callers in impact and reports counts', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const result = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    const names = result.entries.map(entry => entry.node.name).sort()
+    expect(names).toEqual(['prodCaller', 'testCaller'])
+    expect(result.entries.find(entry => entry.node.name === 'testCaller')?.isTest).toBe(true)
+    expect(result.entries.find(entry => entry.node.name === 'prodCaller')?.isTest).toBeUndefined()
+    expect(result.productionCount).toBe(1)
+    expect(result.testCount).toBe(1)
+    db.close()
+  })
+
+  it('lists only dependent tests through the tests operation', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const result = testsQuery(db, { operation: 'tests', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(result.kind).toBe('tests')
+    expect(result.subject?.name).toBe('target')
+    expect(result.tests.map(entry => entry.node.name)).toEqual(['testCaller'])
+    expect(result.tests[0]?.isTest).toBe(true)
+    expect(result.total).toBe(1)
+    expect(result.truncated).toBe(false)
+    db.close()
+  })
+
+  it('maps explicit changed files to declarations and groups their affected callers', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const result = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.kind).toBe('changed')
+    expect(result.source).toBe('files')
+    expect(result.files).toEqual([
+      expect.objectContaining({ path: 'src/lib.ts', indexed: true }),
+    ])
+    expect(result.files[0]?.symbols.map(symbol => symbol.name)).toEqual(['target'])
+    expect(result.entries.map(entry => entry.node.name).sort()).toEqual(['prodCaller', 'testCaller'])
+    expect(result.testCount).toBe(1)
+    expect(result.productionCount).toBe(1)
+    expect(result.total).toBe(2)
+    expect(result.ambiguous).toBe(false)
+    db.close()
+  })
+
+  it('reports an unindexed changed file without inventing symbols', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const result = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/new.ts'], source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.files).toEqual([{ path: 'src/new.ts', indexed: false, symbols: [] }])
+    expect(result.entries).toEqual([])
+    expect(result.testCount).toBe(0)
+    expect(result.productionCount).toBe(0)
+    db.close()
+  })
+
+  it('falls back to stale indexed files when no changed paths are supplied', async () => {
+    const root = await project({
+      ...TEST_SEED,
+      files: [
+        { path: 'src/lib.ts', nodeCount: 1, text: 'export function target() {}\n', modifiedAt: 1 },
+        { path: 'src/app.ts', nodeCount: 1, text: 'export function prodCaller() {}\n' },
+        { path: 'tests/lib.test.ts', nodeCount: 1, text: 'testCaller()\n', isTest: true },
+      ],
+    })
+    const db = openGraph(root)
+    const result = changed(db, { operation: 'changed', ...AT(root), depth: 5, limit: 10 }, impactWalk(db))
+    expect(result.source).toBe('staleness')
+    expect(result.files.map(file => file.path)).toEqual(['src/lib.ts'])
+    expect(result.entries.map(entry => entry.node.name).sort()).toEqual(['prodCaller', 'testCaller'])
+    db.close()
+  })
+
+  it('lists skipped, excluded and parse-error paths with reasons through files and status', async () => {
+    const root = await project({
+      ...TEST_SEED,
+      issues: [
+        { path: 'node_modules/', reason: 'excluded', detail: 'node_modules is excluded', indexed: false },
+        { path: 'src/broken.ts', reason: 'parse_error', detail: 'syntax error', indexed: true },
+        { path: 'src/huge.ts', reason: 'too_large', detail: 'exceeds maxFileBytes', indexed: false },
+      ],
+    })
+    const db = openGraph(root)
+    const all = files(db, { operation: 'files', ...AT(root), limit: 10 })
+    expect(all.issueTotal).toBe(3)
+    expect(all.issuesTruncated).toBe(false)
+    expect(all.issues?.map(issue => [issue.path, issue.reason, issue.indexed]).sort()).toEqual([
+      ['node_modules/', 'excluded', false],
+      ['src/broken.ts', 'parse_error', true],
+      ['src/huge.ts', 'too_large', false],
+    ])
+    const scoped = files(db, { operation: 'files', ...AT(root), path: 'src/', limit: 10 })
+    expect(scoped.issues?.map(issue => issue.path).sort()).toEqual(['src/broken.ts', 'src/huge.ts'])
+    const capped = files(db, { operation: 'files', ...AT(root), limit: 1 })
+    expect(capped.issueTotal).toBe(3)
+    expect(capped.issues).toHaveLength(1)
+    expect(capped.issuesTruncated).toBe(true)
+    const report = status(db, root, 100)
+    expect(report.fileIssueCount).toBe(3)
+    expect(report.fileIssueCounts).toEqual({ excluded: 1, parse_error: 1, too_large: 1 })
+    db.close()
+  })
+
+  it('still serves graphs written before the test and issue tables existed', async () => {
+    const root = await project(TEST_SEED)
+    const writer = new DatabaseSync(databasePath(root))
+    writer.exec('DROP TABLE test_nodes; DROP TABLE test_files; DROP TABLE file_issues;')
+    writer.close()
+    const db = openGraph(root)
+    const listed = files(db, { operation: 'files', ...AT(root), limit: 10 })
+    expect(listed.files).toHaveLength(3)
+    expect(listed.issues).toBeUndefined()
+    expect(node(db, { operation: 'node', ...AT(root), symbol: 'testCaller', limit: 5 }).node?.isTest).toBeUndefined()
+    const surface = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(surface.entries).toHaveLength(2)
+    expect(surface.testCount).toBe(0)
+    const related = testsQuery(db, { operation: 'tests', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(related.tests).toEqual([])
+    expect(status(db, root, 100).fileIssueCount ?? 0).toBe(0)
+    db.close()
   })
 })
 
@@ -402,46 +596,56 @@ describe('the store plugin', () => {
   async function mount(config?: Record<string, unknown>): Promise<Context> {
     const ctx = new Context()
     context = ctx
-    await ctx.plugin(Codegraph)
-    await ctx.plugin(CodegraphSqlite, config)
+    await ctx.plugin(Structgraph)
+    await ctx.plugin(StructgraphSqlite, config)
     return ctx
   }
 
   it('serves every operation for a project it indexes', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root })).resolves
+    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root })).resolves
       .toMatchObject({ fileCount: 3 })
-    await expect(ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })).resolves
+    await expect(ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'search' })
-    await expect(ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'main', limit: 5 })).resolves
+    await expect(ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'node' })
-    await expect(ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 5 })).resolves
+    await expect(ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 5 })).resolves
       .toMatchObject({ kind: 'callers' })
-    await expect(ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'main', limit: 5 })).resolves
+    await expect(ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'callees' })
-    await expect(ctx.codegraph.query({ operation: 'impact', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
+    await expect(ctx.structgraph.query({ operation: 'impact', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
       .resolves.toMatchObject({ kind: 'impact' })
-    await expect(ctx.codegraph.query({ operation: 'trace', projectRoot: root, from: 'main', to: 'helper', maxDepth: 3, maxPaths: 2 }))
+    await expect(ctx.structgraph.query({ operation: 'trace', projectRoot: root, from: 'main', to: 'helper', maxDepth: 3, maxPaths: 2 }))
       .resolves.toMatchObject({ kind: 'trace' })
-    await expect(ctx.codegraph.query({ operation: 'files', projectRoot: root, limit: 5 })).resolves
+    await expect(ctx.structgraph.query({ operation: 'outline', projectRoot: root, file: 'src/app.ts', limit: 5 }))
+      .resolves.toMatchObject({ kind: 'outline' })
+    await expect(ctx.structgraph.query({ operation: 'symbol_at', projectRoot: root, file: 'src/app.ts', line: 2 }))
+      .resolves.toMatchObject({ kind: 'symbol_at' })
+    await expect(ctx.structgraph.query({ operation: 'unresolved', projectRoot: root, limit: 5 }))
+      .resolves.toMatchObject({ kind: 'unresolved' })
+    await expect(ctx.structgraph.query({ operation: 'changed', projectRoot: root, files: ['src/app.ts'], depth: 1, limit: 5 }))
+      .resolves.toMatchObject({ kind: 'changed' })
+    await expect(ctx.structgraph.query({ operation: 'tests', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
+      .resolves.toMatchObject({ kind: 'tests' })
+    await expect(ctx.structgraph.query({ operation: 'files', projectRoot: root, limit: 5 })).resolves
       .toMatchObject({ kind: 'files' })
   })
 
   it('claims only roots that carry a graph', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root })).resolves.toBeDefined()
-    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: join(root, 'nowhere') }))
+    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root })).resolves.toBeDefined()
+    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: join(root, 'nowhere') }))
       .rejects.toThrow(/no code-graph store indexes/)
   })
 
   it('takes its store id from configuration', async () => {
     const root = await project(SEED)
     const ctx = await mount({ storeId: 'first' })
-    await ctx.plugin(CodegraphSqlite, { storeId: 'second' })
+    await ctx.plugin(StructgraphSqlite, { storeId: 'second' })
     // Two stores now claim the same root, which the seam refuses to arbitrate.
-    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root }))
+    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root }))
       .rejects.toThrow(/first, second/)
   })
 
@@ -456,11 +660,11 @@ describe('the store plugin', () => {
   it('closes its connections when the plugin unloads', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await ctx.codegraph.query({ operation: 'status', projectRoot: root })
+    await ctx.structgraph.query({ operation: 'status', projectRoot: root })
     await ctx.fiber.dispose()
     context = undefined
     // The graph file is no longer held open, so the project directory can be removed on Windows too.
-    await expect(writeFile(join(root, '.codegraph', 'probe'), 'ok')).resolves.toBeUndefined()
+    await expect(writeFile(join(root, '.structgraph', 'probe'), 'ok')).resolves.toBeUndefined()
   })
 })
 
@@ -540,10 +744,10 @@ describe('trace sweeps over branching graphs', () => {
   it('enumerates every shortest route and stops at maxPaths', async () => {
     const root = await project(BRANCHES)
     const db = openGraph(root)
-    const both = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:end'), 4, 5, 100)
+    const both = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:end'), 4, 5, 100)
     expect(both.map(path => path.map(step => step.node)))
       .toEqual([['fn:left', 'fn:end'], ['fn:right', 'fn:end']])
-    const capped = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:end'), 4, 1, 100)
+    const capped = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:end'), 4, 1, 100)
     expect(capped).toHaveLength(1)
     db.close()
   })
@@ -551,7 +755,7 @@ describe('trace sweeps over branching graphs', () => {
   it('returns the routes it already found when the budget runs out mid-sweep', async () => {
     const root = await project(BRANCHES)
     const db = openGraph(root)
-    const paths = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:left'), 4, 5, 2)
+    const paths = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:left'), 4, 5, 2)
     expect(paths.map(path => path.map(step => step.node))).toEqual([['fn:left']])
     db.close()
   })
@@ -600,7 +804,7 @@ describe('values at the edges of the durable format', () => {
       files: [{ path: 'a.ts', nodeCount: 2 }],
     })
     const db = openGraph(root)
-    const paths = walkTrace(db, CodegraphNodeId('file:a'), CodegraphNodeId('fn:inner'), 2, 2, 100)
+    const paths = walkTrace(db, StructgraphNodeId('file:a'), StructgraphNodeId('fn:inner'), 2, 2, 100)
     expect(paths[0]?.[0]?.edge.line).toBeUndefined()
     expect(paths[0]?.[0]?.edge.column).toBeUndefined()
     db.close()
@@ -611,7 +815,7 @@ describe('trace path budgets at their boundary', () => {
   it('enumerates nothing when asked for zero paths', async () => {
     const root = await project(SEED)
     const db = openGraph(root)
-    expect(walkTrace(db, CodegraphNodeId('fn:main'), CodegraphNodeId('fn:helper'), 3, 0, 100)).toEqual([])
+    expect(walkTrace(db, StructgraphNodeId('fn:main'), StructgraphNodeId('fn:helper'), 3, 0, 100)).toEqual([])
     db.close()
   })
 })

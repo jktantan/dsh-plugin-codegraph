@@ -13,6 +13,11 @@
       "isExported": false,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "interface Item",
+      "docstring": null,
+      "typeParameters": [],
       "decorators": []
     },
     {
@@ -28,6 +33,13 @@
       "isExported": true,
       "isAsync": false,
       "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "export function List<T extends Item>({ items }: { items: T[] })",
+      "docstring": null,
+      "typeParameters": [
+        "T extends Item"
+      ],
       "decorators": []
     }
   ],
@@ -61,5 +73,15 @@
       "specifier": "react"
     }
   ],
-  "heritage": []
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": [
+    {
+      "sourceKey": "4:7",
+      "targetName": "Item",
+      "line": 5,
+      "column": 31,
+      "relation": "references"
+    }
+  ]
 }

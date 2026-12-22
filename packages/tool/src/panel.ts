@@ -1,43 +1,33 @@
 /**
- * Host-side HTTP routes behind the Settings "代码图谱" panel.
+ * Host-side HTTP routes behind the session composer's code-graph status entry.
  *
- * Why the tool package owns them: the panel shows the very state this package already reads for its
+ * Why the tool package owns them: the entry shows the very state this package already reads for its
  * prompt section (the `status.json` sidecar, via `readIndexStatus`) and triggers the very indexer the
- * model-facing tool calls (`ctx.codegraph.index`). A separate host package would have to duplicate
+ * model-facing tool calls (`ctx.structgraph.index`). A separate host package would have to duplicate
  * that knowledge; here the routes add only a browser-facing entry point, never a second source of
  * truth.
  *
- * The table is deliberately tiny and fixed. `root` is the only browser-supplied input, and it may
- * name any absolute directory — the panel exists to inspect workspaces the current session is not
- * in. Every path-derived read is therefore one constant relative path joined under a validated root;
- * no caller-supplied filename ever reaches `join`, which is what keeps "show me this workspace's
- * status" from becoming an arbitrary-file-read primitive.
+ * The table is deliberately tiny and fixed. `root` is the only browser-supplied input: the composer
+ * entry sends the active session's workspace, never a typed path. The route still validates the
+ * value and reads only paths derived by `graphPaths(root)`; no caller-supplied filename ever reaches
+ * `join`, which keeps "show me this workspace's status" from becoming an arbitrary-file-read
+ * primitive.
  *
  * Both routes are registered through conditional injection (`ctx.inject(['webServer'], …)`): a host
- * profile without the web server is a normal deployment, not an error, and losing the panel must not
- * hide the model-facing tools that share this plugin's `apply`.
- * @module dsh-plugin-codegraph-tool/panel
+ * profile without the web server is a normal deployment, not an error, and losing the composer
+ * entry must not hide the model-facing tools that share this plugin's `apply`.
+ * @module dsh-plugin-structgraph-tool/panel
  */
 
 import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { INDEX_STATUS_RELATIVE_PATH } from 'dsh-plugin-codegraph-service'
-import type { IndexStatusFile } from 'dsh-plugin-codegraph-service'
-import { readIndexStatus } from './status-hint.ts'
+import { graphPaths } from 'dsh-plugin-structgraph-service'
+import type { IndexFailureFile, IndexStatusFile } from 'dsh-plugin-structgraph-service'
+import { readIndexFailureFile, readIndexStatus } from './status-hint.ts'
 
 /** Path prefix every panel route lives under. The browser client hardcodes the same string. */
-export const PANEL_ROUTE_PREFIX = '/dsh-plugin-codegraph/api'
-
-/**
- * Path of the graph itself, relative to a project root.
- *
- * Mirrors the private constant in `status-hint.ts`, which is not exported. It is used here only to
- * tell "never indexed" apart from "indexed by a run that predates the summary sidecar" — the same
- * distinction the prompt line makes, because collapsing the middle case into "no index" would invite
- * a rebuild of a graph that is already there.
- */
-const GRAPH_RELATIVE_PATH = '.codegraph/codegraph.db'
+export const PANEL_ROUTE_PREFIX = '/dsh-plugin-structgraph/api'
 
 /**
  * Largest request body accepted by `reindex`, in bytes.
@@ -118,18 +108,24 @@ export interface PanelWebServer {
 export interface PanelStateResponse {
   /** This answer carries data. */
   readonly ok: true
-  /**
-   * The workspace this answer describes — echoed back because the caller may not have named one.
-   * A `state` request without `root` resolves to the open session's workspace, and the client shows
-   * this value rather than leaving the box empty.
-   */
-  readonly root?: string
+  /** The workspace this answer describes, echoed back so the client can name its source. */
+  readonly root: string
   /**
    * The persisted summary, returned as-is so the client renders what the indexer wrote. The sidecar
    * carries no language breakdown, so the client omits that row rather than showing an empty label;
    * deriving one is more work than this route — a fixed relative-path file read — is meant to do.
    */
   readonly status: IndexStatusFile
+  /**
+   * Files the store found modified or missing since the index was built, or `null` when no store
+   * could answer. `null` is deliberately distinct from `0`: an unavailable freshness check must not
+   * be rendered as "up to date".
+   */
+  readonly staleFileCount: number | null
+  /** Whether {@link staleFileCount} is a lower bound because the store stopped checking early. */
+  readonly staleFileCountTruncated: boolean
+  /** The newest recorded indexing failure, or `null` when there is no trustworthy failure record. */
+  readonly failure: IndexFailureFile | null
 }
 
 /** A `POST /reindex` answer: one indexing run finished. */
@@ -140,6 +136,9 @@ export interface PanelReindexResponse {
   readonly message: string
 }
 
+/** Why a workspace has no readable index summary. */
+export type PanelStateFailureReason = 'missing' | 'legacy' | 'unreadable'
+
 /** The answer every failed route call carries, whatever its HTTP status. */
 export interface PanelErrorResponse {
   /** No data accompanies this answer. */
@@ -148,6 +147,14 @@ export interface PanelErrorResponse {
   readonly root?: string
   /** One line the panel shows verbatim. */
   readonly message: string
+  /**
+   * The state failure this answer describes. `missing` and `legacy` both render as "not built" and
+   * offer a first build; `unreadable` renders as a failure the user can retry. Absent on answers
+   * that are not about a workspace's index (bad input, unknown route).
+   */
+  readonly reason?: PanelStateFailureReason
+  /** The newest recorded indexing failure for the workspace, when the route reached that point. */
+  readonly failure?: IndexFailureFile | null
 }
 
 /** Any JSON body these routes can write. */
@@ -176,7 +183,7 @@ const activeReindexes = new Set<string>()
  * and a profile without the service simply never runs the callback. The try/catch is defence for an
  * exotic context whose `inject` rejects synchronously; the panel is optional, so it must never fail
  * plugin startup.
- * @param ctx - the plugin context (must carry `codegraph`; `webServer` is optional).
+ * @param ctx - the plugin context (must carry `structgraph`; `webServer` is optional).
  * @param config - the resolved plugin configuration.
  */
 export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
@@ -190,11 +197,11 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
           path: PANEL_ROUTE_PREFIX,
           handler: (req, res) => handleRequest(ctx, req, res),
         }),
-        'codegraph: settings panel api',
+        'structgraph: composer status api',
       )
     })
   } catch (error) {
-    console.warn('[codegraph] webServer service unavailable; the settings panel cannot load its data:', error)
+    console.warn('[structgraph] webServer service unavailable; the composer status entry cannot load its data:', error)
   }
 }
 
@@ -205,7 +212,7 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
  * every failure this module can foresee is turned into its own JSON answer here; the catch-all only
  * covers a malformed request target or a defect, and exists so the client still gets the `ok:false`
  * shape it knows how to display.
- * @param ctx - the plugin context carrying `codegraph`.
+ * @param ctx - the plugin context carrying `structgraph`.
  * @param req - the incoming request.
  * @param res - the response to write.
  * @returns settles once the response is written.
@@ -218,14 +225,15 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
     const route = url.pathname.slice(PANEL_ROUTE_PREFIX.length).replace(/\/+$/u, '')
     const method = (req.method ?? 'GET').toUpperCase()
     if (route === '/state' && method === 'GET') {
-      const requested = url.searchParams.get('root')
-      // No `root` means "whatever session is open here": the panel is reachable from the settings
-      // page of a running session, so making the user retype its own path is friction with no
-      // purpose. An explicit value (stored from a previous visit, or typed) still wins.
-      const root = requested === null || requested.trim() === ''
-        ? currentWorkspace(ctx)
-        : workspaceRoot(requested)
-      respond(res, root === undefined ? invalidRoot() : stateResult(root))
+      // The composer entry supplies the active session's workspace itself. There is no server-side
+      // fallback to "some open session": that could describe a workspace other than the one whose
+      // stats row was clicked. A request without a root is a client defect, not a guessable default.
+      const root = workspaceRoot(url.searchParams.get('root'))
+      if (root === undefined) {
+        respond(res, invalidRoot())
+        return
+      }
+      respond(res, await stateResult(ctx, root))
       return
     }
     if (route === '/reindex' && method === 'POST') {
@@ -239,51 +247,56 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
 }
 
 /**
- * The workspace the panel should describe when the caller names none.
+ * Read the workspace's persisted indexing summary, its freshness, and its last failure.
  *
- * Read through the host's agent registry rather than the plugin's own state: the panel is mounted
- * inside a running session, and the agent that session belongs to already carries its `cwd`. The
- * last registered agent wins — agents are appended in creation order, so the newest one is the most
- * likely "the session the user is looking at" — and a workspace that appears twice is reported once.
- *
- * Structural typing on purpose: this module must not depend on `@deepseek-ai/dsh-agent` just to read
- * one string, and a composition without the service simply gets `undefined` (the client then asks
- * for a path, which is the old behaviour).
- * @param ctx - the plugin context.
- * @returns the absolute workspace path, or `undefined` when no session has one.
- */
-function currentWorkspace(ctx: Context): string | undefined {
-  const agents = (ctx as unknown as { agents?: { list?: () => readonly unknown[] } }).agents
-  const registered = agents?.list?.() ?? []
-  for (let index = registered.length - 1; index >= 0; index -= 1) {
-    const session = (registered[index] as { session?: { header?: { cwd?: unknown } } } | undefined)?.session
-    const cwd = session?.header?.cwd
-    if (typeof cwd === 'string' && cwd.trim() !== '') return cwd
-  }
-  return undefined
-}
-
-/**
- * Read the workspace's persisted indexing summary.
+ * The sidecar stays the source of the displayed counts: it is what this installation's indexer last
+ * wrote, engine telemetry included. Freshness is the one field the sidecar lacks — only a store can
+ * compare the indexed mtimes with the filesystem — so `ctx.structgraph.query` supplies it. A store
+ * that cannot answer leaves the count as `null`, never as zero, while the rest of the summary stays
+ * useful.
+ * @param ctx - the plugin context carrying `structgraph`.
  * @param root - an already validated absolute workspace root.
  * @returns the status answer, or the failure that explains why there is none.
  */
-function stateResult(root: string): RouteResult {
+async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
+  const failure = readIndexFailureFile(root) ?? null
   const status = readIndexStatus(root)
-  if (status !== undefined) return { code: 200, body: { ok: true, root, status } }
-  if (existsSync(join(root, INDEX_STATUS_RELATIVE_PATH))) {
-    // The file is there but the read or the shape check rejected it: corrupt, truncated, or written by
-    // something other than an indexer. A rebuild is the only repair the panel can offer.
-    return { code: 400, body: { ok: false, message: '索引状态文件无法解析，先跑一次 codegraph_index 重建' } }
+  if (status !== undefined) {
+    let staleFileCount: number | null = null
+    let staleFileCountTruncated = false
+    try {
+      const current = await ctx.structgraph.query({ operation: 'status', projectRoot: root })
+      staleFileCount = current.staleFileCount
+      staleFileCountTruncated = current.staleFileCountTruncated
+    } catch {
+      // The sidecar still describes the last completed build. "Freshness unknown" is a weaker
+      // answer than failing the whole status card, and is rendered as a placeholder, not as zero.
+    }
+    return {
+      code: 200,
+      body: { ok: true, root, status, staleFileCount, staleFileCountTruncated, failure },
+    }
   }
+  const paths = graphPaths(root)
+  if (existsSync(paths.status)) {
+    // The file is there but the read or the shape check rejected it: corrupt, truncated, or written by
+    // something other than an indexer. A rebuild is the only repair the status entry can offer.
+    return {
+      code: 400,
+      body: { ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 structgraph_index 重建', failure },
+    }
+  }
+  const legacy = existsSync(paths.database)
   return {
     code: 404,
     body: {
       ok: false,
       root,
-      message: existsSync(join(root, GRAPH_RELATIVE_PATH))
-        ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建'
-        : '这个工作区还没有索引，先跑一次 codegraph_index',
+      reason: legacy ? 'legacy' : 'missing',
+      message: legacy
+        ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建'
+        : '这个工作区还没有索引，先跑一次 structgraph_index',
+      failure,
     },
   }
 }
@@ -294,7 +307,7 @@ function stateResult(root: string): RouteResult {
  * The in-flight set is process-wide and keyed by the resolved root: two browser tabs, or one
  * double-clicked button, must not start two runs over the same files. The entry is dropped in a
  * `finally` so a failed run does not lock the workspace until restart.
- * @param ctx - the plugin context carrying `codegraph`.
+ * @param ctx - the plugin context carrying `structgraph`.
  * @param req - the request whose body names the workspace.
  * @returns the reindex answer.
  */
@@ -308,7 +321,7 @@ async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResu
   }
   activeReindexes.add(root)
   try {
-    const report = await ctx.codegraph.index(root)
+    const report = await ctx.structgraph.index(root)
     return {
       code: 200,
       body: { ok: true, message: `已重建：${report.filesIndexed} 文件 / ${report.nodeCount} 符号` },

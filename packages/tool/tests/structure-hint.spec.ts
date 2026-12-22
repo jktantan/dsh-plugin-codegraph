@@ -99,6 +99,20 @@ describe('looksLikeStructureQuestion', () => {
     expect(looksLikeStructureQuestion('把这个按钮颜色改成蓝色')).toBe(false)
     expect(looksLikeStructureQuestion('跑一下测试')).toBe(false)
   })
+
+  it('matches editing and refactoring instructions, not only questions', () => {
+    for (const text of [
+      '帮我重构查询层',
+      '把 resolveSymbol 重命名一下',
+      '拆分这个模块，再补上测试',
+      '把这个函数调整一下参数',
+      'rename the helper and replace its callers',
+      'fix the stale-index branch',
+      'migrate this call site',
+    ]) {
+      expect(looksLikeStructureQuestion(text), text).toBe(true)
+    }
+  })
 })
 
 describe('lastStructureUserText', () => {
@@ -151,7 +165,23 @@ describe('buildStructureHint', () => {
     expect(hint.role).toBe('user')
     expect(hint.source.kind).toBe(STRUCTURE_HINT_SOURCE_KIND)
     expect(hint.source.form).toBe('notice')
-    expect(hint.content[0]?.text).toContain('codegraph')
+    expect(hint.content[0]?.text).toContain('structgraph')
+  })
+
+  it('teaches the edit workflow, disambiguation, freshness and the text-search fallback', () => {
+    const text = buildStructureHint().content[0]?.text ?? ''
+    for (const expected of [
+      'outline/symbol_at',
+      'impact 看调用点与路径',
+      'from_path/to_path',
+      '改完文件后先调 structgraph_index 刷新索引，再重新查询',
+      '[graph freshness]',
+      '刷新后重跑',
+      'unresolved',
+      '回退到文本搜索',
+    ]) {
+      expect(text).toContain(expected)
+    }
   })
 })
 

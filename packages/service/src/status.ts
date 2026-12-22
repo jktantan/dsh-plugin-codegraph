@@ -2,18 +2,49 @@
  * The small sidecar file an indexing run leaves beside its graph, so a prompt-time reader can describe
  * the index without opening SQLite.
  *
- * A prompt section is assembled synchronously on every model request, which rules out a `ctx.codegraph`
+ * A prompt section is assembled synchronously on every model request, which rules out a `ctx.structgraph`
  * query (async) and makes opening the database on each step wasteful. One JSON file next to the graph
  * answers the only questions a prompt line needs — how large, how old, was anything skipped — in a
  * single small read.
  *
  * The graph itself stays the only source of truth: this file is a cache of one run's summary, and a
  * reader that finds it missing or stale falls back to "an index exists, ask `status` for details".
- * @module dsh-plugin-codegraph-service/status
+ * @module dsh-plugin-structgraph-service/status
  */
 
-/** Path of the status sidecar, relative to a project root. Written beside the graph, never inside it. */
-export const INDEX_STATUS_RELATIVE_PATH = '.codegraph/status.json'
+/** Path of the status sidecar in the current layout. Use {@link graphPaths} for a real workspace. */
+export { INDEX_STATUS_RELATIVE_PATH } from './layout.ts'
+
+/**
+ * Which extraction engines one indexing run asked for and actually used.
+ *
+ * The graph is identical whichever engine parsed a file, so without this record a deployment that
+ * expected the native addon cannot tell a fast run from a silent JavaScript-only fallback. Every
+ * pending file is accounted for exactly once: either in {@link nativeFiles} or in one fallback class.
+ */
+export interface IndexEngineUsage {
+  /** The engine mode configured for the run. `auto` prefers native and falls back to JS. */
+  readonly requested: 'auto' | 'js' | 'rust'
+  /** Which extractor(s) actually produced files: both, only native, only JS, or no files to extract. */
+  readonly actual: 'rust' | 'mixed' | 'js' | 'none'
+  /** Pending files whose extraction came from the native addon. */
+  readonly nativeFiles: number
+  /** Pending files extracted by the JavaScript fallback, split by the reason it was used. */
+  readonly fallback: {
+    /** The run asked for JavaScript (`engine: 'js'`), so native was never attempted. */
+    readonly disabled: number
+    /** No native addon could be loaded for this process. */
+    readonly unavailable: number
+    /** A native batch call threw or rejected. */
+    readonly callFailed: number
+    /** A native batch answered something that was not the documented JSON shape. */
+    readonly invalidResponse: number
+    /** The addon answered, but declined this supported file (for example, a parse-error tree). */
+    readonly declined: number
+    /** The file's language is outside the native addon's four-language set. */
+    readonly unsupportedLanguage: number
+  }
+}
 
 /**
  * One indexing run's summary, as persisted for prompt-time readers.
@@ -36,6 +67,11 @@ export interface IndexStatusFile {
   readonly unresolvedCount: number
   /** Of {@link unresolvedCount}, the sites that look like genuine workspace-internal gaps. */
   readonly unresolvedLikelyInternalCount: number
+  /**
+   * Engine usage for this run, when written by a build that records it. Optional so a status file
+   * from an older run stays readable as a valid summary without inventing an engine result.
+   */
+  readonly engine?: IndexEngineUsage
 }
 
 /**
@@ -48,7 +84,7 @@ export interface IndexStatusFile {
  * out of {@link INDEX_STATUS_RELATIVE_PATH} so a stale summary and a failure record can never be
  * mistaken for one another.
  */
-export const INDEX_FAILURE_RELATIVE_PATH = '.codegraph/last-error.json'
+export { INDEX_FAILURE_RELATIVE_PATH } from './layout.ts'
 
 /**
  * The most recent indexing failure, as persisted for a reader that did not see the run.
@@ -77,7 +113,7 @@ export interface IndexFailureFile {
  * contract is "everything here came from one run that wrote the graph" carry a fact from outside it.
  * This file exists so the watcher's state has an owner of its own, under the same atomic-write rule.
  */
-export const INDEX_WATCH_STATE_RELATIVE_PATH = '.codegraph/watch-state.json'
+export { INDEX_WATCH_STATE_RELATIVE_PATH } from './layout.ts'
 
 /**
  * Whether live watching is running for a workspace, as last reported by the process that tried.

@@ -2,10 +2,10 @@
  * The two operations that are not seam queries. `explore` and `context` compose the graph primitives
  * with `ctx.fs` reads, which is why they live in the consumer: a graph store returns positions and
  * cannot reach a remote workspace's bytes, so aggregation belongs to the role that holds both.
- * @module dsh-plugin-codegraph-tool/compose
+ * @module dsh-plugin-structgraph-tool/compose
  */
 
-import type { CodegraphNode, CodegraphRelation } from 'dsh-plugin-codegraph-service'
+import type { StructgraphNode, StructgraphRelation } from 'dsh-plugin-structgraph-service'
 import { expandTerms } from './zh-synonyms.ts'
 
 /** Words a task description contributes no search signal through. */
@@ -69,20 +69,20 @@ const STRUCTURAL_KINDS = new Set(['import', 'export', 'file', 'module'])
  * @param nodes - the matched nodes.
  * @returns the nodes that declare something.
  */
-export function declarationsOnly(nodes: readonly CodegraphNode[]): CodegraphNode[] {
+export function declarationsOnly(nodes: readonly StructgraphNode[]): StructgraphNode[] {
   return nodes.filter(node => !STRUCTURAL_KINDS.has(node.kind))
 }
 
 /** A node with the evidence that it matched. */
 export interface ScoredNode {
   /** The matched declaration. */
-  readonly node: CodegraphNode
+  readonly node: StructgraphNode
   /** How many distinct terms found it. */
   readonly hits: number
 }
 
 /** A stable identity for one declaration across separate searches. */
-function nodeKey(node: CodegraphNode): string {
+function nodeKey(node: StructgraphNode): string {
   return `${node.filePath}:${node.startLine}:${node.qualifiedName}`
 }
 
@@ -96,8 +96,8 @@ function nodeKey(node: CodegraphNode): string {
  * @param limit - largest number of declarations to return.
  * @returns the merged declarations, most relevant first.
  */
-export function mergeByHits(batches: readonly (readonly CodegraphNode[])[], limit: number): ScoredNode[] {
-  const merged = new Map<string, { node: CodegraphNode; hits: number; best: number }>()
+export function mergeByHits(batches: readonly (readonly StructgraphNode[])[], limit: number): ScoredNode[] {
+  const merged = new Map<string, { node: StructgraphNode; hits: number; best: number }>()
   for (const batch of batches) {
     batch.forEach((node, position) => {
       const key = nodeKey(node)
@@ -120,7 +120,7 @@ export interface FileGroup {
   /** The file, relative to the project root. */
   readonly path: string
   /** The matched declarations in that file. */
-  readonly nodes: CodegraphNode[]
+  readonly nodes: StructgraphNode[]
   /** One-based first line spanned by {@link nodes}. */
   readonly startLine: number
   /** One-based last line spanned by {@link nodes}. */
@@ -137,8 +137,8 @@ export interface FileGroup {
  * @param maxFiles - largest number of files to return.
  * @returns the groups, best-ranked file first.
  */
-export function groupByFile(nodes: readonly CodegraphNode[], maxFiles: number): FileGroup[] {
-  const groups = new Map<string, { path: string; nodes: CodegraphNode[]; startLine: number; endLine: number }>()
+export function groupByFile(nodes: readonly StructgraphNode[], maxFiles: number): FileGroup[] {
+  const groups = new Map<string, { path: string; nodes: StructgraphNode[]; startLine: number; endLine: number }>()
   for (const node of nodes) {
     const existing = groups.get(node.filePath)
     if (existing === undefined) {
@@ -164,10 +164,10 @@ export function groupByFile(nodes: readonly CodegraphNode[], maxFiles: number): 
  * @returns the merged relations, in first-seen order.
  */
 export function mergeRelations(
-  batches: readonly (readonly CodegraphRelation[])[],
+  batches: readonly (readonly StructgraphRelation[])[],
   limit: number,
-): CodegraphRelation[] {
-  const merged = new Map<string, CodegraphRelation>()
+): StructgraphRelation[] {
+  const merged = new Map<string, StructgraphRelation>()
   for (const batch of batches) {
     for (const relation of batch) {
       const key = `${nodeKey(relation.node)}:${relation.edge.kind}`

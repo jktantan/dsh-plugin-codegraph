@@ -1,20 +1,24 @@
 {
-  "name": "dsh-plugin-codegraph-indexer-linux-arm64-gnu",
+  "name": "dsh-plugin-structgraph-indexer-linux-arm64-gnu",
   "version": "0.6.5",
-  "description": "The native codegraph extraction engine for Linux arm64 (glibc). Installed automatically by dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
+  "description": "The native structgraph extraction engine for Linux arm64 (glibc). Installed automatically by dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
   "os": [
     "linux"
   ],
   "cpu": [
     "arm64"
   ],
-  "main": "codegraph-indexer.linux-arm64.node",
+  "main": "structgraph-indexer.linux-arm64-gnu.node",
   "files": [
-    "codegraph-indexer.linux-arm64.node"
+    "structgraph-indexer.linux-arm64-gnu.node",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES",
+    "README.md"
   ],
   "license": "MIT",
+  "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CC19990113/dsh-plugin-codegraph.git"
+    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git"
   }
 }

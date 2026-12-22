@@ -53,7 +53,7 @@ function fakeAgentScope(): { scope: FakeAgentScope; listeners: PreStepListener[]
 /** A checker that announces `0.5.3` for a `0.5.2` build, without touching a registry. */
 function newerRelease(): UpdateChecker {
   return createUpdateChecker({
-    packageName: 'dsh-plugin-codegraph',
+    packageName: 'dsh-plugin-structgraph',
     currentVersion: '0.5.2',
     intervalMs: 1000,
     now: () => 1_000_000,

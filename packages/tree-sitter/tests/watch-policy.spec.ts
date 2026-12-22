@@ -26,18 +26,18 @@ describe('decideWatch', () => {
     expect(decideWatch(input({ configuredWatch: false }))).toEqual({ enabled: false, reason: 'ENV_DISABLED' })
   })
 
-  it('does not let CODEGRAPH_FORCE_WATCH turn on a watch the config left off', () => {
-    expect(decideWatch(input({ configuredWatch: false, env: { CODEGRAPH_FORCE_WATCH: '1' } })))
+  it('does not let STRUCTGRAPH_FORCE_WATCH turn on a watch the config left off', () => {
+    expect(decideWatch(input({ configuredWatch: false, env: { STRUCTGRAPH_FORCE_WATCH: '1' } })))
       .toEqual({ enabled: false, reason: 'ENV_DISABLED' })
   })
 
-  it('CODEGRAPH_NO_WATCH=1 is a total kill switch, even over a configured-on watch', () => {
-    expect(decideWatch(input({ env: { CODEGRAPH_NO_WATCH: '1' } })))
+  it('STRUCTGRAPH_NO_WATCH=1 is a total kill switch, even over a configured-on watch', () => {
+    expect(decideWatch(input({ env: { STRUCTGRAPH_NO_WATCH: '1' } })))
       .toEqual({ enabled: false, reason: 'ENV_DISABLED' })
   })
 
-  it('CODEGRAPH_NO_WATCH=1 wins over CODEGRAPH_FORCE_WATCH=1', () => {
-    expect(decideWatch(input({ env: { CODEGRAPH_NO_WATCH: '1', CODEGRAPH_FORCE_WATCH: '1' } })))
+  it('STRUCTGRAPH_NO_WATCH=1 wins over STRUCTGRAPH_FORCE_WATCH=1', () => {
+    expect(decideWatch(input({ env: { STRUCTGRAPH_NO_WATCH: '1', STRUCTGRAPH_FORCE_WATCH: '1' } })))
       .toEqual({ enabled: false, reason: 'ENV_DISABLED' })
   })
 
@@ -48,11 +48,11 @@ describe('decideWatch', () => {
     }))).toEqual({ enabled: false, reason: 'WSL2_MOUNT' })
   })
 
-  it('CODEGRAPH_FORCE_WATCH=1 overrides the WSL2 DrvFs heuristic', () => {
+  it('STRUCTGRAPH_FORCE_WATCH=1 overrides the WSL2 DrvFs heuristic', () => {
     expect(decideWatch(input({
       root: '/mnt/c/Users/dev/project',
       procVersion: () => '5.15.90.1-microsoft-standard-WSL2',
-      env: { CODEGRAPH_FORCE_WATCH: '1' },
+      env: { STRUCTGRAPH_FORCE_WATCH: '1' },
     }))).toEqual({ enabled: true })
   })
 
@@ -102,7 +102,7 @@ describe('readProcVersion', () => {
   // uncovered depending on where CI happens to run (this exact gap broke the coverage gate in CI
   // once already — the real /proc/version exists on the Linux runner but not on a macOS dev machine).
   it('returns the file contents when the path is readable', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-codegraph-watch-policy-'))
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-structgraph-watch-policy-'))
     const path = join(dir, 'version')
     await writeFile(path, '5.15.0-generic\n', 'utf8')
     expect(readProcVersion(path)).toBe('5.15.0-generic\n')
