@@ -14,7 +14,7 @@
  *    hand-written code does not reach. Measured on real workspaces: the longest average found in
  *    hand-written source is ~70 characters, while bundled output runs from thousands to tens of
  *    thousands.
- * @module dsh-plugin-structgraph-tree-sitter/minified
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/minified
  */
 
 import { posix } from 'node:path'

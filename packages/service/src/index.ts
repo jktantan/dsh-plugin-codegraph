@@ -17,7 +17,7 @@
  * never called from {@link StructgraphService.query}: indexing is a caller-initiated, potentially
  * multi-minute operation, and `query` stays read-only so a store never hides a build behind a call the
  * model expects to return quickly.
- * @module dsh-plugin-structgraph-service
+ * @module @jktantan/dsh-plugin-structgraph-service
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'

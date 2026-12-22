@@ -3,7 +3,7 @@
 import { rm } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { StructgraphNodeId } from 'dsh-plugin-structgraph-service'
+import { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
 import { databasePath, openGraph } from '../src/database.ts'
 import { changed, files, impact, outline, status, symbolAt, tests as testsQuery, unresolved } from '../src/queries.ts'
 import { walkImpact } from '../src/traverse.ts'

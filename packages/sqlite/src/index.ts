@@ -12,19 +12,19 @@
  *
  * Namespace plugin (named exports, no default export). Lifecycle is effect-scoped: disposal
  * unregisters from `ctx.structgraph` first, then closes every open connection.
- * @module dsh-plugin-structgraph-sqlite
+ * @module @jktantan/dsh-plugin-structgraph-sqlite
  */
 
 import { access } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { assertNever, StructgraphStoreId } from 'dsh-plugin-structgraph-service'
+import { assertNever, StructgraphStoreId } from '@jktantan/dsh-plugin-structgraph-service'
 import type {
   StructgraphRequest,
   StructgraphResultFor,
   StructgraphStoreProvider,
-} from 'dsh-plugin-structgraph-service'
-import type {} from 'dsh-plugin-structgraph-service'
+} from '@jktantan/dsh-plugin-structgraph-service'
+import type {} from '@jktantan/dsh-plugin-structgraph-service'
 import { GraphPool, databasePath } from './database.ts'
 import { changed, files, impact, node, outline, relations, search, status, symbolAt, tests, trace, unresolved } from './queries.ts'
 import { walkImpact, walkTrace } from './traverse.ts'

@@ -11,7 +11,7 @@
  * The addon never touches the filesystem: it takes every file's text as an input and answers with
  * JSON. That keeps the seam honest — filesystem policy (mtime, minified skips, cache reuse) stays in
  * `walk.ts`, and this module only turns text into {@link FileExtraction}s.
- * @module dsh-plugin-structgraph-tree-sitter/rust-engine
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/rust-engine
  */
 
 import { createRequire } from 'node:module'
@@ -95,7 +95,7 @@ const require = createRequire(import.meta.url)
  */
 export function nativePackageName(platform: string, arch: string): string | undefined {
   const suffix = NATIVE_PACKAGES[`${platform}-${arch}`]
-  return suffix === undefined ? undefined : `dsh-plugin-structgraph-indexer-${suffix}`
+  return suffix === undefined ? undefined : `@jktantan/dsh-plugin-structgraph-indexer-${suffix}`
 }
 
 /**

@@ -8,12 +8,12 @@
  *
  * Nothing here is authoritative: the file is a cache of one run's summary, the graph is the truth. A
  * missing file therefore means "describing it would take a query" — never "there is no index".
- * @module dsh-plugin-structgraph-tool/status-hint
+ * @module @jktantan/dsh-plugin-structgraph-tool/status-hint
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { graphPaths } from 'dsh-plugin-structgraph-service'
-import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from 'dsh-plugin-structgraph-service'
+import { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-structgraph-service'
 import { engineUsageText, engineValue } from './engine-usage.ts'
 
 /**

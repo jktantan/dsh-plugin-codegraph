@@ -2,7 +2,7 @@
  * Test-code classification shared by index-time node marking and the resolver. The heuristic is
  * deliberately path- and name-based: a graph without runtime test metadata can still tell a test
  * caller from production code, and a declaration in a test file is always test code.
- * @module dsh-plugin-structgraph-tree-sitter/test-detection
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/test-detection
  */
 
 /** Directory segments whose files are test code. */

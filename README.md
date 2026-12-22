@@ -1,4 +1,4 @@
-# dsh-plugin-structgraph
+# @jktantan/dsh-plugin-structgraph
 
 English | [中文](README.zh.md)
 
@@ -9,8 +9,12 @@ Structural code intelligence for [DeepSeek Harness](https://github.com/deepseek-
 Gives the agent two tools — `structgraph` and `structgraph_index` — so it can ask **where is this declared**, **who calls it**, **what breaks if I change it**, and **how does one symbol reach another**, answered from a pre-built index instead of from text search.
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-structgraph
+dsh plugin --profile <name> add @jktantan/dsh-plugin-structgraph
 ```
+
+## Interface language
+
+The bundle's plugin-manager title, description, and detail page, the five component entries' titles and descriptions, and the session status pill and its dialog support English and Chinese through DSH's official locale metadata and client locale service. The panel declares the client locale service as a dependency, follows the active UI language, and re-renders when it changes; if dictionary registration fails it continues without translation and falls back to English. The model-facing contract stays in English regardless of the UI language: the names, parameters, results, and guidance of `structgraph` and `structgraph_index` do not follow the browser locale. `/structgraph` command feedback is currently Chinese only.
 
 ## Why
 
@@ -115,7 +119,7 @@ Two more things keep it *correct* rather than just current: committed build outp
 
 Five things you do not get from a CLI an agent shells out to:
 
-1. **No second runtime.** `dsh plugin add dsh-plugin-structgraph` is the whole install — no binary on `PATH`, no MCP server to wire, no version to keep in sync with the plugin.
+1. **No second runtime.** `dsh plugin add @jktantan/dsh-plugin-structgraph` is the whole install — no binary on `PATH`, no MCP server to wire, no version to keep in sync with the plugin.
 2. **An index that starts itself.** Opening a session in an unindexed workspace builds one in the background, and every change after that is picked up by a watcher.
 3. **A model that knows the state of what it is querying.** Every request's prompt carries how large the index is, when it was built, and how many generated files were skipped — for free, instead of a `status` round-trip.
 4. **Entry points for a human.** `/structgraph status|index|files`, and a clickable graph status pill in the session composer's statistics row. Neither spends a model turn.
@@ -128,7 +132,7 @@ The CLI is the origin of the on-disk format this plugin reads and writes, and it
 | | This plugin | [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) |
 |---|---|---|
 | **Shape** | A DSH plugin: two tools, a `/structgraph` command, a session status pill, and a prompt section | An MCP server plus a CLI you install and wire into each agent |
-| **Install** | `dsh plugin add dsh-plugin-structgraph` — no second runtime, no MCP config | Install the CLI, run its setup to wire the MCP server per agent, then `codegraph init` per project |
+| **Install** | `dsh plugin add @jktantan/dsh-plugin-structgraph` — no second runtime, no MCP config | Install the CLI, run its setup to wire the MCP server per agent, then `codegraph init` per project |
 | **First index** | Automatic: opening a session in an unindexed workspace starts one | Explicit `codegraph init` per project |
 | **Index state** | One line in the prompt on every request (size, age, skipped artifacts) plus a session status pill | Ask its MCP tool |
 | **Re-index cost** | Parse cache — 991 ms → 45 ms on a 337-file workspace | Not measured here |
@@ -158,7 +162,7 @@ Three details worth knowing:
 
 **It no longer freezes the host.** Before 0.6.0 `extractWorkspace` was a synchronous export: the napi call waited on the whole batch on the JS thread, and rayon only made that wait shorter, never optional. Auto-indexing runs inside the renderer, so that wait was the whole UI — opening a historical conversation could take the desktop down, and a sample of the main thread put 2415 of 2415 frames in `uv_fs_stat` at 47% CPU. The call is an `AsyncTask` now: the work goes to libuv's thread pool and the caller awaits a promise. Across one 1480-file, 644 ms call the event loop ticked 53 times, worst delay 12 ms.
 
-**The binaries now arrive with npm.** Five platform packages (`dsh-plugin-structgraph-indexer-*`) are published as this package's `optionalDependencies`, and npm's `os`/`cpu` fields pull exactly the one this machine can `dlopen` — no more copying a `.node` into the package by hand. When it cannot be had (a pruned install, a mirror missing the package, an unsupported platform) the JS path still answers.
+**The binaries now arrive with npm.** Five platform packages (`@jktantan/dsh-plugin-structgraph-indexer-*`) are published as this package's `optionalDependencies`, and npm's `os`/`cpu` fields pull exactly the one this machine can `dlopen` — no more copying a `.node` into the package by hand. When it cannot be had (a pruned install, a mirror missing the package, an unsupported platform) the JS path still answers.
 
 `packages/tree-sitter/tests/rust-parity.spec.ts` asserts the two engines produce **byte-identical** extractions on every fixture, and on a real workspace when `STRUCTGRAPH_PARITY_WORKSPACE` is set.
 
@@ -182,40 +186,24 @@ Two human-facing surfaces over the same index, for when you would rather not ask
 ## Install
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-structgraph
+dsh plugin --profile <name> add @jktantan/dsh-plugin-structgraph
 ```
 
-That one command is the whole install: it fetches the package and reconciles the profile's manifest for you, appending `dsh-plugin-structgraph` to `dsh.profile.bundles`. There is no JSON to edit by hand. Afterwards, `$DSH_HOME/profiles/<name>/package.json` — `$DSH_HOME` defaults to `~/.dsh` — reads like this, shown here so you can check it rather than write it:
+That one command is the whole install: it fetches the package and reconciles the profile's manifest for you, appending `@jktantan/dsh-plugin-structgraph` to `dsh.profile.bundles`. There is no JSON to edit by hand. Afterwards, `$DSH_HOME/profiles/<name>/package.json` — `$DSH_HOME` defaults to `~/.dsh` — reads like this, shown here so you can check it rather than write it:
 
 ```jsonc
 {
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "dsh-plugin-structgraph"]
+      "bundles": ["@deepseek-ai/dsh-base", "@jktantan/dsh-plugin-structgraph"]
     }
   }
 }
 ```
 
-To confirm the five plugins mounted without spending an API key, run `dsh --profile <name> --dump-default-config`; they appear grouped under a `# == dsh-plugin-structgraph` heading.
+To confirm the bundle is configured without spending an API key, run `dsh --profile <name> --dump-default-config`. The composed config has six ordinary rows: a no-op root anchor `id: structgraph-root` naming `@jktantan/dsh-plugin-structgraph`, followed by the five plugins — service (`id: structgraph`), SQLite store (`structgraph-sqlite`), tree-sitter indexer (`structgraph-tree-sitter`), tool (`structgraph-tool`), and panel (`structgraph-panel`).
 
-The bundle mounts all five plugins in one layer. Retune any of them from the profile's own `cordis.patch.yml`, addressing rows by the ids the bundle declares (`structgraph`, `structgraph-sqlite`, `structgraph-tree-sitter`, `structgraph-tool`, `structgraph-panel`):
-
-```yaml
-- id: structgraph-tree-sitter
-  config:
-    languages: ['typescript', 'tsx']
-    exclude: ['node_modules', 'dist', 'vendor']
-    respectGitignore: true
-    skipMinified: true # the default; set false to index committed bundles anyway
-    engine: auto # auto | js | rust — prefer the native addon where it applies
-    watch: true # the default; shown for clarity — set false to keep indexing purely explicit
-
-- id: structgraph-tool
-  config:
-    maxLimit: 50
-    indexTimeoutMs: 600000
-```
+The root anchor is the entry DSH Plugin Hub matches by the bundle package name; keep it enabled. The five plugin rows are ordinary profile entries: the plugin list shows each one, and you can enable, disable, or retune any of them by row id in the profile's `cordis.patch.yml` — for example the tree-sitter `languages`/`engine`, or the tool's `maxLimit`. The bundle's ESM entry `lib/host.js` is only that no-op anchor and does not mount or own the five plugins.
 
 ## Packages
 
@@ -223,12 +211,12 @@ Installing the bundle is enough; these are listed for anyone composing by hand.
 
 | Package | Role |
 |---|---|
-| [`dsh-plugin-structgraph`](packages/bundle) | The bundle — depends on the five below and ships the patch layer |
-| [`dsh-plugin-structgraph-service`](packages/service) | Service Definition: `ctx.structgraph`, the provider registries, the query vocabulary |
-| [`dsh-plugin-structgraph-sqlite`](packages/sqlite) | Service Provider: read-only SQLite store over the on-disk graph |
-| [`dsh-plugin-structgraph-tree-sitter`](packages/tree-sitter) | Service Provider: the tree-sitter indexer that writes that graph |
-| [`dsh-plugin-structgraph-tool`](packages/tool) | Consumer: the model-facing tools, their bounds, and their rendering |
-| [`dsh-plugin-structgraph-panel`](packages/panel) | Client bundle: the session-composer status pill and its details dialog over the tool package's panel routes |
+| [`@jktantan/dsh-plugin-structgraph`](packages/bundle) | The bundle — depends on the five below and ships the patch layer |
+| [`@jktantan/dsh-plugin-structgraph-service`](packages/service) | Service Definition: `ctx.structgraph`, the provider registries, the query vocabulary |
+| [`@jktantan/dsh-plugin-structgraph-sqlite`](packages/sqlite) | Service Provider: read-only SQLite store over the on-disk graph |
+| [`@jktantan/dsh-plugin-structgraph-tree-sitter`](packages/tree-sitter) | Service Provider: the tree-sitter indexer that writes that graph |
+| [`@jktantan/dsh-plugin-structgraph-tool`](packages/tool) | Consumer: the model-facing tools, their bounds, and their rendering |
+| [`@jktantan/dsh-plugin-structgraph-panel`](packages/panel) | Client bundle: the session-composer status pill and its details dialog over the tool package's panel routes |
 
 The split is not ceremony. The seam carries no source text and performs no filesystem access, so a store needs no filesystem capability at all; retrieving a declaration's code composes a graph query with a `ctx.fs` read in the consumer, which is the only role that can reach a remote workspace's files.
 

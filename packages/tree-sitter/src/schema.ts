@@ -1,5 +1,5 @@
 /**
- * Schema-v4 database writer: create the on-disk tables `dsh-plugin-structgraph-sqlite` reads —
+ * Schema-v4 database writer: create the on-disk tables `@jktantan/dsh-plugin-structgraph-sqlite` reads —
  * verbatim in structure, so the store and the external `codegraph` CLI stay able to open what this
  * package writes — and insert one indexing run's resolved graph.
  *
@@ -8,15 +8,15 @@
  * reader opening `databasePath` at any point either sees the complete previous graph or the complete
  * new one — never a window where the file exists with a fresh, empty schema and no rows yet, which a
  * naive "delete then recreate" leaves open between `CREATE TABLE` and the first `COMMIT`.
- * @module dsh-plugin-structgraph-tree-sitter/schema
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/schema
  */
 
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
-import { INDEX_STATUS_FILENAME } from 'dsh-plugin-structgraph-service'
-import type { StructgraphFileIssue, IndexEngineUsage, IndexStatusFile } from 'dsh-plugin-structgraph-service'
+import { INDEX_STATUS_FILENAME } from '@jktantan/dsh-plugin-structgraph-service'
+import type { StructgraphFileIssue, IndexEngineUsage, IndexStatusFile } from '@jktantan/dsh-plugin-structgraph-service'
 import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from './resolve.ts'
 
 /** The schema version this package writes, matching the format `dsh-structgraph-sqlite` reads. */

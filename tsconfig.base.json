@@ -31,14 +31,14 @@
     // Source-to-source resolution across this workspace, so a test never loads
     // a second copy of a module singleton through built `lib/`.
     "paths": {
-      "dsh-plugin-structgraph-service": ["./packages/service/src"],
-      "dsh-plugin-structgraph-service/invariant": ["./packages/service/src/invariant.ts"],
-      "dsh-plugin-structgraph-sqlite": ["./packages/sqlite/src"],
-      "dsh-plugin-structgraph-sqlite/invariant": ["./packages/sqlite/src/invariant.ts"],
-      "dsh-plugin-structgraph-tree-sitter": ["./packages/tree-sitter/src"],
-      "dsh-plugin-structgraph-tree-sitter/invariant": ["./packages/tree-sitter/src/invariant.ts"],
-      "dsh-plugin-structgraph-tool": ["./packages/tool/src"],
-      "dsh-plugin-structgraph-tool/invariant": ["./packages/tool/src/invariant.ts"]
+      "@jktantan/dsh-plugin-structgraph-service": ["./packages/service/src"],
+      "@jktantan/dsh-plugin-structgraph-service/invariant": ["./packages/service/src/invariant.ts"],
+      "@jktantan/dsh-plugin-structgraph-sqlite": ["./packages/sqlite/src"],
+      "@jktantan/dsh-plugin-structgraph-sqlite/invariant": ["./packages/sqlite/src/invariant.ts"],
+      "@jktantan/dsh-plugin-structgraph-tree-sitter": ["./packages/tree-sitter/src"],
+      "@jktantan/dsh-plugin-structgraph-tree-sitter/invariant": ["./packages/tree-sitter/src/invariant.ts"],
+      "@jktantan/dsh-plugin-structgraph-tool": ["./packages/tool/src"],
+      "@jktantan/dsh-plugin-structgraph-tool/invariant": ["./packages/tool/src/invariant.ts"]
     }
   }
 }

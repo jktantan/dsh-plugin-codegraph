@@ -139,7 +139,7 @@ describe('resolveRegistry', () => {
 
 describe('encodePackageName', () => {
   it('keeps a scope separator and encodes the rest', () => {
-    expect(encodePackageName('dsh-plugin-structgraph')).toBe('dsh-plugin-structgraph')
+    expect(encodePackageName('@jktantan/dsh-plugin-structgraph')).toBe('@jktantan/dsh-plugin-structgraph')
     expect(encodePackageName('@scope/name')).toBe('@scope/name')
     expect(encodePackageName('has space')).toBe('has%20space')
   })
@@ -205,7 +205,8 @@ describe('state files', () => {
   })
 
   it('names the state file after the package, without the plugin prefix', () => {
-    expect(defaultStateFile('dsh-plugin-structgraph', '/home/x')).toBe(join('/home/x', '.dsh', 'structgraph-update-check.json'))
+    expect(defaultStateFile('@jktantan/dsh-plugin-structgraph', '/home/x')).toBe(join('/home/x', '.dsh', 'structgraph-update-check.json'))
+    expect(defaultStateFile('@jktantan/plain', '/home/x')).toBe(join('/home/x', '.dsh', 'plain-update-check.json'))
     expect(defaultStateFile('plain', '/home/x')).toBe(join('/home/x', '.dsh', 'plain-update-check.json'))
   })
 
@@ -214,7 +215,7 @@ describe('state files', () => {
     process.env.DSH_HOME = join('/relocated', '.dsh')
     try {
       // DSH_HOME already names the `.dsh` directory itself; re-appending it would nest a second one.
-      expect(defaultStateFile('dsh-plugin-structgraph')).toBe(join('/relocated', '.dsh', 'structgraph-update-check.json'))
+      expect(defaultStateFile('@jktantan/dsh-plugin-structgraph')).toBe(join('/relocated', '.dsh', 'structgraph-update-check.json'))
     } finally {
       if (saved === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = saved
@@ -225,7 +226,7 @@ describe('state files', () => {
     const saved = process.env.DSH_HOME
     delete process.env.DSH_HOME
     try {
-      expect(defaultStateFile('dsh-plugin-structgraph')).toBe(join(homedir(), '.dsh', 'structgraph-update-check.json'))
+      expect(defaultStateFile('@jktantan/dsh-plugin-structgraph')).toBe(join(homedir(), '.dsh', 'structgraph-update-check.json'))
     } finally {
       if (saved !== undefined) process.env.DSH_HOME = saved
     }
@@ -268,7 +269,7 @@ function checker(options: {
   const now = options.now ?? (() => clock)
   const calls: string[] = []
   const instance = createUpdateChecker({
-    packageName: 'dsh-plugin-structgraph',
+    packageName: '@jktantan/dsh-plugin-structgraph',
     currentVersion: options.current ?? '0.5.2',
     ...(options.stateFile === undefined ? {} : { stateFile: options.stateFile }),
     intervalMs: 1000,
@@ -304,14 +305,14 @@ describe('createUpdateChecker', () => {
     const { instance, calls } = checker({ latest: '0.5.3' })
     instance.noteToolUse('agent-1')
     await settle()
-    expect(calls).toEqual(['dsh-plugin-structgraph'])
+    expect(calls).toEqual(['@jktantan/dsh-plugin-structgraph'])
     const notice = instance.takeNotice('agent-1')
     expect(notice).toBeDefined()
     expect(notice?.role).toBe('user')
     expect(notice?.content[0]?.text).toContain('0.5.3')
     expect(notice?.content[0]?.text).toContain('0.5.2')
     expect(notice?.source.form).toBe('notice')
-    expect(notice?.source.kind).toBe('dsh-plugin-structgraph-update')
+    expect(notice?.source.kind).toBe('@jktantan/dsh-plugin-structgraph-update')
     // One notice per release, however many times the tool runs.
     expect(instance.takeNotice('agent-1')).toBeUndefined()
     instance.noteToolUse('agent-1')
@@ -388,7 +389,7 @@ describe('createUpdateChecker', () => {
   it('does not report before the first check settles', async () => {
     let resolveFetch: ((value: string) => void) | undefined
     const instance = createUpdateChecker({
-      packageName: 'dsh-plugin-structgraph',
+      packageName: '@jktantan/dsh-plugin-structgraph',
       currentVersion: '0.5.2',
       intervalMs: 1000,
       now: () => 1_000_000,
@@ -439,7 +440,7 @@ describe('createUpdateChecker', () => {
   it('uses the injected registry, not the public one', async () => {
     const seen: string[] = []
     const instance = createUpdateChecker({
-      packageName: 'dsh-plugin-structgraph',
+      packageName: '@jktantan/dsh-plugin-structgraph',
       currentVersion: '0.5.2',
       registry: 'https://mirror.example.com/',
       intervalMs: 1000,
@@ -458,7 +459,7 @@ describe('createUpdateChecker', () => {
   it('falls back to the default interval when none is configured', async () => {
     let resolveFetch: ((value: string) => void) | undefined
     const instance = createUpdateChecker({
-      packageName: 'dsh-plugin-structgraph',
+      packageName: '@jktantan/dsh-plugin-structgraph',
       currentVersion: '0.5.2',
       now: () => 1_000_000,
       fetchLatest: async () => new Promise<string>(resolve => { resolveFetch = resolve }),
@@ -479,7 +480,7 @@ describe('UpdateNoticeMessage shape', () => {
     await settle()
     const first = instance.takeNotice('agent-1') as UpdateNoticeMessage
     expect(first.id).toMatch(/^[0-9a-f-]{36}$/)
-    expect(first.source.summary).toBe('dsh-plugin-structgraph 0.5.2 → 0.5.3')
+    expect(first.source.summary).toBe('@jktantan/dsh-plugin-structgraph 0.5.2 → 0.5.3')
   })
 
   it('sends the user to the host plugin manager, not a hand-run package command', async () => {
@@ -489,7 +490,7 @@ describe('UpdateNoticeMessage shape', () => {
     const notice = instance.takeNotice('agent-1') as UpdateNoticeMessage
     const text = notice.content[0]?.text ?? ''
     expect(text).toContain('DSH 的「插件」页面')
-    expect(text).toContain('dsh-plugin-structgraph')
+    expect(text).toContain('@jktantan/dsh-plugin-structgraph')
     expect(text).not.toContain('pnpm add')
     expect(text).not.toContain('profile 目录')
   })

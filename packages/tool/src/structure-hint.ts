@@ -18,7 +18,7 @@
  * - **It rides the admission waterfall, never blocks it.** The listener answers only after `next()`
  *   resolved, appends to a batch that is already being sent, and returns a rejected decision
  *   untouched.
- * @module dsh-plugin-structgraph-tool/structure-hint
+ * @module @jktantan/dsh-plugin-structgraph-tool/structure-hint
  */
 
 import { randomUUID } from 'node:crypto'

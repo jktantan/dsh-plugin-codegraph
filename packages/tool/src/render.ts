@@ -4,10 +4,10 @@
  * Every line leads with `path:line` so a location can be acted on directly, and a truncated answer
  * always says so — a capped list that reads as complete is worse than a short one, because the model
  * concludes it has seen everything.
- * @module dsh-plugin-structgraph-tool/render
+ * @module @jktantan/dsh-plugin-structgraph-tool/render
  */
 
-import { assertNever } from 'dsh-plugin-structgraph-service'
+import { assertNever } from '@jktantan/dsh-plugin-structgraph-service'
 import { engineUsageText } from './engine-usage.ts'
 import type { StructgraphToolValue } from './schema.ts'
 

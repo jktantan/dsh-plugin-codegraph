@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-structgraph-indexer-win32-x64-msvc",
+  "name": "@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc",
   "version": "0.6.5",
-  "description": "The native structgraph extraction engine for Windows x64. Installed automatically by dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
+  "description": "The native structgraph extraction engine for Windows x64. Installed automatically by @jktantan/dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
   "os": [
     "win32"
   ],

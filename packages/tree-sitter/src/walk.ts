@@ -6,7 +6,7 @@
  * (not wildcard globs — the default set needs none), and every bound (`maxFileBytes`, `maxFiles`) is
  * a config field the deployment can retune rather than a constant, per the same-name entries this
  * package's `Config` exposes.
- * @module dsh-plugin-structgraph-tree-sitter/walk
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/walk
  */
 
 import { createHash } from 'node:crypto'
@@ -23,7 +23,7 @@ import { languageFor } from './languages.ts'
 import type { LanguageSpec } from './languages.ts'
 import { isMinifiedName, looksMinified, measureText } from './minified.ts'
 import type { ExtractedFile } from './resolve.ts'
-import type { StructgraphFileIssue, IndexEngineUsage } from 'dsh-plugin-structgraph-service'
+import type { StructgraphFileIssue, IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
 import { extractWithRust, loadRustEngine, RUST_LANGUAGES } from './rust-engine.ts'
 import type { RustExtractInput, RustExtractionDiagnostics } from './rust-engine.ts'
 

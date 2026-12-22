@@ -1,13 +1,13 @@
 /**
- * Package-owned invariant companion for `dsh-plugin-structgraph-tool`.
- * @module dsh-plugin-structgraph-tool/invariant
+ * Package-owned invariant companion for `@jktantan/dsh-plugin-structgraph-tool`.
+ * @module @jktantan/dsh-plugin-structgraph-tool/invariant
  */
 
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = 'dsh-plugin-structgraph-tool'
+const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph-tool'
 
 /** Cordis companion plugin name. */
 export const name = 'tool-structgraph-invariant'

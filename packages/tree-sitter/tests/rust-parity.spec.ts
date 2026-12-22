@@ -7,7 +7,7 @@
  * pass its own tests. The fallback cases run everywhere regardless, because they are about what
  * happens when the addon is missing, broken, or declines a file — the behaviour every deployment
  * depends on, whether or not it has an artifact at all.
- * @module dsh-plugin-structgraph-tree-sitter/tests/rust-parity
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/tests/rust-parity
  */
 
 import { readFile, writeFile } from 'node:fs/promises'
@@ -472,11 +472,11 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
 
 describe('optional native package resolution', () => {
   it('names one package per published platform, and nothing for the rest', () => {
-    expect(nativePackageName('darwin', 'arm64')).toBe('dsh-plugin-structgraph-indexer-darwin-arm64')
-    expect(nativePackageName('darwin', 'x64')).toBe('dsh-plugin-structgraph-indexer-darwin-x64')
-    expect(nativePackageName('linux', 'x64')).toBe('dsh-plugin-structgraph-indexer-linux-x64-gnu')
-    expect(nativePackageName('linux', 'arm64')).toBe('dsh-plugin-structgraph-indexer-linux-arm64-gnu')
-    expect(nativePackageName('win32', 'x64')).toBe('dsh-plugin-structgraph-indexer-win32-x64-msvc')
+    expect(nativePackageName('darwin', 'arm64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64')
+    expect(nativePackageName('darwin', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-darwin-x64')
+    expect(nativePackageName('linux', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu')
+    expect(nativePackageName('linux', 'arm64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu')
+    expect(nativePackageName('win32', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc')
     // A platform this project publishes no build for must answer nothing rather than guess a name.
     expect(nativePackageName('freebsd', 'x64')).toBeUndefined()
   })

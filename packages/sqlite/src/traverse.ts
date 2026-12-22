@@ -5,11 +5,11 @@
  * Both walks are breadth-first and bounded by a visit budget, because a request's `depth`, `limit`,
  * and `maxPaths` bound the ANSWER while the graph decides the WORK — an unbounded walk on a large
  * monorepo would run long before it had anything to truncate.
- * @module dsh-plugin-structgraph-sqlite/traverse
+ * @module @jktantan/dsh-plugin-structgraph-sqlite/traverse
  */
 
 import type { DatabaseSync } from 'node:sqlite'
-import type { StructgraphNodeId } from 'dsh-plugin-structgraph-service'
+import type { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
 
 /**
  * The relationships that carry dependency for `impact`. `contains` is deliberately absent: a

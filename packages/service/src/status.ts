@@ -9,7 +9,7 @@
  *
  * The graph itself stays the only source of truth: this file is a cache of one run's summary, and a
  * reader that finds it missing or stale falls back to "an index exists, ask `status` for details".
- * @module dsh-plugin-structgraph-service/status
+ * @module @jktantan/dsh-plugin-structgraph-service/status
  */
 
 /** Path of the status sidecar in the current layout. Use {@link graphPaths} for a real workspace. */

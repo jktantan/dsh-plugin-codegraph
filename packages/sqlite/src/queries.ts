@@ -2,13 +2,13 @@
  * The ten seam operations against one open graph database. Every function here is synchronous:
  * `node:sqlite` is a synchronous binding, so a query either completes within one turn or throws,
  * and the store's async surface exists for the seam's contract rather than for I/O interleaving.
- * @module dsh-plugin-structgraph-sqlite/queries
+ * @module @jktantan/dsh-plugin-structgraph-sqlite/queries
  */
 
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { StructgraphError } from 'dsh-plugin-structgraph-service'
+import { StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
 import type {
   StructgraphCalleesRequest,
   StructgraphCallersRequest,
@@ -43,7 +43,7 @@ import type {
   StructgraphUnresolvedRequest,
   StructgraphUnresolvedResult,
   StructgraphUnresolvedSite,
-} from 'dsh-plugin-structgraph-service'
+} from '@jktantan/dsh-plugin-structgraph-service'
 import { SUPPORTED_FORMAT_VERSION } from './database.ts'
 import type { ImpactHit, ImpactWalk, TraceWalk } from './traverse.ts'
 import { toEdge, toFile, toNode } from './rows.ts'

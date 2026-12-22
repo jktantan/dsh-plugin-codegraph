@@ -1,9 +1,9 @@
 {
-  "name": "dsh-plugin-structgraph-indexer",
+  "name": "@jktantan/dsh-plugin-structgraph-indexer",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Native tree-sitter extraction engine for dsh-plugin-structgraph",
+  "description": "Native tree-sitter extraction engine for @jktantan/dsh-plugin-structgraph",
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
@@ -13,7 +13,7 @@
   ],
   "napi": {
     "binaryName": "structgraph-indexer",
-    "packageName": "dsh-plugin-structgraph-indexer",
+    "packageName": "@jktantan/dsh-plugin-structgraph-indexer",
     "targets": [
       "aarch64-apple-darwin",
       "x86_64-apple-darwin",

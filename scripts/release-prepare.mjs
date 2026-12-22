@@ -171,7 +171,9 @@ function readExcludeList() {
  */
 function rewriteExcludeBlock(text, entries) {
   const lines = text.split(/\r?\n/)
-  const blockLines = entries.map(entry => `  - ${entry}`)
+  // A plain YAML scalar cannot start with `@` (the scope marker), so scoped
+  // package names must be quoted; bare names keep their original spelling.
+  const blockLines = entries.map(entry => entry.startsWith('@') ? `  - '${entry}'` : `  - ${entry}`)
 
   let start = -1
   let end = -1
@@ -281,15 +283,19 @@ function main() {
   for (const entry of jsPackages) {
     const optionalDependencies = entry.manifest.optionalDependencies
     if (optionalDependencies === null || typeof optionalDependencies !== 'object') continue
+    // A JS-only repository has no addon manifests and no optionalDependency
+    // contract to enforce. Once addons exist, every optionalDependency is
+    // expected to be one of them: scoped names no longer start with `dsh-`,
+    // so the old prefix guard silently missed an unknown scoped package.
+    if (addons.size === 0) continue
     const pinned = Object.keys(optionalDependencies).filter(name => addons.has(name))
-    if (pinned.length === 0) continue
 
     const missing = [...addons.keys()].filter(name => !(name in optionalDependencies))
     for (const name of missing) {
       complain(`${entry.manifestPath}: optionalDependencies is missing "${name}"`)
     }
     for (const name of Object.keys(optionalDependencies)) {
-      if (name.startsWith('dsh-') && !addons.has(name)) {
+      if (!addons.has(name)) {
         complain(`${entry.manifestPath}: optionalDependencies pins "${name}", which has no addon manifest`)
       }
     }

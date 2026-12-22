@@ -26,7 +26,7 @@
  * `@deepseek-ai/dsh-llm`: `dsh-llm` moves exports between minor releases (see this repo's CLAUDE.md),
  * and this module needs one shape the host documents as merge-extensible. A static import of a named
  * export that later moves takes the whole plugin out of the host; four lines of local typing do not.
- * @module dsh-plugin-structgraph-tool/version-check
+ * @module @jktantan/dsh-plugin-structgraph-tool/version-check
  */
 
 import { randomUUID } from 'node:crypto'
@@ -73,7 +73,7 @@ export interface UpdateNoticeMessage {
 
 /** Collaborators a {@link UpdateChecker} needs; every one is injectable so tests need no network. */
 export interface UpdateCheckerOptions {
-  /** The npm package this plugin ships as, e.g. `dsh-plugin-structgraph`. */
+  /** The npm package this plugin ships as, e.g. `@jktantan/dsh-plugin-structgraph`. */
   readonly packageName: string
   /**
    * Version of the running build. Read from the package's own `package.json` by the caller rather
@@ -494,7 +494,12 @@ export function writeStateFile(file: string, state: UpdateState): void {
  * @returns the absolute state-file path.
  */
 export function defaultStateFile(packageName: string, home?: string): string {
-  const short = packageName.replace(/^dsh-plugin-/, '')
+  // A scoped package name is a path-like string: only its basename belongs in a
+  // file name. Stripping just the plugin prefix left `@scope/...` and made the
+  // state path a nonexistent subdirectory (writes were swallowed, so every
+  // restart forgot the last notice).
+  const basename = packageName.slice(packageName.lastIndexOf('/') + 1)
+  const short = basename.replace(/^dsh-plugin-/, '')
   // An explicitly supplied home wins, so a caller can pin the location. Only the production
   // call, which passes nothing, defers to DSH_HOME: that variable is the host's real home once
   // it has been relocated, and joining homedir() + .dsh unconditionally wrote the record beside

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Structgraph Tools",
+    "description": "Provides the model-facing structgraph query tool and structgraph_index build tool, plus the panel API routes and /structgraph command."
+  }
+}

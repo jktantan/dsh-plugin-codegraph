@@ -11,7 +11,7 @@
  * Deliberately small and process-local: one entry per session, overwritten, and ignored once it is
  * stale. Nothing here is authoritative — the index sidecar remains the source of truth about the
  * graph itself; this only carries "the user just asked something".
- * @module dsh-plugin-structgraph-tool/command-log
+ * @module @jktantan/dsh-plugin-structgraph-tool/command-log
  */
 
 /** How long a recorded command keeps appearing in the prompt. */

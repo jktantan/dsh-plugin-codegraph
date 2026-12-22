@@ -1,22 +1,24 @@
 packages:
   - 'packages/*'
+  - 'crates/indexer-rust/npm/*'
+linkWorkspacePackages: true
 allowBuilds:
   koffi: true
 minimumReleaseAgeExclude:
-  - dsh-plugin-structgraph-indexer-darwin-arm64@0.6.5
-  - dsh-plugin-structgraph-indexer-darwin-x64@0.6.5
-  - dsh-plugin-structgraph-indexer-linux-arm64-gnu@0.6.5
-  - dsh-plugin-structgraph-indexer-linux-x64-gnu@0.6.5
-  - dsh-plugin-structgraph-indexer-win32-x64-msvc@0.6.5
-  - dsh-plugin-structgraph-indexer-darwin-arm64
-  - dsh-plugin-structgraph-indexer-darwin-x64
-  - dsh-plugin-structgraph-indexer-linux-arm64-gnu
-  - dsh-plugin-structgraph-indexer-linux-x64-gnu
-  - dsh-plugin-structgraph-indexer-win32-x64-msvc
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64@0.6.5'
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-x64@0.6.5'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu@0.6.5'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu@0.6.5'
+  - '@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc@0.6.5'
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64'
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-x64'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu'
+  - '@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc'
 onlyBuiltDependencies:
   - koffi
-  - dsh-plugin-structgraph-indexer-darwin-arm64
-  - dsh-plugin-structgraph-indexer-darwin-x64
-  - dsh-plugin-structgraph-indexer-linux-arm64-gnu
-  - dsh-plugin-structgraph-indexer-linux-x64-gnu
-  - dsh-plugin-structgraph-indexer-win32-x64-msvc
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64'
+  - '@jktantan/dsh-plugin-structgraph-indexer-darwin-x64'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu'
+  - '@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu'
+  - '@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc'

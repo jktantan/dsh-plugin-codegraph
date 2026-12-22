@@ -14,10 +14,10 @@
  * is parsed again, so losing it costs time and never correctness. That is what lets
  * {@link readParseCache} swallow every failure and {@link writeParseCache} tolerate a workspace this
  * process may not write to.
- * @module dsh-plugin-structgraph-tree-sitter/cache
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/cache
  */
 
-import { EXTRACTION_CACHE_RELATIVE_PATH, graphPaths } from 'dsh-plugin-structgraph-service'
+import { EXTRACTION_CACHE_RELATIVE_PATH, graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
 import type { FileExtraction } from './extract.ts'
 import type { ExtractedFile } from './resolve.ts'
 

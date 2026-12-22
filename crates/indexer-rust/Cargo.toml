@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.82"
 publish = false
 license = "MIT"
-description = "Native tree-sitter extraction engine for dsh-plugin-structgraph (TypeScript/TSX/JavaScript/JSX)"
+description = "Native tree-sitter extraction engine for @jktantan/dsh-plugin-structgraph (TypeScript/TSX/JavaScript/JSX)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

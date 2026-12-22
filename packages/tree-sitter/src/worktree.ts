@@ -17,7 +17,7 @@
  * capped before they can exhaust this process, and the host may satisfy the request by running the
  * command in another execution world entirely. `execFileSync` would bypass all of that, so the module
  * takes the seam as a structural port and the caller supplies `execGit(ctx.subprocess)`.
- * @module dsh-plugin-structgraph-tree-sitter/worktree
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/worktree
  */
 
 import { dirname, resolve } from 'node:path'

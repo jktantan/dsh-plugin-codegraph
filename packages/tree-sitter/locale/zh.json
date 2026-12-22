@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "代码图谱 Tree-sitter 索引器",
+    "description": "使用 web-tree-sitter 与可选 Rust 加速构建并刷新代码图谱，在工作区变化时保持索引最新。"
+  }
+}

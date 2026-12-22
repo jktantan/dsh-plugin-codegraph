@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "代码图谱 SQLite 存储",
+    "description": "只读 SQLite 存储，从 .structgraph/ 或旧版 .codegraph/ 工作区的 schema-v4 代码图谱提供结构查询。"
+  }
+}

@@ -3,11 +3,11 @@
  * from a file an independently versioned indexer wrote, so each field is checked before it becomes a
  * typed record; a row that violates the format fails loud as `STRUCTGRAPH_MALFORMED_INDEX` rather than
  * reaching a consumer as a plausible-looking wrong value.
- * @module dsh-plugin-structgraph-sqlite/rows
+ * @module @jktantan/dsh-plugin-structgraph-sqlite/rows
  */
 
-import { StructgraphError, StructgraphNodeId } from 'dsh-plugin-structgraph-service'
-import type { StructgraphEdge, StructgraphFile, StructgraphNode } from 'dsh-plugin-structgraph-service'
+import { StructgraphError, StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
+import type { StructgraphEdge, StructgraphFile, StructgraphNode } from '@jktantan/dsh-plugin-structgraph-service'
 
 /** One `nodes` row as `node:sqlite` returns it, before validation. */
 export type NodeRow = Record<string, unknown>

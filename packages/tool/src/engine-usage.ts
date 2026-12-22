@@ -5,7 +5,7 @@
  * persisted counts use camelCase field names, while the model-facing output schema is snake_case.
  */
 
-import type { IndexEngineUsage } from 'dsh-plugin-structgraph-service'
+import type { IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
 
 /** Which localization of the rendered sentence to return. */
 export type EngineUsageLocale = 'en' | 'zh'

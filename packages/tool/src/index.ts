@@ -16,15 +16,15 @@
  * without a web server or a command registry still gets the whole tool family.
  *
  * Namespace plugin (named exports, no default export).
- * @module dsh-plugin-structgraph-tool
+ * @module @jktantan/dsh-plugin-structgraph-tool
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import { assertNever, StructgraphError } from 'dsh-plugin-structgraph-service'
-import type { StructgraphIndexReport, StructgraphNode, StructgraphRelation } from 'dsh-plugin-structgraph-service'
+import { assertNever, StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
+import type { StructgraphIndexReport, StructgraphNode, StructgraphRelation } from '@jktantan/dsh-plugin-structgraph-service'
 import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -65,6 +65,8 @@ export { PANEL_ROUTE_PREFIX, registerPanelRoutes } from './panel.ts'
 export type {
   PanelConfig,
   PanelErrorResponse,
+  PanelMessageKey,
+  PanelMessageParams,
   PanelReindexResponse,
   PanelRequest,
   PanelResponse,
@@ -84,7 +86,7 @@ export { clearCommandRuns, commandRunHint, COMMAND_LOG_WINDOW_MS, recentCommandR
 export const name = 'tool-structgraph'
 
 /** The npm package this code ships as; the registry is asked about this name's own releases. */
-export const PACKAGE_NAME = 'dsh-plugin-structgraph'
+export const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph'
 
 /** Services required by this plugin. */
 export const inject = ['tools', 'structgraph', 'fs', 'systemPrompt']

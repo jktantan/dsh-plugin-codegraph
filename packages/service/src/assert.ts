@@ -6,7 +6,7 @@
  * static `import { assertNever } from '@deepseek-ai/dsh-llm'` into a load-time failure — the whole
  * consumer plugin vanishes from the host instead of failing at one unreachable branch. Carrying the
  * three lines here keeps every structgraph package loadable across host versions instead of pinning one.
- * @module dsh-plugin-structgraph-service/assert
+ * @module @jktantan/dsh-plugin-structgraph-service/assert
  */
 
 /**

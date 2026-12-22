@@ -1,5 +1,5 @@
 {
-  "name": "dsh-plugin-structgraph-tool",
+  "name": "@jktantan/dsh-plugin-structgraph-tool",
   "version": "0.6.5",
   "description": "Model-facing structgraph tools for DeepSeek Harness — a read-only structgraph tool with ten structural query operations plus a structgraph_index tool that builds or refreshes the index on its own timeout budget",
   "keywords": [
@@ -40,11 +40,13 @@
       "types": "./lib/invariant.d.ts",
       "default": "./lib/invariant.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/**/*.js",
-    "lib/**/*.d.ts"
+    "lib/**/*.d.ts",
+    "locale/*.json"
   ],
   "publishConfig": {
     "access": "public",
@@ -52,7 +54,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.1",
-    "dsh-plugin-structgraph-service": "workspace:^"
+    "@jktantan/dsh-plugin-structgraph-service": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.2.1",
@@ -70,7 +72,7 @@
     "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.4",
     "@deepseek-ai/dsh-timeout": "0.3.0-rc.4",
     "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
-    "dsh-plugin-structgraph-sqlite": "workspace:^",
-    "dsh-plugin-structgraph-tree-sitter": "workspace:^"
+    "@jktantan/dsh-plugin-structgraph-sqlite": "workspace:^",
+    "@jktantan/dsh-plugin-structgraph-tree-sitter": "workspace:^"
   }
 }

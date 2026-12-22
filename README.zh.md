@@ -1,4 +1,4 @@
-# dsh-plugin-structgraph
+# @jktantan/dsh-plugin-structgraph
 
 [English](README.md) | 中文
 
@@ -9,8 +9,12 @@
 装上之后,agent 多出两个工具:`structgraph` 和 `structgraph_index`。它能直接问"这个函数在哪定义的""谁调用了它""改了它会影响哪些地方""从 A 怎么走到 B",答案来自预先建好的符号索引,检索方法上比grep更快 消耗更小。
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-structgraph
+dsh plugin --profile <name> add @jktantan/dsh-plugin-structgraph
 ```
+
+## 界面语言
+
+DSH 插件管理中的元包标题、描述和详情页、五个组件行的标题与描述，以及会话底部的图谱状态胶囊与弹层，都通过 DSH 官方的 locale 元数据和客户端 locale 服务支持中文与英文。面板将客户端 locale 服务声明为必需依赖，跟随当前界面语言并即时重渲；仅在字典注册失败时继续以英文显示。面向模型的接口不随界面语言变化：`structgraph` 和 `structgraph_index` 的工具名、参数、结果与指导保持英文。`/structgraph` 命令的反馈目前仍为中文。
 
 ## 解决什么问题
 
@@ -115,7 +119,7 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 
 相对"让 agent 去 shell 一个 CLI",这里有五件东西:
 
-1. **没有第二个运行时。** `dsh plugin add dsh-plugin-structgraph` 就是全部安装——不用往 `PATH` 里放二进制、不用接 MCP server、不用维护插件与 CLI 的版本同步。
+1. **没有第二个运行时。** `dsh plugin add @jktantan/dsh-plugin-structgraph` 就是全部安装——不用往 `PATH` 里放二进制、不用接 MCP server、不用维护插件与 CLI 的版本同步。
 2. **索引自己会起来。** 在没索引的工作区开会话,后台就建好了;之后每次改动由 watcher 接住。
 3. **模型知道自己查的是什么东西的状态。** 每次请求的提示词都带着索引多大、什么时候建的、跳过了多少生成产物——免费的,不用花一次 `status` 往返。
 4. **给人用的入口。** `/structgraph status|index|files`,加上会话输入框底部统计行里可点的图谱状态胶囊。两个都不占模型回合。
@@ -128,7 +132,7 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 | | 本插件 | [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) |
 |---|---|---|
 | **形态** | DSH 插件:两个工具、一个 `/structgraph` 命令、一个会话状态胶囊、一段提示词 | MCP server + CLI,自己装、自己接进每个 agent |
-| **安装** | `dsh plugin add dsh-plugin-structgraph`,没有第二个运行时、不用配 MCP | 装 CLI、跑它的 setup 把 MCP server 接进各 agent、再对每个项目 `codegraph init` |
+| **安装** | `dsh plugin add @jktantan/dsh-plugin-structgraph`,没有第二个运行时、不用配 MCP | 装 CLI、跑它的 setup 把 MCP server 接进各 agent、再对每个项目 `codegraph init` |
 | **首次建索引** | 自动:在没索引的工作区开会话就建 | 每个项目显式 `codegraph init` |
 | **索引状态** | 每轮提示词一行(规模、时间、跳过的产物)+ 会话状态胶囊 | 问它的 MCP 工具 |
 | **重复索引成本** | 解析缓存,337 文件 991ms → 45ms | 本机未测 |
@@ -158,7 +162,7 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 
 **它不再卡住宿主。** 0.6.0 之前 `extractWorkspace` 是同步导出:napi 调用在 JS 线程上等整批解析完,rayon 只是让它更快,没有让它不阻塞。自动索引在渲染进程里一跑,主线程就整段时间拿不回来——打开一个历史对话能把桌面拖死,实测采样 2415 个样本 100% 停在 `uv_fs_stat`、CPU 47%。现在这个调用是 `AsyncTask`,工作落到 libuv 线程池、返回 Promise:1480 个文件 644ms 的一次调用期间,事件循环照常 tick 了 53 次,最大延迟 12ms。
 
-**二进制随 npm 一起来。** 五个平台各一个包(`dsh-plugin-structgraph-indexer-*`),作为本包的 `optionalDependencies` 发布,npm 按 `os`/`cpu` 只装匹配当前机器的那一个——不再需要手工把 `.node` 复制进包目录。拿不到(裁剪安装、镜像缺包、不支持的平台)就还是回落 JS。
+**二进制随 npm 一起来。** 五个平台各一个包(`@jktantan/dsh-plugin-structgraph-indexer-*`),作为本包的 `optionalDependencies` 发布,npm 按 `os`/`cpu` 只装匹配当前机器的那一个——不再需要手工把 `.node` 复制进包目录。拿不到(裁剪安装、镜像缺包、不支持的平台)就还是回落 JS。
 
 `packages/tree-sitter/tests/rust-parity.spec.ts` 断言两个引擎在每个 fixture 上产出**逐字节相同**的抽取结果;设置 `STRUCTGRAPH_PARITY_WORKSPACE` 时还会对真实工作区做同样的断言。
 
@@ -181,40 +185,24 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 ## 安装
 
 ```sh
-dsh plugin --profile <name> add dsh-plugin-structgraph
+dsh plugin --profile <name> add @jktantan/dsh-plugin-structgraph
 ```
 
-就这一条命令,装完就完事:它会拉包,还会自动 reconcile profile 的 manifest,把 `dsh-plugin-structgraph` 追加进 `dsh.profile.bundles`。不用手动改任何 JSON。跑完之后,`$DSH_HOME/profiles/<name>/package.json`(`$DSH_HOME` 默认是 `~/.dsh`)长这样——这里给出来是让你核对,不是让你去写:
+就这一条命令,装完就完事:它会拉包,还会自动 reconcile profile 的 manifest,把 `@jktantan/dsh-plugin-structgraph` 追加进 `dsh.profile.bundles`。不用手动改任何 JSON。跑完之后,`$DSH_HOME/profiles/<name>/package.json`(`$DSH_HOME` 默认是 `~/.dsh`)长这样——这里给出来是让你核对,不是让你去写:
 
 ```jsonc
 {
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "dsh-plugin-structgraph"]
+      "bundles": ["@deepseek-ai/dsh-base", "@jktantan/dsh-plugin-structgraph"]
     }
   }
 }
 ```
 
-想在不花 API key 的情况下确认五个插件都挂上了,跑 `dsh --profile <name> --dump-default-config`,它们会分组显示在 `# == dsh-plugin-structgraph` 标题下面。
+想在不花 API key 的情况下确认 bundle 已配置,跑 `dsh --profile <name> --dump-default-config`。合成配置里有六条普通行:先是一条空操作的根锚点 `id: structgraph-root`,name 为 `@jktantan/dsh-plugin-structgraph`;随后是五个插件——服务(`id: structgraph`)、SQLite 存储(`structgraph-sqlite`)、tree-sitter 索引器(`structgraph-tree-sitter`)、工具(`structgraph-tool`)和面板(`structgraph-panel`)。
 
-一个 bundle 会把五个插件一次挂全。要调其中某个,在 profile 自己的 `cordis.patch.yml` 里按 id 改就行(`structgraph`、`structgraph-sqlite`、`structgraph-tree-sitter`、`structgraph-tool`、`structgraph-panel`):
-
-```yaml
-- id: structgraph-tree-sitter
-  config:
-    languages: ['typescript', 'tsx']
-    exclude: ['node_modules', 'dist', 'vendor']
-    respectGitignore: true
-    skipMinified: true # 这是默认值,写出来只是为了清楚——想让压缩产物也进图就设 false
-    engine: auto # auto | js | rust —— auto 表示能上原生 addon 就用
-    watch: true # 这是默认值,写出来只是为了清楚——想关掉设 false
-
-- id: structgraph-tool
-  config:
-    maxLimit: 50
-    indexTimeoutMs: 600000
-```
+根锚点是 DSH Plugin Hub 按 bundle 包名匹配加载状态的条目,请保持启用。五个插件行都是普通的 profile 条目:插件列表会逐项显示它们,也可以在 profile 自己的 `cordis.patch.yml` 里按行 id 单独启用、禁用或调参——比如 tree-sitter 的 `languages`/`engine`,或工具的 `maxLimit`。bundle 的 ESM 入口 `lib/host.js` 只是这个空操作的锚点,不挂载、也不持有这五个插件。
 
 ## 包结构
 
@@ -222,12 +210,12 @@ dsh plugin --profile <name> add dsh-plugin-structgraph
 
 | 包 | 干什么的 |
 |---|---|
-| [`dsh-plugin-structgraph`](packages/bundle) | bundle,依赖下面五个,提供那份补丁层 |
-| [`dsh-plugin-structgraph-service`](packages/service) | 定义 `ctx.structgraph`:Provider 注册表和查询词汇 |
-| [`dsh-plugin-structgraph-sqlite`](packages/sqlite) | 只读 SQLite 存储,负责查 |
-| [`dsh-plugin-structgraph-tree-sitter`](packages/tree-sitter) | tree-sitter 索引器,负责建 |
-| [`dsh-plugin-structgraph-tool`](packages/tool) | 模型可见的工具、边界和输出呈现 |
-| [`dsh-plugin-structgraph-panel`](packages/panel) | 浏览器端包:会话输入框底部统计行的图谱状态胶囊及其详情弹层,数据来自工具包的面板路由 |
+| [`@jktantan/dsh-plugin-structgraph`](packages/bundle) | bundle,依赖下面五个,提供那份补丁层 |
+| [`@jktantan/dsh-plugin-structgraph-service`](packages/service) | 定义 `ctx.structgraph`:Provider 注册表和查询词汇 |
+| [`@jktantan/dsh-plugin-structgraph-sqlite`](packages/sqlite) | 只读 SQLite 存储,负责查 |
+| [`@jktantan/dsh-plugin-structgraph-tree-sitter`](packages/tree-sitter) | tree-sitter 索引器,负责建 |
+| [`@jktantan/dsh-plugin-structgraph-tool`](packages/tool) | 模型可见的工具、边界和输出呈现 |
+| [`@jktantan/dsh-plugin-structgraph-panel`](packages/panel) | 浏览器端包:会话输入框底部统计行的图谱状态胶囊及其详情弹层,数据来自工具包的面板路由 |
 
 拆这么细不是为了好看。定义层不碰源码文本、也不做任何文件读写,所以存储根本不需要文件系统权限;要拿一个定义的源码,是在工具层把图查询和一次 `ctx.fs` 读取拼起来完成的——只有工具层够得着远程工作区的文件。
 

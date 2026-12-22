@@ -121,10 +121,11 @@ jobs:
       - name: Release version and license gate
         run: node scripts/check-release-versions.mjs
 
-      # Platform packages go first, before the install: the main packages name them as optional
-      # dependencies, so a frozen install cannot resolve until those packages exist on the registry.
-      # A re-run after a partial publish finds them already present — that is a success, not a failure,
-      # which is why the "already published" message is tolerated here.
+      # Platform packages go first so an npm consumer never sees the main package before its optional
+      # native prerequisites exist. The checkout itself installs them as workspace links, so its
+      # `pnpm install --frozen-lockfile` no longer waits on the registry. A re-run after a partial
+      # publish finds them already present — that is a success, not a failure, which is why the
+      # "already published" message is tolerated here.
       - name: Publish platform packages
         shell: bash
         env:
@@ -147,13 +148,10 @@ jobs:
             fi
           done
 
-      # Not frozen: the optional platform packages were only just published, so the lockfile this
-      # checkout carries predates them. CI does not commit the lockfile, and every other dependency
-      # is still pinned by it.
-      # The release publishes its own platform packages, so pnpm's freshness window is not a
-      # supply-chain risk here — it is the thing being published. Without this, a run fails on
-      # lockfile entries for packages published minutes ago by the *previous* release.
-      - run: pnpm install --no-frozen-lockfile --config.minimumReleaseAge=0
+      # The native platform packages resolve as workspace links in the committed lockfile, so the
+      # checkout does not need a registry round-trip (or lockfile rewrite) before building. Keep the
+      # freshness window open for the JS packages this release is about to publish.
+      - run: pnpm install --frozen-lockfile --config.minimumReleaseAge=0
 
       # Publishing an artifact that does not typecheck or pass its own tests is
       # not recoverable: npm forbids re-using a version number.
@@ -172,10 +170,12 @@ jobs:
       - name: Stage bundle README
         run: cp README.md packages/bundle/README.md
 
-      # `pnpm -r publish` walks the workspace in dependency order and rewrites
-      # every `workspace:^` range into the concrete published version.
+      # Walk only `packages/*` (the six JS packages), in dependency order, rewriting every
+      # `workspace:^` range into the concrete published version. The native directories are now
+      # workspace members too, but they were published individually above; including them here
+      # would attempt a second publish of each platform package.
       - name: Publish
-        run: pnpm -r publish --access public --no-git-checks
+        run: pnpm -r --filter "./packages/*" publish --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: true

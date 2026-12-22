@@ -18,11 +18,11 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import Structgraph from 'dsh-plugin-structgraph-service'
+import Structgraph from '@jktantan/dsh-plugin-structgraph-service'
 import * as FsLocal from '@deepseek-ai/dsh-fs-local'
-import * as StructgraphSqlite from 'dsh-plugin-structgraph-sqlite'
-import * as StructgraphTreeSitter from 'dsh-plugin-structgraph-tree-sitter'
-import * as ToolStructgraph from 'dsh-plugin-structgraph-tool'
+import * as StructgraphSqlite from '@jktantan/dsh-plugin-structgraph-sqlite'
+import * as StructgraphTreeSitter from '@jktantan/dsh-plugin-structgraph-tree-sitter'
+import * as ToolStructgraph from '@jktantan/dsh-plugin-structgraph-tool'
 import { seedProject } from '../../sqlite/tests/fixture.ts'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -126,9 +126,9 @@ async function boot(projectRoot: string, toolConfigLines: readonly string[] = []
     "- name: '@deepseek-ai/dsh-fs-local'",
     '  config:',
     `    cwd: ${JSON.stringify(projectRoot)}`,
-    "- name: 'dsh-plugin-structgraph-service'",
-    "- name: 'dsh-plugin-structgraph-sqlite'",
-    "- name: 'dsh-plugin-structgraph-tool'",
+    "- name: '@jktantan/dsh-plugin-structgraph-service'",
+    "- name: '@jktantan/dsh-plugin-structgraph-sqlite'",
+    "- name: '@jktantan/dsh-plugin-structgraph-tool'",
     ...toolConfigLines.length > 0 ? ['  config:', ...toolConfigLines] : [],
     '',
   ].join('\n'))
@@ -146,9 +146,9 @@ async function boot(projectRoot: string, toolConfigLines: readonly string[] = []
     ['@deepseek-ai/dsh-tools', ToolRuntime],
     ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
     ['@deepseek-ai/dsh-fs-local', FsLocal],
-    ['dsh-plugin-structgraph-service', Structgraph],
-    ['dsh-plugin-structgraph-sqlite', StructgraphSqlite],
-    ['dsh-plugin-structgraph-tool', ToolStructgraph],
+    ['@jktantan/dsh-plugin-structgraph-service', Structgraph],
+    ['@jktantan/dsh-plugin-structgraph-sqlite', StructgraphSqlite],
+    ['@jktantan/dsh-plugin-structgraph-tool', ToolStructgraph],
   ])
   ctx.loader.internal = {
     version: 'v2',
@@ -283,14 +283,14 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
     "- name: '@deepseek-ai/dsh-fs-local'",
     '  config:',
     `    cwd: ${JSON.stringify(projectRoot)}`,
-    "- name: 'dsh-plugin-structgraph-service'",
-    "- name: 'dsh-plugin-structgraph-sqlite'",
-    "- name: 'dsh-plugin-structgraph-tree-sitter'",
+    "- name: '@jktantan/dsh-plugin-structgraph-service'",
+    "- name: '@jktantan/dsh-plugin-structgraph-sqlite'",
+    "- name: '@jktantan/dsh-plugin-structgraph-tree-sitter'",
     '  config:',
     '    watch: false', // this test exercises Loader composition, not live watching
     // The test drives `structgraph_index` by hand; a session-start build racing it for the same index
     // files is not what this composition is being asked about.
-    "- name: 'dsh-plugin-structgraph-tool'",
+    "- name: '@jktantan/dsh-plugin-structgraph-tool'",
     '',
   ].join('\n'))
 
@@ -307,10 +307,10 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
     ['@deepseek-ai/dsh-tools', ToolRuntime],
     ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
     ['@deepseek-ai/dsh-fs-local', FsLocal],
-    ['dsh-plugin-structgraph-service', Structgraph],
-    ['dsh-plugin-structgraph-sqlite', StructgraphSqlite],
-    ['dsh-plugin-structgraph-tree-sitter', StructgraphTreeSitter],
-    ['dsh-plugin-structgraph-tool', ToolStructgraph],
+    ['@jktantan/dsh-plugin-structgraph-service', Structgraph],
+    ['@jktantan/dsh-plugin-structgraph-sqlite', StructgraphSqlite],
+    ['@jktantan/dsh-plugin-structgraph-tree-sitter', StructgraphTreeSitter],
+    ['@jktantan/dsh-plugin-structgraph-tool', ToolStructgraph],
   ])
   ctx.loader.internal = {
     version: 'v2',

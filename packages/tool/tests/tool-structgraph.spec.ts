@@ -15,8 +15,8 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Structgraph, { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from 'dsh-plugin-structgraph-service'
-import type { StructgraphIndexReport, StructgraphNode, StructgraphRequest, StructgraphStoreProvider } from 'dsh-plugin-structgraph-service'
+import Structgraph, { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from '@jktantan/dsh-plugin-structgraph-service'
+import type { StructgraphIndexReport, StructgraphNode, StructgraphRequest, StructgraphStoreProvider } from '@jktantan/dsh-plugin-structgraph-service'
 import * as ToolStructgraph from '../src/index.ts'
 import { callTitle, projectRoot } from '../src/index.ts'
 import {
@@ -2859,7 +2859,7 @@ describe('the composer status routes', () => {
     registerPanelRoutes(host.ctx, { panel: true })
     const answer = await invokePanel(webServer.routes[0], panelRequest(`${PANEL_ROUTE_PREFIX}/state`))
     expect(answer.statusCode).toBe(400)
-    expect(panelBody(answer)).toEqual({ ok: false, message: 'root 必须是一个存在的绝对路径' })
+    expect(panelBody(answer)).toEqual({ ok: false, message: 'root 必须是一个存在的绝对路径', messageKey: 'panel.invalidRoot' })
   })
 
   it('answers a workspace with its summary, freshness, and recorded failure', async () => {
@@ -2925,7 +2925,7 @@ describe('the composer status routes', () => {
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(url))
     expect(answer.statusCode).toBe(400)
-    expect(panelBody(answer)).toEqual({ ok: false, message: 'root 必须是一个存在的绝对路径' })
+    expect(panelBody(answer)).toEqual({ ok: false, message: 'root 必须是一个存在的绝对路径', messageKey: 'panel.invalidRoot' })
   })
 
   it('answers 400 for an absolute path that does not exist', async () => {
@@ -2952,6 +2952,7 @@ describe('the composer status routes', () => {
       root,
       reason: 'missing',
       message: '这个工作区还没有索引，先跑一次 structgraph_index',
+      messageKey: 'panel.stateMissing',
       failure: null,
     })
   })
@@ -2967,6 +2968,7 @@ describe('the composer status routes', () => {
       root,
       reason: 'missing',
       message: '这个工作区还没有索引，先跑一次 structgraph_index',
+      messageKey: 'panel.stateMissing',
       failure,
     })
   })
@@ -2981,6 +2983,7 @@ describe('the composer status routes', () => {
       root,
       reason: 'legacy',
       message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建',
+      messageKey: 'panel.stateLegacy',
       failure: null,
     })
   })
@@ -2995,6 +2998,7 @@ describe('the composer status routes', () => {
       root,
       reason: 'unreadable',
       message: '索引状态文件无法解析，先跑一次 structgraph_index 重建',
+      messageKey: 'panel.stateUnreadable',
       failure: null,
     })
   })
@@ -3003,19 +3007,20 @@ describe('the composer status routes', () => {
     const { route } = panelSubject({})
     const unknown = await invokePanel(route, panelRequest(`${PANEL_ROUTE_PREFIX}/nope`))
     expect(unknown.statusCode).toBe(404)
-    expect(panelBody(unknown)).toEqual({ ok: false, message: '未知的面板接口' })
+    expect(panelBody(unknown)).toEqual({ ok: false, message: '未知的面板接口', messageKey: 'panel.unknownEndpoint' })
     const bare: PanelRequest = { async *[Symbol.asyncIterator]() {} }
     const defaulted = await invokePanel(route, bare)
     expect(defaulted.statusCode).toBe(404)
-    expect(panelBody(defaulted)).toEqual({ ok: false, message: '未知的面板接口' })
+    expect(panelBody(defaulted)).toEqual({ ok: false, message: '未知的面板接口', messageKey: 'panel.unknownEndpoint' })
   })
 
   it('turns an unparseable request target into a JSON failure', async () => {
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest('http://[invalid'))
     expect(answer.statusCode).toBe(500)
-    expect(panelBody(answer)).toMatchObject({ ok: false })
+    expect(panelBody(answer)).toMatchObject({ ok: false, messageKey: 'panel.requestFailed' })
     expect(String(panelBody(answer).message)).toContain('Invalid URL')
+    expect(String(panelBody(answer).diagnostic)).toContain('Invalid URL')
   })
 
   it('answers 404 for a method the route does not take', async () => {
@@ -3045,7 +3050,12 @@ describe('the composer status routes', () => {
     )
     expect(indexed).toEqual([root])
     expect(answer.statusCode).toBe(200)
-    expect(panelBody(answer)).toEqual({ ok: true, message: '已重建：2 文件 / 5 符号' })
+    expect(panelBody(answer)).toEqual({
+      ok: true,
+      message: '已重建：2 文件 / 5 符号',
+      messageKey: 'panel.reindexSuccess',
+      messageParams: { files: 2, nodes: 5 },
+    })
   })
 
   it('refuses a second rebuild of the same workspace while the first is in flight', async () => {
@@ -3068,7 +3078,7 @@ describe('the composer status routes', () => {
     await began
     const second = await invokePanel(route, panelRequest(url, 'POST', JSON.stringify({ root })))
     expect(second.statusCode).toBe(409)
-    expect(panelBody(second)).toEqual({ ok: false, message: '这个工作区正在重建' })
+    expect(panelBody(second)).toEqual({ ok: false, message: '这个工作区正在重建', messageKey: 'panel.reindexBusy' })
     release()
     expect((await first).statusCode).toBe(200)
     // The in-flight entry is dropped on completion, so the next request is accepted again.
@@ -3090,23 +3100,28 @@ describe('the composer status routes', () => {
     const url = `${PANEL_ROUTE_PREFIX}/reindex`
     const failed = await invokePanel(route, panelRequest(url, 'POST', JSON.stringify({ root })))
     expect(failed.statusCode).toBe(500)
-    expect(panelBody(failed)).toEqual({ ok: false, message: 'Error: disk full' })
+    expect(panelBody(failed)).toEqual({
+      ok: false,
+      message: 'Error: disk full',
+      messageKey: 'panel.reindexFailed',
+      diagnostic: 'Error: disk full',
+    })
     const retried = await invokePanel(route, panelRequest(url, 'POST', JSON.stringify({ root })))
     expect(retried.statusCode).toBe(200)
   })
 
-  it.each<[string, string | Buffer, string]>([
-    ['a body that is not JSON', Buffer.from('not json'), '请求体不是合法 JSON'],
-    ['an empty body', '', '请求体不是合法 JSON'],
-    ['a body that is not an object', '"root"', 'root 必须是一个存在的绝对路径'],
-    ['a null body', 'null', 'root 必须是一个存在的绝对路径'],
-    ['a body whose root is not a string', JSON.stringify({ root: 7 }), 'root 必须是一个存在的绝对路径'],
-    ['a body whose root is relative', JSON.stringify({ root: 'relative/path' }), 'root 必须是一个存在的绝对路径'],
-  ])('answers 400 for %s', async (_label, body, message) => {
+  it.each<[string, string | Buffer, string, string]>([
+    ['a body that is not JSON', Buffer.from('not json'), '请求体不是合法 JSON', 'panel.bodyInvalidJson'],
+    ['an empty body', '', '请求体不是合法 JSON', 'panel.bodyInvalidJson'],
+    ['a body that is not an object', '"root"', 'root 必须是一个存在的绝对路径', 'panel.invalidRoot'],
+    ['a null body', 'null', 'root 必须是一个存在的绝对路径', 'panel.invalidRoot'],
+    ['a body whose root is not a string', JSON.stringify({ root: 7 }), 'root 必须是一个存在的绝对路径', 'panel.invalidRoot'],
+    ['a body whose root is relative', JSON.stringify({ root: 'relative/path' }), 'root 必须是一个存在的绝对路径', 'panel.invalidRoot'],
+  ])('answers 400 for %s', async (_label, body, message, messageKey) => {
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', body))
     expect(answer.statusCode).toBe(400)
-    expect(panelBody(answer)).toEqual({ ok: false, message })
+    expect(panelBody(answer)).toEqual({ ok: false, message, messageKey })
   })
 
   it('refuses a request body larger than the contract allows', async () => {
@@ -3114,7 +3129,7 @@ describe('the composer status routes', () => {
     const body = JSON.stringify({ root: '/tmp' }) + 'x'.repeat(64 * 1024)
     const answer = await invokePanel(route, panelRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', body))
     expect(answer.statusCode).toBe(400)
-    expect(panelBody(answer)).toEqual({ ok: false, message: '请求体过大' })
+    expect(panelBody(answer)).toEqual({ ok: false, message: '请求体过大', messageKey: 'panel.bodyTooLarge' })
   })
 
   it('registers both optional surfaces in a real Cordis composition and drops them on disposal', async () => {

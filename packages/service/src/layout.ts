@@ -6,7 +6,7 @@
  * migration or dual writes. Any other workspace uses `.structgraph/structgraph.db`. The choice
  * is made per project root and shared by the store, indexer, prompt reader and panel so they
  * can never disagree about which graph they are describing.
- * @module dsh-plugin-structgraph-service/layout
+ * @module @jktantan/dsh-plugin-structgraph-service/layout
  */
 
 import { statSync } from 'node:fs'

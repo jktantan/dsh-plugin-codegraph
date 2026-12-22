@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Structgraph Service",
+    "description": "Defines the ctx.structgraph capability seam and routes each structural query to exactly one store and indexer provider."
+  }
+}

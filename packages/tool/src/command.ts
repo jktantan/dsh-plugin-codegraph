@@ -9,11 +9,11 @@
  * panel routes are: the command registry is a host composition choice, and its absence must not hide
  * the tools this plugin also registers. `@deepseek-ai/dsh-commands` is deliberately not imported —
  * the service may be absent, so its public shape is mirrored structurally here.
- * @module dsh-plugin-structgraph-tool/command
+ * @module @jktantan/dsh-plugin-structgraph-tool/command
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { StructgraphStatusResult } from 'dsh-plugin-structgraph-service'
+import type { StructgraphStatusResult } from '@jktantan/dsh-plugin-structgraph-service'
 import { engineUsageText, engineValue } from './engine-usage.ts'
 import { formatIndexedAt, readIndexFailureFile, readIndexStatus, sessionIdOf, workspaceOf } from './status-hint.ts'
 import { recordCommandRun } from './command-log.ts'
@@ -48,7 +48,7 @@ function commandDefinitionId(value: string): CommandDefinitionId {
 }
 
 /** Stable identity, independent of the display name or the UI's per-run id. */
-export const COMMAND_DEFINITION_ID = commandDefinitionId('dsh-plugin-structgraph/command/structgraph')
+export const COMMAND_DEFINITION_ID = commandDefinitionId('@jktantan/dsh-plugin-structgraph/command/structgraph')
 
 /** What a handler settles with; mirrors the registry's `success | error` result. */
 export type CommandResult =

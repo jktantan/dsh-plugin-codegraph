@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Structgraph Panel",
+    "description": "Adds a bilingual graph status pill and details dialog to the session composer, with refresh and build actions."
+  }
+}

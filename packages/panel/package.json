@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-structgraph-panel",
+  "name": "@jktantan/dsh-plugin-structgraph-panel",
   "version": "0.6.5",
-  "description": "Session-composer status pill for dsh-plugin-structgraph: shows the current workspace's 图谱 index state with details and refresh/build actions. Browser half only — every number comes from the host's /dsh-plugin-structgraph/api/* routes.",
+  "description": "Session-composer status pill for @jktantan/dsh-plugin-structgraph: shows the current workspace's 图谱 index state with details and refresh/build actions. Browser half only — every number comes from the host's /dsh-plugin-structgraph/api/* routes.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -34,10 +34,12 @@
     "./client": {
       "default": "./lib/client.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
-    "lib/**/*.js"
+    "lib/**/*.js",
+    "locale/*.json"
   ],
   "peerDependencies": {
     "react": ">=18"

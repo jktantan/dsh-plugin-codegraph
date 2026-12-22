@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-structgraph-indexer-darwin-x64",
+  "name": "@jktantan/dsh-plugin-structgraph-indexer-darwin-x64",
   "version": "0.6.5",
-  "description": "The native structgraph extraction engine for macOS on Intel. Installed automatically by dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
+  "description": "The native structgraph extraction engine for macOS on Intel. Installed automatically by @jktantan/dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
   "os": [
     "darwin"
   ],

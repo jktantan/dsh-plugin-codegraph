@@ -16,14 +16,14 @@
  * Both routes are registered through conditional injection (`ctx.inject(['webServer'], …)`): a host
  * profile without the web server is a normal deployment, not an error, and losing the composer
  * entry must not hide the model-facing tools that share this plugin's `apply`.
- * @module dsh-plugin-structgraph-tool/panel
+ * @module @jktantan/dsh-plugin-structgraph-tool/panel
  */
 
 import { existsSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { graphPaths } from 'dsh-plugin-structgraph-service'
-import type { IndexFailureFile, IndexStatusFile } from 'dsh-plugin-structgraph-service'
+import { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexFailureFile, IndexStatusFile } from '@jktantan/dsh-plugin-structgraph-service'
 import { readIndexFailureFile, readIndexStatus } from './status-hint.ts'
 
 /** Path prefix every panel route lives under. The browser client hardcodes the same string. */
@@ -134,10 +134,36 @@ export interface PanelReindexResponse {
   readonly ok: true
   /** One line naming what the run wrote. */
   readonly message: string
+  /** Stable identifier clients use to render {@link message} in their own UI language. */
+  readonly messageKey: 'panel.reindexSuccess'
+  /** Counts substituted into the localized success template. */
+  readonly messageParams: Readonly<{ files: number; nodes: number }>
 }
 
 /** Why a workspace has no readable index summary. */
 export type PanelStateFailureReason = 'missing' | 'legacy' | 'unreadable'
+
+/**
+ * Stable identifiers for the browser-facing panel messages.
+ *
+ * The older `message` field stays in Chinese for existing clients. New clients prefer this key
+ * over that legacy sentence, so the same server reply can render in either UI language.
+ */
+export type PanelMessageKey =
+  | 'panel.unknownEndpoint'
+  | 'panel.requestFailed'
+  | 'panel.invalidRoot'
+  | 'panel.stateUnreadable'
+  | 'panel.stateLegacy'
+  | 'panel.stateMissing'
+  | 'panel.reindexBusy'
+  | 'panel.reindexSuccess'
+  | 'panel.reindexFailed'
+  | 'panel.bodyTooLarge'
+  | 'panel.bodyInvalidJson'
+
+/** Scalar values substituted into a localized message template. */
+export type PanelMessageParams = Readonly<Record<string, string | number>>
 
 /** The answer every failed route call carries, whatever its HTTP status. */
 export interface PanelErrorResponse {
@@ -148,7 +174,19 @@ export interface PanelErrorResponse {
   /** One line the panel shows verbatim. */
   readonly message: string
   /**
-   * The state failure this answer describes. `missing` and `legacy` both render as "not built" and
+   * Stable localization identifier for the primary sentence. Absent on an older server; the client
+   * then falls back to {@link message}.
+   */
+  readonly messageKey?: PanelMessageKey
+  /** Counts or values substituted into the localized template, when it has placeholders. */
+  readonly messageParams?: PanelMessageParams
+  /**
+   * Raw error text for an unexpected failure. Diagnostics deliberately stay untranslated so the
+   * underlying cause is not lost; clients show them below the localized primary sentence.
+   */
+  readonly diagnostic?: string
+  /**
+  * The state failure this answer describes. `missing` and `legacy` both render as "not built" and
    * offer a first build; `unreadable` renders as a failure the user can retry. Absent on answers
    * that are not about a workspace's index (bad input, unknown route).
    */
@@ -171,7 +209,7 @@ interface RouteResult {
 /** What reading a request body produced. */
 type BodyResult =
   | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly message: string }
+  | { readonly ok: false; readonly message: string; readonly messageKey: 'panel.bodyTooLarge' | 'panel.bodyInvalidJson' }
 
 /** Workspaces with an indexing run in flight, so a second click cannot start a parallel rebuild. */
 const activeReindexes = new Set<string>()
@@ -240,9 +278,9 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
       respond(res, await reindexResult(ctx, req))
       return
     }
-    respond(res, { code: 404, body: { ok: false, message: '未知的面板接口' } })
+    respond(res, { code: 404, body: { ok: false, message: '未知的面板接口', messageKey: 'panel.unknownEndpoint' } })
   } catch (error) {
-    respond(res, { code: 500, body: { ok: false, message: String(error) } })
+    respond(res, { code: 500, body: { ok: false, message: String(error), messageKey: 'panel.requestFailed', diagnostic: String(error) } })
   }
 }
 
@@ -283,7 +321,10 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
     // something other than an indexer. A rebuild is the only repair the status entry can offer.
     return {
       code: 400,
-      body: { ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 structgraph_index 重建', failure },
+      body: {
+        ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 structgraph_index 重建',
+        messageKey: 'panel.stateUnreadable', failure,
+      },
     }
   }
   const legacy = existsSync(paths.database)
@@ -296,6 +337,7 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
       message: legacy
         ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建'
         : '这个工作区还没有索引，先跑一次 structgraph_index',
+      messageKey: legacy ? 'panel.stateLegacy' : 'panel.stateMissing',
       failure,
     },
   }
@@ -313,21 +355,29 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
  */
 async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResult> {
   const read = await readJsonBody(req)
-  if (!read.ok) return { code: 400, body: { ok: false, message: read.message } }
+  if (!read.ok) return { code: 400, body: { ok: false, message: read.message, messageKey: read.messageKey } }
   const root = workspaceRoot(rootField(read.value))
   if (root === undefined) return invalidRoot()
   if (activeReindexes.has(root)) {
-    return { code: 409, body: { ok: false, message: '这个工作区正在重建' } }
+    return { code: 409, body: { ok: false, message: '这个工作区正在重建', messageKey: 'panel.reindexBusy' } }
   }
   activeReindexes.add(root)
   try {
     const report = await ctx.structgraph.index(root)
     return {
       code: 200,
-      body: { ok: true, message: `已重建：${report.filesIndexed} 文件 / ${report.nodeCount} 符号` },
+      body: {
+        ok: true,
+        message: `已重建：${report.filesIndexed} 文件 / ${report.nodeCount} 符号`,
+        messageKey: 'panel.reindexSuccess',
+        messageParams: { files: report.filesIndexed, nodes: report.nodeCount },
+      },
     }
   } catch (error) {
-    return { code: 500, body: { ok: false, message: String(error) } }
+    return {
+      code: 500,
+      body: { ok: false, message: String(error), messageKey: 'panel.reindexFailed', diagnostic: String(error) },
+    }
   } finally {
     activeReindexes.delete(root)
   }
@@ -344,13 +394,13 @@ async function readJsonBody(req: PanelRequest): Promise<BodyResult> {
   for await (const chunk of req) {
     const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
     size += buffer.byteLength
-    if (size > MAX_BODY_BYTES) return { ok: false, message: '请求体过大' }
+    if (size > MAX_BODY_BYTES) return { ok: false, message: '请求体过大', messageKey: 'panel.bodyTooLarge' }
     chunks.push(buffer)
   }
   try {
     return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
   } catch {
-    return { ok: false, message: '请求体不是合法 JSON' }
+    return { ok: false, message: '请求体不是合法 JSON', messageKey: 'panel.bodyInvalidJson' }
   }
 }
 
@@ -387,7 +437,7 @@ function workspaceRoot(value: unknown): string | undefined {
 
 /** The one answer an invalid `root` gets, kept in one place so both routes phrase it alike. */
 function invalidRoot(): RouteResult {
-  return { code: 400, body: { ok: false, message: 'root 必须是一个存在的绝对路径' } }
+  return { code: 400, body: { ok: false, message: 'root 必须是一个存在的绝对路径', messageKey: 'panel.invalidRoot' } }
 }
 
 /**

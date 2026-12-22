@@ -34,7 +34,7 @@
  * directory plus `1` per direct file). Either one exceeded degrades the whole watcher rather than
  * silently covering only part of the tree, and the two report different codes so a caller can tell
  * which budget ran out.
- * @module dsh-plugin-structgraph-tree-sitter/watcher
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter/watcher
  */
 
 import { loadGitignore } from './gitignore.ts'

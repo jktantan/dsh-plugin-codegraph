@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "代码图谱",
+    "description": "DeepSeek Harness 的结构化代码智能插件：在本机构建 tree-sitter 代码图谱，让智能体查询符号声明、调用关系、影响范围与调用路径。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

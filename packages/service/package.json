@@ -1,5 +1,5 @@
 {
-  "name": "dsh-plugin-structgraph-service",
+  "name": "@jktantan/dsh-plugin-structgraph-service",
   "version": "0.6.5",
   "description": "Service Definition for the DeepSeek Harness code-graph capability seam (ctx.structgraph): a graph-store and graph-indexer provider registry with per-query, order-independent selection over eight normalized structural queries",
   "keywords": [
@@ -38,11 +38,13 @@
       "types": "./lib/invariant.d.ts",
       "default": "./lib/invariant.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/**/*.js",
-    "lib/**/*.d.ts"
+    "lib/**/*.d.ts",
+    "locale/*.json"
   ],
   "publishConfig": {
     "access": "public",

@@ -11,8 +11,8 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
-import Structgraph, { StructgraphError, INDEX_FAILURE_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from 'dsh-plugin-structgraph-service'
-import type { IndexFailureFile } from 'dsh-plugin-structgraph-service'
+import Structgraph, { StructgraphError, INDEX_FAILURE_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexFailureFile } from '@jktantan/dsh-plugin-structgraph-service'
 import * as StructgraphTreeSitter from '../src/index.ts'
 import {
   DATABASE_RELATIVE_PATH,

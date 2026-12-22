@@ -2,10 +2,10 @@
  * The two operations that are not seam queries. `explore` and `context` compose the graph primitives
  * with `ctx.fs` reads, which is why they live in the consumer: a graph store returns positions and
  * cannot reach a remote workspace's bytes, so aggregation belongs to the role that holds both.
- * @module dsh-plugin-structgraph-tool/compose
+ * @module @jktantan/dsh-plugin-structgraph-tool/compose
  */
 
-import type { StructgraphNode, StructgraphRelation } from 'dsh-plugin-structgraph-service'
+import type { StructgraphNode, StructgraphRelation } from '@jktantan/dsh-plugin-structgraph-service'
 import { expandTerms } from './zh-synonyms.ts'
 
 /** Words a task description contributes no search signal through. */

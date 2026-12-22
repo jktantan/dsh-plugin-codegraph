@@ -1,5 +1,5 @@
 /**
- * dsh-plugin-structgraph-panel · 浏览器端入口：会话底部输入区统计行的图谱状态胶囊
+ * @jktantan/dsh-plugin-structgraph-panel · 浏览器端入口：会话底部输入区统计行的图谱状态胶囊
  *
  * 本包没有构建步骤：宿主把客户端模块下发给浏览器，这里走 CJS factory 包装，靠宿主注入的
  * require 取 react / react-dom。入口挂在 conversation.composer.dock（与 token/命中率统计同一
@@ -11,7 +11,7 @@
  * 创建 portal；内容变化时重建，因此显示始终来自最新一次 /state 或 /reindex 的结果。
  */
 window.__ModuleLoader__.load({
-  id: "dsh-plugin-structgraph-panel",
+  id: "@jktantan/dsh-plugin-structgraph-panel",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
@@ -41,18 +41,149 @@ window.__ModuleLoader__.load({
     /** 胶囊状态点颜色：与 data-structgraph-state 的 ok/warn/muted/danger 一一对应 */
     const STATE_COLOR = { ok: C.ok, warn: C.warn, muted: C.tertiary, danger: C.danger };
 
-    /** 抽取引擎回退原因的展示顺序与中文标签 */
+    /** 字典命名空间由本包独占；宿主按 UI 语言实时选择 zh 或 en。 */
+    const LOCALE_NAMESPACE = "dsh-plugin-structgraph.panel";
+
+    /** 抽取引擎回退原因的展示顺序与本地化键 */
     const FALLBACK_REASONS = [
-      ["disabled", "已禁用"],
-      ["unavailable", "原生不可用"],
-      ["callFailed", "调用失败"],
-      ["invalidResponse", "响应无效"],
-      ["declined", "解析拒绝"],
-      ["unsupportedLanguage", "不支持的语言"],
+      ["disabled", "fallback.reason.disabled"],
+      ["unavailable", "fallback.reason.unavailable"],
+      ["callFailed", "fallback.reason.callFailed"],
+      ["invalidResponse", "fallback.reason.invalidResponse"],
+      ["declined", "fallback.reason.declined"],
+      ["unsupportedLanguage", "fallback.reason.unsupportedLanguage"],
     ];
 
     /** 最近失败的来源标签 */
-    const FAILURE_SOURCE = { auto: "自动索引", tool: "工具调用", watch: "文件监听" };
+    const FAILURE_SOURCE = {
+      auto: "failure.source.auto",
+      tool: "failure.source.tool",
+      watch: "failure.source.watch",
+    };
+
+    /** 面板文案的完整字典；模型面向的字符串不在此列，也不随 UI 语言变化。 */
+    const DICTIONARIES = {
+      zh: {
+        "pill.notBuilt": "图谱 未建立",
+        "pill.building": "图谱 构建中…",
+        "pill.loading": "图谱 读取中…",
+        "pill.failed": "图谱 失败",
+        "pill.symbols.one": "图谱 {count} 符号",
+        "pill.symbols.other": "图谱 {count} 符号",
+        "pill.stale.one": " · {qualifier}{stale} 文件待更新",
+        "pill.stale.other": " · {qualifier}{stale} 文件待更新",
+        "dialog.title": "代码图谱",
+        "dialog.caption": "会话工作区",
+        "dialog.workspace": "当前工作区",
+        "dialog.noWorkspace": "没有工作区",
+        "dialog.loading": "正在读取索引状态…",
+        "dialog.building": "正在构建图谱…",
+        "dialog.failureTitle": "最近失败原因",
+        "action.refresh": "刷新索引",
+        "action.build": "建立图谱",
+        "action.building": "构建中…",
+        "aria.viewStatus": "查看代码图谱状态",
+        "stats.indexedAt": "索引时间",
+        "stats.files": "文件",
+        "stats.symbols": "符号",
+        "stats.edges": "边",
+        "stats.unresolved": "未解析",
+        "stats.internalGaps": "疑似内部缺口",
+        "stats.minified": "跳过生成文件",
+        "stats.stale": "待更新文件",
+        "stats.engine": "抽取引擎",
+        "stats.rustExtraction": "Rust 抽取",
+        "stats.jsFallback": "JS 回退",
+        "stats.fallbackReasons": "回退原因",
+        "stats.languages": "语言分布",
+        "fallback.reason.disabled": "已禁用",
+        "fallback.reason.unavailable": "原生不可用",
+        "fallback.reason.callFailed": "调用失败",
+        "fallback.reason.invalidResponse": "响应无效",
+        "fallback.reason.declined": "解析拒绝",
+        "fallback.reason.unsupportedLanguage": "不支持的语言",
+        "failure.source.auto": "自动索引",
+        "failure.source.tool": "工具调用",
+        "failure.source.watch": "文件监听",
+        "error.requestFailed": "请求失败：{detail}",
+        "error.noStatusResponse": "宿主没有返回索引状态",
+        "error.httpStatus": "HTTP {status}",
+        "error.noRebuildResult": "宿主没有返回重建结果",
+        "error.diagnostic": "诊断：{detail}",
+        "notice.updated": "索引已更新",
+        "panel.unknownEndpoint": "未知的面板接口",
+        "panel.requestFailed": "面板请求失败",
+        "panel.invalidRoot": "root 必须是一个存在的绝对路径",
+        "panel.stateUnreadable": "索引状态文件无法解析，先跑一次 structgraph_index 重建",
+        "panel.stateLegacy": "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建",
+        "panel.stateMissing": "这个工作区还没有索引，先跑一次 structgraph_index",
+        "panel.reindexBusy": "这个工作区正在重建",
+        "panel.reindexSuccess": "已重建：{files} 文件 / {nodes} 符号",
+        "panel.reindexFailed": "索引重建失败",
+        "panel.bodyTooLarge": "请求体过大",
+        "panel.bodyInvalidJson": "请求体不是合法 JSON",
+      },
+      en: {
+        "pill.notBuilt": "Structgraph: not built",
+        "pill.building": "Structgraph: building…",
+        "pill.loading": "Structgraph: loading…",
+        "pill.failed": "Structgraph: failed",
+        "pill.symbols.one": "Structgraph: {count} symbol",
+        "pill.symbols.other": "Structgraph: {count} symbols",
+        "pill.stale.one": " · {qualifier}{stale} file stale",
+        "pill.stale.other": " · {qualifier}{stale} files stale",
+        "dialog.title": "Structgraph",
+        "dialog.caption": "Session workspace",
+        "dialog.workspace": "Workspace",
+        "dialog.noWorkspace": "No workspace",
+        "dialog.loading": "Reading index status…",
+        "dialog.building": "Building graph…",
+        "dialog.failureTitle": "Latest failure",
+        "action.refresh": "Refresh index",
+        "action.build": "Build graph",
+        "action.building": "Building…",
+        "aria.viewStatus": "View Structgraph status",
+        "stats.indexedAt": "Indexed at",
+        "stats.files": "Files",
+        "stats.symbols": "Symbols",
+        "stats.edges": "Edges",
+        "stats.unresolved": "Unresolved",
+        "stats.internalGaps": "Likely internal gaps",
+        "stats.minified": "Generated files skipped",
+        "stats.stale": "Stale files",
+        "stats.engine": "Extraction engine",
+        "stats.rustExtraction": "Rust extraction",
+        "stats.jsFallback": "JS fallback",
+        "stats.fallbackReasons": "Fallback reasons",
+        "stats.languages": "Languages",
+        "fallback.reason.disabled": "Disabled",
+        "fallback.reason.unavailable": "Native addon unavailable",
+        "fallback.reason.callFailed": "Call failed",
+        "fallback.reason.invalidResponse": "Invalid response",
+        "fallback.reason.declined": "Parse declined",
+        "fallback.reason.unsupportedLanguage": "Unsupported language",
+        "failure.source.auto": "Automatic indexing",
+        "failure.source.tool": "Tool call",
+        "failure.source.watch": "File watcher",
+        "error.requestFailed": "Request failed: {detail}",
+        "error.noStatusResponse": "The host did not return index status",
+        "error.httpStatus": "HTTP {status}",
+        "error.noRebuildResult": "The host did not return a rebuild result",
+        "error.diagnostic": "Diagnostic: {detail}",
+        "notice.updated": "Index updated",
+        "panel.unknownEndpoint": "Unknown panel endpoint",
+        "panel.requestFailed": "Panel request failed",
+        "panel.invalidRoot": "root must be an existing absolute path",
+        "panel.stateUnreadable": "The index status file could not be read; run structgraph_index to rebuild it",
+        "panel.stateLegacy": "This workspace has a legacy index with no status summary; run structgraph_index to rebuild it",
+        "panel.stateMissing": "This workspace has no index yet; run structgraph_index first",
+        "panel.reindexBusy": "This workspace is already being rebuilt",
+        "panel.reindexSuccess": "Rebuilt: {files} files / {nodes} symbols",
+        "panel.reindexFailed": "Rebuild failed",
+        "panel.bodyTooLarge": "Request body is too large",
+        "panel.bodyInvalidJson": "Request body is not valid JSON",
+      },
+    };
 
     const S = {
       anchor: {
@@ -189,6 +320,36 @@ window.__ModuleLoader__.load({
       return String(error);
     }
 
+    function hasOwn(object, key) {
+      return Object.prototype.hasOwnProperty.call(object, key);
+    }
+
+    /** 替换 locale 字典里的模板参数；缺失的参数保留占位符，避免静默显示错值。 */
+    function translateWith(table, key, params) {
+      var fallback = hasOwn(DICTIONARIES.en, key) ? DICTIONARIES.en[key] : key;
+      var value = table && hasOwn(table, key) ? table[key] : fallback;
+      if (typeof value !== "string") return key;
+      if (!params || typeof params !== "object") return value;
+      return value.replace(/\{([A-Za-z0-9_]+)\}/g, function (match, name) {
+        if (!hasOwn(params, name) || params[name] === null || params[name] === undefined) return match;
+        return String(params[name]);
+      });
+    }
+
+    /** locale 注册失败或插槽未提供 t 时回退英文；正常情况下组件使用插槽注入的 t。 */
+    function translateEnglish(key, params) {
+      return translateWith(DICTIONARIES.en, key, params);
+    }
+
+    /** 官方 locale 每次语言或字典 revision 变化都会给出新的 t；把它纳入 portal 的缓存键。 */
+    var translationIds = typeof WeakMap === "function" ? new WeakMap() : null;
+    var nextTranslationId = 1;
+    function translationId(t) {
+      if (typeof t !== "function" || !translationIds) return "fallback";
+      if (!translationIds.has(t)) translationIds.set(t, String(nextTranslationId++));
+      return translationIds.get(t);
+    }
+
     /** epoch 毫秒 → 本地时间 YYYY-MM-DD HH:mm；无效值显示占位。 */
     function formatTime(value) {
       if (!isFiniteNumber(value) || value <= 0) return "—";
@@ -223,7 +384,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 把引擎遥测整理成弹层用的文本；没有遥测时返回 null，不编造数字。 */
-    function engineDetails(status) {
+    function engineDetails(status, t) {
       var engine = status && typeof status === "object" ? status.engine : null;
       if (!engine || typeof engine !== "object" || Array.isArray(engine)) return null;
       var requested = typeof engine.requested === "string" ? engine.requested : "—";
@@ -241,7 +402,7 @@ window.__ModuleLoader__.load({
           var count = fallback[key];
           if (isFiniteNumber(count)) {
             counts.push(count);
-            if (count > 0) reasons.push(label + " " + count);
+            if (count > 0) reasons.push(t(label) + " " + count);
           } else {
             complete = false;
           }
@@ -284,6 +445,101 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    /** 当前服务端会发送的消息键白名单；旧响应没有键时走下面的兼容路径。 */
+    const SERVER_MESSAGE_KEYS = [
+      "panel.unknownEndpoint", "panel.requestFailed", "panel.invalidRoot",
+      "panel.stateUnreadable", "panel.stateLegacy", "panel.stateMissing",
+      "panel.reindexBusy", "panel.reindexSuccess", "panel.reindexFailed",
+      "panel.bodyTooLarge", "panel.bodyInvalidJson",
+    ];
+    const STATE_MESSAGE_KEYS = {
+      missing: "panel.stateMissing", legacy: "panel.stateLegacy", unreadable: "panel.stateUnreadable",
+    };
+    /** 0.6.5 及更早的服务端只返回固定中文文案；精确匹配后仍可被新 UI 本地化。 */
+    const LEGACY_ERROR_KEYS = {
+      "这个工作区还没有索引，先跑一次 structgraph_index": "panel.stateMissing",
+      "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建": "panel.stateLegacy",
+      "索引状态文件无法解析，先跑一次 structgraph_index 重建": "panel.stateUnreadable",
+      "这个工作区正在重建": "panel.reindexBusy",
+      "请求体过大": "panel.bodyTooLarge",
+      "请求体不是合法 JSON": "panel.bodyInvalidJson",
+      "未知的面板接口": "panel.unknownEndpoint",
+      "root 必须是一个存在的绝对路径": "panel.invalidRoot",
+    };
+
+    function isServerMessageKey(value) {
+      return typeof value === "string" && SERVER_MESSAGE_KEYS.indexOf(value) >= 0;
+    }
+
+    function copyMessageParams(value) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      var params = {};
+      var found = false;
+      var keys = Object.keys(value);
+      for (var index = 0; index < keys.length; index += 1) {
+        var item = value[keys[index]];
+        if (typeof item === "string" || isFiniteNumber(item)) {
+          params[keys[index]] = item;
+          found = true;
+        }
+      }
+      return found ? params : null;
+    }
+
+    /** 本地化消息描述符：保留键/参数，切换语言时重新渲染，而不是保存已翻译的字符串。 */
+    function makeMessage(key, params, diagnostic) {
+      return {
+        key: key,
+        params: params || null,
+        diagnostic: typeof diagnostic === "string" && diagnostic !== "" ? diagnostic : null,
+        text: null,
+      };
+    }
+
+    function rawDescriptor(text) {
+      return { key: null, params: null, diagnostic: null, text: text };
+    }
+
+    function legacyErrorKey(message) {
+      return typeof message === "string" && hasOwn(LEGACY_ERROR_KEYS, message) ? LEGACY_ERROR_KEYS[message] : null;
+    }
+
+    /** 新响应优先用 messageKey；旧响应按 reason 或固定文案识别，未知文本原样保留。 */
+    function stateErrorDescriptor(body, reason) {
+      if (body && isServerMessageKey(body.messageKey)) {
+        return makeMessage(body.messageKey, copyMessageParams(body.messageParams), body.diagnostic);
+      }
+      var message = body && typeof body.message === "string" && body.message !== "" ? body.message : null;
+      var stateKey = reason && hasOwn(STATE_MESSAGE_KEYS, reason) ? STATE_MESSAGE_KEYS[reason] : null;
+      if (stateKey) return makeMessage(stateKey, body && copyMessageParams(body.messageParams), null);
+      var legacyKey = legacyErrorKey(message);
+      if (legacyKey) return makeMessage(legacyKey, null, null);
+      return message ? rawDescriptor(message) : null;
+    }
+
+    function rebuildErrorDescriptor(body) {
+      if (body && isServerMessageKey(body.messageKey)) {
+        return makeMessage(body.messageKey, copyMessageParams(body.messageParams), body.diagnostic);
+      }
+      var message = body && typeof body.message === "string" && body.message !== "" ? body.message : null;
+      var legacyKey = legacyErrorKey(message);
+      if (legacyKey) return makeMessage(legacyKey, null, null);
+      return message ? rawDescriptor(message) : null;
+    }
+
+    /** 成功的重建响应：新宿主给键和参数；旧宿主给固定中文，解析数字后仍可本地化。 */
+    function rebuildSuccessDescriptor(body) {
+      if (body && isServerMessageKey(body.messageKey)) {
+        return makeMessage(body.messageKey, copyMessageParams(body.messageParams), body.diagnostic);
+      }
+      var message = body && typeof body.message === "string" ? body.message : null;
+      var legacyMatch = message ? /^已重建：(\d+) 文件 \/ (\d+) 符号$/.exec(message) : null;
+      if (legacyMatch) {
+        return makeMessage("panel.reindexSuccess", { files: Number(legacyMatch[1]), nodes: Number(legacyMatch[2]) }, null);
+      }
+      return message ? rawDescriptor(message) : null;
+    }
+
     /**
      * 读一次 /state，把 HTTP/解析/网络错误都收敛成一个结构。成功响应里 freshness 缺席
      * （旧宿主）时给 null，而不是 0——「不知道」与「没有待更新文件」必须能区分。
@@ -293,7 +549,7 @@ window.__ModuleLoader__.load({
       try {
         response = await fetch(API + "/state?root=" + encodeURIComponent(root));
       } catch (error) {
-        return { ok: false, message: "请求失败：" + errorMessage(error), reason: null, failure: null };
+        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(error) }, null), reason: null, failure: null };
       }
       var body = null;
       var parseFailed = false;
@@ -305,9 +561,9 @@ window.__ModuleLoader__.load({
       var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
       if (parseFailed) {
         if (response.ok === true) {
-          return { ok: false, message: "宿主没有返回索引状态", reason: null, failure: null };
+          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null };
         }
-        return { ok: false, message: "HTTP " + String(response.status), reason: null, failure: null };
+        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null };
       }
       if (response.ok === true) {
         if (bodyObject && bodyObject.ok === true
@@ -321,25 +577,26 @@ window.__ModuleLoader__.load({
           };
         }
         if (bodyObject && bodyObject.ok === false) {
-          var okMessage = typeof bodyObject.message === "string" && bodyObject.message !== ""
-            ? bodyObject.message
-            : "宿主没有返回索引状态";
+          var legacyMessage = typeof bodyObject.message === "string" ? bodyObject.message : "";
+          var stateReason = classifyReason(bodyObject.reason, legacyMessage);
           return {
             ok: false,
-            message: okMessage,
-            reason: classifyReason(bodyObject.reason, okMessage),
+            message: stateErrorDescriptor(bodyObject, stateReason) || makeMessage("error.noStatusResponse", null, null),
+            reason: stateReason,
             failure: parseFailure(bodyObject.failure),
           };
         }
-        return { ok: false, message: "宿主没有返回索引状态", reason: null, failure: null };
+        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null };
       }
-      var message = bodyObject && typeof bodyObject.message === "string" && bodyObject.message !== ""
+      var rawMessage = bodyObject && typeof bodyObject.message === "string" && bodyObject.message !== ""
         ? bodyObject.message
-        : "HTTP " + String(response.status);
+        : "";
+      var responseReason = classifyReason(bodyObject && bodyObject.reason, rawMessage);
       return {
         ok: false,
-        message: message,
-        reason: classifyReason(bodyObject && bodyObject.reason, message),
+        message: stateErrorDescriptor(bodyObject, responseReason)
+          || (rawMessage ? rawDescriptor(rawMessage) : makeMessage("error.httpStatus", { status: String(response.status) }, null)),
+        reason: responseReason,
         failure: parseFailure(bodyObject && bodyObject.failure),
       };
     }
@@ -357,6 +614,7 @@ window.__ModuleLoader__.load({
     function StructgraphDockEntry(props) {
       var sessionId = props && props.sessionId;
       var useSessions = props && props.useSessions;
+      var t = props && typeof props.t === "function" ? props.t : translateEnglish;
       var cwd = useSessions((state) => {
         var session = state && state.byId ? state.byId[sessionId] : undefined;
         return session ? session.cwd : undefined;
@@ -375,8 +633,8 @@ window.__ModuleLoader__.load({
       }));
       var [busy, setBusy] = useState(false);
       var [open, setOpen] = useState(false);
-      var [notice, setNotice] = useState("");
-      var [actionError, setActionError] = useState("");
+      var [notice, setNotice] = useState(null);
+      var [actionError, setActionError] = useState(null);
       var seqRef = useRef(0);
       var busyRef = useRef(false);
       var anchorRef = useRef(null);
@@ -463,10 +721,10 @@ window.__ModuleLoader__.load({
         var target = root;
         busyRef.current = true;
         setBusy(true);
-        setNotice("");
-        setActionError("");
-        var noticeText = "";
-        var errorText = "";
+        setNotice(null);
+        setActionError(null);
+        var nextNotice = null;
+        var nextError = null;
         try {
           var response;
           try {
@@ -476,7 +734,7 @@ window.__ModuleLoader__.load({
               body: JSON.stringify({ root: target }),
             });
           } catch (error) {
-            errorText = "请求失败：" + errorMessage(error);
+            nextError = makeMessage("error.requestFailed", { detail: errorMessage(error) }, null);
           }
           if (response) {
             var body = null;
@@ -486,20 +744,19 @@ window.__ModuleLoader__.load({
               body = null;
             }
             if (response.ok === true && body && body.ok === true) {
-              noticeText = typeof body.message === "string" && body.message !== "" ? body.message : "索引已更新";
-            } else if (body && typeof body.message === "string" && body.message !== "") {
-              errorText = body.message;
-            } else if (response.ok === true) {
-              errorText = "宿主没有返回重建结果";
+              nextNotice = rebuildSuccessDescriptor(body) || makeMessage("notice.updated", null, null);
             } else {
-              errorText = "HTTP " + String(response.status);
+              nextError = rebuildErrorDescriptor(body)
+                || (response.ok === true
+                  ? makeMessage("error.noRebuildResult", null, null)
+                  : makeMessage("error.httpStatus", { status: String(response.status) }, null));
             }
           }
         } catch (error) {
-          if (errorText === "") errorText = "请求失败：" + errorMessage(error);
+          if (nextError === null) nextError = makeMessage("error.requestFailed", { detail: errorMessage(error) }, null);
         }
-        if (noticeText !== "") setNotice(noticeText);
-        if (errorText !== "") setActionError(errorText);
+        if (nextNotice !== null) setNotice(nextNotice);
+        if (nextError !== null) setActionError(nextError);
         try {
           await loadState(target, true);
         } finally {
@@ -518,30 +775,32 @@ window.__ModuleLoader__.load({
         && (view.reason === "missing" || view.reason === "legacy") && failure === null;
 
       var tone = "muted";
-      var label = "图谱 未建立";
+      var label = t("pill.notBuilt");
       if (busy) {
-        label = "图谱 构建中…";
+        label = t("pill.building");
       } else if (root === "") {
         tone = "muted";
-        label = "图谱 未建立";
+        label = t("pill.notBuilt");
       } else if (phase === "loading") {
         tone = "muted";
-        label = "图谱 读取中…";
+        label = t("pill.loading");
       } else if (notBuilt) {
         tone = "muted";
-        label = "图谱 未建立";
+        label = t("pill.notBuilt");
       } else if (phase === "ready" && status && failure === null) {
+        var symbolText = t(status.nodeCount === 1 ? "pill.symbols.one" : "pill.symbols.other", { count: numberText(status.nodeCount) });
         if (isFiniteNumber(staleFileCount) && staleFileCount > 0) {
           tone = "warn";
-          label = "图谱 " + numberText(status.nodeCount) + " 符号 · "
-            + (staleFileCountTruncated ? "≥" : "") + staleFileCount + " 文件待更新";
+          label = symbolText + t(staleFileCount === 1 ? "pill.stale.one" : "pill.stale.other", {
+            qualifier: staleFileCountTruncated ? "≥" : "", stale: String(staleFileCount),
+          });
         } else {
           tone = "ok";
-          label = "图谱 " + numberText(status.nodeCount) + " 符号";
+          label = symbolText;
         }
       } else {
         tone = "danger";
-        label = "图谱 失败";
+        label = t("pill.failed");
       }
 
       var action = null;
@@ -599,35 +858,47 @@ window.__ModuleLoader__.load({
 
       var stats = [];
       if (status) {
-        stats.push(metaRow("indexed-at", "索引时间", formatTime(status.indexedAt)));
-        stats.push(metaRow("files", "文件", numberText(status.filesIndexed)));
-        stats.push(metaRow("nodes", "符号", numberText(status.nodeCount)));
-        stats.push(metaRow("edges", "边", numberText(status.edgeCount)));
-        stats.push(metaRow("unresolved", "未解析", numberText(status.unresolvedCount)));
-        stats.push(metaRow("internal-gaps", "疑似内部缺口", numberText(status.unresolvedLikelyInternalCount)));
-        stats.push(metaRow("minified", "跳过生成文件", numberText(status.filesMinified)));
+        stats.push(metaRow("indexed-at", t("stats.indexedAt"), formatTime(status.indexedAt)));
+        stats.push(metaRow("files", t("stats.files"), numberText(status.filesIndexed)));
+        stats.push(metaRow("nodes", t("stats.symbols"), numberText(status.nodeCount)));
+        stats.push(metaRow("edges", t("stats.edges"), numberText(status.edgeCount)));
+        stats.push(metaRow("unresolved", t("stats.unresolved"), numberText(status.unresolvedCount)));
+        stats.push(metaRow("internal-gaps", t("stats.internalGaps"), numberText(status.unresolvedLikelyInternalCount)));
+        stats.push(metaRow("minified", t("stats.minified"), numberText(status.filesMinified)));
         var staleValue = isFiniteNumber(staleFileCount)
           ? (staleFileCountTruncated ? "≥" : "") + String(staleFileCount)
           : "—";
-        stats.push(metaRow("stale", "待更新文件", staleValue));
-        var engine = engineDetails(status);
+        stats.push(metaRow("stale", t("stats.stale"), staleValue));
+        var engine = engineDetails(status, t);
         if (engine) {
-          stats.push(metaRow("engine", "抽取引擎", engine.requested + " → " + engine.actual));
-          stats.push(metaRow("native", "Rust 抽取", engine.native));
-          stats.push(metaRow("fallback", "JS 回退", engine.fallback));
-          if (engine.reasons !== "") stats.push(metaRow("reasons", "回退原因", engine.reasons));
+          stats.push(metaRow("engine", t("stats.engine"), engine.requested + " → " + engine.actual));
+          stats.push(metaRow("native", t("stats.rustExtraction"), engine.native));
+          stats.push(metaRow("fallback", t("stats.jsFallback"), engine.fallback));
+          if (engine.reasons !== "") stats.push(metaRow("reasons", t("stats.fallbackReasons"), engine.reasons));
         }
         var languages = languageDetails(status);
-        if (languages !== null) stats.push(metaRow("languages", "语言分布", languages));
+        if (languages !== null) stats.push(metaRow("languages", t("stats.languages"), languages));
+      }
+
+      /** 主句和诊断分开渲染；诊断是宿主原始错误，不当作可翻译文案。 */
+      function messageBlock(key, descriptor, style) {
+        if (!descriptor) return null;
+        var mainText = descriptor.key ? t(descriptor.key, descriptor.params) : descriptor.text;
+        var diagnosticText = descriptor.diagnostic
+          ? t("error.diagnostic", { detail: descriptor.diagnostic })
+          : null;
+        return h("div", { key: key, style: S.block },
+          h("div", { style: style }, mainText),
+          diagnosticText === null ? null : h("div", { style: S.muted }, diagnosticText));
       }
 
       var failureBlock = failure
         ? h(
             "div",
             { style: S.block },
-            h("div", { style: S.failureTitle }, "最近失败原因"),
-            h("div", { style: S.error }, failure.message),
-            h("div", { style: S.muted }, (FAILURE_SOURCE[failure.source] || failure.source) + " · " + formatTime(failure.failedAt)),
+            h("div", { style: S.failureTitle }, t("dialog.failureTitle")),
+            h("div", { style: S.error }, t("error.diagnostic", { detail: failure.message })),
+            h("div", { style: S.muted }, t(FAILURE_SOURCE[failure.source] || failure.source) + " · " + formatTime(failure.failedAt)),
           )
         : null;
 
@@ -641,7 +912,7 @@ window.__ModuleLoader__.load({
               disabled: busy,
               onClick: handleReindex,
             },
-            busy ? "构建中…" : action === "build" ? "建立图谱" : "刷新索引",
+            busy ? t("action.building") : action === "build" ? t("action.build") : t("action.refresh"),
           );
 
       var dialogNode = h(
@@ -651,35 +922,35 @@ window.__ModuleLoader__.load({
           ref: dialogRef,
           role: "dialog",
           id: "structgraph-status-dialog",
-          "aria-label": "代码图谱",
+          "aria-label": t("dialog.title"),
           style: dialogStyle(),
         },
         h(
           "div",
           { style: S.titleRow },
-          h("strong", { style: S.title }, "代码图谱"),
-          h("span", { style: S.caption }, "会话工作区"),
+          h("strong", { style: S.title }, t("dialog.title")),
+          h("span", { style: S.caption }, t("dialog.caption")),
         ),
         h(
           "div",
           { style: S.pathRow },
-          h("span", { style: S.pathLabel }, "当前工作区"),
-          h("code", { style: S.pathCode }, root === "" ? "没有工作区" : root),
+          h("span", { style: S.pathLabel }, t("dialog.workspace")),
+          h("code", { style: S.pathCode }, root === "" ? t("dialog.noWorkspace") : root),
         ),
         phase === "error" && view.message
-          ? h("div", { style: S.block }, h("div", { style: S.message }, view.message))
+          ? messageBlock("state-message", view.message, S.message)
           : null,
         phase === "loading"
-          ? h("div", { style: S.block }, h("div", { style: S.muted }, "正在读取索引状态…"))
+          ? h("div", { style: S.block }, h("div", { style: S.muted }, t("dialog.loading")))
           : null,
-        notice !== ""
-          ? h("div", { style: S.block }, h("div", { style: S.notice }, notice))
+        notice
+          ? messageBlock("notice", notice, S.notice)
           : null,
-        actionError !== ""
-          ? h("div", { style: S.block }, h("div", { style: S.error }, actionError))
+        actionError
+          ? messageBlock("action-error", actionError, S.error)
           : null,
         busy
-          ? h("div", { style: S.block }, h("div", { style: S.muted }, "正在构建图谱…"))
+          ? h("div", { style: S.block }, h("div", { style: S.muted }, t("dialog.building")))
           : null,
         stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
         failureBlock,
@@ -702,7 +973,7 @@ window.__ModuleLoader__.load({
             "aria-haspopup": "dialog",
             "aria-expanded": open,
             "aria-controls": "structgraph-status-dialog",
-            title: "查看代码图谱状态",
+            title: t("aria.viewStatus"),
             style: S.pill,
             onClick: toggleOpen,
           },
@@ -727,6 +998,8 @@ window.__ModuleLoader__.load({
         notice,
         actionError,
         action,
+        translationId(t),
+        t("dialog.title"),
       ]);
       var cachedPortal = portalRef.current;
       var portalNode = cachedPortal && cachedPortal.key === portalKey
@@ -741,19 +1014,39 @@ window.__ModuleLoader__.load({
      * 注册会话底部统计行的图谱状态项。
      *
      * 两处都单独 try/catch：注册抛错会让 DSH 把 web 判成 failed，一个入口不该拖垮整个客户端。
-     * session scope 的插槽会自动给组件注入 sessionId 与 useSessions（见 dsh-client-ui-slots 的
-     * ScopeStandardProps），所以这里不必再写 inject 工厂。
-     */
+    * session scope 的插槽会自动给组件注入 sessionId 与 useSessions（见 dsh-client-ui-slots 的
+    * ScopeStandardProps），所以这里不必再写 inject 工厂。
+     *
+     * locale 必须作为 Cordis 依赖声明在导出的 inject 里：DSH 会并发启动客户端插件，
+     * 在 locale 服务尚未激活时直接用 ctx.get 只能拿到 undefined，于是既不会注册字典，
+     * 也不会把命名空间交给 slot，组件只能退回英文。只在注册失败时才降级为无 t 的英文入口。
+    */
     function apply(ctx) {
+      var locale = typeof ctx.get === "function" ? ctx.get("locale") : undefined;
+      var localeReady = false;
+      if (locale && typeof locale.register === "function") {
+        try {
+          var installLocale = function () {
+            return locale.register(LOCALE_NAMESPACE, DICTIONARIES);
+          };
+          if (typeof ctx.effect === "function") ctx.effect(installLocale, "structgraph: panel locale");
+          else installLocale();
+          localeReady = true;
+        } catch (err) {
+          console.warn("[structgraph] 注册 panel 本地化字典失败：", err);
+        }
+      }
       try {
         ctx.slots.inject("conversation.composer.dock", () => {
           try {
+            var params = {
+              name: "conversation.composer.dock",
+              id: "structgraph",
+              order: 2,
+            };
+            if (localeReady) params.locale = LOCALE_NAMESPACE;
             return ctx.slots.register(
-              {
-                name: "conversation.composer.dock",
-                id: "structgraph",
-                order: 2,
-              },
+              params,
               StructgraphDockEntry,
             );
           } catch (err) {
@@ -767,7 +1060,7 @@ window.__ModuleLoader__.load({
     }
 
     exports.name = "structgraph-panel-client";
-    exports.inject = ["slots"];
+    exports.inject = ["slots", "locale"];
     exports.apply = apply;
     return module.exports;
   },

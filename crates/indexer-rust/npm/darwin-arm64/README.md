@@ -1,8 +1,8 @@
-# dsh-plugin-structgraph-indexer-darwin-arm64
+# @jktantan/dsh-plugin-structgraph-indexer-darwin-arm64
 
-Native tree-sitter extraction engine for [dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph) on macOS on Apple Silicon (`darwin` + `arm64`).
+Native tree-sitter extraction engine for [@jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph) on macOS on Apple Silicon (`darwin` + `arm64`).
 
-It is installed automatically as an optional dependency of `dsh-plugin-structgraph-tree-sitter`; do not depend on it directly. When no prebuilt addon matches the host, the plugin falls back to its JavaScript extractor.
+It is installed automatically as an optional dependency of `@jktantan/dsh-plugin-structgraph-tree-sitter`; do not depend on it directly. When no prebuilt addon matches the host, the plugin falls back to its JavaScript extractor.
 
 ## Contents
 
@@ -12,7 +12,7 @@ It is installed automatically as an optional dependency of `dsh-plugin-structgra
 
 ## Source and support
 
-dsh-plugin-structgraph is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). Source, documentation and the issue tracker are at [jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph).
+@jktantan/dsh-plugin-structgraph is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). Source, documentation and the issue tracker are at [jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph).
 
 ## Author
 

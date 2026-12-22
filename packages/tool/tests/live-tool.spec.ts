@@ -20,10 +20,10 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import Structgraph, { graphPaths } from 'dsh-plugin-structgraph-service'
+import Structgraph, { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
 import * as FsLocal from '@deepseek-ai/dsh-fs-local'
-import * as StructgraphSqlite from 'dsh-plugin-structgraph-sqlite'
-import * as ToolStructgraph from 'dsh-plugin-structgraph-tool'
+import * as StructgraphSqlite from '@jktantan/dsh-plugin-structgraph-sqlite'
+import * as ToolStructgraph from '@jktantan/dsh-plugin-structgraph-tool'
 
 // Opt-in: point DSH_STRUCTGRAPH_LIVE_ROOT at a workspace the external codegraph CLI has indexed.
 const WORKSPACE = process.env['DSH_STRUCTGRAPH_LIVE_ROOT'] ?? ''
@@ -53,9 +53,9 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
       "- name: '@deepseek-ai/dsh-fs-local'",
       '  config:',
       `    cwd: ${JSON.stringify(WORKSPACE)}`,
-      "- name: 'dsh-plugin-structgraph-service'",
-      "- name: 'dsh-plugin-structgraph-sqlite'",
-      "- name: 'dsh-plugin-structgraph-tool'",
+      "- name: '@jktantan/dsh-plugin-structgraph-service'",
+      "- name: '@jktantan/dsh-plugin-structgraph-sqlite'",
+      "- name: '@jktantan/dsh-plugin-structgraph-tool'",
       '',
     ].join('\n'))
 
@@ -72,9 +72,9 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
       ['@deepseek-ai/dsh-tools', ToolRuntime],
       ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
       ['@deepseek-ai/dsh-fs-local', FsLocal],
-      ['dsh-plugin-structgraph-service', Structgraph],
-      ['dsh-plugin-structgraph-sqlite', StructgraphSqlite],
-      ['dsh-plugin-structgraph-tool', ToolStructgraph],
+      ['@jktantan/dsh-plugin-structgraph-service', Structgraph],
+      ['@jktantan/dsh-plugin-structgraph-sqlite', StructgraphSqlite],
+      ['@jktantan/dsh-plugin-structgraph-tool', ToolStructgraph],
     ])
     ctx.loader.internal = {
       version: 'v2',

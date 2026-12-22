@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { InvariantRegistry } from '@deepseek-ai/dsh-invariants'
 import { apply, inject, name } from '../src/invariant.ts'
 
-const PACKAGE_NAME = 'dsh-plugin-structgraph-service'
+const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph-service'
 
 async function seam(): Promise<Context> {
   const ctx = new Context()

@@ -1,5 +1,5 @@
 {
-  "name": "dsh-plugin-structgraph",
+  "name": "@jktantan/dsh-plugin-structgraph",
   "version": "0.6.5",
   "description": "Structural code intelligence for DeepSeek Harness — gives the agent structgraph and structgraph_index tools to find where a symbol is declared, what calls it, what a change reaches, and how one symbol reaches another, from a tree-sitter index it builds itself",
   "keywords": [
@@ -29,11 +29,20 @@
   "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
   "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
   "type": "module",
+  "main": "./lib/host.js",
+  "exports": {
+    ".": "./lib/host.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
   "engines": {
     "dsh": "^0.3.0-rc.4"
   },
   "files": [
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "lib/**/*.js",
+    "locale/*.json",
+    "docs/**/*.md"
   ],
   "publishConfig": {
     "access": "public",
@@ -44,11 +53,15 @@
       "patch": "./cordis.patch.yml"
     }
   },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/cordis-plugin-loader": "~1.2.1"
+  },
   "dependencies": {
-    "dsh-plugin-structgraph-panel": "workspace:^",
-    "dsh-plugin-structgraph-service": "workspace:^",
-    "dsh-plugin-structgraph-sqlite": "workspace:^",
-    "dsh-plugin-structgraph-tool": "workspace:^",
-    "dsh-plugin-structgraph-tree-sitter": "workspace:^"
+    "@jktantan/dsh-plugin-structgraph-panel": "workspace:^",
+    "@jktantan/dsh-plugin-structgraph-service": "workspace:^",
+    "@jktantan/dsh-plugin-structgraph-sqlite": "workspace:^",
+    "@jktantan/dsh-plugin-structgraph-tool": "workspace:^",
+    "@jktantan/dsh-plugin-structgraph-tree-sitter": "workspace:^"
   }
 }

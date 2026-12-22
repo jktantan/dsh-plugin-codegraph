@@ -6,12 +6,12 @@
  * Databases open READ-ONLY. The external indexer may be writing through its own daemon while the
  * harness reads, so this store never takes a write lock, never recovers a journal, and never repairs
  * an index it does not own.
- * @module dsh-plugin-structgraph-sqlite/database
+ * @module @jktantan/dsh-plugin-structgraph-sqlite/database
  */
 
 import { DatabaseSync } from 'node:sqlite'
 import { statSync } from 'node:fs'
-import { DATABASE_RELATIVE_PATH, StructgraphError, graphPaths } from 'dsh-plugin-structgraph-service'
+import { DATABASE_RELATIVE_PATH, StructgraphError, graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
 
 /** The current-layout database path. A real workspace may use the legacy layout instead. */
 export { DATABASE_RELATIVE_PATH }

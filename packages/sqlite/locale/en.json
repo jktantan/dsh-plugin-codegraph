@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Structgraph SQLite Store",
+    "description": "Read-only SQLite store that serves structural queries from schema-v4 code graphs in .structgraph/ or legacy .codegraph/ workspaces."
+  }
+}

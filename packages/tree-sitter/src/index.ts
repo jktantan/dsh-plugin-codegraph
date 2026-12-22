@@ -2,7 +2,7 @@
  * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and
  * `tree-sitter-wasms` and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
  * or `.codegraph/codegraph.db` when the workspace already has the legacy `.codegraph/` directory —
- * the same format `dsh-plugin-structgraph-sqlite` reads and the external `codegraph` CLI writes, so
+ * the same format `@jktantan/dsh-plugin-structgraph-sqlite` reads and the external `codegraph` CLI writes, so
  * a workspace this package indexes becomes queryable through the existing store with no second
  * graph format to disagree with the first.
  *
@@ -26,7 +26,7 @@
  * Namespace plugin (named exports, no default export). Grammars load lazily, one per language, on
  * first sight of a matching file, and stay cached for the process — never eagerly for every grammar
  * this package ships with.
- * @module dsh-plugin-structgraph-tree-sitter
+ * @module @jktantan/dsh-plugin-structgraph-tree-sitter
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -40,13 +40,13 @@ import {
   GRAPH_DIRECTORY,
   LEGACY_GRAPH_DIRECTORY,
   graphPaths,
-} from 'dsh-plugin-structgraph-service'
+} from '@jktantan/dsh-plugin-structgraph-service'
 import type {
   StructgraphIndexer,
   StructgraphIndexReport,
   IndexFailureFile,
   IndexWatchStateFile,
-} from 'dsh-plugin-structgraph-service'
+} from '@jktantan/dsh-plugin-structgraph-service'
 import { LANGUAGE_TABLE, languageFor } from './languages.ts'
 import { isExcluded, walkAndExtract } from './walk.ts'
 import type { EngineMode } from './walk.ts'

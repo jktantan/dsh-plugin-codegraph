@@ -51,23 +51,40 @@ importers:
         specifier: ^4.1.8
         version: 4.1.10(@types/node@22.20.1)(@vitest/coverage-v8@4.1.10)(vite@8.2.1(@types/node@22.20.1)(yaml@2.9.1))
 
+  crates/indexer-rust/npm/darwin-arm64: {}
+
+  crates/indexer-rust/npm/darwin-x64: {}
+
+  crates/indexer-rust/npm/linux-arm64-gnu: {}
+
+  crates/indexer-rust/npm/linux-x64-gnu: {}
+
+  crates/indexer-rust/npm/win32-x64-msvc: {}
+
   packages/bundle:
     dependencies:
-      dsh-plugin-structgraph-panel:
+      '@jktantan/dsh-plugin-structgraph-panel':
         specifier: workspace:^
         version: link:../panel
-      dsh-plugin-structgraph-service:
+      '@jktantan/dsh-plugin-structgraph-service':
         specifier: workspace:^
         version: link:../service
-      dsh-plugin-structgraph-sqlite:
+      '@jktantan/dsh-plugin-structgraph-sqlite':
         specifier: workspace:^
         version: link:../sqlite
-      dsh-plugin-structgraph-tool:
+      '@jktantan/dsh-plugin-structgraph-tool':
         specifier: workspace:^
         version: link:../tool
-      dsh-plugin-structgraph-tree-sitter:
+      '@jktantan/dsh-plugin-structgraph-tree-sitter':
         specifier: workspace:^
         version: link:../tree-sitter
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: ^4.2.1
+        version: 4.2.1(@deepseek-ai/cordis-plugin-include@1.2.1)(@deepseek-ai/cordis-plugin-loader@1.2.1)
+      '@deepseek-ai/cordis-plugin-loader':
+        specifier: ~1.2.1
+        version: 1.2.1(@deepseek-ai/cordis@4.2.1)
 
   packages/panel:
     dependencies:
@@ -95,7 +112,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.18.1
         version: 3.18.1
-      dsh-plugin-structgraph-service:
+      '@jktantan/dsh-plugin-structgraph-service':
         specifier: workspace:^
         version: link:../service
     devDependencies:
@@ -114,7 +131,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.18.1
         version: 3.18.1
-      dsh-plugin-structgraph-service:
+      '@jktantan/dsh-plugin-structgraph-service':
         specifier: workspace:^
         version: link:../service
     devDependencies:
@@ -139,10 +156,10 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: 0.3.0-rc.4
         version: 0.3.0-rc.4(30435e8f17312d922a7ffa115a5f80a7)
-      dsh-plugin-structgraph-sqlite:
+      '@jktantan/dsh-plugin-structgraph-sqlite':
         specifier: workspace:^
         version: link:../sqlite
-      dsh-plugin-structgraph-tree-sitter:
+      '@jktantan/dsh-plugin-structgraph-tree-sitter':
         specifier: workspace:^
         version: link:../tree-sitter
 
@@ -154,7 +171,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.18.1
         version: 3.18.1
-      dsh-plugin-structgraph-service:
+      '@jktantan/dsh-plugin-structgraph-service':
         specifier: workspace:^
         version: link:../service
       tree-sitter-wasms:
@@ -171,21 +188,21 @@ importers:
         specifier: 0.1.0-rc.6
         version: 0.1.0-rc.6(@deepseek-ai/cordis@4.2.1)
     optionalDependencies:
-      dsh-plugin-structgraph-indexer-darwin-arm64:
+      '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64':
         specifier: 0.6.5
-        version: 0.6.5
-      dsh-plugin-structgraph-indexer-darwin-x64:
+        version: link:../../crates/indexer-rust/npm/darwin-arm64
+      '@jktantan/dsh-plugin-structgraph-indexer-darwin-x64':
         specifier: 0.6.5
-        version: 0.6.5
-      dsh-plugin-structgraph-indexer-linux-arm64-gnu:
+        version: link:../../crates/indexer-rust/npm/darwin-x64
+      '@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu':
         specifier: 0.6.5
-        version: 0.6.5
-      dsh-plugin-structgraph-indexer-linux-x64-gnu:
+        version: link:../../crates/indexer-rust/npm/linux-arm64-gnu
+      '@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu':
         specifier: 0.6.5
-        version: 0.6.5
-      dsh-plugin-structgraph-indexer-win32-x64-msvc:
+        version: link:../../crates/indexer-rust/npm/linux-x64-gnu
+      '@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc':
         specifier: 0.6.5
-        version: 0.6.5
+        version: link:../../crates/indexer-rust/npm/win32-x64-msvc
 
 packages:
 
@@ -678,31 +695,6 @@ packages:
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
-
-  dsh-plugin-structgraph-indexer-darwin-arm64@0.6.5:
-    resolution: {integrity: sha512-xeuZhC7jHPxzgj7q5bb3W24SufhV+DFweJHoRRLKLBLJc+50Dz24dCR/HNg/AhIPUg5Dcz+aNt5wHcx0aasP8Q==}
-    cpu: [arm64]
-    os: [darwin]
-
-  dsh-plugin-structgraph-indexer-darwin-x64@0.6.5:
-    resolution: {integrity: sha512-NMT2XR+Ja/XzRYvftyABIel4gFr3VNftEWGpGSJ/RdWenEh6P48T1t1ANyqHr4mh2pxSMgub0HbH2RZop+F5+g==}
-    cpu: [x64]
-    os: [darwin]
-
-  dsh-plugin-structgraph-indexer-linux-arm64-gnu@0.6.5:
-    resolution: {integrity: sha512-qAk+HvVdrLXZ068w7rtqC5pmzEJ4vfnUb+QzbxgW6GgrYq9FTS5dDqXCNVVv8Nniw+HlEwUKt8QQ7IQYjZdefg==}
-    cpu: [arm64]
-    os: [linux]
-
-  dsh-plugin-structgraph-indexer-linux-x64-gnu@0.6.5:
-    resolution: {integrity: sha512-wsYpZYRO4G+QrcS7siwqaFe1o6yeIlfJUtattCB6xsoCUx5WpW0tYaR9YIDKptPwHMyJ+BbRNEmIkcvpm0UNKA==}
-    cpu: [x64]
-    os: [linux]
-
-  dsh-plugin-structgraph-indexer-win32-x64-msvc@0.6.5:
-    resolution: {integrity: sha512-xaW2D7hGwd//fbvxRfpA3Z8QvuYJVjM5kD+HQycqgmowk3g7RRkVnYB5e25gTJzmv0TjdiBjsL779C+swVha1g==}
-    cpu: [x64]
-    os: [win32]
 
   es-module-lexer@2.3.1:
     resolution: {integrity: sha512-shc1dbU90Yl/xq1QrC7QRtfcwURZuVRfPhZbDoldJ1cn1gzDvBaBWlv0eFolj5+0znnPJz5TXLxsN77X/12KTA==}
@@ -1472,21 +1464,6 @@ snapshots:
       ms: 2.1.3
 
   detect-libc@2.1.2: {}
-
-  dsh-plugin-structgraph-indexer-darwin-arm64@0.6.5:
-    optional: true
-
-  dsh-plugin-structgraph-indexer-darwin-x64@0.6.5:
-    optional: true
-
-  dsh-plugin-structgraph-indexer-linux-arm64-gnu@0.6.5:
-    optional: true
-
-  dsh-plugin-structgraph-indexer-linux-x64-gnu@0.6.5:
-    optional: true
-
-  dsh-plugin-structgraph-indexer-win32-x64-msvc@0.6.5:
-    optional: true
 
   es-module-lexer@2.3.1: {}
 
