@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rm, stat as fsStat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat as fsStat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -358,6 +358,321 @@ describe('structgraph-tree-sitter plugin', () => {
     const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'a', limit: 10 })
     expect(search.nodes.some(node => node.name === 'a')).toBe(true)
   })
+
+  it('indexes a real Lua workspace and resolves local helper calls through SQLite', async () => {
+    const root = await writeProject({
+      'src/mod.lua': [
+        'local M = {}',
+        '',
+        'local function helper(x)',
+        '  return x + 1',
+        'end',
+        '',
+        'function M:run(value)',
+        '  return helper(value)',
+        'end',
+        '',
+        'function M.build()',
+        '  return M.run(1)',
+        'end',
+        '',
+        'return M',
+        '',
+      ].join('\n'),
+    })
+    const ctx = await seam()
+    const report = await ctx.structgraph.index(root)
+    expect(report).toMatchObject({
+      filesIndexed: 1,
+      filesSkipped: 0,
+      languages: [{ language: 'lua', fileCount: 1 }],
+    })
+    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(StructgraphSqlite)
+    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
+    expect(search.nodes.map(node => `${node.kind}:${node.name}`)).toContain('method:run')
+    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
+    expect(callers.relations.map(relation => relation.node.name)).toEqual(['run'])
+    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    expect(callees.relations.map(relation => relation.node.name)).toEqual(['helper'])
+  })
+
+  it('indexes a real Solidity workspace and resolves imports, inheritance, and calls through SQLite', async () => {
+    const root = await writeProject({
+      'src/Base.sol': [
+        'abstract contract Base {',
+        '  function ping(uint x) public virtual returns (uint) {',
+        '    return helper(x);',
+        '  }',
+        '  function helper(uint x) internal pure returns (uint) {',
+        '    return x + 1;',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'src/IThing.sol': [
+        'interface IThing {',
+        '  function ping(uint x) external returns (uint);',
+        '}',
+        '',
+      ].join('\n'),
+      'src/Side.sol': [
+        'contract Side {',
+        '  uint public constant VALUE = 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'src/Utils.sol': [
+        'function addOne(uint x) pure returns (uint) {',
+        '  return x + 1;',
+        '}',
+        '',
+      ].join('\n'),
+      'src/Child.sol': [
+        'import "./Base.sol";',
+        'import {IThing as Thing} from "./IThing.sol";',
+        'import "./Side.sol";',
+        'import {addOne as bump} from "./Utils";',
+        'contract Child is Base, Thing {',
+        '  function ping(uint x) public override returns (uint) {',
+        '    return super.ping(x);',
+        '  }',
+        '  function run(uint x) public returns (uint) {',
+        '    return ping(x) + bump(x);',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    })
+    const ctx = await seam()
+    const report = await ctx.structgraph.index(root)
+    expect(report).toMatchObject({
+      filesIndexed: 5,
+      filesSkipped: 0,
+      languages: [{ language: 'solidity', fileCount: 5 }],
+    })
+    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(StructgraphSqlite)
+    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'Child', limit: 10 })
+    expect(search.nodes.map(node => node.kind + ':' + node.name)).toContain('class:Child')
+    const child = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'Child', limit: 5 })
+    expect(child.node).toMatchObject({ kind: 'class', name: 'Child' })
+    expect(child.outgoing.filter(relation => relation.edge.kind === 'extends').map(relation => relation.node.name).sort())
+      .toEqual(['Base', 'IThing'])
+    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'addOne', limit: 10 })
+    expect(callers.relations.map(relation => relation.node.name)).toContain('run')
+    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['addOne', 'ping'])
+    const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
+    try {
+      const rows = db.prepare("SELECT target FROM edges WHERE source = ? AND kind = 'imports' ORDER BY target")
+        .all('file:src/Child.sol') as { target: string }[]
+      expect(rows.map(row => row.target)).toEqual([
+        'file:src/Base.sol',
+        'file:src/IThing.sol',
+        'file:src/Side.sol',
+        'file:src/Utils.sol',
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('indexes a real Bash workspace and links source imports and local calls through SQLite', async () => {
+    const root = await writeProject({
+      'scripts/lib.sh': [
+        'helper() {',
+        '  echo helper',
+        '}',
+        'build() {',
+        '  helper',
+        '  echo build',
+        '}',
+        'LIB_FLAG=1',
+        '',
+      ].join('\n'),
+      'scripts/main.bash': [
+        'source ./lib',
+        'run() {',
+        '  echo run',
+        '}',
+        'run',
+        '',
+      ].join('\n'),
+    })
+    const ctx = await seam()
+    const report = await ctx.structgraph.index(root)
+    expect(report).toMatchObject({
+      filesIndexed: 2,
+      filesSkipped: 0,
+      languages: [{ language: 'bash', fileCount: 2 }],
+    })
+    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(StructgraphSqlite)
+    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'build', limit: 10 })
+    expect(search.nodes.map(node => node.kind + ':' + node.name)).toContain('function:build')
+    const flag = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'LIB_FLAG', limit: 10 })
+    expect(flag.nodes.map(node => node.kind + ':' + node.name)).toContain('variable:LIB_FLAG')
+    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
+    expect(callers.relations.map(relation => relation.node.name)).toEqual(['build'])
+    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'build', limit: 10 })
+    expect(callees.relations.map(relation => relation.node.name)).toEqual(['helper'])
+    const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
+    try {
+      const rows = db.prepare("SELECT target FROM edges WHERE source = ? AND kind = 'imports' ORDER BY target")
+        .all('file:scripts/main.bash') as { target: string }[]
+      expect(rows.map(row => row.target)).toEqual(['file:scripts/lib.sh'])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('indexes a real Vue SFC workspace, maps script positions and resolves imports and local calls through SQLite', async () => {
+    const root = await writeProject({
+      'src/Counter.vue': [
+        '<script setup lang="ts">',
+        "import { computed, ref } from 'vue'",
+        '',
+        'const count = ref(0)',
+        'const doubled = computed(() => count.value * 2)',
+        '',
+        'function increment(): void {',
+        '  count.value += 1',
+        '}',
+        '</script>',
+        '',
+        '<template>',
+        '  <button @click="increment">{{ doubled }}</button>',
+        '</template>',
+        '',
+      ].join('\n'),
+      'src/helper.vue': [
+        '<script lang="ts">',
+        'export function localHelper(value: string): string {',
+        '  return value.trim()',
+        '}',
+        '</script>',
+        '',
+        '<template><p /></template>',
+        '',
+      ].join('\n'),
+      'src/format.ts': [
+        'export function formatLabel(value: string): string {',
+        '  return value.toUpperCase()',
+        '}',
+        '',
+      ].join('\n'),
+      'src/App.vue': [
+        '<script setup lang="ts">',
+        "import Counter from './Counter.vue'",
+        "import { formatLabel } from './format'",
+        "import { localHelper } from './helper.vue'",
+        '',
+        "const label = formatLabel('demo')",
+        '',
+        'function computedLabel(value: string): string {',
+        '  return localHelper(formatLabel(value))',
+        '}',
+        '</script>',
+        '',
+        '<template>',
+        '  <Counter :label="label" />',
+        '</template>',
+        '',
+      ].join('\n'),
+    })
+    const ctx = await seam()
+    const report = await ctx.structgraph.index(root)
+    expect(report.filesIndexed).toBe(4)
+    expect(report.filesSkipped).toBe(0)
+    expect(report.languages).toEqual(expect.arrayContaining([
+      { language: 'vue', fileCount: 3 },
+      { language: 'typescript', fileCount: 1 },
+    ]))
+    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(StructgraphSqlite)
+    const label = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'label', limit: 10 })
+    expect(label.nodes).toContainEqual(expect.objectContaining({
+      kind: 'variable', name: 'label', filePath: 'src/App.vue', language: 'vue', startLine: 6, endLine: 6,
+    }))
+    const increment = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'increment', limit: 10 })
+    expect(increment.nodes.filter(node => node.name === 'increment')).toEqual([
+      expect.objectContaining({ kind: 'function', filePath: 'src/Counter.vue', language: 'vue', startLine: 7, endLine: 9 }),
+    ])
+    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'localHelper', limit: 10 })
+    expect(callers.relations.map(relation => relation.node.name)).toEqual(['computedLabel'])
+    const computedLabel = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'computedLabel', limit: 5 })
+    expect(computedLabel.node).toMatchObject({
+      kind: 'function', name: 'computedLabel', filePath: 'src/App.vue', language: 'vue', startLine: 8, endLine: 10,
+    })
+    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'computedLabel', limit: 10 })
+    expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['formatLabel', 'localHelper'])
+    const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
+    try {
+      const rows = db.prepare("SELECT target FROM edges WHERE source = ? AND kind = 'imports' ORDER BY target")
+        .all('file:src/App.vue') as { target: string }[]
+      expect(rows.map(row => row.target)).toEqual([
+        'file:src/Counter.vue',
+        'file:src/format.ts',
+        'file:src/helper.vue',
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('indexes a real ReScript workspace, resolves module imports and local calls through SQLite', async () => {
+    const root = await writeProject({
+      'src/Helper.res': [
+        'let greet = (name) => "Hello " ++ name',
+        '',
+        'let helper = (value) => greet(value)',
+        '',
+      ].join('\n'),
+      'src/Types.resi': 'let legacy: int\n',
+      'src/App.res': [
+        'open Helper',
+        'include module type of Types',
+        '',
+        'let run = (name) => {',
+        '  let local = helper(name)',
+        '  greet(local)',
+        '}',
+        '',
+      ].join('\n'),
+    })
+    const ctx = await seam()
+    const report = await ctx.structgraph.index(root)
+    expect(report.filesIndexed).toBe(3)
+    expect(report.filesSkipped).toBe(0)
+    expect(report.languages).toEqual([{ language: 'rescript', fileCount: 3 }])
+    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(StructgraphSqlite)
+    const run = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
+    expect(run.nodes.filter(node => node.name === 'run')).toEqual([
+      expect.objectContaining({ kind: 'function', filePath: 'src/App.res', language: 'rescript', startLine: 4, endLine: 7 }),
+    ])
+    const greet = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'greet', limit: 10 })
+    expect(greet.nodes).toContainEqual(expect.objectContaining({
+      kind: 'function', name: 'greet', filePath: 'src/Helper.res', language: 'rescript', startLine: 1,
+    }))
+    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'greet', limit: 10 })
+    expect(callers.relations.map(relation => relation.node.name).sort()).toEqual(['helper', 'run'])
+    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['greet', 'helper'])
+    const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
+    try {
+      const rows = db.prepare("SELECT target FROM edges WHERE source = ? AND kind = 'imports' ORDER BY target")
+        .all('file:src/App.res') as { target: string }[]
+      expect(rows.map(row => row.target)).toEqual([
+        'file:src/Helper.res',
+        'file:src/Types.resi',
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
 
   it('separates likely-external noise from genuine gaps in the unresolved count', async () => {
     const root = await writeProject({
@@ -728,6 +1043,95 @@ describe('structgraph-tree-sitter plugin', () => {
     } finally {
       db.close()
     }
+  })
+
+  it('does not rewrite an unchanged parse cache on a warm index', async () => {
+    const root = await writeProject({
+      'src/a.ts': 'export function a() { return 1 }\n',
+      'src/b.ts': "import { a } from './a'\nexport function b() { return a() }\n",
+    })
+    const ctx = await seam()
+    const first = await ctx.structgraph.index(root)
+    const fs = fsOf(ctx)
+    const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
+    const before = await readFile(cachePath, 'utf8')
+    const writes = vi.spyOn(fs, 'writeText')
+
+    const second = await ctx.structgraph.index(root)
+    expect(second.filesReused).toBe(2)
+    expect(second.filesIndexed).toBe(2)
+    expect(second.nodeCount).toBe(first.nodeCount)
+    expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(0)
+    expect(await readFile(cachePath, 'utf8')).toBe(before)
+  })
+
+  it('rewrites the parse cache when one file changed', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
+    const ctx = await seam()
+    await ctx.structgraph.index(root)
+    const fs = fsOf(ctx)
+    const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
+    const writes = vi.spyOn(fs, 'writeText')
+    await writeFile(join(root, 'a.ts'), 'export function renamed() {}\n')
+
+    const second = await ctx.structgraph.index(root)
+    expect(second.filesReused).toBe(1)
+    expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
+    const document = JSON.parse(await readFile(cachePath, 'utf8')) as {
+      files: Record<string, { extraction: { definitions: { name: string }[] } }>
+    }
+    expect(document.files['a.ts']?.extraction.definitions.map(definition => definition.name)).toContain('renamed')
+    expect(document.files['b.ts']).toBeDefined()
+  })
+
+  it('rewrites the cache to prune a deleted file even when every remaining file is reused', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
+    const ctx = await seam()
+    await ctx.structgraph.index(root)
+    const fs = fsOf(ctx)
+    const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
+    const writes = vi.spyOn(fs, 'writeText')
+    await rm(join(root, 'b.ts'))
+
+    const second = await ctx.structgraph.index(root)
+    expect(second.filesIndexed).toBe(1)
+    expect(second.filesReused).toBe(1)
+    expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
+    const document = JSON.parse(await readFile(cachePath, 'utf8')) as { files: Record<string, unknown> }
+    expect(Object.keys(document.files)).toEqual(['a.ts'])
+  })
+
+  it('refreshes cached metadata after a hash-verified touch, then skips the next unchanged write', async () => {
+    const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
+    const ctx = await seam({ cacheVerify: 'hash' })
+    await ctx.structgraph.index(root)
+    const fs = fsOf(ctx)
+    const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
+    const writes = vi.spyOn(fs, 'writeText')
+    const touched = new Date(Date.now() + 60_000)
+    await utimes(join(root, 'a.ts'), touched, touched)
+    const measured = await fsStat(join(root, 'a.ts'))
+
+    const second = await ctx.structgraph.index(root)
+    expect(second.filesReused).toBe(1)
+    expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
+    const document = JSON.parse(await readFile(cachePath, 'utf8')) as {
+      files: Record<string, { modifiedAt: number; size: number }>
+    }
+    expect(document.files['a.ts']?.modifiedAt).toBe(measured.mtimeMs)
+    expect(document.files['a.ts']?.size).toBe(measured.size)
+    const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
+    try {
+      const row = db.prepare("SELECT modified_at FROM files WHERE path = 'a.ts'").get() as { modified_at: number }
+      expect(row.modified_at).toBe(measured.mtimeMs)
+    } finally {
+      db.close()
+    }
+
+    writes.mockClear()
+    const third = await ctx.structgraph.index(root)
+    expect(third.filesReused).toBe(1)
+    expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(0)
   })
 
   it('verifies cached files by content hash when configured', async () => {

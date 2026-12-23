@@ -9,7 +9,7 @@
  */
 
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter'
-import { DART_FIELD_NAME_FIELD, DECLARATOR_NAME_FIELD, FIRST_CHILD_NAME_FIELD, KOTLIN_NAME_FIELD, PHP_ELEMENT_NAME_FIELD, SELF_NAME_FIELD, SWIFT_FUNCTION_NAME_FIELD, SWIFT_PROPERTY_NAME_FIELD } from './languages.ts'
+import { BASH_VARIABLE_NAME_FIELD, DART_FIELD_NAME_FIELD, DECLARATOR_NAME_FIELD, FIRST_CHILD_NAME_FIELD, KOTLIN_NAME_FIELD, LUA_FUNCTION_NAME_FIELD, LUA_TABLE_FIELD_NAME_FIELD, PHP_ELEMENT_NAME_FIELD, RESCRIPT_NAME_FIELD, SELF_NAME_FIELD, SOLIDITY_KEYWORD_NAME_FIELD, SWIFT_FUNCTION_NAME_FIELD, SWIFT_PROPERTY_NAME_FIELD } from './languages.ts'
 import type { DefinitionRule, LanguageSpec } from './languages.ts'
 
 /** The scope a definition sits in, tracked so a `scopeRestricted` rule (see `DefinitionRule`) can be
@@ -35,7 +35,7 @@ export interface RawDefinition {
   readonly isStatic: boolean
   /** Explicit declaration-level abstract marker (`abstract class`, `abstract method`, ...). */
   readonly isAbstract: boolean
-  /** Explicit visibility keyword (ECMAScript `accessibility_modifier`, Java/C#/PHP/Kotlin/Swift/Scala/Rust/Zig modifier), or `null` when the declaration carries none. Never inferred from naming conventions or language defaults. */
+  /** Explicit visibility keyword (ECMAScript `accessibility_modifier`, Java/C#/PHP/Kotlin/Swift/Scala/Rust/Zig/Solidity modifier), or `null` when the declaration carries none. Never inferred from naming conventions or language defaults. */
   readonly visibility: string | null
   /** Source-text signature of the declaration's header (without its body), or `null` when the language does not extract one yet. */
   readonly signature: string | null
@@ -827,6 +827,254 @@ function scalaImports(node: SyntaxNode): RawImport[] {
     .map(name => ({ localName: name.text, importedName: name.text, specifier: `${prefix}.${name.text}` }))
 }
 
+/**
+ * A Lua `function_declaration`'s declared name — see {@link LUA_FUNCTION_NAME_FIELD}. The grammar's
+ * `name` field is an `identifier` for `function f()`, and a `dot_index_expression` or a
+ * `method_index_expression` for `function M.f()`/`function M:f()`; the latter two expose the final
+ * segment as their own `field`/`method` identifier, which is the simple name this package records.
+ * Verified against a real parse, not guessed.
+ */
+function luaFunctionName(node: SyntaxNode): SyntaxNode | undefined {
+  const name = node.childForFieldName('name')
+  // A `function_declaration` always binds its `name` field in this grammar; the null case only
+  // satisfies `childForFieldName`'s general return type.
+  /* v8 ignore next */
+  if (name === null) return undefined
+  if (name.type === 'identifier') return name
+  const part = name.type === 'method_index_expression'
+    ? name.childForFieldName('method')
+    : name.childForFieldName('field')
+  // Both qualified forms always bind their final segment; the null fallback is type-only.
+  /* v8 ignore next */
+  return part === null ? undefined : part
+}
+
+/**
+ * A Lua `table_constructor` `field`'s key — see {@link LUA_TABLE_FIELD_NAME_FIELD}. Only a plain
+ * `key = value` field with a bare identifier key is named. A shorthand entry (`g`) has no `name`
+ * field at all, a quoted key (`["x"] = 1`) binds a string, and a computed key (`[g] = 1`) binds an
+ * identifier through `name` but is not a literal declaration name (its first direct child is `[`);
+ * all three are rejected rather than mis-named. Verified against a real parse, not guessed.
+ */
+function luaTableFieldName(node: SyntaxNode): SyntaxNode | undefined {
+  const name = node.childForFieldName('name')
+  if (name?.type !== 'identifier') return undefined
+  // A `field` node always has at least its key/value children; the cast only satisfies `child`'s
+  // nullable return type. Computed keys carry an anonymous `[` as their first direct child.
+  const first = node.child(0) as SyntaxNode
+  return first.type === '[' ? undefined : name
+}
+
+/**
+ * The value paired positionally with a Lua `variable_list` target (`x` in `local x = value` or
+ * `x = value`), when that target has an initializer. A `local x` declaration with no initializer has
+ * no enclosing `assignment_statement` and returns `undefined`; a paired target omitted from a
+ * shorter RHS list also returns `undefined` (Lua gives it no value). The caller only invokes this for
+ * identifiers and dotted targets already matched inside a `variable_list`, so `list`/`statement`
+ * exist and the target is a named child of `list`.
+ */
+function luaBindingValue(node: SyntaxNode): SyntaxNode | undefined {
+  const list = node.parent as SyntaxNode
+  const statement = list.parent as SyntaxNode
+  if (statement.type !== 'assignment_statement') return undefined
+  const index = namedChildren(list).findIndex(child => child.equals(node))
+  // An `assignment_statement` always carries one `expression_list`; the cast only satisfies
+  // `Array.prototype.find`'s general return type.
+  const expressions = namedChildren(statement).find(child => child.type === 'expression_list') as SyntaxNode
+  return namedChildren(expressions)[index]
+}
+
+/**
+ * The seam kind a Lua declaration actually reports. A `function_declaration` with a simple name is a
+ * `function`, while a qualified `M.f`/`M:f` declaration is a `method`; a binding or table field whose
+ * value is a function definition is a `function` (simple target) or `method` (table target), and
+ * everything else is a `variable`/`field`. `DefinitionRule.kind` is fixed per rule, so this is
+ * computed per captured node instead. Verified against a real parse, not guessed.
+ */
+function luaDeclarationKind(node: SyntaxNode): string {
+  if (node.type === 'function_declaration') {
+    const name = node.childForFieldName('name') as SyntaxNode
+    return name.type === 'identifier' ? 'function' : 'method'
+  }
+  const value = node.type === 'field'
+    ? node.childForFieldName('value') as SyntaxNode
+    : luaBindingValue(node)
+  const functionValued = value?.type === 'function_definition'
+  if (node.type === 'identifier') return functionValued ? 'function' : 'variable'
+  return functionValued ? 'method' : 'field'
+}
+
+/**
+ * A Lua `require` call recognized as an import binding, matching Ruby's/CommonJS's side-effect
+ * precedent. Only a bare `require` whose sole argument is a string counts (`require("m")`,
+ * `require "m"` and long-string forms all bind the string's content as the specifier); a receiver
+ * call (`obj:require("m")`) and zero/multiple/non-string arguments are ignored rather than guessed.
+ * The resolver has no Lua module-suffix convention, so the recorded binding does not yet produce an
+ * `imports` edge — `require` still reaches the ordinary call path like any other Lua call.
+ */
+function luaRequireImport(node: SyntaxNode): RawImport | undefined {
+  const name = node.childForFieldName('name') as SyntaxNode
+  if (name.type !== 'identifier' || name.text !== 'require') return undefined
+  const argsNode = node.childForFieldName('arguments') as SyntaxNode
+  const args = namedChildren(argsNode)
+  const specifierNode = args.length === 1 ? args[0] : undefined
+  if (specifierNode?.type !== 'string') return undefined
+  // A non-empty Lua string always wraps a `string_content` named child; an empty or a long-bracket
+  // string may have none, in which case the empty specifier is the only correct reading.
+  const specifier = namedChildren(specifierNode)[0]?.text ?? ''
+  return { localName: '', importedName: '*', specifier }
+}
+
+/**
+ * A Bash `variable_assignment`'s bound name — see {@link BASH_VARIABLE_NAME_FIELD}. The grammar
+ * binds `variable_name` in `name` for ordinary and declaration-command assignments. An env prefix
+ * (`FOO=bar cmd`) is also a `variable_assignment`, but directly inside the command and not a shell
+ * variable declaration this package records; `nameNodeTypes` separately rejects subscript targets.
+ * Verified against a real parse, not guessed.
+ */
+function bashVariableName(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.parent?.type === 'command') return undefined
+  // Every other variable_assignment binds a name field; the cast only satisfies its nullable type.
+  return node.childForFieldName('name') as SyntaxNode
+}
+
+/**
+ * The static literal specifier of a `source`/`.` argument, or `undefined` when the shell would have
+ * to expand a variable or command substitution at runtime. An unquoted literal is a `word` (also
+ * covers paths like `~/lib.sh` and backslash-escaped spaces); single-quoted is a `raw_string`;
+ * double-quoted is a `string` whose only named child, when static, is `string_content` (an empty
+ * quoted string has none). A `simple_expansion`/`concatenation` or a `string` wrapping one is dynamic
+ * and skipped rather than guessed. Verified against a real parse, not guessed.
+ */
+function bashSourceSpecifier(node: SyntaxNode): string | undefined {
+  if (node.type === 'word') return node.text
+  if (node.type === 'raw_string') return node.text.slice(1, -1)
+  if (node.type === 'string') {
+    if (namedChildren(node).some(child => child.type !== 'string_content')) return undefined
+    return node.text.slice(1, -1)
+  }
+  return undefined
+}
+
+/**
+ * A Bash `source ./lib.sh` or `. ./lib.sh` command as a side-effect import. The grammar has no
+ * import node: both forms are ordinary `command`s. Only the first `argument` field is read, and
+ * only when `bashSourceSpecifier` can produce a static literal; a missing/dynamic argument yields
+ * no import. The resolver follows only dot-relative literal paths (see `resolve.ts`); bare specifiers
+ * such as `source lib.sh` are still recorded but never become edges because the shell's runtime cwd
+ * is not known to the indexer. Verified against a real parse, not guessed.
+ */
+function bashImports(node: SyntaxNode): RawImport[] {
+  const name = node.childForFieldName('name') as SyntaxNode
+  // A command_name always wraps at least one word; the cast only satisfies `[0]`'s nullable type.
+  const command = namedChildren(name)[0] as SyntaxNode
+  if (command.text !== 'source' && command.text !== '.') return []
+  const argument = node.childForFieldName('argument')
+  if (argument === null) return []
+  const specifier = bashSourceSpecifier(argument)
+  if (specifier === undefined) return []
+  return [{ localName: '', importedName: '*', specifier }]
+}
+
+/**
+ * Every function name declared in a Bash file. Shell commands do not distinguish a function from
+ * an external executable or builtin at the call site, so `extractFile` keeps a command call only
+ * when its resolved first word names one of these file-local functions. Pre-scanning the tree
+ * lets a call before the declaration still match; calls to external tools, wrappers (`sudo`,
+ * `command`, `env`), and `source` are left out instead of flooding the graph with noise.
+ */
+function bashFunctionNames(root: SyntaxNode): ReadonlySet<string> {
+  const names = new Set<string>()
+  for (const node of descendantsOfType(root, ['function_definition'])) {
+    // Every function_definition binds its declared word to `name`; the cast only satisfies its
+    // nullable return type.
+    names.add((node.childForFieldName('name') as SyntaxNode).text)
+  }
+  return names
+}
+
+/**
+ * A Solidity constructor / fallback-receive declaration's name — see
+ * {@link SOLIDITY_KEYWORD_NAME_FIELD}. This grammar gives these nodes no `name` field; their first
+ * child is the anonymous `constructor`, `receive`, or `fallback` keyword. Verified against a real
+ * parse, not guessed.
+ */
+function solidityKeywordName(node: SyntaxNode): SyntaxNode {
+  // Every node this rule matches (constructor_definition/fallback_receive_definition) starts with its
+  // keyword token, so child 0 always exists; the cast only satisfies `child`'s nullable return type.
+  return node.child(0) as SyntaxNode
+}
+
+/**
+ * Solidity import extraction. The grammar's `import_directive` binds a quoted `source` and, for a
+ * binding import, a flat sequence of `import_name` and optional `alias` fields in source order
+ * (`import {A as B, C} from "./L.sol"`): the field names are repeated rather than grouped in a
+ * specifier node, so this walks the direct children in order and pairs each `as` alias with the name
+ * it follows. A namespace import (`import * as U from ...` or `import "x" as U`) has only an
+ * `alias` and no `import_name`; a side-effect import has neither. Both still record a wildcard
+ * binding so the resolver can create an `imports` edge to the target file (the same convention
+ * Python's wildcard/namespace imports use). A dotted name is never resolved by this package, matching
+ * the heritage "don't guess" precedent. Verified against a real parse, not guessed.
+ */
+function solidityImports(node: SyntaxNode): RawImport[] {
+  const source = node.childForFieldName('source')
+  // `source` is required by the grammar's import_directive rule; the empty-array case only satisfies
+  // `childForFieldName`'s general return type.
+  /* v8 ignore next */
+  if (source === null) return []
+  // Solidity's string node wraps no named children (even for non-empty paths), so slicing the quotes
+  // is the only extraction available.
+  const specifier = source.text.slice(1, -1)
+  const bindings: RawImport[] = []
+  let pendingName: string | undefined
+  for (let i = 0; i < node.childCount; i++) {
+    const field = node.fieldNameForChild(i)
+    const child = node.child(i) as SyntaxNode
+    if (field === 'import_name') {
+      // A second bare name (no `as` after the first) flushes the first as an unaliased binding.
+      if (pendingName !== undefined) bindings.push({ localName: pendingName, importedName: pendingName, specifier })
+      pendingName = child.text
+    } else if (field === 'alias' && pendingName !== undefined) {
+      bindings.push({ localName: child.text, importedName: pendingName, specifier })
+      pendingName = undefined
+    }
+  }
+  // The last bare name in a braced list has no following alias field to flush it.
+  if (pendingName !== undefined) bindings.push({ localName: pendingName, importedName: pendingName, specifier })
+  if (bindings.length > 0) return bindings
+  const alias = node.childForFieldName('alias')
+  // A namespace alias (`* as U` / `"x" as U`) records its local name; a side-effect-only import
+  // records no local name but still carries the wildcard marker so the file edge is kept.
+  return [{ localName: alias?.text ?? '', importedName: '*', specifier }]
+}
+
+/**
+ * A ReScript external/exception/record-field/variant declaration's name — see
+ * {@link RESCRIPT_NAME_FIELD}. These node types bind no name field at all; each starts with its
+ * declared identifier as its first named child (leading decorators are siblings or ancestors).
+ * Verified against a real parse, not guessed.
+ */
+function rescriptName(node: SyntaxNode): SyntaxNode {
+  // Every node these rules match has its declared name as the first named child; the cast only
+  // satisfies the array access's nullable element type.
+  return namedChildren(node)[0] as SyntaxNode
+}
+
+/**
+ * A ReScript `open Foo.Bar` / `include Helper` / `include module type of Foo` statement, recorded as
+ * a wildcard import. `open_statement`'s sole named child already spells the full module path.
+ * `include_statement` may wrap a bare module_identifier or a module_type_of around one; joining its
+ * module_identifier descendants gives the same dotted spelling either way. The resolver resolves only
+ * the first path segment to a uniquely named indexed file (see `resolve.ts`). Verified against a
+ * real parse, not guessed.
+ */
+function rescriptImports(node: SyntaxNode): RawImport[] {
+  const specifier = node.type === 'open_statement'
+    ? (namedChildren(node)[0] as SyntaxNode).text
+    : descendantsOfType(node, ['module_identifier']).map(identifier => identifier.text).join('.')
+  return [{ localName: '', importedName: '*', specifier }]
+}
+
 /** The definition rule matching `node`, or `undefined` when it introduces no declaration. */
 function matchDefinition(node: SyntaxNode, definitions: readonly DefinitionRule[]): DefinitionRule | undefined {
   for (const rule of definitions) {
@@ -845,6 +1093,11 @@ function matchDefinition(node: SyntaxNode, definitions: readonly DefinitionRule[
       : rule.nameField === SWIFT_PROPERTY_NAME_FIELD ? swiftPropertyName(node)
       : rule.nameField === SWIFT_FUNCTION_NAME_FIELD ? swiftFunctionName(node)
       : rule.nameField === DART_FIELD_NAME_FIELD ? dartFieldName(node)
+      : rule.nameField === LUA_FUNCTION_NAME_FIELD ? luaFunctionName(node)
+      : rule.nameField === LUA_TABLE_FIELD_NAME_FIELD ? luaTableFieldName(node)
+      : rule.nameField === SOLIDITY_KEYWORD_NAME_FIELD ? solidityKeywordName(node)
+      : rule.nameField === BASH_VARIABLE_NAME_FIELD ? bashVariableName(node)
+      : rule.nameField === RESCRIPT_NAME_FIELD ? rescriptName(node)
       : soleNamedField(node, rule.nameField)
     if (nameNode === undefined) continue
     if (rule.nameNodeTypes !== undefined && !rule.nameNodeTypes.includes(nameNode.type)) continue
@@ -874,6 +1127,29 @@ function calleeName(callee: SyntaxNode): string | undefined {
     /* v8 ignore next */
     return inner === null ? undefined : calleeName(inner)
   }
+  // Solidity's `new D()` is a `call_expression` whose function is a `new_expression` (not a
+  // separate call type): its `name` field is a `type_name` wrapping a `user_defined_type` →
+  // `identifier`. Take the last identifier so a qualified type resolves to its simple name, and yield
+  // no name for `new uint[](2)` (no identifier at all) rather than recording a type expression.
+  if (callee.type === 'new_expression') {
+    const type = callee.childForFieldName('name') as SyntaxNode
+    return descendantsOfType(type, ['identifier']).at(-1)?.text
+  }
+  // Solidity call options (`this.g{value: 1}(2)`, `other.call{gas: 1}(data)`) wrap the real callee
+  // (a member expression) in a `struct_expression`'s `type` field; unwrap and name it normally.
+  if (callee.type === 'struct_expression') {
+    const type = callee.childForFieldName('type') as SyntaxNode
+    return calleeName(type)
+  }
+  // Lua's bracket index (`t["f"]()`/`t[1]()`) binds its key as a `field`, but that key can be a
+  // string or number expression, not a declared simple name — never read its text as a callee name.
+  if (callee.type === 'bracket_index_expression') return undefined
+  // Lua's method index (`obj:m()`) binds the method name as `method`, which the generic property
+  // fallback below does not inspect. A `method_index_expression` always binds this field to an
+  // identifier, so the cast only satisfies `childForFieldName`'s nullable return type.
+  if (callee.type === 'method_index_expression') {
+    return (callee.childForFieldName('method') as SyntaxNode).text
+  }
   if (callee.type === 'identifier') return callee.text
   // Kotlin's bare-name node type — `kotlinCallee` already resolves a call's callee (bare or member) down
   // to this node type directly before `calleeName` ever sees it. Verified against a real parse.
@@ -883,6 +1159,15 @@ function calleeName(callee: SyntaxNode): string | undefined {
   // `scoped_call_expression`'s method name) is this node type directly, never wrapped in a further
   // field. Verified against a real parse, not guessed.
   if (callee.type === 'name') return callee.text
+  // Bash's command name is a `command_name` wrapper around its first word; read just that word so
+  // `foo arg1 arg2` reports `foo`, not the entire command text. A command_name always wraps at
+  // least one word; the cast only satisfies `[0]`'s nullable type. Verified against a real parse.
+  if (callee.type === 'command_name') return (namedChildren(callee)[0] as SyntaxNode).text
+  // ReScript's bare function value is a `value_identifier`, not an `identifier`; a module-qualified
+  // function value (`Foo.greet`) is a fieldless `value_identifier_path` whose last named child is
+  // the value name. Verified against a real parse, not guessed.
+  if (callee.type === 'value_identifier') return callee.text
+  if (callee.type === 'value_identifier_path') return (namedChildren(callee).at(-1) as SyntaxNode).text
   // PHP's namespaced free-function call (`Foo\bar()`) — `qualified_name` binds neither its namespace
   // prefix nor its final segment to a field of its own (unlike C++'s `qualified_identifier`, below); the
   // final segment is always its last named child. Verified against a real parse, not guessed.
@@ -1628,6 +1913,29 @@ function scalaHeritage(node: SyntaxNode, sourceKey: string): RawHeritageRef[] {
 }
 
 /**
+ * Solidity `is` heritage. The grammar puts one `inheritance_specifier` child on the
+ * `contract_declaration`/`interface_declaration` per base; its `ancestor` field is a
+ * `user_defined_type` wrapping the bare identifier for a plain base (`is A, B(1)`). A qualified
+ * base (`is N.M`) has more than one identifier child and is skipped, matching this package's
+ * existing "don't guess a member expression" heritage precedent. Solidity has no `implements`
+ * keyword — `is` lists both base contracts and interfaces — so every captured reference reports
+ * `extends`; the resolver's class/interface index accepts a base of either kind. Verified against a
+ * real parse, not guessed.
+ */
+function solidityHeritage(node: SyntaxNode, sourceKey: string): RawHeritageRef[] {
+  const refs: RawHeritageRef[] = []
+  for (const child of namedChildren(node)) {
+    if (child.type !== 'inheritance_specifier') continue
+    const ancestor = child.childForFieldName('ancestor') as SyntaxNode
+    const identifiers = namedChildren(ancestor)
+    if (identifiers.length !== 1) continue
+    const target = identifiers[0] as SyntaxNode
+    refs.push({ sourceKey, targetName: target.text, relation: 'extends' })
+  }
+  return refs
+}
+
+/**
  * Dispatch heritage extraction to the language family that owns a captured class, struct, or interface
  * node's syntax. Go is absent: its interfaces are satisfied structurally, never declared at the
  * implementing type, so there is no static reference here to extract.
@@ -1641,6 +1949,8 @@ function extractHeritage(node: SyntaxNode, kind: string, sourceKey: string, lang
   // `kind === 'trait'` only ever comes from Rust's `trait_item` rule or Scala's `trait_definition` rule
   // — no other language in LANGUAGE_TABLE produces it.
   if (kind === 'trait') return language === 'scala' ? scalaHeritage(node, sourceKey) : rustTraitHeritage(node, sourceKey)
+  // Solidity spells both class-like contracts and interfaces with the same `is` base list.
+  if (language === 'solidity' && (kind === 'class' || kind === 'interface')) return solidityHeritage(node, sourceKey)
   // `kind === 'interface'` only ever comes from TYPESCRIPT_DEFINITIONS's, Java's, or C#'s
   // `interface_declaration` rule — no other language in LANGUAGE_TABLE produces it.
   if (kind === 'interface') {
@@ -1833,6 +2143,14 @@ function declarationVisibility(node: SyntaxNode, language: string): string | nul
     case 'java': return keyword(['private', 'protected', 'public'], k => javaHasModifier(node, k))
     case 'csharp': return keyword(['private', 'protected', 'public', 'internal'], k => csharpHasModifier(node, k))
     case 'php': return keyword(['private', 'protected', 'public'], k => phpHasVisibility(node, k))
+    case 'solidity': {
+      const visibility = namedChildren(node).find(child => child.type === 'visibility')?.text
+      if (visibility !== undefined) return visibility
+      // This grammar wraps most visibility keywords in a named `visibility` node, but a
+      // constructor's `public`/`internal` is a bare anonymous child instead (verified against a real
+      // parse). Still only report an explicit keyword, never a default.
+      return keyword(['public', 'internal', 'private'], k => hasKeywordChild(node, k))
+    }
     case 'rust': return namedChildren(node).find(child => child.type === 'visibility_modifier')?.text ?? null
     case 'kotlin': return keyword(['private', 'protected', 'internal', 'public'], k => kotlinHasVisibility(node, k))
     case 'swift': return keyword(['private', 'fileprivate', 'internal', 'protected', 'public', 'open'], k => kotlinHasVisibility(node, k))
@@ -1869,12 +2187,41 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
   const containerKeys: (string | null)[] = [null]
   const typeParamScopes: string[][] = []
   const commonJsExports = ECMASCRIPT_LANGUAGES.has(spec.language) ? commonJsExportedNames(tree.rootNode) : EMPTY_NAME_SET
+  // Bash commands have no syntactic distinction between a local function and an external command;
+  // this set lets the call pass keep only file-local function calls (see `bashFunctionNames`).
+  const bashFunctions = spec.language === 'bash' ? bashFunctionNames(tree.rootNode) : undefined
   // Tracks whether the node currently being visited sits at module top level, directly inside a class
   // body, or inside a function/method body — see `DefinitionRule.scopeRestricted` and
   // `LanguageSpec.bareFunctionScopeTypes`.
   const scopeKinds: ScopeKind[] = ['module']
 
   function visit(node: SyntaxNode): void {
+    // Lua assignment targets and their values are siblings: `variable_list` holds the named
+    // bindings and `expression_list` holds the values. A per-name definition node cannot enclose
+    // the function literal on the right, so carry the matching target's container through its
+    // value here; otherwise calls inside `local f = function() ... end` would lose their caller.
+    if (spec.language === 'lua' && node.type === 'expression_list' && (node.parent as SyntaxNode).type === 'assignment_statement') {
+      const targets = namedChildren(node.parent as SyntaxNode)
+        .filter(child => child.type === 'variable_list')
+        .flatMap(child => namedChildren(child))
+      for (const [index, value] of namedChildren(node).entries()) {
+        const target = targets[index]
+        const definition = target === undefined
+          ? undefined
+          : definitions.find(candidate => candidate.key === `${target.startPosition.row}:${target.startPosition.column}`)
+        if (definition !== undefined) {
+          containerKeys.push(definition.key)
+          containerNames.push(definition.name)
+        }
+        visit(value)
+        if (definition !== undefined) {
+          containerKeys.pop()
+          containerNames.pop()
+        }
+      }
+      return
+    }
+
     const rule = matchDefinition(node, spec.definitions)
     // A `scopeRestricted` rule matched inside a function/method body is treated as no match at all —
     // the node still gets visited below, just without becoming a definition or a container.
@@ -1893,6 +2240,11 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         : rule.nameField === SWIFT_PROPERTY_NAME_FIELD ? swiftPropertyName(node) as SyntaxNode
         : rule.nameField === SWIFT_FUNCTION_NAME_FIELD ? swiftFunctionName(node) as SyntaxNode
         : rule.nameField === DART_FIELD_NAME_FIELD ? dartFieldName(node) as SyntaxNode
+        : rule.nameField === LUA_FUNCTION_NAME_FIELD ? luaFunctionName(node) as SyntaxNode
+        : rule.nameField === LUA_TABLE_FIELD_NAME_FIELD ? luaTableFieldName(node) as SyntaxNode
+        : rule.nameField === SOLIDITY_KEYWORD_NAME_FIELD ? solidityKeywordName(node)
+        : rule.nameField === BASH_VARIABLE_NAME_FIELD ? bashVariableName(node) as SyntaxNode
+        : rule.nameField === RESCRIPT_NAME_FIELD ? rescriptName(node)
         : node.childForFieldName(rule.nameField)
       // A matched rule's node type is always the NAMED-declaration form the grammar mandates a name
       // for; the anonymous form (`function_expression`, `class` as an expression, both produced by an
@@ -1910,6 +2262,9 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         const kind = spec.language === 'zig' && node.type === 'variable_declaration' ? zigDeclarationKind(node)
           : spec.language === 'kotlin' && node.type === 'class_declaration' ? kotlinClassKind(node)
           : spec.language === 'swift' && (node.type === 'class_declaration' || node.type === 'property_declaration') ? swiftDeclarationKind(node)
+          : spec.language === 'lua' ? luaDeclarationKind(node)
+          : spec.language === 'solidity' && node.type === 'state_variable_declaration'
+            ? hasKeywordChild(node, 'constant') ? 'constant' : 'field'
           : rule.kind
         if (spec.language === 'zig' && node.type === 'variable_declaration') {
           const zigImport = zigImportBinding(node, nameNode.text)
@@ -1950,7 +2305,16 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         // field rule must fire directly inside either body, not just a `class` one. Rust's `mod`
         // (`namespace`) is scoped like the module top level it nests, not like a function body — a
         // `scopeRestricted` `const`/`static` rule must still fire directly inside one.
-        scopeKinds.push(kind === 'class' || kind === 'struct' ? 'class' : kind === 'namespace' ? 'module' : 'other')
+        // Lua's module-level variables and table fields keep a `module` scope so a table-constructor
+        // field nested inside another module-level table can still be captured; functions/methods
+        // (and the bare `function_definition` scope that follows an anonymous body) use `other`.
+        // ReScript's type body needs the same non-`other` scope for its scope-restricted record
+        // fields and variant constructors, which sit beneath `record_type`/`variant_type` rather
+        // than directly under the `type_binding` definition.
+        const moduleScoped = kind === 'namespace'
+          || (spec.language === 'lua' && (kind === 'variable' || kind === 'field'))
+          || (spec.language === 'rescript' && kind === 'type_alias')
+        scopeKinds.push(kind === 'class' || kind === 'struct' ? 'class' : moduleScoped ? 'module' : 'other')
         const capturedTypeParams = ecmascriptTypeParameterNames(node, spec.language)
         typeParamScopes.push(capturedTypeParams)
         for (const child of namedChildren(node)) visit(child)
@@ -1997,7 +2361,7 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         : node.childForFieldName(calleeField)
       /* v8 ignore next */
       const name = callee === null ? undefined : calleeName(callee)
-      if (name !== undefined) {
+      if (name !== undefined && (bashFunctions === undefined || bashFunctions.has(name))) {
         // `callee` is non-null whenever `name` is: the optional chaining only satisfies the type
         // system's view of the field lookup above, not a real possibility here.
         /* v8 ignore next */
@@ -2008,6 +2372,9 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
         // `navigation_expression` there instead (see `kotlinCallee`/`swiftCallee`). Verified against a
         // real parse, not guessed.
         const isBareCallee = callee?.type === 'identifier' || callee?.type === 'name'
+          || (spec.language === 'bash' && callee?.type === 'command_name')
+          || (spec.language === 'solidity' && callee?.type === 'new_expression')
+          || callee?.type === 'value_identifier'
           || ((spec.language === 'kotlin' || spec.language === 'swift') && namedChildren(node)[0]?.type === 'simple_identifier')
         calls.push({
           callerKey: containerKeys[containerKeys.length - 1] ?? null,
@@ -2044,6 +2411,11 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
 
     if (node.type === 'call' && spec.language === 'ruby') {
       const requireImport = rubyRequireImport(node)
+      if (requireImport !== undefined) imports.push(requireImport)
+    }
+
+    if (node.type === 'function_call' && spec.language === 'lua') {
+      const requireImport = luaRequireImport(node)
       if (requireImport !== undefined) imports.push(requireImport)
     }
 
@@ -2128,6 +2500,12 @@ function extractImports(node: SyntaxNode, language: string): RawImport[] {
       return dartImports(node)
     case 'scala':
       return scalaImports(node)
+    case 'solidity':
+      return solidityImports(node)
+    case 'bash':
+      return bashImports(node)
+    case 'rescript':
+      return rescriptImports(node)
     /* v8 ignore next 2 -- exhaustive over LANGUAGE_TABLE's current language labels; unreachable. */
     default:
       return []
@@ -2223,6 +2601,19 @@ function isExported(node: SyntaxNode, language: string, name: string, commonJsEx
   // module-level export construct at all — matching Python's precedent, every Ruby declaration reports
   // `false` rather than guess one from tracking those calls' effect through the file.
   if (language === 'ruby') return false
+  // Lua has no export/visibility construct on a declaration, matching Python's precedent: every Lua
+  // declaration reports `false` rather than infer one from naming conventions or a returned table.
+  if (language === 'lua') return false
+  // Solidity has no export keyword/marker: every declaration is reachable by a file import, but
+  // there is no explicit export construct to report, matching Python's/Lua's precedent.
+  if (language === 'solidity') return false
+  // Shell scripts have no module export construct: `export` marks an environment variable for
+  // child processes, not a module's public surface, so every Bash declaration reports `false`.
+  if (language === 'bash') return false
+  // ReScript has no per-declaration export keyword: top-level bindings are module exports, while
+  // `.resi` interfaces and `%%private` attributes carry visibility this extractor does not model,
+  // so every declaration follows Python's precedent and reports `false`.
+  if (language === 'rescript') return false
   // Zig marks a declaration exported by an explicit bare `pub` keyword — a plain, always-anonymous
   // token directly on the declaration itself, the same shape Rust's bare `pub` `visibility_modifier`
   // has (see `rustIsPublic`), except Zig's grammar gives this token no named-child wrapper of its own

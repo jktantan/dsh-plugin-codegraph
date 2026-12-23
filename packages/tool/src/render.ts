@@ -24,10 +24,10 @@ interface RenderSymbol {
 }
 
 /** A symbol as one scannable line. */
-function symbolLine(symbol: RenderSymbol): string {
+function symbolLine(symbol: RenderSymbol, includeSignature = true): string {
   const exported = symbol.exported ? '' : ' (local)'
   const test = symbol.is_test === true ? ' (test)' : ''
-  const signature = symbol.signature === undefined ? '' : `  ${symbol.signature.replaceAll('\n', ' ')}`
+  const signature = !includeSignature || symbol.signature === undefined ? '' : `  ${symbol.signature.replaceAll('\n', ' ')}`
   return `${symbol.path}:${symbol.line}  ${symbol.kind} ${symbol.name}${exported}${test}${signature}`
 }
 
@@ -41,6 +41,28 @@ function codeBlock(path: string, code: string | null, startLine: number | undefi
   if (code === null) return [`  (source unavailable for ${path})`]
   const from = startLine === undefined ? '' : ` from line ${startLine}`
   return [`  ${path}${from}:`, '```', code, '```']
+}
+
+/** The source-or-omission view shared by `explore` and `context` files. */
+interface RenderExploredFile {
+  readonly path: string
+  readonly code: string | null
+  readonly code_start_line?: number | undefined
+  readonly source_omitted?: 'test' | 'generated' | 'budget' | 'output_budget' | undefined
+}
+
+/**
+ * Render one explored file's source, or the reason it was left out and the parameter that includes it.
+ * Omission is stated explicitly so a missing body is never read as an empty file.
+ * @param file - one file in an explore/context answer.
+ * @returns the fenced source block or a one-line omission marker.
+ */
+function exploredBlock(file: RenderExploredFile): string[] {
+  if (file.source_omitted === 'test') return [`  ${file.path}: source omitted (test file; pass include_tests: true to include it)`]
+  if (file.source_omitted === 'generated') return [`  ${file.path}: source omitted (generated or vendored path; pass include_generated: true to include it)`]
+  if (file.source_omitted === 'budget') return [`  ${file.path}: source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)`]
+  if (file.source_omitted === 'output_budget') return [`  ${file.path}: source omitted by the output budget; pass full: true, raise the output budget, or narrow the query`]
+  return codeBlock(file.path, file.code, file.code_start_line)
 }
 
 /**
@@ -117,6 +139,7 @@ interface SiteLike {
   readonly site_path?: string | undefined
   readonly site_code?: string | undefined
   readonly site_code_truncated?: boolean | undefined
+  readonly site_code_omitted?: 'output_budget' | undefined
 }
 
 /**
@@ -134,6 +157,9 @@ function siteContextLines(site: SiteLike, line: number | undefined, indent: stri
   if (line !== undefined) location += `:${line}`
   if (column !== undefined) location += `:${column}`
   if (site.site_code === undefined) {
+    if (site.site_code_omitted === 'output_budget') {
+      return [`${indent}call site ${location}: (source omitted by the output budget; pass full: true for call-site source)`]
+    }
     return [`${indent}call site ${location}: (source not included — the call-site source budget is spent or the file could not be read)`]
   }
   const code = site.site_code.replaceAll('\n', ' ').trim()
@@ -187,6 +213,7 @@ interface RenderAffected extends RenderSymbol {
   } | undefined
   readonly site_code?: string | undefined
   readonly site_code_truncated?: boolean | undefined
+  readonly site_code_omitted?: 'output_budget' | undefined
   readonly route?: readonly { readonly name: string }[] | undefined
 }
 
@@ -200,6 +227,7 @@ function affectedEntryLines(entries: readonly RenderAffected[]): string[] {
         site_path: entry.site.path,
         site_code: entry.site_code,
         site_code_truncated: entry.site_code_truncated,
+        site_code_omitted: entry.site_code_omitted,
       }, entry.site.line, '  ', entry.site.column))
     }
     if (entry.route !== undefined && entry.route.length > 0) {
@@ -222,6 +250,271 @@ function affectedSectionLines(header: string, entries: readonly RenderAffected[]
     lines.push(`Production callers (${production.length}):`, ...affectedEntryLines(production))
   }
   lines.push(`Tests (${tests.length}):`, ...affectedEntryLines(tests))
+  return lines
+}
+
+/** One changed/review file with its capped declaration list. */
+interface RenderChangedFile {
+  readonly path: string
+  readonly indexed: boolean
+  readonly is_test?: boolean | undefined
+  readonly symbols: readonly RenderSymbol[]
+  readonly symbols_total: number
+  readonly symbols_truncated: boolean
+}
+
+/** Render a changed-file list, keeping omission and truncation explicit. */
+function changedFileLines(files: readonly RenderChangedFile[], brief = false, budget = false): string[] {
+  const lines: string[] = []
+  for (const file of files) {
+    const test = file.is_test === true ? ' (test)' : ''
+    const indexed = file.indexed ? '' : ' (not indexed)'
+    lines.push(`  ${file.path}${test}${indexed}`)
+    if (file.symbols_total === 0) {
+      lines.push('    (no indexed declarations)')
+    } else if (file.symbols.length === 0) {
+      lines.push(budget
+        ? `    (${file.symbols_total} indexed declarations omitted by the output budget; pass full: true and include_symbols: "full" to list them)`
+        : brief
+          ? `    (${file.symbols_total} indexed declarations omitted from this brief; pass full: true for details or include_symbols: "full" to list them)`
+          : `    (${file.symbols_total} indexed declarations omitted; pass include_symbols: "full" to list them)`)
+    } else {
+      lines.push(...file.symbols.map(symbol => `    ${symbolLine(symbol)}`))
+      if (file.symbols_truncated) {
+        lines.push(budget
+          ? `    (showing ${file.symbols.length} of ${file.symbols_total} indexed declarations; the output budget trimmed this list; pass full: true and include_symbols: "full" to list all)`
+          : brief
+            ? `    (showing ${file.symbols.length} of ${file.symbols_total} indexed declarations in this brief; pass full: true for all details)`
+            : `    (showing ${file.symbols.length} of ${file.symbols_total} indexed declarations; pass include_symbols: "full" to list all)`)
+      }
+    }
+  }
+  return lines
+}
+
+/** A note for explore/context when file entries were tail-trimmed by the output budget or by max_source_files. */
+function moreFilesNote(remaining: number, budget: boolean, target: 'query' | 'task'): string {
+  const files = remaining === 1 ? 'file' : 'files'
+  return budget
+    ? `  (${remaining} more matching ${files} not shown in this budget; pass full: true, narrow the ${target} or path, or raise the output budget)`
+    : `  (${remaining} more matching ${files} not shown; narrow the ${target} or path, or raise max_source_files)`
+}
+
+/** Lines explaining that a general answer was reduced to fit the configured hard character budgets. */
+function budgetLines(value: {
+  readonly truncated_by?: 'budget' | undefined
+  readonly budget_reason?: 'render' | 'json' | 'both' | undefined
+  readonly budget_omitted?: readonly string[] | undefined
+  readonly budget_exceeded?: boolean | undefined
+}): string[] {
+  if (value.truncated_by !== 'budget') return []
+  const reason = value.budget_reason ?? 'both'
+  const omitted = value.budget_omitted !== undefined && value.budget_omitted.length > 0
+    ? ` Trimmed: ${value.budget_omitted.join(', ')}.`
+    : ''
+  const lines = [`Output budget (${reason}): this answer was trimmed to fit the configured render/JSON character caps; totals and truncated flags are preserved.${omitted} Pass full: true for the untrimmed answer, raise outputBudgetRenderChars/outputBudgetJsonChars in config, or narrow the request (limit, path, max_source_files, max_source_chars).`]
+  if (value.budget_exceeded === true) {
+    lines.push('Budget exceeded: the remaining skeleton alone is larger than the configured budget; no further list or source could be removed without hiding totals. Narrow the request, raise the budget, or use full: true.')
+  }
+  return lines
+}
+
+/** How a changed answer obtained its file list. */
+function changedSourceLabel(source: string): string {
+  return source === 'git'
+    ? 'git diff'
+    : source === 'files'
+      ? 'supplied file list'
+      : 'files changed since indexing (git diff unavailable)'
+}
+
+/** How a review answer was reduced to the default brief, and whether its all-files summary alone exceeded the budget. */
+function reviewBriefLines(value: { readonly brief?: boolean | undefined; readonly brief_budget_exceeded?: boolean | undefined }): string[] {
+  if (value.brief !== true) return []
+  const lines = ['Review brief: this answer exceeded the configured character budgets, so details are trimmed while every changed file keeps its summary and totals. Pass full: true for the complete pre-brief detail (still bounded by limit, include_symbols and path), or narrow the review with path/limit/include_symbols.']
+  if (value.brief_budget_exceeded === true) {
+    lines.push('Review brief budget exceeded: the all-files summary alone is larger than the configured budget; no changed file was hidden. Pass path to narrow the file set.')
+  }
+  return lines
+}
+
+/** Skipped/untracked path lists shared by precise and fallback review answers. */
+function reviewListLines(value: {
+  readonly skipped: readonly { readonly path: string; readonly reason: string }[]
+  readonly skipped_total: number | null
+  readonly skipped_truncated: boolean
+  readonly untracked: readonly string[]
+  readonly untracked_total: number | null
+  readonly untracked_truncated: boolean
+}, brief = false): string[] {
+  const lines: string[] = []
+  if (value.skipped.length > 0) {
+    const shown = value.skipped_truncated ? ` (showing first ${value.skipped.length})` : ''
+    lines.push(`Skipped tracked changes${shown}:`)
+    for (const skip of value.skipped) lines.push(`  ${skip.path}  [${skip.reason}]`)
+    if (value.skipped_truncated) {
+      lines.push(brief
+        ? '  (more skipped paths not shown in this brief; pass full: true for all reported paths)'
+        : '  (more skipped paths not shown; review only maps files with usable text hunks)')
+    }
+  } else if (value.skipped_total !== null && value.skipped_total > 0) {
+    lines.push(`Skipped tracked changes: ${value.skipped_total} reported, omitted from this brief; pass full: true for all reported paths.`)
+  }
+  if (value.untracked_total === null) {
+    lines.push('Untracked files: unknown (git could not be queried).')
+  } else if (value.untracked.length === 0) {
+    lines.push(value.untracked_total > 0
+      ? `Untracked files: ${value.untracked_total} reported, omitted from this brief; pass full: true for all reported paths.`
+      : 'Untracked files: none reported.')
+  } else {
+    const shown = value.untracked_truncated ? ` (showing first ${value.untracked.length})` : ''
+    lines.push(`Untracked files${shown} — no diff hunks, so not matched here:`)
+    for (const path of value.untracked) lines.push(`  ${path}`)
+    if (value.untracked_truncated) {
+      lines.push(brief
+        ? '  (more untracked paths not shown in this brief; pass full: true for all reported paths)'
+        : '  (more untracked paths not shown; use changed or explore for whole files)')
+    }
+  }
+  return lines
+}
+
+/** The compact risk summary attached to impact, changed and tests answers. */
+/** One resolved call relation as the compact explain briefing shows it. */
+interface RenderRelation extends RenderSymbol {
+  readonly via: string
+  readonly site_line?: number | undefined
+  readonly site_count: number
+  readonly site_path?: string | undefined
+}
+
+/**
+ * Render one direct-relation list of an explain briefing.
+ *
+ * A list trimmed by the character budget and one capped by the requested limit are different
+ * promises, so the closing line names whichever applies instead of letting a short list read as complete.
+ */
+function explainRelationLines(
+  label: string,
+  relations: readonly RenderRelation[],
+  total: number,
+  truncated: boolean,
+  brief: boolean,
+  trimmed: readonly string[],
+  key: string,
+): string[] {
+  if (relations.length === 0) {
+    if (total === 0) return [`${label}: none in the index.`]
+    return [brief
+      ? `${label}: ${total} exist but are omitted from this brief; call the dedicated operation for the full list.`
+      : `${label}: ${total} exist but are not listed here; raise limit or narrow with path.`]
+  }
+  const lines = [`${label}${counted(relations.length, total, truncated)}:`]
+  for (const relation of relations) {
+    const site = relation.site_line === undefined ? '' : `  [call at ${relation.site_path ?? relation.path}:${relation.site_line}]`
+    const many = relation.site_count > 1 ? `  ×${relation.site_count} calls` : ''
+    lines.push(`  ${symbolLine(relation, false)}${site}${many}`)
+  }
+  if (truncated) {
+    lines.push(trimmed.includes(key)
+      ? '  (trimmed to fit the brief character budget; pass path to narrow, or call the dedicated operation for the full list)'
+      : '  (capped by limit; raise limit or narrow with path)')
+  }
+  return lines
+}
+
+/** Reachable tests in a briefing stay one compact line each; the tests operation carries snippets and routes. */
+function explainTestLines(entries: readonly RenderAffected[]): string[] {
+  const lines: string[] = []
+  for (const entry of entries) {
+    const site = entry.site?.line === undefined ? '' : `; call at ${entry.site.path}:${entry.site.line}`
+    lines.push(`  ${symbolLine(entry, false)}  [${entry.distance} hop${entry.distance === 1 ? '' : 's'}, via ${entry.via}${site}]`)
+  }
+  return lines
+}
+
+/** The closing caveat every explain briefing carries, whatever the graph found. */
+const EXPLAIN_CAVEAT = 'Graph-only briefing: callers and callees are direct calls edges only (not references, imports or instantiates). Dynamic or unresolved calls and external callers may be missing; no indexed test reaching a symbol or caller is not proof it is untested. Use grep/read when a result looks incomplete.'
+
+/** Explain-only budget notes: what was shortened and how to get more without repeating the call shape. */
+function explainBriefLines(value: {
+  readonly brief?: boolean | undefined
+  readonly brief_budget_exceeded?: boolean | undefined
+}): string[] {
+  if (value.brief !== true) return []
+  const lines = ['Explain brief: lists are trimmed to the configured character budget; totals, truncated flags and brief_trimmed still name what was shortened. Pass path to narrow, or call callers/callees/tests directly for the full list.']
+  if (value.brief_budget_exceeded === true) {
+    lines.push('Brief budget exceeded: subject, risk and totals alone exceed the configured budget; nothing was hidden. Raise explainBriefRenderChars/explainBriefJsonChars in config, or use node/callers directly.')
+  }
+  return lines
+}
+
+/** The compact risk summary attached to impact, changed and tests answers. */
+interface RenderRisk {
+  readonly test_metadata: boolean
+  readonly exported?: boolean | undefined
+  readonly direct_production: number | null
+  readonly transitive_production: number | null
+  readonly indexed_tests: number | null
+  readonly direct_tests: number | null
+  readonly transitive_tests: number | null
+  readonly direct_callers_without_indexed_test: number | null
+  readonly direct_callers_checked: number
+  readonly walk_exhausted: boolean
+  readonly unresolved_likely_internal: number | null
+  readonly changed_symbols?: number | undefined
+  readonly changed_exported?: number | undefined
+  readonly changed_production_symbols?: number | null | undefined
+  readonly symbols_without_indexed_test?: number | null | undefined
+}
+
+/**
+ * Render graph-derived risk facts without turning them into a safety verdict.
+ *
+ * The counts cover resolved edges within the searched depth only. Dynamic or unresolved calls and
+ * callers outside the workspace can be missing, and a graph without test metadata cannot tell test
+ * code from production code — those counts are reported as unknown, never as zero.
+ * @param risk - the risk summary from the store.
+ * @returns the risk line, an optional budget warning, and the graph-only caveat.
+ */
+function riskLines(risk: RenderRisk, includeCaveat = true): string[] {
+  const lines: string[] = []
+  const changed = risk.changed_symbols === undefined
+    ? undefined
+    : `${risk.changed_symbols} changed declarations (${risk.changed_exported} exported)`
+  const subject = risk.exported === undefined
+    ? undefined
+    : `${risk.exported ? 'exported' : 'local (not exported)'} symbol`
+  const unresolved = risk.unresolved_likely_internal === null
+    ? 'unresolved likely-internal call sites are not recorded in this graph'
+    : `unresolved likely-internal call sites ${risk.unresolved_likely_internal} (graph-wide)`
+  const parts: string[] = []
+  if (changed !== undefined) parts.push(changed)
+  if (subject !== undefined) parts.push(subject)
+  if (!risk.test_metadata) {
+    parts.push('test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero')
+    parts.push(unresolved)
+    lines.push(`Risk: ${parts.join('; ')}.`)
+  } else {
+    const gap = risk.direct_production !== null && risk.direct_production > 0
+      ? `no indexed test reaches ${risk.direct_callers_without_indexed_test} of ${risk.direct_callers_checked} checked direct production dependents (${risk.direct_production} total; at most 20 checked)`
+      : undefined
+    if (changed !== undefined) {
+      parts.push(`no indexed test reaches ${risk.symbols_without_indexed_test} of ${risk.changed_production_symbols} changed production symbols`)
+      parts.push(`indexed tests reaching changed symbols ${risk.indexed_tests} (direct ${risk.direct_tests}, transitive ${risk.transitive_tests})`)
+    } else {
+      parts.push(`direct production dependents ${risk.direct_production}`)
+      parts.push(`transitive production dependents ${risk.transitive_production}`)
+      parts.push(`indexed tests ${risk.indexed_tests} (direct ${risk.direct_tests}, transitive ${risk.transitive_tests})`)
+    }
+    if (gap !== undefined) parts.push(gap)
+    parts.push(unresolved)
+    lines.push(`Risk (within searched depth${changed === undefined ? '' : ', path scope'}): ${parts.join('; ')}.`)
+    if (risk.walk_exhausted) {
+      lines.push('Walk budget reached: fan-in and indexed-test counts are lower bounds, and unchecked dependents are unknown.')
+    }
+  }
+  if (includeCaveat) lines.push('Graph-only risk: dynamic/unresolved calls and external callers may be missing; no indexed test reaching a symbol or caller is not proof it is untested.')
   return lines
 }
 
@@ -301,33 +594,153 @@ function renderBody(value: StructgraphToolValue): string {
         return [noMatchLine(value.project_path), TEXT_SEARCH_HINT].join('\n')
       }
       if (value.affected.length === 0) {
-        return `Nothing in the index depends on ${value.symbol.name}. Callers may be missing where there is an unresolved or dynamic call; check the "unresolved" operation and fall back to a text search (grep/read) for ${value.symbol.name} before treating the change as safe.`
+        const lines = [`Nothing in the index depends on ${value.symbol.name}. Callers may be missing where there is an unresolved or dynamic call; check the "unresolved" operation and fall back to a text search (grep/read) for ${value.symbol.name} before treating the change as safe.`]
+        if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+        return lines.join('\n')
       }
       const header = `Changing ${value.symbol.name} can affect${counted(value.affected.length, value.total, value.truncated)}:`
-      return affectedSectionLines(header, value.affected).join('\n')
+      const lines = affectedSectionLines(header, value.affected)
+      if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+      return lines.join('\n')
     }
     case 'changed': {
-      const source = value.source === 'git'
-        ? 'git diff'
-        : value.source === 'files'
-          ? 'supplied file list'
-          : 'files changed since indexing (git diff unavailable)'
-      const lines = [`Changed files from ${source}:`]
+      const lines = [`Changed files from ${changedSourceLabel(value.source)}:`]
+      const budgetOmitted = value.budget_omitted ?? []
+      const budgetSymbols = value.truncated_by === 'budget' && budgetOmitted.includes('files[].symbols')
       if (value.files.length === 0) {
         lines.push('  No changed files were reported by git diff or the graph store.')
       }
-      for (const file of value.files) {
-        const test = file.is_test === true ? ' (test)' : ''
-        const indexed = file.indexed ? '' : ' (not indexed)'
-        lines.push(`  ${file.path}${test}${indexed}`)
-        if (file.symbols.length === 0) lines.push('    (no indexed declarations)')
-        else lines.push(...file.symbols.map(symbol => `    ${symbolLine(symbol)}`))
+      lines.push(...changedFileLines(value.files, false, budgetSymbols))
+      if (value.files_truncated === true) {
+        const total = value.files_total ?? value.files.length
+        lines.push(`  (${total - value.files.length} more changed files not shown; pass full: true, narrow with path, or raise the output budget)`)
       }
       if (value.affected.length === 0) {
         lines.push('No indexed declarations depend on these changed files within the searched depth. Removed files, declarations that were not indexed, and unresolved or dynamic calls can leave gaps: check "unresolved" and fall back to a text search (grep/read) before treating the change as safe.')
       } else {
         lines.push(...affectedSectionLines(`Affected by these changes${counted(value.affected.length, value.total, value.truncated)}:`, value.affected))
       }
+      if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+      return lines.join('\n')
+    }
+    case 'review': {
+      const brief = value.brief === true
+      if (value.mode === 'changed') {
+        const lines = [
+          `Review fallback (${value.fallback_reason ?? 'unspecified'}): precise hunk matching was unavailable, so this uses whole-file changed semantics and is NOT hunk-matched.`,
+          `Changed files from ${changedSourceLabel(value.source)}:`,
+          ...reviewBriefLines(value),
+        ]
+        if (value.files.length === 0) {
+          lines.push('  No changed files were reported by git diff or the graph store.')
+        }
+        lines.push(...changedFileLines(value.files, brief))
+        if (value.affected.length === 0) {
+          lines.push(brief && value.total > 0
+            ? `Affected by these changes: ${value.total} exist but are omitted from this brief; pass full: true for caller details, or narrow with path.`
+            : 'No indexed declarations depend on these changed files within the searched depth. Removed files, declarations that were not indexed, and unresolved or dynamic calls can leave gaps: check "unresolved" and fall back to a text search (grep/read) before treating the change as safe.')
+        } else {
+          lines.push(...affectedSectionLines(`Affected by these changes${counted(value.affected.length, value.total, value.truncated)}:`, value.affected))
+        }
+        lines.push('Indexed test reach: not computed in changed fallback; use tests or impact on a matched symbol.')
+        if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+        lines.push(...reviewListLines(value, brief))
+        return lines.join('\n')
+      }
+      const lines = [`Review for ${value.project_path} (hunk-matched; zero-context new-side line spans):`, ...reviewBriefLines(value)]
+      lines.push(`Hunks${counted(value.hunks.length, value.hunks_total, value.hunks_truncated)}:`)
+      if (value.hunks.length === 0) {
+        lines.push(brief && value.hunks_total > 0
+          ? `  (${value.hunks_total} hunks exist but are omitted from this brief; pass full: true for details or narrow with path)`
+          : '  (no hunks matched this path filter)')
+      }
+      for (const hunk of value.hunks) {
+        lines.push(`  ${hunk.path}  old ${hunk.old_start}+${hunk.old_lines} -> new ${hunk.new_start}+${hunk.new_lines}`)
+        if (hunk.source_omitted === 'deletion_only') {
+          lines.push(`    (deletion-only hunk; anchored at new-side deletion point line ${Math.max(1, hunk.new_start)}; matching may hit an adjacent declaration)`)
+        } else if (hunk.source_omitted === 'brief') {
+          lines.push('    (hunk source omitted from this brief; pass full: true for hunk source)')
+        } else if (hunk.source_omitted === 'budget') {
+          lines.push('    (hunk source omitted: source budget spent; narrow the review or raise max_source_chars)')
+        } else if (hunk.source_omitted === 'unreadable') {
+          lines.push('    (hunk source unavailable: the file could not be read)')
+        } else if (hunk.code !== undefined) {
+          const from = hunk.code_start_line === undefined ? '' : ` from line ${hunk.code_start_line}`
+          lines.push(`  ${hunk.path}${from}:`, '```', hunk.code, '```')
+          if (hunk.code_truncated === true) {
+            lines.push(brief
+              ? '    (hunk source truncated to the brief budget; pass full: true for the full source)'
+              : '    (hunk source truncated; narrow the review or raise max_source_chars)')
+          }
+        } else {
+          lines.push('    (hunk source not included)')
+        }
+      }
+      if (value.hunks_truncated && value.hunks.length > 0) {
+        lines.push(brief
+          ? `  (${value.hunks_total - value.hunks.length} more hunks not shown in this brief; pass full: true, narrow with path, or raise limit. Callers, reachable tests and risk cover all parsed hunks.)`
+          : `  (${value.hunks_total - value.hunks.length} more hunks not shown; raise limit. Callers, reachable tests and risk cover all parsed hunks.)`)
+      }
+      const truncatedSymbols = value.symbols_truncated
+        ? brief
+          ? ' (per-file lists capped in this brief; pass full: true for all details)'
+          : ' (per-file lists capped; pass include_symbols: "full" to expand)'
+        : ''
+      lines.push(`Intersecting declarations: ${value.symbols_total} across ${value.files.length} file${value.files.length === 1 ? '' : 's'}${truncatedSymbols}.`)
+      if (value.files.length === 0) {
+        lines.push('  (no files with hunks matched this path filter)')
+      }
+      for (const file of value.files) {
+        const test = file.is_test === true ? ' (test)' : ''
+        const indexed = file.indexed ? '' : ' (not indexed)'
+        lines.push(`  ${file.path}${test}${indexed}`)
+        if (file.symbols_total === 0) {
+          lines.push('    (no indexed declaration intersects these hunks; the file may be unindexed, skipped, or the graph stale)')
+        } else if (file.symbols.length === 0) {
+          lines.push(brief
+            ? `    (${file.symbols_total} intersecting declarations omitted from this brief; pass full: true for details or include_symbols: "full" to list them)`
+            : `    (${file.symbols_total} intersecting declarations omitted; pass include_symbols: "full" to list them)`)
+        } else {
+          lines.push(...file.symbols.map(symbol => `    ${symbolLine(symbol)}`))
+          if (file.symbols_truncated) {
+            lines.push(brief
+              ? `    (showing ${file.symbols.length} of ${file.symbols_total} intersecting declarations in this brief; pass full: true for all details)`
+              : `    (showing ${file.symbols.length} of ${file.symbols_total} intersecting declarations; pass include_symbols: "full" to list all)`)
+          }
+        }
+      }
+      if (value.affected.length === 0) {
+        const kind = value.risk!.test_metadata ? 'production ' : ''
+        lines.push(brief && value.total > 0
+          ? `Direct ${kind}callers: ${value.total} exist but are omitted from this brief; pass full: true for caller details, or narrow with path.`
+          : `No direct ${kind}caller in the index reaches these matched declarations within the searched depth. Removed declarations, unindexed files, unresolved or dynamic calls can hide callers: check "unresolved" and fall back to a text search (grep/read) before treating the change as safe.`)
+      } else {
+        const label = value.risk!.test_metadata
+          ? `Direct production callers${counted(value.affected.length, value.total, value.truncated)}:`
+          : `Direct callers (test metadata absent; production/test cannot be separated)${counted(value.affected.length, value.total, value.truncated)}:`
+        lines.push(...affectedSectionLines(label, value.affected))
+      }
+      if (value.tests === null) {
+        lines.push('Reachable indexed tests: unavailable (test metadata is absent from this graph).')
+      } else if (value.tests.length === 0) {
+        if (brief && value.tests_total !== null && value.tests_total > 0) {
+          lines.push(`Reachable indexed tests: ${value.tests_total} exist but are omitted from this brief; pass full: true for test details, or narrow with path.`)
+        } else {
+          const budget = value.tests_truncated === true ? ' The walk budget was reached, so this is a lower bound.' : ''
+          lines.push(`No indexed test reaches these matched declarations within the searched depth.${budget} This is not proof they are untested: test detection is path/name based, and dynamic or unresolved calls may be missing.`)
+        }
+      } else {
+        const total = value.tests_total ?? value.tests.length
+        const truncated = value.tests_truncated === true
+        lines.push(`Reachable indexed tests${counted(value.tests.length, total, truncated)}:`)
+        lines.push(...affectedEntryLines(value.tests))
+        if (truncated) lines.push(brief
+          ? '  (test list trimmed by this brief or the walk budget; pass full: true for all reachable tests)'
+          : '  (test reach is capped or the walk budget was reached; counts are lower bounds)')
+      }
+      lines.push(...riskLines(value.risk!))
+      lines.push('Hunk matching uses indexed line ranges: if the graph is stale or lines shifted since indexing, matched declarations may be wrong; check freshness/status and reindex. Deletion-only hunks are anchored at the deletion point and may match an adjacent declaration.')
+      lines.push(...reviewListLines(value, brief))
       return lines.join('\n')
     }
     case 'tests': {
@@ -337,10 +750,72 @@ function renderBody(value: StructgraphToolValue): string {
         return [noMatchLine(value.project_path), TEXT_SEARCH_HINT].join('\n')
       }
       if (value.tests.length === 0) {
-        return `No indexed tests depend on ${value.symbol.name} within the searched depth. Tests are recognised by test-file paths and test-named functions; a caller not marked as a test may still exercise this symbol — check "impact" and "unresolved", or fall back to a text search (grep/read).`
+        const lines = [`No indexed tests depend on ${value.symbol.name} within the searched depth. Tests are recognised by test-file paths and test-named functions; a caller not marked as a test may still exercise this symbol — check "impact" and "unresolved", or fall back to a text search (grep/read).`]
+        if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+        return lines.join('\n')
       }
       const header = `Tests depending on ${value.symbol.name}${counted(value.tests.length, value.total, value.truncated)}:`
-      return [header, ...affectedEntryLines(value.tests)].join('\n')
+      const lines = [header, ...affectedEntryLines(value.tests)]
+      if (value.risk !== undefined) lines.push(...riskLines(value.risk))
+      return lines.join('\n')
+    }
+    case 'explain': {
+      const brief = value.brief === true
+      const trimmed = value.brief_trimmed ?? []
+      const lines: string[] = []
+      if (value.symbol === null) {
+        if (value.ambiguous) {
+          if (value.candidates.length > 0) {
+            lines.push(`Ambiguous name${counted(value.candidates.length, value.candidates_total, value.candidates_truncated)}:`)
+            for (const candidate of value.candidates) lines.push(`  ${symbolLine(candidate)}`)
+            lines.push('Re-run with "path" set to the file or directory of the declaration you mean; no symbol was guessed.')
+            if (value.candidates_truncated) lines.push('  (candidate list trimmed to fit this brief; pass path to narrow, or call search with a higher limit)')
+          } else if (value.candidates_total > 0) {
+            lines.push(`Ambiguous name: ${value.candidates_total} declarations match equally in the index, but the candidate list is omitted from this brief; pass path to narrow the lookup.`)
+          } else {
+            lines.push(noMatchLine(value.project_path), TEXT_SEARCH_HINT)
+          }
+        } else {
+          lines.push(noMatchLine(value.project_path), TEXT_SEARCH_HINT)
+        }
+        lines.push(...explainBriefLines(value))
+        return lines.join('\n')
+      }
+      lines.push(`Explain ${symbolLine(value.symbol)}:`)
+      if (value.symbol.docstring !== undefined) lines.push(`  ${value.symbol.docstring.replaceAll('\n', '\n  ')}`)
+      if (value.test_metadata) {
+        lines.push(...explainRelationLines('Direct production callers', value.callers, value.callers_total, value.callers_truncated, brief, trimmed, 'callers'))
+        lines.push(...explainRelationLines('Direct test callers', value.test_callers!, value.test_callers_total!, value.test_callers_truncated === true, brief, trimmed, 'test_callers'))
+        lines.push(...explainRelationLines('Direct production callees', value.callees, value.callees_total, value.callees_truncated, brief, trimmed, 'callees'))
+        lines.push(...explainRelationLines('Direct test callees', value.test_callees!, value.test_callees_total!, value.test_callees_truncated === true, brief, trimmed, 'test_callees'))
+      } else {
+        lines.push(...explainRelationLines('Direct callers (test metadata absent; production/test cannot be separated)', value.callers, value.callers_total, value.callers_truncated, brief, trimmed, 'callers'))
+        lines.push(...explainRelationLines('Direct callees (test metadata absent; production/test cannot be separated)', value.callees, value.callees_total, value.callees_truncated, brief, trimmed, 'callees'))
+      }
+      if (value.tests === null) {
+        lines.push('Reachable indexed tests: unavailable (test metadata is absent from this graph).')
+      } else if (value.tests.length === 0) {
+        if (value.tests_total !== null && value.tests_total > 0) {
+          lines.push(brief
+            ? `Reachable indexed tests: ${value.tests_total} exist but are omitted from this brief; call tests directly for the full list.`
+            : `Reachable indexed tests: ${value.tests_total} exist but are not listed here; some matched entries could not be projected. Pass path to narrow, or call tests directly.`)
+        } else {
+          const budget = value.tests_truncated === true ? ' The walk budget was reached, so this is a lower bound.' : ''
+          lines.push(`No indexed test reaches ${value.symbol.name} within the searched depth.${budget} This is not proof it is untested: test detection is path/name based, and dynamic or unresolved calls may be missing.`)
+        }
+      } else {
+        const total = value.tests_total!
+        const truncated = value.tests_truncated === true
+        lines.push(`Reachable indexed tests${counted(value.tests.length, total, truncated)}:`)
+        lines.push(...explainTestLines(value.tests))
+        if (truncated) lines.push(brief
+          ? '  (test list trimmed by this brief or the walk budget; pass path to narrow, or call tests directly for the full list)'
+          : '  (test reach is capped by limit or the walk budget; counts are lower bounds)')
+      }
+      if (value.risk !== undefined) lines.push(...riskLines(value.risk, false))
+      lines.push(...explainBriefLines(value))
+      lines.push(EXPLAIN_CAVEAT)
+      return lines.join('\n')
     }
     case 'trace': {
       if (value.from === null || value.to === null) {
@@ -431,6 +906,56 @@ function renderBody(value: StructgraphToolValue): string {
       }
       return lines.join('\n')
     }
+    case 'overview': {
+      const scopeLabel = value.scope === 'production'
+        ? 'production scope (test declarations excluded)'
+        : 'all declarations'
+      const lines = [
+        `Code graph overview for ${value.project_path}: ${value.graph_files} files, ${value.graph_nodes} nodes, ${value.graph_edges} relationships.`,
+        `Scope: ${scopeLabel} — ${value.files} files, ${value.symbols} symbols, ${value.exported} exported.`,
+      ]
+      if (value.test_metadata) {
+        lines.push(value.scope === 'production'
+          ? 'Test metadata is present; pass include_tests: true to include test code in modules and hubs.'
+          : 'Scope includes test code; pass include_tests: false (the default) for production only.')
+      } else {
+        lines.push('Test metadata is absent from this graph, so test and production code cannot be separated; figures cover the whole graph and no test clues are reported.')
+      }
+      if (value.modules.length === 0) {
+        lines.push('No indexed files in this scope.')
+      } else {
+        lines.push(`Modules by symbols${counted(value.modules.length, value.module_total, value.modules_truncated)} (directory groups; cross-module edges only, contains excluded):`)
+        for (const module of value.modules) {
+          lines.push(`  ${module.module}  files ${module.files}, symbols ${module.symbols}, exported ${module.exported} | out calls/imports/references/type_of/other ${module.out_calls}/${module.out_imports}/${module.out_references}/${module.out_type_of}/${module.out_other} | in calls/imports/references/type_of/other ${module.in_calls}/${module.in_imports}/${module.in_references}/${module.in_type_of}/${module.in_other}`)
+        }
+        if (value.modules_truncated) {
+          lines.push(`  (${value.module_total - value.modules.length} more modules not shown; raise limit for more, up to 200.)`)
+        }
+      }
+      if (value.hubs.length === 0) {
+        lines.push('No indexed symbols in this scope.')
+      } else {
+        lines.push(`Hubs by incoming edges${counted(value.hubs.length, value.hub_total, value.hubs_truncated)}:`)
+        for (const hub of value.hubs) {
+          lines.push(`  ${hub.name} (${hub.kind}) ${hub.path}:${hub.line}  in ${hub.incoming} (calls ${hub.incoming_calls}), out ${hub.outgoing}${hub.exported ? '' : ' (local)'}${hub.is_test === true ? ' (test)' : ''}`)
+        }
+        if (value.hubs_truncated) {
+          lines.push(`  (${value.hub_total - value.hubs.length} more symbols not shown; raise limit for more, up to 200.)`)
+        }
+      }
+      if (value.tests === null) {
+        lines.push('Test clues: unavailable in this graph.')
+      } else {
+        lines.push(`Test clues (graph presence only, not coverage): ${value.tests.files} test files, ${value.tests.symbols} test symbols; ${value.tests.edges} resolved test→production edges touch ${value.tests.production_targets} production symbols.`)
+      }
+      if (value.unresolved_total === null) {
+        lines.push('Unresolved call sites: this graph does not record them.')
+      } else {
+        lines.push(`Unresolved call sites: ${value.unresolved_total} total, ${value.unresolved_likely_internal} likely internal (possible missing edges); fall back to grep/read for those names.`)
+      }
+      lines.push('Counts cover resolved graph edges only. Drill into one change or symbol with changed, impact, callers, callees or tests; an empty or surprising answer is not proof that code is absent.')
+      return lines.join('\n')
+    }
     case 'status': {
       const failure = value.last_failure === undefined ? undefined : failureLine(value.last_failure)
       const watch = value.watch === undefined ? undefined : watchLine(value.watch)
@@ -477,10 +1002,17 @@ function renderBody(value: StructgraphToolValue): string {
       if (value.files.length === 0) {
         return `No declaration matches in ${value.project_path}. Source exploration only lists indexed declarations; use grep/read or the "files" operation to inspect the file directly if the graph may be stale or the language unsupported.`
       }
-      const lines = [`Source for ${value.files.length} file${value.files.length === 1 ? '' : 's'}${value.truncated ? ` (of ${value.total} matched)` : ''}:`]
+      const budgetOmitted = value.budget_omitted ?? []
+      const budgetFiles = value.truncated_by === 'budget' && budgetOmitted.includes('files')
+      const lines = [`Source for ${value.files.length} file${value.files.length === 1 ? '' : 's'}${value.files_truncated ? ` (of ${value.files_total})` : ''}:`]
+      if (value.files_truncated) {
+        lines.push(moreFilesNote(value.files_total - value.files.length, budgetFiles, 'query'))
+      } else if (value.truncated) {
+        lines.push('  (the matched declaration list was capped; narrow the query or raise limit)')
+      }
       for (const file of value.files) {
         lines.push(...file.symbols.map(symbol => symbolLine(symbol)))
-        lines.push(...codeBlock(file.path, file.code, file.code_start_line))
+        lines.push(...exploredBlock(file))
         if (file.truncated) lines.push('  (source truncated)')
       }
       return lines.join('\n')
@@ -490,7 +1022,7 @@ function renderBody(value: StructgraphToolValue): string {
         return `Nothing in the index matches "${value.task}". Try a narrower task phrase or a synonym, or fall back to a text search (grep/read); the index may also be stale.`
       }
       const shown = value.entry_points.length
-      const total = value.total ?? shown
+      const total = value.entry_points_total ?? value.total ?? shown
       const truncated = value.truncated === true
       const size = shown < total
         ? ` (${shown} of ${total} shown)`
@@ -498,14 +1030,24 @@ function renderBody(value: StructgraphToolValue): string {
       const lines = [`Context for "${value.task}":`, `Entry points${size}:`]
       lines.push(...value.entry_points.map(symbol => `  ${symbolLine(symbol)}`))
       if (truncated) {
-        lines.push('  (entry points may be incomplete: one or more term searches were capped or the entry list was limited — use search with a higher limit, or narrower terms.)')
+        lines.push('  (results may be incomplete: one or more term searches were capped, the entry list was limited, or the file list was capped — use narrower terms, search with a higher limit, or max_source_files.)')
       }
       if (value.related.length > 0) {
-        lines.push('Related:')
+        const relatedTotal = value.related_total
+        lines.push(relatedTotal === undefined ? 'Related:' : `Related (${value.related.length} of ${relatedTotal} shown; trimmed by the output budget):`)
         lines.push(...value.related.map(relation => `  [${relation.via}] ${symbolLine(relation)}`))
+        if (relatedTotal !== undefined) lines.push('  (pass full: true or narrow with path for the complete related list)')
+      }
+      if (value.files.length > 0) {
+        lines.push(`Source files (${value.files.length}${value.files_truncated ? ` of ${value.files_total}` : ''}):`)
+      }
+      const budgetOmitted = value.budget_omitted ?? []
+      const budgetFiles = value.truncated_by === 'budget' && budgetOmitted.includes('files')
+      if (value.files_truncated) {
+        lines.push(moreFilesNote(value.files_total - value.files.length, budgetFiles, 'task'))
       }
       for (const file of value.files) {
-        lines.push(...codeBlock(file.path, file.code, file.code_start_line))
+        lines.push(...exploredBlock(file))
         if (file.truncated) lines.push('  (source truncated)')
       }
       return lines.join('\n')
@@ -543,8 +1085,10 @@ function renderBody(value: StructgraphToolValue): string {
  */
 export function renderStructgraph(value: StructgraphToolValue): string {
   const body = renderBody(value)
+  const budget = budgetLines(value as Parameters<typeof budgetLines>[0])
+  const rendered = budget.length === 0 ? body : `${body}\n${budget.join('\n')}`
   const freshness = 'freshness' in value ? value.freshness : undefined
-  if (freshness === undefined) return body
+  if (freshness === undefined) return rendered
   const warnings = freshnessLines(freshness)
-  return warnings.length === 0 ? body : [...warnings, '', body].join('\n')
+  return warnings.length === 0 ? rendered : [...warnings, '', rendered].join('\n')
 }

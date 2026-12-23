@@ -190,6 +190,9 @@ export type StructgraphOperation =
   | 'unresolved'
   | 'changed'
   | 'tests'
+  | 'overview'
+  | 'review'
+  | 'explain'
 
 /**
  * Fields every request carries. `projectRoot` selects which indexed project the query runs against
@@ -338,11 +341,67 @@ export interface StructgraphChangedRequest extends StructgraphRequestBase {
   readonly limit: number
 }
 
+/** One inclusive, one-based new-side line span from a zero-context unified-diff hunk. */
+export interface StructgraphReviewSpan {
+  readonly start: number
+  readonly end: number
+}
+
+/** One changed file and the new-side line spans whose declarations the review should inspect. */
+export interface StructgraphReviewFile {
+  readonly path: string
+  readonly spans: readonly StructgraphReviewSpan[]
+}
+
+/**
+ * Review context for changed hunks: only declarations intersecting the supplied new-side spans,
+ * their direct production callers, reachable indexed tests and a compact risk summary. The diff
+ * parser and its fallback live in the tool; this request is the precise hunk-derived path.
+ */
+export interface StructgraphReviewRequest extends StructgraphRequestBase {
+  readonly operation: 'review'
+  /** Changed files with their hunk-derived new-side spans; files with no spans match no symbols. */
+  readonly files: readonly StructgraphReviewFile[]
+  /** Optional path filter for files and affected declarations. */
+  readonly path?: string
+  readonly depth: number
+  /** Cap for direct production callers and for reachable tests, independently. */
+  readonly limit: number
+}
+
 /** Find tests that depend on a declaration by walking incoming edges from it. */
 export interface StructgraphTestsRequest extends StructgraphRequestBase, StructgraphSymbolScope {
   readonly operation: 'tests'
   readonly symbol: string
   readonly depth: number
+  readonly limit: number
+}
+
+/**
+ * One compact, read-only symbol briefing: the resolved declaration, direct production and test
+ * callers/callees (each capped independently), indexed reachable tests and the same graph-only risk
+ * summary as impact/tests. A store computes every part from one resolution and one reverse walk.
+ */
+export interface StructgraphExplainRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+  readonly operation: 'explain'
+  /** Simple or qualified name to resolve. */
+  readonly symbol: string
+  /** Largest number of declarations returned per caller/callee/test list. */
+  readonly limit: number
+  /** Largest number of incoming hops walked for reachable tests and risk. */
+  readonly depth: number
+}
+
+/**
+ * Read-only architecture overview aggregated from the resolved graph. Module figures are directory
+ * groupings, not architectural boundaries; every dependency count is a count of resolved edges and
+ * a missing edge is never evidence that no dependency exists.
+ */
+export interface StructgraphOverviewRequest extends StructgraphRequestBase {
+  readonly operation: 'overview'
+  /** Include test files and declarations in the module and hub figures. Defaults to production only. */
+  readonly includeTests?: boolean
+  /** Largest number of modules and of hubs to return; each list reports its own total and truncation. */
   readonly limit: number
 }
 
@@ -366,6 +425,9 @@ export type StructgraphRequest =
   | StructgraphUnresolvedRequest
   | StructgraphChangedRequest
   | StructgraphTestsRequest
+  | StructgraphOverviewRequest
+  | StructgraphReviewRequest
+  | StructgraphExplainRequest
 
 /** Matching declarations, ordered by the store's relevance ranking. */
 export interface StructgraphSearchResult {
@@ -439,6 +501,44 @@ export interface StructgraphImpactEntry {
   readonly isTest?: boolean
 }
 
+/**
+ * Compact graph-only risk and test-gap facts for an impact, changed or tests answer. Every count is
+ * a lower bound on the indexed graph: dynamic calls and unresolved sites can hide edges. Test
+ * fields are `null` when the graph lacks both test metadata tables, never a fabricated zero.
+ */
+export interface StructgraphRisk {
+  /** Whether the graph carries both test_files and test_nodes metadata. */
+  readonly testMetadata: boolean
+  /** Whether the subject declaration is exported; present on impact and tests answers. */
+  readonly exported?: boolean
+  /** Production dependents at distance one, before the request limit; null without test metadata. */
+  readonly directProduction: number | null
+  /** Production dependents farther than one hop, before the request limit; null without test metadata. */
+  readonly transitiveProduction: number | null
+  /** Distinct indexed tests reaching the subject within depth; null without test metadata. */
+  readonly indexedTests: number | null
+  /** Those indexed tests at distance one; null without test metadata. */
+  readonly directTests: number | null
+  /** Those indexed tests farther than one hop; null without test metadata. */
+  readonly transitiveTests: number | null
+  /** Direct production callers for which a bounded walk found no indexed test; null without metadata. */
+  readonly directCallersWithoutIndexedTest: number | null
+  /** Direct production callers whose test walk completed within budget (a lower bound on checked). */
+  readonly directCallersChecked: number
+  /** Whether the main walk or a direct-caller test walk hit its traversal budget. */
+  readonly walkExhausted: boolean
+  /** Graph-wide unresolved sites that look internal; null when the graph has no unresolved_refs table. */
+  readonly unresolvedLikelyInternal: number | null
+  /** Changed indexed declarations, including tests; present on changed answers. */
+  readonly changedSymbols?: number
+  /** Exported changed declarations; present on changed answers. */
+  readonly changedExported?: number
+  /** Non-test changed declarations; null without test metadata. Present on changed answers. */
+  readonly changedProductionSymbols?: number | null
+  /** Non-test changed declarations with no indexed test reaching them within depth; null without metadata. */
+  readonly symbolsWithoutIndexedTest?: number | null
+}
+
 /** Everything a change to one symbol can reach, ordered by increasing hop distance. */
 export interface StructgraphImpactResult {
   readonly kind: 'impact'
@@ -458,6 +558,8 @@ export interface StructgraphImpactResult {
   readonly productionCount?: number
   /** Test affectors among the returned entries. */
   readonly testCount?: number
+  /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
+  readonly risk?: StructgraphRisk
 }
 
 /** One changed file mapped to indexed declarations. */
@@ -484,6 +586,36 @@ export interface StructgraphChangedResult {
   readonly candidates: readonly StructgraphNode[]
   readonly productionCount: number
   readonly testCount: number
+  /** Compact graph-only risk facts, computed before the request limit and after any path filter. */
+  readonly risk?: StructgraphRisk
+}
+
+/** One changed file with only the declarations that intersect its changed hunks. */
+export interface StructgraphReviewFileResult {
+  readonly path: string
+  readonly indexed: boolean
+  readonly isTest?: boolean
+  /** Declarations whose line range intersects at least one supplied span. */
+  readonly symbols: readonly StructgraphNode[]
+  readonly spans: readonly StructgraphReviewSpan[]
+}
+
+/** Diff-aware review facts. `entries` are direct production callers; `tests` are reachable tests. */
+export interface StructgraphReviewResult {
+  readonly kind: 'review'
+  readonly files: readonly StructgraphReviewFileResult[]
+  /** Direct production callers (distance 1), capped by the request limit. */
+  readonly entries: readonly StructgraphImpactEntry[]
+  readonly total: number
+  readonly truncated: boolean
+  /** Indexed tests reachable from any matched declaration within the searched depth. */
+  readonly tests: readonly StructgraphImpactEntry[]
+  readonly testsTotal: number
+  readonly testsTruncated: boolean
+  readonly productionCount: number
+  readonly testCount: number
+  /** Risk across all matched declarations, computed after any path filter and before limits. */
+  readonly risk: StructgraphRisk
 }
 
 /** Tests that depend on one declaration, walking the same incoming edges as `impact`. */
@@ -495,6 +627,41 @@ export interface StructgraphTestsResult {
   readonly truncated: boolean
   readonly ambiguous: boolean
   readonly candidates: readonly StructgraphNode[]
+  /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
+  readonly risk?: StructgraphRisk
+}
+
+/**
+ * A compact symbol briefing assembled by the store from existing query vocabulary. `callers` and
+ * `callees` are production-only when test metadata exists; without it they are all direct callers
+ * and `testCallers`/`testCallees` are `null` (unknown), never an empty list that claims there are none.
+ * `tests` is likewise `null` when the graph lacks test metadata. No source bytes are read here.
+ */
+export interface StructgraphExplainResult {
+  readonly kind: 'explain'
+  readonly subject: StructgraphNode | null
+  readonly ambiguous: boolean
+  readonly candidates: readonly StructgraphNode[]
+  /** Whether test_nodes and test_files are both present; false makes every test-derived field unknown. */
+  readonly testMetadata: boolean
+  /** Direct production callers (all callers when test metadata is absent), capped by the limit. */
+  readonly callers: readonly StructgraphRelation[]
+  readonly callersTotal: number
+  /** Direct test callers; `null` when test metadata is absent. */
+  readonly testCallers: readonly StructgraphRelation[] | null
+  readonly testCallersTotal: number | null
+  /** Direct production callees (all callees when test metadata is absent), capped by the limit. */
+  readonly callees: readonly StructgraphRelation[]
+  readonly calleesTotal: number
+  /** Direct test callees; `null` when test metadata is absent. */
+  readonly testCallees: readonly StructgraphRelation[] | null
+  readonly testCalleesTotal: number | null
+  /** Indexed tests reachable within the searched depth; `null` when test metadata is absent. */
+  readonly tests: readonly StructgraphImpactEntry[] | null
+  readonly testsTotal: number | null
+  readonly testsTruncated: boolean | null
+  /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
+  readonly risk?: StructgraphRisk
 }
 
 /** Directed paths between two symbols; an empty `paths` means no static path was found. */
@@ -634,6 +801,115 @@ export interface StructgraphStatusResult {
   readonly fileIssueCounts?: Readonly<Record<string, number>>
 }
 
+/** One directory-grouped module in the overview, with resolved cross-module edge counts. */
+export interface StructgraphOverviewModule {
+  /** Directory grouping derived from file paths (for example `packages/tool`); `.` is the repository root. */
+  readonly module: string
+  /** Indexed files in the module within the chosen scope. */
+  readonly files: number
+  /** Indexed non-file declarations in the module within the chosen scope. */
+  readonly symbols: number
+  /** Declarations marked exported by the indexer. */
+  readonly exported: number
+  /** Resolved calls from this module to a different module. */
+  readonly outCalls: number
+  /** Resolved import edges from this module to a different module. */
+  readonly outImports: number
+  /** Resolved references edges from this module to a different module. */
+  readonly outReferences: number
+  /** Resolved type_of edges from this module to a different module. */
+  readonly outTypeOf: number
+  /** Other resolved edge kinds (for example instantiates, extends, implements) leaving this module. */
+  readonly outOther: number
+  /** Resolved calls into this module from a different module. */
+  readonly inCalls: number
+  /** Resolved import edges into this module from a different module. */
+  readonly inImports: number
+  /** Resolved references edges into this module from a different module. */
+  readonly inReferences: number
+  /** Resolved type_of edges into this module from a different module. */
+  readonly inTypeOf: number
+  /** Other resolved edge kinds entering this module from a different module. */
+  readonly inOther: number
+}
+
+/** One non-file declaration ranked by resolved incoming edges within the chosen scope. */
+export interface StructgraphOverviewHub {
+  readonly name: string
+  readonly qualifiedName: string
+  readonly kind: string
+  readonly filePath: string
+  /** One-based start line of the declaration. */
+  readonly startLine: number
+  readonly exported: boolean
+  /** True only when the graph marks this node as test code; omitted otherwise. */
+  readonly isTest?: boolean
+  /** Resolved non-contains edges into this symbol whose source is in scope. */
+  readonly incoming: number
+  /** The calls subset of {@link incoming}. */
+  readonly incomingCalls: number
+  /** Resolved non-contains edges from this symbol whose target is in scope. */
+  readonly outgoing: number
+}
+
+/** Test presence clues from the graph's own test metadata, never a coverage measurement. */
+export interface StructgraphOverviewTests {
+  /** Indexed test files (test_files paths present in files). */
+  readonly files: number
+  /** Indexed test declarations (test_nodes joined to nodes, excluding file nodes). */
+  readonly symbols: number
+  /** Distinct production symbols targeted by resolved non-contains edges from test nodes. */
+  readonly productionTargets: number
+  /** Number of those resolved test-to-production edges. */
+  readonly edges: number
+}
+
+/**
+ * Read-only architecture overview. `scope: 'production'` excludes test metadata when the graph
+ * records it; a graph without test metadata honestly reports `scope: 'all'` and `tests: null`.
+ * Every dependency figure counts resolved edges only: missing edges, dynamic calls and unparsed files
+ * are not evidence of absent dependencies, dead code, or absent tests.
+ */
+export interface StructgraphOverviewResult {
+  readonly kind: 'overview'
+  /** Whether the graph carries both test_files and test_nodes metadata. */
+  readonly testMetadata: boolean
+  /** `production` when test code was excluded; `all` when it was included or cannot be distinguished. */
+  readonly scope: 'production' | 'all'
+  /** Total indexed files before any scope filter. */
+  readonly graphFiles: number
+  /** Total indexed nodes before any scope filter. */
+  readonly graphNodes: number
+  /** Total indexed edges before any scope filter. */
+  readonly graphEdges: number
+  /** Indexed files in scope. */
+  readonly files: number
+  /** Indexed non-file declarations in scope. */
+  readonly symbols: number
+  /** Declarations in scope marked exported by the indexer. */
+  readonly exported: number
+  /** Modules in scope, ordered by symbol count descending then module ascending, capped at {@link limit}. */
+  readonly modules: readonly StructgraphOverviewModule[]
+  /** Number of modules in scope before applying {@link limit}. */
+  readonly moduleTotal: number
+  /** Whether {@link moduleTotal} exceeded the returned modules. */
+  readonly modulesTruncated: boolean
+  /** Hubs in scope, ordered by incoming descending, incomingCalls descending, qualifiedName ascending. */
+  readonly hubs: readonly StructgraphOverviewHub[]
+  /** Number of non-file declarations in scope before applying {@link limit}. */
+  readonly hubTotal: number
+  /** Whether {@link hubTotal} exceeded the returned hubs. */
+  readonly hubsTruncated: boolean
+  /** The limit applied independently to modules and hubs. */
+  readonly limit: number
+  /** All unresolved call sites in the graph; `null` when the graph has no unresolved_refs table. */
+  readonly unresolvedTotal: number | null
+  /** Unresolved sites that look like genuine internal gaps; `null` when the table is absent. */
+  readonly unresolvedLikelyInternal: number | null
+  /** Test presence clues; `null` when the graph lacks test metadata. */
+  readonly tests: StructgraphOverviewTests | null
+}
+
 /**
  * A store's answer: a CLOSED discriminated union whose `kind` matches the requested operation, so
  * consumers `switch` to exhaustiveness and a new operation breaks compilation until handled.
@@ -651,6 +927,9 @@ export type StructgraphResult =
   | StructgraphUnresolvedResult
   | StructgraphChangedResult
   | StructgraphTestsResult
+  | StructgraphOverviewResult
+  | StructgraphReviewResult
+  | StructgraphExplainResult
 
 /** The result member a given request produces, so `query()` narrows without a caller-side cast. */
 export type StructgraphResultFor<R extends StructgraphRequest> =
@@ -665,7 +944,10 @@ export type StructgraphResultFor<R extends StructgraphRequest> =
                   : R extends StructgraphUnresolvedRequest ? StructgraphUnresolvedResult
                     : R extends StructgraphChangedRequest ? StructgraphChangedResult
                       : R extends StructgraphTestsRequest ? StructgraphTestsResult
-                        : StructgraphStatusResult
+                        : R extends StructgraphOverviewRequest ? StructgraphOverviewResult
+                          : R extends StructgraphReviewRequest ? StructgraphReviewResult
+                            : R extends StructgraphExplainRequest ? StructgraphExplainResult
+                              : StructgraphStatusResult
 
 /**
  * A graph store: it owns one on-disk or in-memory index format and answers every operation over it.

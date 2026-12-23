@@ -2,7 +2,7 @@
  * Service Definition for the code-graph capability seam (`ctx.structgraph`): a graph-store provider
  * registry and per-query, order-independent selection over the normalized graph queries —
  * search, node, callers, callees, impact, trace, outline, symbol_at, unresolved, changed, tests,
- * files, and status — plus a separate graph-indexer
+ * overview, files, and status — plus a separate graph-indexer
  * provider registry that builds or refreshes a graph on explicit request.
  *
  * A store reserves a branded id at registration and declares which project roots it can serve
@@ -55,8 +55,15 @@ export type {
   StructgraphCallersRequest,
   StructgraphChangedFile,
   StructgraphChangedRequest,
+  StructgraphReviewFile,
+  StructgraphReviewRequest,
+  StructgraphReviewResult,
+  StructgraphReviewSpan,
+  StructgraphReviewFileResult,
   StructgraphChangedResult,
   StructgraphEdge,
+  StructgraphExplainRequest,
+  StructgraphExplainResult,
   StructgraphFile,
   StructgraphFileIssue,
   StructgraphFileIssueReason,
@@ -74,10 +81,16 @@ export type {
   StructgraphOperation,
   StructgraphOutlineRequest,
   StructgraphOutlineResult,
+  StructgraphOverviewHub,
+  StructgraphOverviewModule,
+  StructgraphOverviewRequest,
+  StructgraphOverviewResult,
+  StructgraphOverviewTests,
   StructgraphRelation,
   StructgraphRelationsResult,
   StructgraphRequest,
   StructgraphRequestBase,
+  StructgraphRisk,
   StructgraphResult,
   StructgraphResultFor,
   StructgraphSearchRequest,
@@ -134,6 +147,9 @@ export const NODE_KINDS = [
   'constant',
   'enum',
   'enum_member',
+  'event',
+  'error',
+  'modifier',
   'type_alias',
   'namespace',
   'parameter',
@@ -190,6 +206,9 @@ export const LANGUAGES = [
   'scala',
   'lua',
   'luau',
+  'solidity',
+  'bash',
+  'rescript',
   'objc',
   'yaml',
   'twig',

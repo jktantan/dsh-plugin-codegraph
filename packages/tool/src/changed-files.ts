@@ -53,13 +53,13 @@ const GIT_ENV: Readonly<Record<string, string>> = {
   LC_ALL: 'C',
 }
 
-/** Run one git command and return its NUL-separated output, or undefined on any failure. */
-async function runGit(
+/** Run one git command and return its raw stdout text, or undefined on any failure. */
+async function runGitText(
   port: GitSpawnPort,
   root: string,
   argv: readonly string[],
   signal?: AbortSignal,
-): Promise<readonly string[] | undefined> {
+): Promise<string | undefined> {
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -88,13 +88,24 @@ async function runGit(
     if (stdout === undefined) return undefined
     const output = stdout.readFrom(0)
     if (output.lossy) return undefined
-    return output.text.split('\0').filter(segment => segment !== '')
+    return output.text
   } catch {
     return undefined
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
   }
+}
+
+/** Run one git command and return its NUL-separated output, or undefined on any failure. */
+async function runGit(
+  port: GitSpawnPort,
+  root: string,
+  argv: readonly string[],
+  signal?: AbortSignal,
+): Promise<readonly string[] | undefined> {
+  const text = await runGitText(port, root, argv, signal)
+  return text === undefined ? undefined : text.split('\0').filter(segment => segment !== '')
 }
 
 /**
@@ -131,4 +142,212 @@ export async function readGitChangedPaths(
     changed.push(path)
   }
   return changed
+}
+
+/** One zero-context hunk on the new side of a diff; line numbers are one-based. */
+export interface GitReviewHunk {
+  readonly path: string
+  readonly oldStart: number
+  readonly oldLines: number
+  readonly newStart: number
+  readonly newLines: number
+}
+
+/** A tracked file the review path cannot map precisely, with the reason it was set aside. */
+export interface GitReviewSkip {
+  readonly path: string
+  readonly reason: 'binary' | 'rename' | 'deleted' | 'hunkless' | 'unparsed'
+}
+
+/** New-side line spans for one file with at least one parseable hunk. */
+export interface GitReviewFile {
+  readonly path: string
+  readonly spans: readonly { readonly start: number; readonly end: number }[]
+}
+
+/** Raw review facts parsed from one `git diff -U0` plus the untracked-file listing. */
+export interface GitReviewChange {
+  readonly files: readonly GitReviewFile[]
+  readonly hunks: readonly GitReviewHunk[]
+  readonly skipped: readonly GitReviewSkip[]
+  readonly untracked: readonly string[]
+}
+
+/** Mutable per-file block while parsing a unified diff. */
+interface DiffBlock {
+  oldPath?: string
+  newPath?: string
+  hunks: GitReviewHunk[]
+  binary: boolean
+  rename: boolean
+  deleted: boolean
+  unparsed: boolean
+}
+
+/** Strip a unified-diff path prefix; `/dev/null` has no new-side path. */
+function diffPath(raw: string): string | undefined {
+  const value = raw.trimEnd()
+  if (value === '/dev/null') return undefined
+  if (value.startsWith('a/') || value.startsWith('b/')) return value.slice(2)
+  return value
+}
+
+/** Parse a `diff --git a/old b/new` header into its two sides. */
+function headerPaths(line: string): { oldPath: string; newPath: string } | undefined {
+  // Called only for a line that passed the `diff --git ` prefix check in parseUnifiedDiff.
+  const rest = line.slice('diff --git '.length)
+  const split = rest.lastIndexOf(' b/')
+  if (split < 0) return undefined
+  const oldValue = rest.slice(0, split).trimEnd()
+  const oldPath = oldValue.startsWith('a/') ? oldValue.slice(2) : oldValue
+  // The new-side token always starts with `b/`, so stripping it can never yield `/dev/null`.
+  const newPath = rest.slice(split + 1).trimEnd().slice(2)
+  return { oldPath, newPath }
+}
+
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+
+/** Convert parsed blocks into files, hunks and explicit skipped reasons. */
+function reviewBlocks(blocks: readonly DiffBlock[]): { files: GitReviewFile[]; hunks: GitReviewHunk[]; skipped: GitReviewSkip[] } {
+  const byPath = new Map<string, { start: number; end: number }[]>()
+  const hunks: GitReviewHunk[] = []
+  const skipped: GitReviewSkip[] = []
+  for (const block of blocks) {
+    const path = block.newPath ?? block.oldPath
+    if (path === undefined) continue
+    if (block.deleted) {
+      skipped.push({ path, reason: 'deleted' })
+      continue
+    }
+    if (block.binary) {
+      skipped.push({ path, reason: 'binary' })
+      continue
+    }
+    if (block.rename) {
+      skipped.push({ path, reason: 'rename' })
+      continue
+    }
+    if (block.unparsed) {
+      skipped.push({ path, reason: 'unparsed' })
+      continue
+    }
+    if (block.hunks.length === 0) {
+      skipped.push({ path, reason: 'hunkless' })
+      continue
+    }
+    let spans = byPath.get(path)
+    if (spans === undefined) {
+      spans = []
+      byPath.set(path, spans)
+    }
+    for (const hunk of block.hunks) {
+      hunks.push(hunk)
+      spans.push({ start: hunk.newLines === 0 ? Math.max(1, hunk.newStart) : hunk.newStart, end: hunk.newLines === 0 ? Math.max(1, hunk.newStart) : hunk.newStart + hunk.newLines - 1 })
+    }
+  }
+  return { files: [...byPath].map(([path, spans]) => ({ path, spans })), hunks, skipped }
+}
+
+/**
+ * Parse a `git diff -U0` text into new-side hunks and per-file spans.
+ *
+ * Only tracked diffs are handled here; untracked files are a separate git listing because they have
+ * no diff. Deletion-only hunks have no new-side lines, so they are anchored at the new-side deletion
+ * point (line `max(1, newStart)`) and callers must say that matching may hit an adjacent declaration.
+ * @param text - raw unified diff output.
+ * @returns files with spans, flattened hunks and files that could not be mapped precisely.
+ */
+export function parseUnifiedDiff(text: string): { files: GitReviewFile[]; hunks: GitReviewHunk[]; skipped: GitReviewSkip[] } {
+  const blocks: DiffBlock[] = []
+  let block: DiffBlock | undefined
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\r$/, '')
+    if (line.startsWith('diff --git ')) {
+      const paths = headerPaths(line)
+      block = { ...paths, hunks: [], binary: false, rename: false, deleted: false, unparsed: false }
+      blocks.push(block)
+      continue
+    }
+    if (block === undefined) continue
+    if (line.startsWith('--- ')) {
+      const path = diffPath(line.slice(4))
+      if (path !== undefined) block.oldPath = path
+      continue
+    }
+    if (line.startsWith('+++ ')) {
+      const path = diffPath(line.slice(4))
+      if (path === undefined) block.deleted = true
+      else block.newPath = path
+      continue
+    }
+    if (line.startsWith('rename from ')) {
+      block.rename = true
+      block.oldPath = line.slice('rename from '.length)
+      continue
+    }
+    if (line.startsWith('deleted file mode ')) {
+      block.deleted = true
+      continue
+    }
+    if (line.startsWith('rename to ')) {
+      block.rename = true
+      block.newPath = line.slice('rename to '.length)
+      continue
+    }
+    if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+      block.binary = true
+      continue
+    }
+    if (line.startsWith('@@ ')) {
+      const match = HUNK_HEADER.exec(line)
+      if (match === null) {
+        block.unparsed = true
+        continue
+      }
+      const path = block.newPath ?? block.oldPath
+      if (path === undefined) {
+        block.unparsed = true
+        continue
+      }
+      const hunk = {
+        path,
+        oldStart: Number(match[1]),
+        oldLines: match[2] === undefined ? 1 : Number(match[2]),
+        newStart: Number(match[3]),
+        newLines: match[4] === undefined ? 1 : Number(match[4]),
+      }
+      block.hunks.push(hunk)
+    }
+  }
+  return reviewBlocks(blocks)
+}
+
+/**
+ * Read the current diff and untracked list for hunk-aware review, or undefined when git cannot answer.
+ *
+ * Runs `git diff --unified=0 --no-renames` (staged and unstaged against HEAD) and the untracked
+ * listing. A clean diff with no untracked files is a valid empty result, not a failure.
+ * @param port - the optional host subprocess service read from `ctx.get('subprocess')`.
+ * @param root - the workspace/project root.
+ * @param signal - aborts both git queries when the tool call is cancelled.
+ * @returns parsed hunks, skipped reasons and untracked paths, or undefined when git cannot answer.
+ */
+export async function readGitReview(
+  port: unknown,
+  root: string,
+  signal?: AbortSignal,
+): Promise<GitReviewChange | undefined> {
+  if (port === null || port === undefined || typeof (port as Partial<GitSpawnPort>).spawn !== 'function') {
+    return undefined
+  }
+  const spawnPort = port as GitSpawnPort
+  if (signal?.aborted === true) return undefined
+  const diff = await runGitText(spawnPort, root, [
+    'git', '-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff',
+    '--unified=0', '--no-renames', '--relative', 'HEAD', '--',
+  ], signal)
+  if (diff === undefined) return undefined
+  const untracked = await runGit(spawnPort, root, ['git', 'ls-files', '--others', '--exclude-standard', '-z'], signal)
+  if (untracked === undefined) return undefined
+  return { ...parseUnifiedDiff(diff), untracked }
 }

@@ -27,4 +27,173 @@ describe('grammar loading', () => {
     const [tsLang, pyLang] = await Promise.all([loadGrammar(ts), loadGrammar(py)])
     expect(tsLang).not.toBe(pyLang)
   })
+
+  it('reuses the vendored Lua grammar across parsers and parses each time without errors', async () => {
+    const spec = languageFor('.lua')
+    if (spec === undefined) throw new Error('lua spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(await loadGrammar(spec)).toBe(grammar)
+    const first = await createParser(spec)
+    const second = await createParser(spec)
+    try {
+      for (const source of ['local x = 1', 'local function f() return 1 end', 'local M = {}\nfunction M.f() end\n']) {
+        const tree = first.parse(source)
+        if (tree === null) throw new Error('parse failed')
+        expect(tree.rootNode.hasError).toBe(false)
+        tree.delete()
+      }
+      const again = second.parse('local M = {}\nfunction M.f() end\n')
+      if (again === null) throw new Error('parse failed')
+      expect(again.rootNode.hasError).toBe(false)
+      again.delete()
+    } finally {
+      first.delete()
+      second.delete()
+    }
+  })
+
+  it('exposes the Lua grammar fields that extraction reads', async () => {
+    const spec = languageFor('.lua')
+    if (spec === undefined) throw new Error('lua spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(grammar.fields).toEqual(expect.arrayContaining(['arguments', 'field', 'method', 'name', 'value']))
+  })
+
+  it('reuses the bundled Solidity grammar across parsers without errors', async () => {
+    const spec = languageFor('.sol')
+    if (spec === undefined) throw new Error('solidity spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(await loadGrammar(spec)).toBe(grammar)
+    const first = await createParser(spec)
+    const second = await createParser(spec)
+    try {
+      for (const source of [
+        'contract A {}',
+        'interface I { function ping(uint x) external; }',
+        'import {I as J} from "./I.sol";\ncontract B is J { uint public x; function f() external {} }',
+      ]) {
+        const tree = first.parse(source)
+        if (tree === null) throw new Error('parse failed')
+        expect(tree.rootNode.hasError).toBe(false)
+        tree.delete()
+      }
+      const again = second.parse('library L { function twice(uint x) internal pure returns (uint) { return x * 2; } }')
+      if (again === null) throw new Error('parse failed')
+      expect(again.rootNode.hasError).toBe(false)
+      again.delete()
+    } finally {
+      first.delete()
+      second.delete()
+    }
+  })
+
+  it('exposes the Solidity grammar fields that extraction reads', async () => {
+    const spec = languageFor('.sol')
+    if (spec === undefined) throw new Error('solidity spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(grammar.fields).toEqual(expect.arrayContaining([
+      'alias', 'ancestor', 'body', 'function', 'import_name', 'name', 'source', 'type',
+    ]))
+  })
+
+  it('reuses the vendored Bash grammar across parsers and parses each case without errors', async () => {
+    const spec = languageFor('.sh')
+    if (spec === undefined) throw new Error('bash spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(await loadGrammar(spec)).toBe(grammar)
+    const first = await createParser(spec)
+    const second = await createParser(spec)
+    try {
+      for (const source of [
+        'foo() { echo hi; }\n',
+        'case "$1" in a) run a ;; b) run b ;; esac\n',
+        'declare -a xs=(one two)\ncat <<EOF\nhello\nEOF\n',
+        'source ./lib.sh\nbuild\n',
+      ]) {
+        const tree = first.parse(source)
+        if (tree === null) throw new Error('parse failed')
+        expect(tree.rootNode.hasError).toBe(false)
+        tree.delete()
+      }
+      const again = second.parse('case "$1" in a) run a ;; esac\n')
+      if (again === null) throw new Error('parse failed')
+      expect(again.rootNode.hasError).toBe(false)
+      again.delete()
+    } finally {
+      first.delete()
+      second.delete()
+    }
+  })
+
+  it('exposes the Bash grammar fields that extraction reads', async () => {
+    const spec = languageFor('.sh')
+    if (spec === undefined) throw new Error('bash spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(grammar.fields).toEqual(expect.arrayContaining(['argument', 'body', 'condition', 'name', 'value']))
+  })
+
+  it('refuses to load a standalone grammar for the Vue SFC container', async () => {
+    const spec = languageFor('.vue')
+    if (spec === undefined) throw new Error('vue spec missing')
+    await expect(loadGrammar(spec)).rejects.toThrow('has no standalone grammar; embedded scripts must be parsed by their own language grammar')
+  })
+
+  it('reuses the bundled ReScript grammar across parsers and parses each shape without errors', async () => {
+    const spec = languageFor('.res')
+    if (spec === undefined) throw new Error('rescript spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(await loadGrammar(spec)).toBe(grammar)
+    const first = await createParser(spec)
+    const second = await createParser(spec)
+    try {
+      for (const source of [
+        'let add = (a, b) => a + b\n',
+        'type person = {name: string, age: int}\n',
+        'module Foo = {\n  let greet = (name) => "Hi " ++ name\n}\n',
+        'open Belt.Array\ninclude Helper\nlet run = Helper.greet("A")\n',
+        'exception NotFound(string)\nexternal log: string => unit = "console.log"\n',
+      ]) {
+        const tree = first.parse(source)
+        if (tree === null) throw new Error('parse failed')
+        expect(tree.rootNode.hasError).toBe(false)
+        tree.delete()
+      }
+      const again = second.parse('module M = {\n  let answer = 42\n}\n')
+      if (again === null) throw new Error('parse failed')
+      expect(again.rootNode.hasError).toBe(false)
+      again.delete()
+    } finally {
+      first.delete()
+      second.delete()
+    }
+  })
+
+  it('exposes the ReScript grammar fields that extraction reads', async () => {
+    const spec = languageFor('.res')
+    if (spec === undefined) throw new Error('rescript spec missing')
+    const grammar = await loadGrammar(spec)
+    expect(grammar.fields).toEqual(expect.arrayContaining([
+      'arguments', 'body', 'definition', 'function', 'module', 'name', 'parameters', 'pattern',
+      'property', 'record', 'type', 'value',
+    ]))
+  })
+
+  it('shows the bundled ReScript grammar newline sensitivity for the probed top-level let shape', async () => {
+    const spec = languageFor('.res')
+    if (spec === undefined) throw new Error('rescript spec missing')
+    const parser = await createParser(spec)
+    try {
+      const withoutNewline = parser.parse('let x = 1')
+      if (withoutNewline === null) throw new Error('parse failed')
+      expect(withoutNewline.rootNode.hasError).toBe(true)
+      withoutNewline.delete()
+      const withNewline = parser.parse('let x = 1\n')
+      if (withNewline === null) throw new Error('parse failed')
+      expect(withNewline.rootNode.hasError).toBe(false)
+      withNewline.delete()
+    } finally {
+      parser.delete()
+    }
+  })
+
 })

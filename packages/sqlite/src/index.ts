@@ -26,7 +26,8 @@ import type {
 } from '@jktantan/dsh-plugin-structgraph-service'
 import type {} from '@jktantan/dsh-plugin-structgraph-service'
 import { GraphPool, databasePath } from './database.ts'
-import { changed, files, impact, node, outline, relations, search, status, symbolAt, tests, trace, unresolved } from './queries.ts'
+import { changed, explain, files, finishStatus, impact, node, outline, overview, prepareStatus, relations, review, search, symbolAt, tests, trace, unresolved } from './queries.ts'
+import type { StatusSnapshot } from './queries.ts'
 import { walkImpact, walkTrace } from './traverse.ts'
 
 export {
@@ -118,8 +119,8 @@ export function apply(ctx: Context, config: Config): void {
         return false
       }
     },
-    query<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
-      return Promise.resolve(run(pool, resolved, request))
+    async query<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
+      return run(pool, resolved, request)
     },
   }
 
@@ -134,17 +135,23 @@ export function apply(ctx: Context, config: Config): void {
 }
 
 /**
- * Answer one request from the pooled connection for its project root.
+ * Answer one request from the pooled connection for its project root. `status` reads its SQLite
+ * snapshot synchronously, releases the connection, then runs the freshness stat phase async so a
+ * long stat sweep never holds the database open (Windows index rewrites need it closed).
  * @param pool - the store's connection pool.
  * @param config - the resolved plugin configuration.
  * @param request - the normalized seam request.
  * @returns the result member matching `request.operation`.
  */
-function run<R extends StructgraphRequest>(
+async function run<R extends StructgraphRequest>(
   pool: GraphPool,
   config: ResolvedConfig,
   request: R,
-): StructgraphResultFor<R> {
+): Promise<StructgraphResultFor<R>> {
+  if (request.operation === 'status') {
+    const snapshot = readStatusSnapshot(pool, config, request.projectRoot)
+    return await finishStatus(request.projectRoot, snapshot) as StructgraphResultFor<R>
+  }
   const db = pool.acquire(request.projectRoot)
   try {
     switch (request.operation) {
@@ -156,14 +163,20 @@ function run<R extends StructgraphRequest>(
       case 'callees':
         return relations(db, request) as StructgraphResultFor<R>
       case 'impact':
-        return impact(db, request, (origin, depth) =>
-          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
+        return impact(db, request, (origin, depth, budget) =>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
       case 'changed':
-        return changed(db, request, (origin, depth) =>
-          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
+        return changed(db, request, (origin, depth, budget) =>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+      case 'review':
+        return review(db, request, (origin, depth, budget) =>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
       case 'tests':
-        return tests(db, request, (origin, depth) =>
-          walkImpact(db, origin, depth, config.maxTraversalNodes)) as StructgraphResultFor<R>
+        return tests(db, request, (origin, depth, budget) =>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+      case 'explain':
+        return explain(db, request, (origin, depth, budget) =>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
       case 'trace':
         return trace(db, request, (from, to, maxDepth, maxPaths) =>
           walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as StructgraphResultFor<R>
@@ -175,23 +188,38 @@ function run<R extends StructgraphRequest>(
         return unresolved(db, request) as StructgraphResultFor<R>
       case 'files':
         return files(db, request) as StructgraphResultFor<R>
-      case 'status':
-        return status(db, request.projectRoot, config.maxStalenessChecks) as StructgraphResultFor<R>
+      case 'overview':
+        return overview(db, request) as StructgraphResultFor<R>
       /* v8 ignore next -- exhaustive over the seam's closed operation union; unreachable. */
       default:
         return assertNever(request, 'structgraph-sqlite request')
     }
   } finally {
-    // Every operation above is synchronous, so the connection goes back the moment the
-    // answer exists. That is what fixes the Windows EPERM: the writer may only replace
-    // the file when nobody has it open.
-    try {
-      db.close()
-    } catch {
-      // already closed
-    }
-    pool.forget(request.projectRoot)
+    // Every non-status operation above is synchronous, so the connection goes back the moment the
+    // answer exists. That is what fixes the Windows EPERM: the writer may only replace the file
+    // when nobody has it open. `status` uses the same release before its async stat phase.
+    releaseConnection(pool, request.projectRoot, db)
   }
+}
+
+/** Read status's SQLite-derived snapshot and close its connection before any await. */
+function readStatusSnapshot(pool: GraphPool, config: ResolvedConfig, projectRoot: string): StatusSnapshot {
+  const db = pool.acquire(projectRoot)
+  try {
+    return prepareStatus(db, projectRoot, config.maxStalenessChecks)
+  } finally {
+    releaseConnection(pool, projectRoot, db)
+  }
+}
+
+/** Close one pooled connection and forget it, so a writer can replace the database file. */
+function releaseConnection(pool: GraphPool, projectRoot: string, db: ReturnType<GraphPool['acquire']>): void {
+  try {
+    db.close()
+  } catch {
+    // already closed
+  }
+  pool.forget(projectRoot)
 }
 
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */

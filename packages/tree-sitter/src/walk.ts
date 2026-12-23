@@ -17,6 +17,7 @@ import type { CachedFile, ParseCacheFileSystem } from './cache.ts'
 import { createParser } from './grammar.ts'
 import { extractFile } from './extract.ts'
 import type { FileExtraction } from './extract.ts'
+import { extractVueFile } from './vue.ts'
 import { loadGitignore, matchesGitignore } from './gitignore.ts'
 import type { GitignoreRule } from './gitignore.ts'
 import { languageFor } from './languages.ts'
@@ -122,6 +123,12 @@ export interface WalkResult {
    * how much of the workspace was left out.
    */
   readonly filesReused: number
+  /**
+   * True only when this walk took every file from the parse cache with its recorded mtime and size
+   * still current, and the cache held no entry the walk did not use. A rewrite would then produce
+   * the document that is already on disk, so the caller may skip it.
+   */
+  readonly parseCacheUnchanged: boolean
   /**
    * Which extractor(s) served the files freshly extracted in this walk. Cache-reused files are in
    * {@link files} but were not extracted by either engine during this run, so they count as neither
@@ -229,7 +236,7 @@ interface PendingFile {
 type CandidateOutcome =
   // The only way a candidate arrives already extracted is the parse cache, which is why this variant
   // carries no "was it reused" flag: it always was, and everything else waits as `pending`.
-  | { readonly outcome: 'cached'; readonly file: ExtractedFile }
+  | { readonly outcome: 'cached'; readonly file: ExtractedFile; readonly metadataUnchanged: boolean }
   | { readonly outcome: 'minified'; readonly detail: string }
   | { readonly outcome: 'skipped'; readonly reason: 'too_large' | 'unreadable'; readonly detail: string }
   | { readonly outcome: 'pending'; readonly file: PendingFile }
@@ -259,6 +266,11 @@ function reusedFile(path: string, cached: CachedFile, stats: { readonly mtimeMs:
     extraction: cached.extraction,
     ...cached.parseError === true ? { parseError: true } : {},
   }
+}
+
+/** Whether a cache hit still carries the mtime and size this run measured. */
+function metadataMatches(cached: CachedFile, stats: { readonly mtimeMs: number; readonly size: number }): boolean {
+  return cached.modifiedAt === stats.mtimeMs && cached.size === stats.size
 }
 
 /**
@@ -302,14 +314,18 @@ async function prepareCandidate(
   if (cached !== undefined) {
     if (config.cacheVerify === 'stat') {
       if (cached.modifiedAt === stats.mtimeMs && cached.size === stats.size) {
-        return { outcome: 'cached', file: reusedFile(candidate.path, cached, stats) }
+        return { outcome: 'cached', file: reusedFile(candidate.path, cached, stats), metadataUnchanged: true }
       }
     } else {
       // Content is the only thing this mode trusts, so the read it needs to verify is also the read
       // the parse below would need — a miss here costs nothing extra.
       text = await readFile(candidate.absolute, 'utf8')
       if (createHash('sha256').update(text).digest('hex') === cached.contentHash) {
-        return { outcome: 'cached', file: reusedFile(candidate.path, cached, stats) }
+        return {
+          outcome: 'cached',
+          file: reusedFile(candidate.path, cached, stats),
+          metadataUnchanged: metadataMatches(cached, stats),
+        }
       }
     }
   }
@@ -343,6 +359,11 @@ async function prepareCandidate(
  * @returns what the parser found.
  */
 async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<{ extraction: FileExtraction; parseError: boolean }> {
+  // Vue SFCs have no grammar of their own: scan their script blocks and parse each embedded script
+  // with its own language grammar, remapping every position to the original .vue coordinates.
+  if (file.spec.scriptLanguages !== undefined) {
+    return extractVueFile(file.text, file.spec.scriptLanguages)
+  }
   const parser = await createParser(file.spec)
   // Declared outside the `try` so the `finally` can free it: a `const` inside the `try` is not
   // in scope there, and the tree is where a parse keeps its memory.
@@ -588,6 +609,7 @@ export async function walkAndExtract(
   // `extractPending` produced. Which engine extracted a file therefore never shows in the ordering.
   const files: ExtractedFile[] = []
   let filesReused = 0
+  let cacheMetadataChanged = false
   let next = 0
   for (const result of prepared) {
     if (result.outcome === 'skipped' || result.outcome === 'minified') continue
@@ -607,7 +629,15 @@ export async function walkAndExtract(
       issues.push({ path: result.file.path, reason: 'parse_error', detail: 'parser reported syntax errors', indexed: true })
     }
     filesReused++
+    if (!result.metadataUnchanged) cacheMetadataChanged = true
   }
   issues.sort((left, right) => left.path.localeCompare(right.path) || left.reason.localeCompare(right.reason))
-  return { files, filesSkipped, filesMinified, filesReused, engine, issues }
+  // Every current file reused AND the cache has no leftover entry: the document a rewrite would
+  // produce is exactly the one just read. A touched file whose content still matches was reused,
+  // but its new mtime belongs in the cache so a later status does not keep calling it stale.
+  const parseCacheUnchanged = config.reuseParsedCache
+    && filesReused === files.length
+    && cache.size === files.length
+    && !cacheMetadataChanged
+  return { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues }
 }

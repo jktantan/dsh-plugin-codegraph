@@ -12,8 +12,8 @@
 import type { InferArgs, InferValue } from '@deepseek-ai/dsh-tools'
 
 /**
- * Operations the primary `structgraph` tool accepts. Thirteen map to a seam query; `explore` and `context`
- * compose. `index` is deliberately absent: it runs through the dedicated `structgraph_index` tool, which
+* Operations the primary `structgraph` tool accepts. Fifteen map to a seam query (including
+ * `overview`, `review` and `explain`); `explore` and `context` compose. `index` is deliberately absent: it runs through the dedicated `structgraph_index` tool, which
  * carries its own (much larger) timeout budget instead of this tool's query-sized one.
  */
 const QUERY_OPERATIONS = [
@@ -32,6 +32,9 @@ const QUERY_OPERATIONS = [
   'unresolved',
   'explore',
   'context',
+  'overview',
+  'review',
+  'explain',
 ] as const
 
 /** Every operation the tool family exposes, across both the query tool and the dedicated index tool. */
@@ -71,6 +74,7 @@ const RELATION = {
     site_path: { type: 'string' },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
+    site_code_omitted: { type: 'string', enum: ['output_budget'] },
   },
 } as const
 
@@ -85,6 +89,7 @@ const HOP = {
     site_path: { type: 'string' },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
+    site_code_omitted: { type: 'string', enum: ['output_budget'] },
   },
 } as const
 
@@ -112,6 +117,7 @@ const AFFECTED = {
     route: { type: 'array', required: true, items: HOP },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
+    site_code_omitted: { type: 'string', enum: ['output_budget'] },
   },
 } as const
 
@@ -149,6 +155,58 @@ const CHANGED_FILE = {
     indexed: { type: 'boolean', required: true },
     is_test: { type: 'boolean' },
     symbols: { type: 'array', required: true, items: SYMBOL },
+    symbols_total: { type: 'integer', required: true },
+    symbols_truncated: { type: 'boolean', required: true },
+  },
+} as const
+
+/** One file whose declarations intersect supplied diff hunks. */
+const REVIEW_FILE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ...CHANGED_FILE.properties,
+    spans: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          start: { type: 'integer', required: true },
+          end: { type: 'integer', required: true },
+        },
+      },
+    },
+    spans_total: { type: 'integer' },
+    spans_truncated: { type: 'boolean' },
+  },
+} as const
+
+/** One zero-context hunk with optional new-side source. */
+const REVIEW_HUNK = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', required: true },
+    old_start: { type: 'integer', required: true },
+    old_lines: { type: 'integer', required: true },
+    new_start: { type: 'integer', required: true },
+    new_lines: { type: 'integer', required: true },
+    code: { type: 'string' },
+    code_start_line: { type: 'integer' },
+    code_truncated: { type: 'boolean' },
+    source_omitted: { type: 'string', enum: ['deletion_only', 'budget', 'unreadable', 'brief'] },
+  },
+} as const
+
+/** A tracked path the diff path set aside, with why it was not matched to hunks. */
+const REVIEW_SKIP = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', required: true },
+    reason: { type: 'string', required: true, enum: ['binary', 'rename', 'deleted', 'hunkless', 'unparsed'] },
   },
 } as const
 
@@ -177,6 +235,7 @@ const EXPLORED_FILE = {
     code: { required: true, oneOf: [{ type: 'null' }, { type: 'string' }] },
     code_start_line: { type: 'integer' },
     truncated: { type: 'boolean', required: true },
+    source_omitted: { type: 'string', enum: ['test', 'generated', 'budget', 'output_budget'] },
   },
 } as const
 
@@ -292,6 +351,58 @@ const UNRESOLVED_SITE = {
   },
 } as const
 
+/** One directory-grouped module with resolved cross-module edge counts, split by edge family. */
+const OVERVIEW_MODULE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    module: { type: 'string', required: true },
+    files: { type: 'integer', required: true },
+    symbols: { type: 'integer', required: true },
+    exported: { type: 'integer', required: true },
+    out_calls: { type: 'integer', required: true },
+    out_imports: { type: 'integer', required: true },
+    out_references: { type: 'integer', required: true },
+    out_type_of: { type: 'integer', required: true },
+    out_other: { type: 'integer', required: true },
+    in_calls: { type: 'integer', required: true },
+    in_imports: { type: 'integer', required: true },
+    in_references: { type: 'integer', required: true },
+    in_type_of: { type: 'integer', required: true },
+    in_other: { type: 'integer', required: true },
+  },
+} as const
+
+/** One symbol ranked by resolved incoming edges in the overview. */
+const OVERVIEW_HUB = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string', required: true },
+    qualified_name: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    path: { type: 'string', required: true },
+    line: { type: 'integer', required: true },
+    exported: { type: 'boolean', required: true },
+    is_test: { type: 'boolean' },
+    incoming: { type: 'integer', required: true },
+    incoming_calls: { type: 'integer', required: true },
+    outgoing: { type: 'integer', required: true },
+  },
+} as const
+
+/** Test-presence clues from graph metadata; never a coverage measurement. */
+const OVERVIEW_TESTS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    files: { type: 'integer', required: true },
+    symbols: { type: 'integer', required: true },
+    production_targets: { type: 'integer', required: true },
+    edges: { type: 'integer', required: true },
+  },
+} as const
+
 /**
  * Build one `oneOf` member for a fixed operation name.
  *
@@ -317,12 +428,43 @@ function member<const O extends StructgraphToolOperation, const P extends Record
   } as const
 }
 
-/** The canonical value every `structgraph` call returns, discriminated by `operation`. */
-export const STRUCTGRAPH_OUTPUT_SCHEMA = {
-  oneOf: [
+/** The `oneOf` members of the query tool's value, discriminated by `operation`. */
+const RISK = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    test_metadata: { type: 'boolean', required: true },
+    exported: { type: 'boolean' },
+    direct_production: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    transitive_production: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    indexed_tests: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    direct_tests: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    transitive_tests: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    direct_callers_without_indexed_test: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    direct_callers_checked: { type: 'integer', required: true },
+    walk_exhausted: { type: 'boolean', required: true },
+    unresolved_likely_internal: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    changed_symbols: { type: 'integer' },
+    changed_exported: { type: 'integer' },
+    changed_production_symbols: { oneOf: [{ type: 'null' }, { type: 'integer' }] },
+    symbols_without_indexed_test: { oneOf: [{ type: 'null' }, { type: 'integer' }] },
+  },
+} as const
+
+/** Optional budget metadata shared by the list-heavy query members. */
+const BUDGET = {
+  truncated_by: { type: 'string', const: 'budget' },
+  budget_reason: { type: 'string', enum: ['render', 'json', 'both'] },
+  budget_omitted: { type: 'array', items: { type: 'string' } },
+  budget_exceeded: { type: 'boolean' },
+} as const
+
+/** The `oneOf` members of the query tool's value, discriminated by `operation`. */
+const QUERY_OUTPUT_MEMBERS = [
     member('search', {
       symbols: { type: 'array', required: true, items: SYMBOL },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('node', {
@@ -341,6 +483,7 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       ambiguous: { type: 'boolean', required: true },
       candidates: { type: 'array', required: true, items: SYMBOL },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('callees', {
@@ -349,6 +492,7 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       ambiguous: { type: 'boolean', required: true },
       candidates: { type: 'array', required: true, items: SYMBOL },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('impact', {
@@ -358,7 +502,9 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       candidates: { type: 'array', required: true, items: SYMBOL },
       production_count: { type: 'integer', required: true },
       test_count: { type: 'integer', required: true },
+      risk: RISK,
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('changed', {
@@ -368,7 +514,11 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       ambiguous: { type: 'boolean', required: true },
       production_count: { type: 'integer', required: true },
       test_count: { type: 'integer', required: true },
+      files_total: { type: 'integer' },
+      files_truncated: { type: 'boolean' },
+      risk: RISK,
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('tests', {
@@ -376,7 +526,37 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       tests: { type: 'array', required: true, items: AFFECTED },
       ambiguous: { type: 'boolean', required: true },
       candidates: { type: 'array', required: true, items: SYMBOL },
+      risk: RISK,
       ...COUNTS,
+      ...BUDGET,
+      freshness: FRESHNESS,
+    }),
+    member('explain', {
+      symbol: MAYBE_SYMBOL,
+      ambiguous: { type: 'boolean', required: true },
+      candidates: { type: 'array', required: true, items: SYMBOL },
+      candidates_total: { type: 'integer', required: true },
+      candidates_truncated: { type: 'boolean', required: true },
+      test_metadata: { type: 'boolean', required: true },
+      callers: { type: 'array', required: true, items: RELATION },
+      callers_total: { type: 'integer', required: true },
+      callers_truncated: { type: 'boolean', required: true },
+      test_callers: { required: true, oneOf: [{ type: 'null' }, { type: 'array', items: RELATION }] },
+      test_callers_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      test_callers_truncated: { required: true, oneOf: [{ type: 'null' }, { type: 'boolean' }] },
+      callees: { type: 'array', required: true, items: RELATION },
+      callees_total: { type: 'integer', required: true },
+      callees_truncated: { type: 'boolean', required: true },
+      test_callees: { required: true, oneOf: [{ type: 'null' }, { type: 'array', items: RELATION }] },
+      test_callees_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      test_callees_truncated: { required: true, oneOf: [{ type: 'null' }, { type: 'boolean' }] },
+      tests: { required: true, oneOf: [{ type: 'null' }, { type: 'array', items: AFFECTED }] },
+      tests_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      tests_truncated: { required: true, oneOf: [{ type: 'null' }, { type: 'boolean' }] },
+      risk: RISK,
+      brief: { type: 'boolean' },
+      brief_budget_exceeded: { type: 'boolean' },
+      brief_trimmed: { type: 'array', items: { type: 'string', enum: ['candidates', 'callers', 'test_callers', 'callees', 'test_callees', 'tests'] } },
       freshness: FRESHNESS,
     }),
     member('trace', {
@@ -394,6 +574,7 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       issue_total: { type: 'integer' },
       issues_truncated: { type: 'boolean' },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('status', {
@@ -418,6 +599,7 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       file: { type: 'string', required: true },
       symbols: { type: 'array', required: true, items: SYMBOL },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('symbol_at', {
@@ -432,26 +614,93 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       sites: { type: 'array', required: true, items: UNRESOLVED_SITE },
       likely_internal_total: { type: 'integer', required: true },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('explore', {
       files: { type: 'array', required: true, items: EXPLORED_FILE },
+      files_total: { type: 'integer', required: true },
+      files_truncated: { type: 'boolean', required: true },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('context', {
       task: { type: 'string', required: true },
       entry_points: { type: 'array', required: true, items: SYMBOL },
+      entry_points_total: { type: 'integer' },
+      entry_points_truncated: { type: 'boolean' },
       related: { type: 'array', required: true, items: RELATION },
+      related_total: { type: 'integer' },
+      related_truncated: { type: 'boolean' },
       files: { type: 'array', required: true, items: EXPLORED_FILE },
+      files_total: { type: 'integer', required: true },
+      files_truncated: { type: 'boolean', required: true },
+      ...COUNTS,
+      ...BUDGET,
+      freshness: FRESHNESS,
+    }),
+    member('overview', {
+      test_metadata: { type: 'boolean', required: true },
+      scope: { type: 'string', required: true, enum: ['production', 'all'] },
+      graph_files: { type: 'integer', required: true },
+      graph_nodes: { type: 'integer', required: true },
+      graph_edges: { type: 'integer', required: true },
+      files: { type: 'integer', required: true },
+      symbols: { type: 'integer', required: true },
+      exported: { type: 'integer', required: true },
+      modules: { type: 'array', required: true, items: OVERVIEW_MODULE },
+      module_total: { type: 'integer', required: true },
+      modules_truncated: { type: 'boolean', required: true },
+      hubs: { type: 'array', required: true, items: OVERVIEW_HUB },
+      hub_total: { type: 'integer', required: true },
+      hubs_truncated: { type: 'boolean', required: true },
+      limit: { type: 'integer', required: true },
+      unresolved_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      unresolved_likely_internal: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      tests: { required: true, oneOf: [{ type: 'null' }, OVERVIEW_TESTS] },
+      ...BUDGET,
+      freshness: FRESHNESS,
+    }),
+    member('review', {
+      mode: { type: 'string', required: true, enum: ['hunks', 'changed'] },
+      fallback_reason: { type: 'string', enum: ['git_unavailable', 'empty_diff', 'no_hunks'] },
+      source: { type: 'string', required: true },
+      files: { type: 'array', required: true, items: REVIEW_FILE },
+      hunks: { type: 'array', required: true, items: REVIEW_HUNK },
+      hunks_total: { type: 'integer', required: true },
+      hunks_truncated: { type: 'boolean', required: true },
+      affected: { type: 'array', required: true, items: AFFECTED },
+      tests: { required: true, oneOf: [{ type: 'null' }, { type: 'array', items: AFFECTED }] },
+      tests_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      tests_truncated: { required: true, oneOf: [{ type: 'null' }, { type: 'boolean' }] },
+      skipped: { type: 'array', required: true, items: REVIEW_SKIP },
+      skipped_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      skipped_truncated: { type: 'boolean', required: true },
+      untracked: { type: 'array', required: true, items: { type: 'string' } },
+      untracked_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
+      untracked_truncated: { type: 'boolean', required: true },
+      symbols_total: { type: 'integer', required: true },
+      symbols_truncated: { type: 'boolean', required: true },
+      production_count: { type: 'integer', required: true },
+      test_count: { type: 'integer', required: true },
+      risk: RISK,
+      brief: { type: 'boolean' },
+      brief_budget_exceeded: { type: 'boolean' },
       ...COUNTS,
       freshness: FRESHNESS,
     }),
-    // A background run answers before it has anything to report, so `index` is two members rather than
-    // one object with optional counts. The started member carries only what the call honestly knows —
-    // a job id — and the report member keeps every count required, so a renderer never has to invent a
-    // zero for a report that has not been written yet: "0 files indexed" and "not indexed yet" are
-    // different answers and must stay distinguishable.
+] as const
+
+/**
+ * The dedicated index tool's value: a background job that has started, or the finished run's report.
+ * A background run answers before it has anything to report, so `index` is two members rather than
+ * one object with optional counts. The started member carries only what the call honestly knows —
+ * a job id — and the report member keeps every count required, so a renderer never has to invent a
+ * zero for a report that has not been written yet: "0 files indexed" and "not indexed yet" are
+ * different answers and must stay distinguishable.
+ */
+const INDEX_OUTPUT_MEMBERS = [
     member('index', {
       status: { type: 'string', required: true, const: 'started' },
       job_id: { type: 'string', required: true },
@@ -467,8 +716,19 @@ export const STRUCTGRAPH_OUTPUT_SCHEMA = {
       languages: { type: 'array', required: true, items: LANGUAGE_COUNT },
       engine: ENGINE_USAGE,
     }),
-  ],
-} as const
+] as const
+
+/** The canonical value every query `structgraph` call returns, discriminated by `operation`. */
+export const STRUCTGRAPH_QUERY_OUTPUT_SCHEMA = { oneOf: QUERY_OUTPUT_MEMBERS } as const
+
+/** The canonical value `structgraph_index` returns: a started job, or the finished run's report. */
+export const STRUCTGRAPH_INDEX_OUTPUT_SCHEMA = { oneOf: INDEX_OUTPUT_MEMBERS } as const
+
+/**
+ * The full tool-family value union. Kept as a public export for callers and renderers that handle both
+ * tools; each registered tool carries only its own half so the model is not shown the other's types.
+ */
+export const STRUCTGRAPH_OUTPUT_SCHEMA = { oneOf: [...QUERY_OUTPUT_MEMBERS, ...INDEX_OUTPUT_MEMBERS] } as const
 
 /** The parameters the model fills in. Which ones apply depends on `operation`. */
 export const STRUCTGRAPH_PARAMETERS = {
@@ -476,41 +736,62 @@ export const STRUCTGRAPH_PARAMETERS = {
     type: 'string',
     required: true,
     enum: [...QUERY_OPERATIONS],
-    description:
-      'search (find declarations by name), node (one symbol with its callers and callees), callers, callees, impact (what a change reaches, with call sites and routes, grouping production callers and test callers), changed (map the current workspace changes — git diff when git is available, else files changed since indexing — to declarations and affected callers), tests (indexed tests that depend on one symbol), trace (call path from one symbol to another), files (indexed file list, plus skipped, excluded or failed paths and their reasons), status (index size, freshness and skipped-file reason counts), outline (every declaration in one file, in order), symbol_at (innermost declaration at a file:line), unresolved (call sites the indexer could not resolve, i.e. possible missing edges), explore (several related symbols with their source), context (everything relevant to a task). To build or refresh the index itself, call the structgraph_index tool instead.',
+    description: 'Operation to run; use structgraph_index to build or refresh the index.',
   },
   symbol: {
     type: 'string',
-    description: 'The symbol name for node, callers, callees, impact and tests. Simple or qualified.',
+    description: 'Symbol name for node/callers/callees/impact/tests/explain.',
   },
   query: {
     type: 'string',
-    description: 'The search text for search and explore. Matches names, qualified names, signatures, and documentation.',
+    description: 'Search text for search/explore (names, signatures, docs).',
   },
   task: {
     type: 'string',
-    description: 'The task, bug, or feature to gather context for. Required by context.',
+    description: 'Task, bug or feature for context.',
   },
-  from: { type: 'string', description: 'The symbol a traced flow starts at. Required by trace.' },
-  to: { type: 'string', description: 'The symbol a traced flow should reach. Required by trace.' },
+  from: { type: 'string', description: 'Trace start symbol (trace).' },
+  to: { type: 'string', description: 'Trace target symbol (trace).' },
   path: {
     type: 'string',
-    description: 'Restrict the lookup to a project-relative file or directory. Applies to search, explore, files, unresolved, changed, and the symbol lookup of node/callers/callees/impact/tests. Narrows ambiguous names when the same symbol is declared in several files.',
+    description: 'Project-relative file/dir; narrows ambiguous lookups (including explain) and filters search/explore/files/unresolved/changed/review.',
   },
-  from_path: { type: 'string', description: 'Restrict the trace origin lookup to this project-relative file or directory.' },
-  to_path: { type: 'string', description: 'Restrict the trace destination lookup to this project-relative file or directory.' },
-  file: { type: 'string', description: 'Project-relative file path. Required by outline and symbol_at.' },
-  line: { type: 'number', description: 'One-based line in file. Required by symbol_at.' },
-  column: { type: 'number', description: 'Zero-based column in file, for symbol_at; narrows a tie at one source position.' },
-  pattern: { type: 'string', description: 'Restrict files to paths matching this glob, e.g. src/pages/*.tsx.' },
-  kind: { type: 'string', description: 'Restrict search to one declaration kind, e.g. function, class, interface.' },
-  language: { type: 'string', description: 'Restrict search to one language, e.g. typescript, python, go.' },
-  limit: { type: 'number', description: 'Largest number of results to return.' },
-  depth: { type: 'number', description: 'Hops to traverse for impact, changed, tests and trace.' },
-  include_code: { type: 'boolean', description: 'Include source text for node. explore and context always include it.' },
+  from_path: { type: 'string', description: 'Project-relative trace origin path.' },
+  to_path: { type: 'string', description: 'Project-relative trace destination path.' },
+  file: { type: 'string', description: 'Project-relative file (outline, symbol_at).' },
+  line: { type: 'number', description: 'One-based line (symbol_at).' },
+  column: { type: 'number', description: 'Zero-based column; disambiguates a tie (symbol_at).' },
+  pattern: { type: 'string', description: 'Path glob filter (files), e.g. src/pages/*.tsx.' },
+  kind: { type: 'string', description: 'Declaration kind filter (search).' },
+  language: { type: 'string', description: 'Language filter (search).' },
+  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; review caps callers and tests independently; explain defaults to 5 per list.' },
+  depth: { type: 'number', description: 'Traversal hops (impact/changed/review/tests/trace/explain).' },
+  include_code: { type: 'boolean', description: 'Include source for node (explore/context read source by default).' },
+  include_docstrings: {
+    type: 'boolean',
+    description: 'Docstrings: on by default for node/outline/symbol_at and the explain subject, off elsewhere; true/false overrides.',
+  },
+  include_symbols: {
+    oneOf: [{ type: 'boolean' }, { type: 'string', const: 'full' }],
+    description: 'changed/review file symbols: default caps each file at 10; "full" expands all; false omits the lists.',
+  },
+  full: {
+    type: 'boolean',
+    description: 'Skip the default output-budget trim for list-heavy queries (still bounded by limit, include_symbols, path and source caps). For review, true returns the pre-brief detail; for explain there is no full switch.',
+  },
+  max_source_files: {
+    type: 'number',
+    description: 'explore/context source files to read (default 3; capped by config maxSourceFiles).',
+  },
+  max_source_chars: {
+    type: 'number',
+    description: 'explore/context source characters per file (default 4000; capped by config); one answer also has a total source cap.',
+  },
+  include_tests: { type: 'boolean', description: 'Include tests: source for test files in explore/context, or test code in overview module/hub figures (off by default).' },
+  include_generated: { type: 'boolean', description: 'Include source for generated/vendored paths in explore/context (off by default).' },
   project_path: {
     type: 'string',
-    description: 'Absolute path of another indexed project to query. Defaults to this session\'s workspace.',
+    description: 'Absolute path of another indexed project; defaults to the workspace.',
   },
 } as const
 
@@ -522,12 +803,18 @@ export const STRUCTGRAPH_PARAMETERS = {
 export const STRUCTGRAPH_INDEX_PARAMETERS = {
   project_path: {
     type: 'string',
-    description: 'Absolute path of the project to index. Defaults to this session\'s workspace.',
+    description: 'Absolute path of the project to index; defaults to the workspace.',
   },
 } as const
 
 /** The canonical value, inferred from {@link STRUCTGRAPH_OUTPUT_SCHEMA} so the two cannot drift. */
 export type StructgraphToolValue = InferValue<typeof STRUCTGRAPH_OUTPUT_SCHEMA>
+
+/** The canonical value of the query tool, inferred from {@link STRUCTGRAPH_QUERY_OUTPUT_SCHEMA}. */
+export type StructgraphQueryValue = InferValue<typeof STRUCTGRAPH_QUERY_OUTPUT_SCHEMA>
+
+/** The canonical value of the index tool, inferred from {@link STRUCTGRAPH_INDEX_OUTPUT_SCHEMA}. */
+export type StructgraphIndexValue = InferValue<typeof STRUCTGRAPH_INDEX_OUTPUT_SCHEMA>
 
 /** The validated arguments, inferred from {@link STRUCTGRAPH_PARAMETERS}. */
 export type StructgraphToolArgs = InferArgs<typeof STRUCTGRAPH_PARAMETERS>

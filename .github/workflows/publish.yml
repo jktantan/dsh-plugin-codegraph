@@ -112,14 +112,15 @@ jobs:
             count=$(find "$pkg" -maxdepth 1 -name '*.node' | wc -l)
             echo "$pkg -> $count binary(ies)"
             if [ "$count" -ne 1 ]; then
-              echo "::warning::$pkg has no binary and will not be published; that platform falls back to the JS engine"
+              echo "::error::$pkg has $count binaries, expected exactly 1; refusing to publish"
+              exit 1
             fi
           done
 
       # npm forbids re-using a version, so every version/license invariant must hold before
       # the first `npm publish`. The same gate runs in ci.yml.
       - name: Release version and license gate
-        run: node scripts/check-release-versions.mjs
+        run: node scripts/check-release-versions.mjs --require-binaries
 
       # Platform packages go first so an npm consumer never sees the main package before its optional
       # native prerequisites exist. The checkout itself installs them as workspace links, so its
@@ -134,10 +135,6 @@ jobs:
         run: |
           set -uo pipefail
           for pkg in crates/indexer-rust/npm/*/; do
-            if [ "$(find "$pkg" -maxdepth 1 -name '*.node' | wc -l)" -ne 1 ]; then
-              echo "skipping $pkg (no binary in this run)"
-              continue
-            fi
             echo "publishing $pkg"
             if ! npm publish "$pkg" --access public 2>&1 | tee /tmp/pub.log; then
               if grep -qE "previously published|cannot publish over" /tmp/pub.log; then
@@ -159,6 +156,8 @@ jobs:
         run: pnpm run typecheck
 
       - name: Test
+        env:
+          STRUCTGRAPH_REQUIRE_NATIVE: '1'
         run: pnpm test
 
       - name: Build

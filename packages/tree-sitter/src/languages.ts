@@ -159,6 +159,55 @@ export const SWIFT_FUNCTION_NAME_FIELD = '@swift-function'
  */
 export const DART_FIELD_NAME_FIELD = '@dart-field'
 
+/**
+ * Sentinel {@link DefinitionRule.nameField} value for a Lua function declaration: the grammar's `name`
+ * field holds an `identifier` for `function f()`, a `dot_index_expression` for `function M.f()`, or a
+ * `method_index_expression` for `function M:f()`. In the latter two the declared name is the
+ * expression's own final `field`/`method` identifier, not the whole receiver-qualified text. See
+ * `luaFunctionName` in `extract.ts`, which this sentinel dispatches to.
+ */
+export const LUA_FUNCTION_NAME_FIELD = '@lua-function'
+
+/**
+ * Sentinel {@link DefinitionRule.nameField} value for a Lua table-constructor field: a named field
+ * (`a = 1`, `f = function() end`) binds its key to the `name` field, but a shorthand entry (`g`) has
+ * no `name` at all and a computed key (`[g] = 1`, `["x"] = 1`) is not a single literal name this
+ * package can record without guessing the expression. See `luaTableFieldName` in `extract.ts`, which
+ * this sentinel dispatches to.
+ */
+export const LUA_TABLE_FIELD_NAME_FIELD = '@lua-field'
+
+/**
+ * Sentinel {@link DefinitionRule.nameField} value for a Solidity declaration whose name is its own
+ * leading keyword: `constructor_definition` (`constructor`), and the shared
+ * `fallback_receive_definition` the grammar uses for both `receive()` and `fallback()`. Those
+ * keyword nodes are anonymous children with no `name` field of their own; `solidityKeywordName` in
+ * `extract.ts` returns the first child (verified against a real parse, not guessed).
+ */
+export const SOLIDITY_KEYWORD_NAME_FIELD = '@solidity-keyword'
+
+/**
+ * Sentinel {@link DefinitionRule.nameField} value for a Bash `variable_assignment`'s target name. A
+ * plain assignment (`A=1`, `export B=2`, `local c=3`) binds a `variable_name` in its `name` field,
+ * but an environment prefix on a command (`FOO=bar cmd`) is a `variable_assignment` directly inside
+ * a `command` and is not a module-level shell variable this package records. The helper also lets
+ * `nameNodeTypes` reject a subscript assignment (`arr[0]=x`) without guessing its index. See
+ * `bashVariableName` in `extract.ts`, which this sentinel dispatches to.
+ */
+export const BASH_VARIABLE_NAME_FIELD = '@bash-variable'
+
+/**
+ * Sentinel {@link DefinitionRule.nameField} value for ReScript declarations whose name has no
+ * grammar field: `external_declaration` (`external log: ...`), `exception_declaration`
+ * (`exception NotFound`), `record_type_field` (`{ name: string }`), and `variant_declaration`
+ * (`Active | Inactive`). Each binds no fields at all, and its first named child is its declared
+ * name (`value_identifier`, `variant_identifier`, `property_identifier`, or `variant_identifier`
+ * respectively). A leading decorator is a sibling/ancestor node, never a child of these nodes, so
+ * the first named child is the name. See `rescriptName` in `extract.ts`. Verified against a real
+ * parse, not guessed.
+ */
+export const RESCRIPT_NAME_FIELD = '@rescript-name'
+
 /** One tree-sitter node type recording a relative-import binding, per language family. */
 export interface ImportRule {
   /** The tree-sitter node type anchoring one import statement, e.g. `import_statement`. */
@@ -171,8 +220,23 @@ export interface LanguageSpec {
   readonly language: string
   /** File extensions routed to this grammar, each including the leading dot. */
   readonly extensions: readonly string[]
-  /** The `tree-sitter-wasms` package-relative wasm file this grammar loads from. */
-  readonly wasmFile: string
+  /** The `tree-sitter-wasms` package-relative wasm file this grammar loads from, unless {@link vendoredWasmPath} overrides it. Absent for a container language (Vue) whose embedded scripts are parsed with other grammars. */
+  readonly wasmFile?: string
+  /**
+   * Present only when this grammar ships its own wasm in this package instead of loading the one
+   * above from `tree-sitter-wasms` — a package-root-relative path resolved from this module's URL
+   * (`src/` at test time, `lib/` after build, both one level below the package root). Lua and Bash
+   * need it; see `grammars/tree-sitter-lua.PROVENANCE.md` and
+   * `grammars/tree-sitter-bash.PROVENANCE.md` for the measured reasons.
+   */
+  readonly vendoredWasmPath?: string
+  /**
+   * Present only for a container language whose own text is not parsed by one grammar but is scanned
+   * for embedded scripts. Maps the lowercased `lang` attribute value of a script block (`''` when
+   * absent) to the grammar label that parses it. Vue SFCs use this: see `vue.ts` for the scanner and
+   * coordinate remapping. No other language in the table emits embedded-script extractions.
+   */
+  readonly scriptLanguages?: Readonly<Record<string, string>>
   /** Definition rules tried in order for every named node the walk visits. */
   readonly definitions: readonly DefinitionRule[]
   /** Node types whose {@link callFunctionField} names the callee. */
@@ -920,6 +984,206 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     // inside a closure literal passed as a module-level argument, a rare pattern in idiomatic Scala.
     bareFunctionScopeTypes: [],
   },
+  {
+    language: 'lua',
+    extensions: ['.lua'],
+    wasmFile: 'tree-sitter-lua.wasm',
+    // The ABI-13 Lua binary in tree-sitter-wasms@0.1.13 produces ERROR nodes from the second parse
+    // on when one cached Language is reused in a Node process. The grammar maintainers' official
+    // v0.5.0 release binary (ABI 15) parses correctly across reuse, so that unmodified asset is
+    // vendored and shipped under grammars/ — see tree-sitter-lua.PROVENANCE.md and grammar.ts.
+    vendoredWasmPath: 'grammars/tree-sitter-lua.wasm',
+    definitions: [
+      // A `function f()` binds an identifier; `function M.f()`/`function M:f()` bind a dot/method
+      // index expression whose final segment `luaFunctionName` reads. The per-node kind override in
+      // `extractFile` reports the first shape as `function` and the two qualified shapes as `method`.
+      { nodeType: 'function_declaration', kind: 'function', nameField: LUA_FUNCTION_NAME_FIELD },
+      // Lua spells both `local a = 1` and `a = 1` as a `variable_list` of targets. When the list has
+      // an initializer it sits in an `assignment_statement`; a declaration with no initializer
+      // (`local x`) puts `variable_list` directly under `variable_declaration`. The `scopeRestricted`
+      // rules below keep these module-level bindings, while `luaDeclarationKind` reports a
+      // function-valued target as `function` instead of `variable`.
+      { nodeType: 'identifier', kind: 'variable', nameField: SELF_NAME_FIELD, parentType: 'variable_list', grandparentType: 'assignment_statement', scopeRestricted: true },
+      { nodeType: 'identifier', kind: 'variable', nameField: SELF_NAME_FIELD, parentType: 'variable_list', grandparentType: 'variable_declaration', scopeRestricted: true },
+      // A dotted assignment target (`M.f = value`) is captured by its final identifier (`nameField`).
+      // It becomes `method` when the paired value is a function definition, otherwise `field`.
+      // Bracket assignment (`M["f"] = ...`) is deliberately not named: the key is an expression, not
+      // this package's simple-name convention.
+      { nodeType: 'dot_index_expression', kind: 'field', nameField: 'field', nameNodeTypes: ['identifier'], parentType: 'variable_list', grandparentType: 'assignment_statement', scopeRestricted: true },
+      // A table constructor field (`a = 1`, `f = function() end`) keeps its bare identifier key;
+      // `luaTableFieldName` rejects shorthand and computed keys, while `luaDeclarationKind` reports a
+      // function-valued field as `method`. Nested table fields remain capturable because module-level
+      // variable/field definitions push a `module` scope in `extractFile`.
+      { nodeType: 'field', kind: 'field', nameField: LUA_TABLE_FIELD_NAME_FIELD, parentType: 'table_constructor', scopeRestricted: true },
+    ],
+    callTypes: ['function_call'],
+    callFunctionField: 'name',
+    // Lua has no import-statement node this package extracts. `require(...)` is recognized as a
+    // side-effect import binding by `luaRequireImport` in `extractFile`; the resolver has no Lua
+    // suffix convention, so those bindings are recorded but do not yet produce `imports` edges.
+    importTypes: [],
+    // Anonymous `function_definition` values (`local f = function() ... end`, callbacks) push a
+    // function scope so nested local variables and fields stay excluded by `scopeRestricted`.
+    bareFunctionScopeTypes: ['function_definition'],
+  },
+  {
+    language: 'solidity',
+    extensions: ['.sol'],
+    wasmFile: 'tree-sitter-solidity.wasm',
+    definitions: [
+      // Solidity has no separate class keyword: a contract is its class-like type, and an interface
+      // is an interface. Mapping contracts to `class` and interfaces to `interface` keeps both in
+      // the resolver's heritage name index (buildTypeNameIndex accepts exactly those two kinds).
+      // A library is a namespace-like container for free functions and structs/enums, matching
+      // Scala's `object_definition`→class / Rust `mod`→namespace kind-mapping precedent.
+      { nodeType: 'contract_declaration', kind: 'class', nameField: 'name' },
+      { nodeType: 'interface_declaration', kind: 'interface', nameField: 'name' },
+      { nodeType: 'library_declaration', kind: 'namespace', nameField: 'name' },
+      { nodeType: 'struct_declaration', kind: 'struct', nameField: 'name' },
+      { nodeType: 'struct_member', kind: 'field', nameField: 'name', parentType: 'struct_declaration' },
+      { nodeType: 'enum_declaration', kind: 'enum', nameField: 'name' },
+      // An `enum_value` has no children or fields at all: its own text is the member name, so
+      // SELF_NAME_FIELD records it directly. Only the plain `Red` form is supported by this grammar;
+      // an explicit value (`Red = 2`) leaves an ERROR node in the recovered tree and is skipped.
+      { nodeType: 'enum_value', kind: 'enum_member', nameField: SELF_NAME_FIELD, parentType: 'enum_declaration' },
+      { nodeType: 'event_definition', kind: 'event', nameField: 'name' },
+      { nodeType: 'error_declaration', kind: 'error', nameField: 'name' },
+      { nodeType: 'modifier_definition', kind: 'modifier', nameField: 'name', parentType: 'contract_body' },
+      // A constructor has no name identifier in this grammar: the first child is the anonymous
+      // `constructor` keyword, which `solidityKeywordName` returns. `fallback_receive_definition`
+      // shares one node type for both keywords; the same helper returns `receive` or `fallback`.
+      { nodeType: 'constructor_definition', kind: 'method', nameField: SOLIDITY_KEYWORD_NAME_FIELD, parentType: 'contract_body' },
+      { nodeType: 'fallback_receive_definition', kind: 'method', nameField: SOLIDITY_KEYWORD_NAME_FIELD, parentType: 'contract_body' },
+      // State variables carry their name in a `name` field; `immutable` is a named child and stays
+      // a `field`, while an anonymous `constant` keyword is promoted to kind `constant` by
+      // `extractFile`'s per-node kind override. Function-local declarations use a different node
+      // type (`variable_declaration_statement`/`variable_declaration`), so no `scopeRestricted` rule
+      // is needed to keep them out.
+      { nodeType: 'state_variable_declaration', kind: 'field', nameField: 'name', parentType: 'contract_body' },
+      // Contract/interface/library members and top-level free functions share `function_definition`;
+      // the body-guarded rule runs first and reports members as methods, with the unrestricted rule
+      // below recording free functions. Functions with no body (interface/abstract declarations) use
+      // the same node type and are captured too.
+      { nodeType: 'function_definition', kind: 'method', nameField: 'name', parentType: 'contract_body' },
+      { nodeType: 'function_definition', kind: 'function', nameField: 'name' },
+    ],
+    // `call_expression.function` is a bare identifier or a member expression for ordinary calls; it
+    // is a `new_expression` for `new D()` and a `struct_expression` for call options
+    // (`this.g{value: 1}(2)`), both unwrapped by `calleeName`. `emit E(...)` is an `emit_statement`
+    // whose `name` field is the event identifier; recording it as a call links a function to the
+    // event it emits (and to the event's error-like siblings). `modifier_invocation` headers are not
+    // recorded as calls by this table.
+    callTypes: ['call_expression', 'emit_statement'],
+    callFunctionField: 'function',
+    callFunctionFieldByType: { emit_statement: 'name' },
+    importTypes: ['import_directive'],
+    // No `scopeRestricted` rules: every captured declaration has its own contract-body/top-level node
+    // shape, so function-local variable declarations never match and no bare-function scope is needed.
+    bareFunctionScopeTypes: [],
+  },
+  {
+    language: 'bash',
+    extensions: ['.sh', '.bash'],
+    wasmFile: 'tree-sitter-bash.wasm',
+    // The ABI-14 Bash binary in tree-sitter-wasms@0.1.13 crashes in web-tree-sitter 0.25.10 on a
+    // valid `case ... esac` (unresolved wasm import), even with a fresh parser. The grammar
+    // maintainers' official v0.25.1 release (ABI 15) parses repeatedly across a cached Language;
+    // that unmodified asset is vendored under grammars/ — see tree-sitter-bash.PROVENANCE.md.
+    vendoredWasmPath: 'grammars/tree-sitter-bash.wasm',
+    definitions: [
+      // Both `foo() { ... }` and `function foo { ... }` bind the declared `word` to `name`.
+      { nodeType: 'function_definition', kind: 'function', nameField: 'name', nameNodeTypes: ['word'] },
+      // Top-level assignments (`A=1`, `export B=2`, `readonly C=3`, `declare -a xs=(...)`).
+      // `scopeRestricted` keeps function-local `local`/plain assignments out of the symbol graph;
+      // `nameNodeTypes` rejects a subscript target (`arr[0]=x`) rather than recording `arr` as one
+      // of two different names. `bashVariableName` rejects the env-prefix shape (`FOO=bar cmd`).
+      { nodeType: 'variable_assignment', kind: 'variable', nameField: BASH_VARIABLE_NAME_FIELD, nameNodeTypes: ['variable_name'], scopeRestricted: true },
+      // `export C` / `readonly D` with no `=`: declaration_command wraps the bare variable_name
+      // directly. A variable_name inside a normal assignment has variable_assignment as its parent
+      // and is already covered by the rule above, so the parent guard avoids duplicates.
+      { nodeType: 'variable_name', kind: 'variable', nameField: SELF_NAME_FIELD, parentType: 'declaration_command', scopeRestricted: true },
+    ],
+    // Every simple command is a `command` with a `command_name`; `extractFile` records only those
+    // whose target name is declared as a function_definition in this same file, so external tools,
+    // builtins, wrappers (`sudo`/`command`/`env`), and ordinary shell noise never become calls.
+    callTypes: ['command'],
+    callFunctionField: 'name',
+    // `source`/`.` commands are inspected by `bashImports`; only a static literal first argument
+    // becomes a RawImport, and the resolver only follows ./ and ../ paths to indexed files.
+    importTypes: ['command'],
+    // Every shell function_definition is captured by the rule above; the grammar has no anonymous
+    // function-literal form whose body could contain scope-restricted declarations.
+    bareFunctionScopeTypes: [],
+  },
+  {
+    language: 'vue',
+    extensions: ['.vue'],
+    // Vue is a container: there is no tree-sitter-vue.wasm in tree-sitter-wasms@0.1.13. The SFC
+    // scanner in vue.ts finds its script blocks and parses each with the ordinary ECMAScript/TypeScript
+    // grammar named here, then maps every position back to the .vue file. Template and style blocks
+    // are deliberately not indexed; they contain no declarations this package's core operations use.
+    scriptLanguages: {
+      '': 'javascript',
+      javascript: 'javascript',
+      js: 'javascript',
+      typescript: 'typescript',
+      ts: 'typescript',
+      jsx: 'jsx',
+      tsx: 'tsx',
+    },
+    definitions: [],
+    callTypes: [],
+    callFunctionField: '',
+    importTypes: [],
+    bareFunctionScopeTypes: [],
+  },
+  {
+    language: 'rescript',
+    extensions: ['.res', '.resi'],
+    // The bundled tree-sitter-wasms@0.1.13 build is ABI 14 and parses valid ReScript repeatedly
+    // across a cached Language. The grammar has a newline-sensitive top-level error shape: a final
+    // declaration without a trailing newline can carry an ERROR node (`parseError` true); the file is
+    // indexed as-is rather than rewriting its text. Upstream grammar: rescript-lang/tree-sitter-rescript
+    // commit 6376fa028f31aa4e26ca2c8f007e322cd2a5eb4a (MIT); see grammars/tree-sitter-rescript.LICENSE.md.
+    wasmFile: 'tree-sitter-rescript.wasm',
+    definitions: [
+      // `module Foo = {...}` and `module type S = {...}` both wrap their declared module_identifier in
+      // `name`. `scopeRestricted` keeps a local module declared inside a function body out of the
+      // symbol graph; a nested module inside another module is still captured (scope `module`).
+      { nodeType: 'module_binding', kind: 'namespace', nameField: 'name', scopeRestricted: true },
+      // The grammar spells records, variants and aliases alike as a `type_binding` with its name in
+      // `name`. This package maps all three to `type_alias`; variant constructors become
+      // `enum_member` children. The type body gets module-like scope in `extractFile` so the
+      // scope-restricted field/constructor rules below can fire directly inside it.
+      { nodeType: 'type_binding', kind: 'type_alias', nameField: 'name', scopeRestricted: true },
+      // Function-valued bindings (`let f = (...) => ...`) are functions, everything else a variable.
+      // The guard is tried first and the fallback second, matching ECMAScript's `variable_declarator`
+      // precedent. `nameNodeTypes` rejects destructuring patterns (`let (a, b) = ...`) rather than
+      // naming a variable after its pattern text. `scopeRestricted` keeps function/module-local `let`s
+      // out; a top-level or nested-module `let` is captured.
+      { nodeType: 'let_binding', kind: 'function', nameField: 'pattern', value: { field: 'body', types: ['function'] }, nameNodeTypes: ['value_identifier'], scopeRestricted: true },
+      { nodeType: 'let_binding', kind: 'variable', nameField: 'pattern', nameNodeTypes: ['value_identifier'], scopeRestricted: true },
+      // These four nodes bind no name field (see RESCRIPT_NAME_FIELD). `external` is a foreign
+      // function declaration; `exception` declares an error constructor; record-type fields and
+      // variant constructors are scoped to their enclosing type declaration.
+      { nodeType: 'external_declaration', kind: 'function', nameField: RESCRIPT_NAME_FIELD, scopeRestricted: true },
+      { nodeType: 'exception_declaration', kind: 'error', nameField: RESCRIPT_NAME_FIELD, scopeRestricted: true },
+      { nodeType: 'record_type_field', kind: 'field', nameField: RESCRIPT_NAME_FIELD, scopeRestricted: true },
+      { nodeType: 'variant_declaration', kind: 'enum_member', nameField: RESCRIPT_NAME_FIELD, scopeRestricted: true },
+    ],
+    // Calls and pipes share the inner `call_expression` for `f(x)`, `Foo.greet(x)` and `x->f(x)`;
+    // `x->Foo.greet` without parentheses is a pipe_expression, not a call site, and is not recorded.
+    callTypes: ['call_expression'],
+    callFunctionField: 'function',
+    // `open Foo` / `include Helper` are recorded as wildcard imports of the module path. The resolver
+    // maps only the first path segment to an indexed file with that module basename (see `resolve.ts`);
+    // no value names are bound from an open/include (the resolver has no wildcard name binding).
+    importTypes: ['open_statement', 'include_statement'],
+    // Every ReScript binder is a `let_binding` captured above; an anonymous arrow function has a
+    // `function` body that is never itself a definition, and `let` bindings inside it are
+    // `scopeRestricted` and therefore already excluded once the enclosing function is captured.
+    bareFunctionScopeTypes: [],
+  },
 ]
 
 /**
@@ -929,4 +1193,14 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
  */
 export function languageFor(extension: string): LanguageSpec | undefined {
   return LANGUAGE_TABLE.find(spec => spec.extensions.includes(extension))
+}
+
+/**
+ * The extraction table entry for a seam grammar label, or `undefined` for a label this build has no
+ * grammar for. Used by the Vue SFC extractor to route a script block to the grammar its `lang` names.
+ * @param language - the seam language label, e.g. `typescript`.
+ * @returns the matching language entry, or `undefined`.
+ */
+export function languageByName(language: string): LanguageSpec | undefined {
+  return LANGUAGE_TABLE.find(spec => spec.language === language)
 }

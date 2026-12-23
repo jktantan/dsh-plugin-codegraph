@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { SCHEMA_VERSION, writeGraph } from '../src/schema.ts'
 import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from '../src/resolve.ts'
+import type { WriteInput } from '../src/schema.ts'
 
 const NOW = 1700000000000
 
@@ -39,9 +40,40 @@ const UNRESOLVED: UnresolvedRef[] = [
   { source: 'file:a.ts', filePath: 'a.ts', calleeName: 'mystery', line: 5, col: 1 },
 ]
 
+const SECONDARY_INDEXES = [
+  'idx_edges_source_kind',
+  'idx_edges_target_kind',
+  'idx_nodes_file_line',
+  'idx_nodes_name',
+  'idx_nodes_name_nocase',
+  'idx_nodes_qualified_name',
+]
+
 async function tempDatabasePath(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-tree-sitter-schema-'))
   return join(root, '.structgraph', 'structgraph.db')
+}
+
+/** Build just enough distinct rows to exercise the writer's index-size boundaries. */
+function sizedGraph(nodeCount: number, edgeCount: number): Pick<WriteInput, 'nodes' | 'edges'> {
+  const nodes = Array.from({ length: nodeCount }, (_, index) => ({
+    ...NODES[0]!, id: `file:${index}.ts`, name: `${index}.ts`, qualifiedName: `${index}.ts`, filePath: `${index}.ts`,
+  }))
+  const edges = Array.from({ length: edgeCount }, (_, index) => ({
+    ...EDGES[0]!, source: `file:${index}.ts`, target: `file:${(index + 1) % Math.max(nodeCount, 1)}.ts`,
+  }))
+  return { nodes, edges }
+}
+
+function secondaryIndexes(path: string): string[] {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    ).all().map(row => (row as { name: string }).name)
+  } finally {
+    db.close()
+  }
 }
 
 describe('writeGraph', () => {
@@ -211,6 +243,27 @@ describe('writeGraph', () => {
     } finally {
       db.close()
     }
+  })
+
+  it('omits secondary indexes below both size thresholds', async () => {
+    const path = await tempDatabasePath()
+    const graph = sizedGraph(999, 4999)
+    await writeGraph(path, { files: [], ...graph, unresolved: [], filesMinified: 0, indexedAt: NOW })
+    expect(secondaryIndexes(path)).toEqual([])
+  })
+
+  it('creates secondary indexes at the node threshold, even with no edges', async () => {
+    const path = await tempDatabasePath()
+    const graph = sizedGraph(1000, 0)
+    await writeGraph(path, { files: [], ...graph, unresolved: [], filesMinified: 0, indexedAt: NOW })
+    expect(secondaryIndexes(path)).toEqual(SECONDARY_INDEXES)
+  })
+
+  it('creates secondary indexes at the edge threshold, even below the node threshold', async () => {
+    const path = await tempDatabasePath()
+    const graph = sizedGraph(999, 5000)
+    await writeGraph(path, { files: [], ...graph, unresolved: [], filesMinified: 0, indexedAt: NOW })
+    expect(secondaryIndexes(path)).toEqual(SECONDARY_INDEXES)
   })
 })
 

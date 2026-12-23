@@ -11,12 +11,18 @@
  * Reports:
  *   1. parity: every file's Rust extraction `isDeepStrictEqual` to the JS one
  *   2. timing: JS parse / extract / pipeline vs the Rust addon call
- * and writes `/tmp/structgraph-adx-inputs.json` for `cargo run --release --example bench`.
+ * and writes `structgraph-adx-inputs.json` (plus the everything-set and omitted list) under
+ * the OS temp directory, or `STRUCTGRAPH_PARITY_OUTPUT_DIR`, for `cargo run --release --example bench`.
+ *
+ * `STRUCTGRAPH_PARITY_ADDON` overrides the artifact path. It exists so this harness can be
+ * exercised with a stand-in addon on a machine without a Rust toolchain; with no addon the
+ * real artifact under `crates/indexer-rust/artifacts/` is used.
  */
 
 import { isDeepStrictEqual } from 'node:util'
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs'
-import { dirname, extname, join } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
@@ -24,22 +30,32 @@ import { walkAndExtract } from '../../../packages/tree-sitter/src/walk.ts'
 import { extractFile } from '../../../packages/tree-sitter/src/extract.ts'
 import { createParser } from '../../../packages/tree-sitter/src/grammar.ts'
 import { languageFor } from '../../../packages/tree-sitter/src/languages.ts'
+import {
+  DEFAULT_CONCURRENCY,
+  DEFAULT_EXCLUDE,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_FILE_BYTES,
+} from '../../../packages/tree-sitter/src/index.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const crateRoot = join(here, '..')
-const root = process.argv[2] ?? '/Users/admin/www/adx-admin-backend'
+const root = resolve(process.argv[2] ?? '.')
 const SUPPORTED = new Set(['typescript', 'tsx', 'javascript', 'jsx'])
 
 // The indexer's own defaults (`packages/tree-sitter/src/index.ts`).
 const walkConfig = {
-  exclude: ['node_modules', 'dist', 'build', 'coverage', '.git', '.structgraph', '.codegraph'],
+  exclude: DEFAULT_EXCLUDE,
   respectGitignore: true,
   skipMinified: true,
-  maxFileBytes: 2_000_000,
-  maxFiles: 50_000,
-  concurrency: 4,
+  maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+  maxFiles: DEFAULT_MAX_FILES,
+  concurrency: DEFAULT_CONCURRENCY,
   reuseParsedCache: false,
   cacheVerify: 'stat',
+  // Both file sets and the JS baseline must come from the JS extractor. Leaving this at the
+  // `auto` default lets a loaded addon produce the baseline too, so parity compares native
+  // output with itself.
+  engine: 'js',
 }
 
 const millis = start => performance.now() - start
@@ -80,6 +96,7 @@ for (const file of productionNative) {
   const extracted = performance.now()
   extractFile(tree, spec)
   const finished = performance.now()
+  tree.delete()
   parser.delete()
   parserSetupMs += parsed - started
   parseMs += extracted - parsed
@@ -87,10 +104,23 @@ for (const file of productionNative) {
 }
 
 // Warm the addon once so the timed run is not paying first-call costs.
-const addonDirectory = join(crateRoot, 'artifacts')
-const addonFile = readdirSync(addonDirectory).find(name => name.endsWith('.node'))
-if (addonFile === undefined) throw new Error(`no .node artifact in ${addonDirectory}`)
-const addon = createRequire(import.meta.url)(join(addonDirectory, addonFile))
+let addonPath = process.env.STRUCTGRAPH_PARITY_ADDON
+if (addonPath !== undefined) {
+  addonPath = resolve(addonPath)
+} else {
+  const addonDirectory = join(crateRoot, 'artifacts')
+  let artifacts = []
+  try {
+    artifacts = readdirSync(addonDirectory)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const addonFile = artifacts.find(name => name.endsWith('.node'))
+  if (addonFile === undefined) throw new Error(`no .node artifact in ${addonDirectory}`)
+  addonPath = join(addonDirectory, addonFile)
+}
+const addonFile = basename(addonPath)
+const addon = createRequire(import.meta.url)(addonPath)
 const rulesJson = readFileSync(join(crateRoot, 'tests', 'fixtures', 'language-rules.json'), 'utf8')
 
 const inputs = productionNative.map(file => ({
@@ -104,17 +134,15 @@ for (let index = 0; index < inputs.length; index += BATCH) {
   chunks.push(inputs.slice(index, index + BATCH))
 }
 
-addon.extractWorkspace(inputs.slice(0, 20), rulesJson)
+await addon.extractWorkspace(inputs.slice(0, 20), rulesJson)
 
 // Three timed rounds after a warmup, reported as the fastest one — the first call after
 // load carries one-time costs the second does not.
 const addonTimes = []
-const rustResults = []
 for (let round = 0; round < 3; round++) {
   const started = performance.now()
   for (const chunk of chunks) {
-    const parsed = JSON.parse(addon.extractWorkspace(chunk, rulesJson))
-    if (round === 0) rustResults.push(...parsed.results)
+    await addon.extractWorkspace(chunk, rulesJson)
   }
   addonTimes.push(millis(started))
 }
@@ -123,7 +151,7 @@ console.log(
   `addon: ${addonFile}, ${chunks.length} batches of <=${BATCH} over ${inputs.length} files`,
 )
 
-const supported = JSON.parse(addon.extractWorkspace([], rulesJson)).supported
+const supported = JSON.parse(await addon.extractWorkspace([], rulesJson)).supported
 console.log(`addon supported: ${JSON.stringify(supported)}`)
 
 // 3. Parity against the JS extractor, on the wider set (minified files included).
@@ -135,7 +163,7 @@ const parityInputs = everythingNative.map(file => ({
 const parityResults = []
 for (let index = 0; index < parityInputs.length; index += BATCH) {
   parityResults.push(
-    ...JSON.parse(addon.extractWorkspace(parityInputs.slice(index, index + BATCH), rulesJson))
+    ...JSON.parse(await addon.extractWorkspace(parityInputs.slice(index, index + BATCH), rulesJson))
       .results,
   )
 }
@@ -175,8 +203,14 @@ function firstDifference(expected, actual, path = '$') {
 // this harness only reports omissions; `examples/parse-errors` is the independent check that
 // the omitted set is exactly the Rust-side parse-error set.
 async function jsParseHasErrors(path) {
-  const parsed = (await createParser(languageFor(extname(path)))).parse(texts.get(path))
-  return parsed.rootNode.hasError
+  const parser = await createParser(languageFor(extname(path)))
+  const tree = parser.parse(texts.get(path))
+  try {
+    return tree?.rootNode.hasError ?? true
+  } finally {
+    tree?.delete()
+    parser.delete()
+  }
 }
 
 const failures = []
@@ -257,14 +291,19 @@ console.log(
     `(parse+extract+serialize, ${chunks.length} calls)`,
 )
 
+const outputDirectory = resolve(process.env.STRUCTGRAPH_PARITY_OUTPUT_DIR ?? tmpdir())
+mkdirSync(outputDirectory, { recursive: true })
+const inputsPath = join(outputDirectory, 'structgraph-adx-inputs.json')
+const everythingPath = join(outputDirectory, 'structgraph-adx-everything.json')
+const omittedPath = join(outputDirectory, 'structgraph-adx-omitted.txt')
 writeFileSync(
-  '/tmp/structgraph-adx-inputs.json',
+  inputsPath,
   JSON.stringify(productionNative.map(file => ({ path: file.path, language: file.language, text: texts.get(file.path) }))),
 )
 writeFileSync(
-  '/tmp/structgraph-adx-everything.json',
+  everythingPath,
   JSON.stringify(everythingNative.map(file => ({ path: file.path, language: file.language, text: texts.get(file.path) }))),
 )
-writeFileSync('/tmp/structgraph-adx-omitted.txt', `${omitted.join('\n')}\n`)
-console.log('wrote /tmp/structgraph-adx-inputs.json (production) and /tmp/structgraph-adx-everything.json + -omitted.txt')
+writeFileSync(omittedPath, `${omitted.join('\n')}\n`)
+console.log(`wrote ${inputsPath} (production), ${everythingPath} and ${omittedPath}`)
 if (failures.length > 0) process.exitCode = 1

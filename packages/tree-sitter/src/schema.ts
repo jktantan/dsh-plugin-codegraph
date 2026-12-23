@@ -24,8 +24,8 @@ export const SCHEMA_VERSION = 4
 
 /**
  * DDL for every table this package writes. Structurally identical to the subset
- * `dsh-structgraph-sqlite` reads, plus `unresolved_refs`, which no store reads today — it exists so an
- * indexing run's conservative gaps are inspectable on disk, not only summarized in the run's report.
+ * `dsh-structgraph-sqlite` reads, plus `unresolved_refs` for the store's unresolved-reference
+ * operation and for inspecting an indexing run's conservative gaps on disk.
  */
 const SCHEMA = `
 CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, description TEXT);
@@ -56,6 +56,31 @@ CREATE TABLE file_issues (
   path TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, indexed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (path, reason));
 `
+
+/**
+ * Secondary indexes are a query-time optimization, not a schema-v4 requirement. Build them once
+ * after all rows are inserted rather than maintaining them per insert, and only above the graph
+ * size where measured reads benefit: rebuilding a small graph is dominated by fixed costs, so its
+ * extra index build time and file size do not pay off at 750 nodes / ~2,900 edges. A graph crossing
+ * either boundary gets the full set, including dense graphs that have few nodes but many edges.
+ * Readers must keep working without these indexes: older schema-v4 graphs and graphs written by
+ * the external `codegraph` CLI have only primary-key indexes.
+ */
+const MIN_INDEXED_NODES = 1000
+const MIN_INDEXED_EDGES = 5000
+const SECONDARY_INDEXES = `
+CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+CREATE INDEX idx_nodes_name ON nodes(name);
+CREATE INDEX idx_nodes_name_nocase ON nodes(lower(name));
+CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line, start_column);
+CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+`
+
+/** Whether a graph is large enough to justify the optional lookup indexes. */
+function shouldCreateSecondaryIndexes(nodeCount: number, edgeCount: number): boolean {
+  return nodeCount >= MIN_INDEXED_NODES || edgeCount >= MIN_INDEXED_EDGES
+}
 
 /** One indexing run's complete output, ready to write. */
 export interface WriteInput {
@@ -266,6 +291,12 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
         insertUnresolved.run(ref.source, ref.filePath, ref.calleeName, ref.line, ref.col, ref.likelyExternal ? 1 : 0)
       }
 
+      // Build after the bulk inserts so each index is populated in one sorted pass. Both the
+      // inserts and index creation stay inside this transaction: a failure rolls the whole temp
+      // graph back before it can replace the existing database.
+      if (shouldCreateSecondaryIndexes(input.nodes.length, input.edges.length)) {
+        db.exec(SECONDARY_INDEXES)
+      }
       db.exec('COMMIT')
     } catch (cause) {
       db.exec('ROLLBACK')

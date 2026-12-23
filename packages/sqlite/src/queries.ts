@@ -1,11 +1,12 @@
 /**
- * The ten seam operations against one open graph database. Every function here is synchronous:
- * `node:sqlite` is a synchronous binding, so a query either completes within one turn or throws,
- * and the store's async surface exists for the seam's contract rather than for I/O interleaving.
+ * The seam operations against one open graph database. Their SQLite work is synchronous:
+ * `node:sqlite` is a synchronous binding. `status` splits its filesystem freshness check into an
+ * async phase so the caller can close the connection before awaiting the filesystem.
  * @module @jktantan/dsh-plugin-structgraph-sqlite/queries
  */
 
 import { statSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
@@ -15,6 +16,8 @@ import type {
   StructgraphChangedFile,
   StructgraphChangedRequest,
   StructgraphChangedResult,
+  StructgraphExplainRequest,
+  StructgraphExplainResult,
   StructgraphFileIssue,
   StructgraphFileIssueReason,
   StructgraphFilesRequest,
@@ -28,8 +31,15 @@ import type {
   StructgraphNodeResult,
   StructgraphOutlineRequest,
   StructgraphOutlineResult,
+  StructgraphOverviewModule,
+  StructgraphOverviewRequest,
+  StructgraphOverviewResult,
   StructgraphRelation,
   StructgraphRelationsResult,
+  StructgraphReviewFileResult,
+  StructgraphReviewRequest,
+  StructgraphReviewResult,
+  StructgraphRisk,
   StructgraphSearchRequest,
   StructgraphSearchResult,
   StructgraphStatusResult,
@@ -210,10 +220,14 @@ function relationsOf(
   direction: 'incoming' | 'outgoing',
   edgeKind: string | null,
   limit: number,
+  testFilter: 'production' | 'test' | null = null,
 ): { relations: StructgraphRelation[]; total: number } {
   const anchor = direction === 'incoming' ? 'target' : 'source'
   const far = direction === 'incoming' ? 'source' : 'target'
-  const where = `WHERE e.${anchor} = ? AND (? IS NULL OR e.kind = ?)`
+  const testClause = testFilter === null
+    ? ''
+    : ` AND ${testFilter === 'test' ? 'EXISTS' : 'NOT EXISTS'} (SELECT 1 FROM test_nodes tn WHERE tn.node_id = e.${far})`
+  const where = `WHERE e.${anchor} = ? AND (? IS NULL OR e.kind = ?)${testClause}`
   // Grouping by the far node AND the edge kind is what makes a relation distinct: five calls from
   // one function collapse to one relation, while a node that both calls and contains another stays
   // two, because those are different facts about the pair.
@@ -234,7 +248,7 @@ function relationsOf(
        JOIN nodes n ON n.id = e.${far}
        ${where}
        ${grouping}
-       ORDER BY n.file_path, MIN(e.line), n.start_line
+       ORDER BY n.file_path, MIN(e.line), n.start_line, n.start_column, n.id, e.kind
        LIMIT ?`,
     id, edgeKind, edgeKind, limit,
   ).map(row => ({
@@ -429,6 +443,7 @@ export function impact(
     candidates: [],
     productionCount: entries.filter(entry => entry.isTest !== true).length,
     testCount: entries.filter(entry => entry.isTest === true).length,
+    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
 }
 
@@ -622,44 +637,31 @@ function isStale(projectRoot: string, relativePath: string, indexedModifiedAt: n
   }
 }
 
-/**
- * Count indexed files a direct filesystem check finds stale, capped for cost.
- * @param db - the open graph connection.
- * @param projectRoot - the project root the indexed paths are relative to.
- * @param maxChecks - largest number of indexed files to stat before reporting a lower bound.
- * @returns the stale count among the checked files, and whether checking stopped short of every
- * indexed file.
- */
-function staleness(db: DatabaseSync, projectRoot: string, maxChecks: number): { count: number; truncated: boolean } {
-  // One extra row beyond the cap distinguishes "exactly this many files" from "more than this many"
-  // without a second count query, mirroring the same trick `node`'s alternatives use.
-  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path LIMIT ?', maxChecks + 1)
-  const truncated = candidates.length > maxChecks
-  const checked = truncated ? candidates.slice(0, maxChecks) : candidates
-  let count = 0
-  for (const row of checked) {
-    const path = row['path']
-    const modifiedAt = row['modified_at']
-    if (typeof path !== 'string') {
-      throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
-    }
-    if (typeof modifiedAt !== 'number') {
-      throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
-    }
-    if (isStale(projectRoot, path, modifiedAt)) count += 1
-  }
-  return { count, truncated }
+/** Maximum filesystem stats in flight for the async `status` freshness phase. */
+const STALENESS_STAT_CONCURRENCY = 16
+
+/** A validated file row whose on-disk mtime is checked after the SQLite handle closes. */
+interface StalenessCandidate {
+  readonly path: string
+  readonly modifiedAt: number
+}
+
+/** The SQLite-derived half of a status answer, before its filesystem freshness phase. */
+export interface StatusSnapshot {
+  readonly result: Omit<StructgraphStatusResult, 'staleFileCount' | 'staleFileCountTruncated'>
+  readonly candidates: readonly StalenessCandidate[]
+  readonly truncated: boolean
 }
 
 /**
- * Report index size, language coverage, and freshness.
+ * Read and validate everything a status answer needs from SQLite, without touching the filesystem.
+ * Separated from the stat loop so the store can close its connection before awaiting disk access.
  * @param db - the open graph connection.
  * @param projectRoot - the project root the result echoes back, since the graph does not record it.
- * @param maxStalenessChecks - largest number of indexed files to stat on the host filesystem when
- * looking for drift, so a call against a very large index stays cheap.
- * @returns the index summary.
+ * @param maxChecks - largest number of indexed files to check before reporting a lower bound.
+ * @returns the SQLite-derived result fields plus the validated stale-check candidates.
  */
-export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number): StructgraphStatusResult {
+export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: number): StatusSnapshot {
   const languages = rows(
     db,
     'SELECT language, count(*) AS file_count FROM files GROUP BY language ORDER BY file_count DESC, language',
@@ -673,8 +675,24 @@ export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks
     return { language, fileCount: Number(row['file_count']) }
   })
   const indexedAt = scalar(db, 'SELECT MAX(indexed_at) AS indexed_at FROM files')
-  const { count: staleFileCount, truncated: staleFileCountTruncated } = staleness(db, projectRoot, maxStalenessChecks)
-  const result: StructgraphStatusResult = {
+  // One extra row beyond the cap distinguishes "exactly this many files" from "more than this many"
+  // without a second count query, mirroring the same trick `node`'s alternatives use.
+  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path LIMIT ?', maxChecks + 1)
+  const truncated = candidates.length > maxChecks
+  const checked = truncated ? candidates.slice(0, maxChecks) : candidates
+  const validated: StalenessCandidate[] = []
+  for (const row of checked) {
+    const path = row['path']
+    const modifiedAt = row['modified_at']
+    if (typeof path !== 'string') {
+      throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
+    }
+    if (typeof modifiedAt !== 'number') {
+      throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
+    }
+    validated.push({ path, modifiedAt })
+  }
+  let result: StatusSnapshot['result'] = {
     kind: 'status',
     projectRoot,
     fileCount: scalar(db, 'SELECT count(*) AS c FROM files'),
@@ -683,22 +701,65 @@ export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks
     languages,
     formatVersion: SUPPORTED_FORMAT_VERSION,
     indexedAt: indexedAt === 0 ? null : indexedAt,
-    staleFileCount,
-    staleFileCountTruncated,
   }
-  if (!hasTable(db, 'file_issues')) return result
-  const counts: Record<string, number> = {}
-  let fileIssueCount = 0
-  for (const row of rows(db, 'SELECT reason, count(*) AS c FROM file_issues GROUP BY reason ORDER BY reason')) {
-    const reason = row['reason']
-    const count = row['c']
-    if (typeof reason !== 'string' || typeof count !== 'number') {
-      throw new StructgraphError('the file issue table has a malformed summary', 'STRUCTGRAPH_MALFORMED_INDEX')
+  if (hasTable(db, 'file_issues')) {
+    const counts: Record<string, number> = {}
+    let fileIssueCount = 0
+    for (const row of rows(db, 'SELECT reason, count(*) AS c FROM file_issues GROUP BY reason ORDER BY reason')) {
+      const reason = row['reason']
+      const count = row['c']
+      if (typeof reason !== 'string' || typeof count !== 'number') {
+        throw new StructgraphError('the file issue table has a malformed summary', 'STRUCTGRAPH_MALFORMED_INDEX')
+      }
+      counts[reason] = count
+      fileIssueCount += count
     }
-    counts[reason] = count
-    fileIssueCount += count
+    result = { ...result, fileIssueCount, fileIssueCounts: counts }
   }
-  return { ...result, fileIssueCount, fileIssueCounts: counts }
+  return { result, candidates: validated, truncated }
+}
+
+/** Check one candidate without blocking on a failing stat; missing files count as stale. */
+async function isStaleAsync(projectRoot: string, candidate: StalenessCandidate): Promise<boolean> {
+  try {
+    return (await stat(join(projectRoot, candidate.path))).mtimeMs > candidate.modifiedAt
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Finish a status snapshot by checking the recorded files' mtimes, bounded concurrency at a time.
+ * The caller must already have closed the graph connection.
+ * @param projectRoot - the project root the indexed paths are relative to.
+ * @param snapshot - the SQLite-derived fields and validated candidates from `prepareStatus`.
+ * @returns the complete status answer.
+ */
+export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot): Promise<StructgraphStatusResult> {
+  let staleFileCount = 0
+  for (let offset = 0; offset < snapshot.candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    const batch = snapshot.candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
+    const stale = await Promise.all(batch.map(candidate => isStaleAsync(projectRoot, candidate)))
+    for (const isStale of stale) if (isStale) staleFileCount += 1
+  }
+  return { ...snapshot.result, staleFileCount, staleFileCountTruncated: snapshot.truncated }
+}
+
+/**
+ * Report index size, language coverage, and freshness.
+ * @param db - the open graph connection.
+ * @param projectRoot - the project root the result echoes back, since the graph does not record it.
+ * @param maxStalenessChecks - largest number of indexed files to stat on the host filesystem when
+ * looking for drift, so a call against a very large index stays cheap.
+ * @returns the index summary.
+ */
+export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number): StructgraphStatusResult {
+  const snapshot = prepareStatus(db, projectRoot, maxStalenessChecks)
+  let staleFileCount = 0
+  for (const candidate of snapshot.candidates) {
+    if (isStale(projectRoot, candidate.path, candidate.modifiedAt)) staleFileCount += 1
+  }
+  return { ...snapshot.result, staleFileCount, staleFileCountTruncated: snapshot.truncated }
 }
 
 /**
@@ -784,6 +845,127 @@ function testNodeIds(db: DatabaseSync, ids: readonly StructgraphNodeId[]): Set<s
   return tests
 }
 
+/** Both test metadata tables are required before any test-derived count is reported as known. */
+function hasTestMetadata(db: DatabaseSync): boolean {
+  return hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
+}
+
+/**
+ * Unresolved-site totals. A graph without the sidecar table reports `null` rather than a
+ * fabricated zero; a legacy table without `likely_external` treats every site as possibly internal.
+ */
+function unresolvedCounts(db: DatabaseSync): { total: number; likelyInternal: number } | null {
+  if (!hasTable(db, 'unresolved_refs')) return null
+  const total = scalar(db, 'SELECT count(*) AS c FROM unresolved_refs')
+  const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
+  const likelyInternal = columns.some(column => column['name'] === 'likely_external')
+    ? scalar(db, 'SELECT count(*) AS c FROM unresolved_refs WHERE COALESCE(likely_external, 0) = 0')
+    : total
+  return { total, likelyInternal }
+}
+
+/** How many direct callers one risk query may test-walk, and the budget for each such walk. */
+const RISK_DIRECT_CALLER_LIMIT = 20
+const RISK_TEST_WALK_BUDGET = 1000
+
+interface RiskHitCounts {
+  directProduction: number
+  transitiveProduction: number
+  directTests: number
+  transitiveTests: number
+}
+
+/** Split a walk's hits into production/test and direct/transitive buckets without consulting SQL. */
+function riskHitCounts(hits: readonly ImpactHit[], testIds: ReadonlySet<string>): RiskHitCounts {
+  const counts: RiskHitCounts = { directProduction: 0, transitiveProduction: 0, directTests: 0, transitiveTests: 0 }
+  for (const hit of hits) {
+    const direct = hit.distance === 1
+    if (testIds.has(hit.node)) {
+      if (direct) counts.directTests += 1
+      else counts.transitiveTests += 1
+    } else if (direct) {
+      counts.directProduction += 1
+    } else {
+      counts.transitiveProduction += 1
+    }
+  }
+  return counts
+}
+
+/**
+ * Count direct production callers for which a bounded walk finds no indexed test reaching them.
+ * Only callers whose walk completed without exhaustion are counted as checked; an exhausted walk
+ * with no test is unknown, not a negative. At most {@link RISK_DIRECT_CALLER_LIMIT} callers are
+ * checked, so `checked` can be lower than the direct-production total.
+ */
+function directCallerGap(
+  db: DatabaseSync,
+  callerIds: readonly StructgraphNodeId[],
+  depth: number,
+  walk: ImpactWalk,
+): { checked: number; withoutTest: number; exhausted: boolean } {
+  let checked = 0
+  let withoutTest = 0
+  let exhausted = false
+  for (const id of callerIds.slice(0, RISK_DIRECT_CALLER_LIMIT)) {
+    const result = walk(id, depth, RISK_TEST_WALK_BUDGET)
+    const tests = testNodeIds(db, result.hits.map(hit => hit.node))
+    if (tests.size > 0) {
+      checked += 1
+    } else if (result.exhausted) {
+      exhausted = true
+    } else {
+      checked += 1
+      withoutTest += 1
+    }
+  }
+  return { checked, withoutTest, exhausted }
+}
+
+/** Risk facts shared by impact and tests: subject visibility plus graph-only fan-in/test counts. */
+function subjectRisk(
+  db: DatabaseSync,
+  subject: StructgraphNode,
+  hits: readonly ImpactHit[],
+  depth: number,
+  exhausted: boolean,
+  walk: ImpactWalk,
+): StructgraphRisk {
+  const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
+  if (!hasTestMetadata(db)) {
+    return {
+      testMetadata: false,
+      exported: subject.isExported,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: exhausted,
+      unresolvedLikelyInternal: unresolved,
+    }
+  }
+  const testIds = testNodeIds(db, hits.map(hit => hit.node))
+  const counts = riskHitCounts(hits, testIds)
+  const directCallers = hits.filter(hit => hit.distance === 1 && !testIds.has(hit.node)).map(hit => hit.node)
+  const gap = directCallerGap(db, directCallers, depth, walk)
+  return {
+    testMetadata: true,
+    exported: subject.isExported,
+    directProduction: counts.directProduction,
+    transitiveProduction: counts.transitiveProduction,
+    indexedTests: counts.directTests + counts.transitiveTests,
+    directTests: counts.directTests,
+    transitiveTests: counts.transitiveTests,
+    directCallersWithoutIndexedTest: gap.withoutTest,
+    directCallersChecked: gap.checked,
+    walkExhausted: exhausted || gap.exhausted,
+    unresolvedLikelyInternal: unresolved,
+  }
+}
+
 /**
  * List tests that depend on a declaration by walking the same incoming edges as impact, then
  * keeping only the nodes the index marked as test code.
@@ -822,6 +1004,74 @@ export function tests(
     truncated: exhausted || matching.length > entries.length,
     ambiguous: false,
     candidates: [],
+    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
+  }
+}
+
+/**
+ * One compact symbol briefing. Callers and callees are direct `calls` relations; production/test
+ * groups come from the same test metadata tables as risk, and an absent metadata pair leaves every
+ * test-derived value `null` rather than claiming zero. Reachable tests and risk share one reverse
+ * walk, so this operation costs no more graph traversal than `tests` while replacing several calls.
+ * @param db - the open graph connection.
+ * @param request - the explain query with its resolved symbol, path scope and bounds.
+ * @param walk - the reverse-reachability walk configured by the store plugin.
+ * @returns the resolved briefing, or candidate declarations when the name is ambiguous.
+ */
+export function explain(
+  db: DatabaseSync,
+  request: StructgraphExplainRequest,
+  walk: ImpactWalk,
+): StructgraphExplainResult {
+  const testMetadata = hasTestMetadata(db)
+  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const subject = resolution.node
+  if (subject === null) {
+    return {
+      kind: 'explain',
+      subject: null,
+      ambiguous: resolution.ambiguous,
+      candidates: resolution.candidates,
+      testMetadata,
+      callers: [],
+      callersTotal: 0,
+      testCallers: testMetadata ? [] : null,
+      testCallersTotal: testMetadata ? 0 : null,
+      callees: [],
+      calleesTotal: 0,
+      testCallees: testMetadata ? [] : null,
+      testCalleesTotal: testMetadata ? 0 : null,
+      tests: testMetadata ? [] : null,
+      testsTotal: testMetadata ? 0 : null,
+      testsTruncated: testMetadata ? false : null,
+    }
+  }
+  const callers = relationsOf(db, subject.id, 'incoming', 'calls', request.limit, testMetadata ? 'production' : null)
+  const callees = relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, testMetadata ? 'production' : null)
+  const testCallers = testMetadata ? relationsOf(db, subject.id, 'incoming', 'calls', request.limit, 'test') : null
+  const testCallees = testMetadata ? relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, 'test') : null
+  const { hits, exhausted } = walk(subject.id, request.depth)
+  const testIds = testNodeIds(db, hits.map(hit => hit.node))
+  const matching = hits.filter(hit => testIds.has(hit.node))
+  const reachableTests = impactEntries(db, subject, matching.slice(0, request.limit))
+  return {
+    kind: 'explain',
+    subject,
+    ambiguous: false,
+    candidates: [],
+    testMetadata,
+    callers: callers.relations,
+    callersTotal: callers.total,
+    testCallers: testCallers === null ? null : testCallers.relations,
+    testCallersTotal: testCallers === null ? null : testCallers.total,
+    callees: callees.relations,
+    calleesTotal: callees.total,
+    testCallees: testCallees === null ? null : testCallees.relations,
+    testCalleesTotal: testCallees === null ? null : testCallees.total,
+    tests: testMetadata ? reachableTests : null,
+    testsTotal: testMetadata ? matching.length : null,
+    testsTruncated: testMetadata ? exhausted || matching.length > reachableTests.length : null,
+    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
 }
 
@@ -873,6 +1123,77 @@ function inPathScope(path: string | undefined, scope: string): boolean {
 }
 
 /**
+ * Build the graph-only risk summary shared by `changed` and hunk-based `review`.
+ *
+ * `filtered` is the full reverse-reachability surface after any path filter and before limits, so
+ * counts do not shrink just because the returned list was capped. `symbolHitIds` holds each changed
+ * symbol's full hit set and is the basis for deciding which changed production symbols no indexed
+ * test reaches. Absent test metadata yields unknown (`null`) test-derived figures, never zero.
+ */
+function changedRiskFor(
+  db: DatabaseSync,
+  symbols: readonly StructgraphNode[],
+  symbolHitIds: Map<string, StructgraphNodeId[]>,
+  filtered: readonly { readonly subject: StructgraphNode; readonly hit: ImpactHit }[],
+  depth: number,
+  walk: ImpactWalk,
+  metadata: boolean,
+  exhaustedWalk: boolean,
+): StructgraphRisk {
+  const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
+  const exported = symbols.filter(symbol => symbol.isExported).length
+  if (!metadata) {
+    return {
+      testMetadata: false,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: exhaustedWalk,
+      unresolvedLikelyInternal: unresolved,
+      changedSymbols: symbols.length,
+      changedExported: exported,
+      changedProductionSymbols: null,
+      symbolsWithoutIndexedTest: null,
+    }
+  }
+  const allHitIds = new Set<StructgraphNodeId>()
+  for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
+  const testIds = testNodeIds(db, [...allHitIds])
+  const counts = riskHitCounts(filtered.map(candidate => candidate.hit), testIds)
+  const directCallers = filtered
+    .filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
+    .map(candidate => candidate.hit.node)
+  const gap = directCallerGap(db, directCallers, depth, walk)
+  const filteredIds = new Set(filtered.map(candidate => candidate.hit.node))
+  const productionSymbols = symbols.filter(symbol => symbol.isTest !== true)
+  let symbolsWithoutIndexedTest = 0
+  for (const symbol of productionSymbols) {
+    const ids = symbolHitIds.get(symbol.id)!
+    if (!ids.some(id => testIds.has(id) && filteredIds.has(id))) symbolsWithoutIndexedTest += 1
+  }
+  return {
+    testMetadata: true,
+    directProduction: counts.directProduction,
+    transitiveProduction: counts.transitiveProduction,
+    indexedTests: counts.directTests + counts.transitiveTests,
+    directTests: counts.directTests,
+    transitiveTests: counts.transitiveTests,
+    directCallersWithoutIndexedTest: gap.withoutTest,
+    directCallersChecked: gap.checked,
+    walkExhausted: exhaustedWalk || gap.exhausted,
+    unresolvedLikelyInternal: unresolved,
+    changedSymbols: symbols.length,
+    changedExported: exported,
+    changedProductionSymbols: productionSymbols.length,
+    symbolsWithoutIndexedTest,
+  }
+}
+
+/**
  * Map current workspace changes to declarations and report every production and test dependent.
  *
  * Explicit changed paths (for example from `git diff`) are mapped directly; without them the store
@@ -906,12 +1227,17 @@ export function changed(
     source = 'staleness'
   }
   const changedFiles = paths.map(path => changedFileOf(db, path))
+  const metadata = hasTestMetadata(db)
+  const changedSymbols = changedFiles.flatMap(file => file.symbols)
+  const symbolHitIds = new Map<string, StructgraphNodeId[]>()
   const nearest = new Map<string, { readonly subject: StructgraphNode; readonly hit: ImpactHit }>()
   let exhaustedWalk = false
   for (const file of changedFiles) {
     for (const symbol of file.symbols) {
       const { hits, exhausted } = walk(symbol.id, request.depth)
       if (exhausted) exhaustedWalk = true
+      const hitIds = hits.map(hit => hit.node)
+      symbolHitIds.set(symbol.id, hitIds)
       for (const hit of hits) {
         const existing = nearest.get(hit.node)
         if (existing === undefined || hit.distance < existing.hit.distance) {
@@ -935,6 +1261,7 @@ export function changed(
     if (entry !== null) entries.push(entry)
   }
   const total = filtered.length
+  const risk = changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk)
   return {
     kind: 'changed',
     source,
@@ -946,5 +1273,311 @@ export function changed(
     candidates: [],
     productionCount: entries.filter(entry => entry.isTest !== true).length,
     testCount: entries.filter(entry => entry.isTest === true).length,
+    risk,
+  }
+}
+
+/**
+ * Hunk-aware review context: keep only declarations intersecting supplied changed spans, then report
+ * their direct non-test callers, reachable indexed tests and the shared graph-only risk summary.
+ *
+ * `tests` entries include test declarations reached at any distance within `depth`; `entries` holds
+ * only distance-1 callers that are not marked as tests when test metadata exists. Risk is computed
+ * over the full hit surface after any path filter and before either list is capped. Spans and line
+ * ranges come from the caller: the store does not parse diffs and does not read source.
+ * @param db - the open graph connection.
+ * @param request - changed files with new-side spans, depth, limit and optional path filter.
+ * @param walk - the reverse-reachability walk configured by the store plugin.
+ * @returns matched files and symbols, compact callers/tests and risk facts.
+ */
+export function review(
+  db: DatabaseSync,
+  request: StructgraphReviewRequest,
+  walk: ImpactWalk,
+): StructgraphReviewResult {
+  const scope = normalizeScope(request.path)
+  const files: StructgraphReviewFileResult[] = []
+  const seen = new Set<string>()
+  for (const requested of request.files) {
+    const path = normalizeScope(requested.path)
+    if (path === undefined || seen.has(path)) continue
+    seen.add(path)
+    if (scope !== undefined && !inPathScope(path, scope)) continue
+    const file = changedFileOf(db, path)
+    const symbols = file.symbols.filter(symbol => requested.spans.some(
+      span => symbol.startLine <= span.end && symbol.endLine >= span.start,
+    ))
+    files.push({
+      path,
+      indexed: file.indexed,
+      ...file.isTest === true ? { isTest: true as const } : {},
+      symbols,
+      spans: requested.spans,
+    })
+  }
+  const metadata = hasTestMetadata(db)
+  const changedSymbols = files.flatMap(file => file.symbols)
+  const symbolHitIds = new Map<string, StructgraphNodeId[]>()
+  const nearest = new Map<string, { readonly subject: StructgraphNode; readonly hit: ImpactHit }>()
+  let exhaustedWalk = false
+  for (const symbol of changedSymbols) {
+    const { hits, exhausted } = walk(symbol.id, request.depth)
+    if (exhausted) exhaustedWalk = true
+    symbolHitIds.set(symbol.id, hits.map(hit => hit.node))
+    for (const hit of hits) {
+      const existing = nearest.get(hit.node)
+      if (existing === undefined || hit.distance < existing.hit.distance) {
+        nearest.set(hit.node, { subject: symbol, hit })
+      }
+    }
+  }
+  const candidates = [...nearest.values()].sort((a, b) => a.hit.distance - b.hit.distance)
+  let filtered = candidates
+  if (scope !== undefined) {
+    const affected = nodesByIds(db, candidates.map(candidate => candidate.hit.node))
+    filtered = candidates.filter(candidate => inPathScope(affected.get(candidate.hit.node)?.filePath, scope))
+  }
+  const allHitIds = new Set<StructgraphNodeId>()
+  for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
+  const testIds = testNodeIds(db, [...allHitIds])
+  const directCallersAll = filtered.filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
+  const directCallers = directCallersAll.slice(0, request.limit)
+  const reachableTests = filtered.filter(candidate => testIds.has(candidate.hit.node))
+  const keptTests = reachableTests.slice(0, request.limit)
+  const byId = nodesByIds(db, idsForHits([...directCallers, ...keptTests].map(candidate => candidate.hit)))
+  const entries: StructgraphImpactEntry[] = []
+  for (const candidate of directCallers) {
+    const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
+    if (entry !== null) entries.push(entry)
+  }
+  const tests: StructgraphImpactEntry[] = []
+  for (const candidate of keptTests) {
+    const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
+    if (entry !== null) tests.push(entry)
+  }
+  return {
+    kind: 'review',
+    files,
+    entries,
+    total: directCallersAll.length,
+    truncated: exhaustedWalk || directCallersAll.length > entries.length,
+    tests,
+    testsTotal: reachableTests.length,
+    testsTruncated: exhaustedWalk || reachableTests.length > tests.length,
+    productionCount: entries.length,
+    testCount: tests.length,
+    risk: changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk),
+  }
+}
+
+/**
+ * Directory grouping used by the overview. This is a deterministic display grouping, not a claim
+ * that the directories are architectural boundaries: `packages/tool/src/index.ts` and
+ * `crates/indexer-rust/src/lib.rs` group by their first two segments, everything else by its first.
+ */
+function overviewModuleSql(column: string): string {
+  const normalized = `replace(${column}, char(92), '/')`
+  const firstSlash = `instr(${normalized}, '/')`
+  const first = `substr(${normalized}, 1, ${firstSlash} - 1)`
+  const rest = `substr(${normalized}, ${firstSlash} + 1)`
+  return `CASE WHEN ${firstSlash} = 0 THEN '.' WHEN lower(${first}) IN ('packages', 'apps', 'libs', 'crates', 'plugins', 'services', 'modules', 'examples') AND instr(${rest}, '/') > 0 THEN ${first} || '/' || substr(${rest}, 1, instr(${rest}, '/') - 1) ELSE ${first} END`
+}
+
+type OverviewEdgeKey = 'outCalls' | 'outImports' | 'outReferences' | 'outTypeOf' | 'outOther'
+  | 'inCalls' | 'inImports' | 'inReferences' | 'inTypeOf' | 'inOther'
+
+/** One mutable accumulator for a module while the SQL aggregates are folded together. */
+type OverviewModuleAccumulator = { -readonly [K in keyof StructgraphOverviewModule]: StructgraphOverviewModule[K] }
+
+/** The edge family a resolved relationship kind belongs to in the overview. */
+function overviewEdgeFamily(kind: string): 'Calls' | 'Imports' | 'References' | 'TypeOf' | 'Other' {
+  switch (kind) {
+    case 'calls': return 'Calls'
+    case 'imports': return 'Imports'
+    case 'references': return 'References'
+    case 'type_of': return 'TypeOf'
+    default: return 'Other'
+  }
+}
+
+/** Compare two strings by code unit, independent of the host locale. */
+function compareCodeUnits(left: string, right: string): number {
+  return Number(left > right) - Number(left < right)
+}
+
+/**
+ * Aggregate a compact, read-only architecture overview from resolved graph edges. No source files
+ * are read and no model is called. Modules are directory groupings; hubs are symbols ranked by
+ * resolved incoming edges. Test code is excluded by default when the graph records test metadata;
+ * a graph without that metadata reports scope `all` and `tests: null` rather than pretending it can
+ * separate test helpers from production dependencies.
+ * @param db - the open graph connection.
+ * @param request - the overview query with its test-scope and list-size bounds.
+ * @returns graph and scope totals, modules, hubs, test-presence clues, unresolved counts and truncation flags.
+ */
+export function overview(db: DatabaseSync, request: StructgraphOverviewRequest): StructgraphOverviewResult {
+  const testMetadata = hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
+  const scope: 'production' | 'all' = testMetadata && request.includeTests !== true ? 'production' : 'all'
+  const nodeScope = scope === 'production'
+    ? 'NOT EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = n.id)'
+    : '1 = 1'
+  const fileScope = scope === 'production'
+    ? 'NOT EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = f.path)'
+    : '1 = 1'
+
+  const graphFiles = scalar(db, 'SELECT count(*) AS c FROM files')
+  const graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes')
+  const graphEdges = scalar(db, 'SELECT count(*) AS c FROM edges')
+  const files = scalar(db, `SELECT count(*) AS c FROM files f WHERE ${fileScope}`)
+  const symbols = scalar(db, `SELECT count(*) AS c FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}`)
+  const exported = scalar(
+    db,
+    `SELECT COALESCE(SUM(CASE WHEN n.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS c
+       FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}`,
+  )
+
+  const modules = new Map<string, OverviewModuleAccumulator>()
+  const moduleOf = (name: string): OverviewModuleAccumulator => {
+    let module = modules.get(name)
+    if (module === undefined) {
+      module = {
+        module: name, files: 0, symbols: 0, exported: 0,
+        outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0,
+        inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0,
+      }
+      modules.set(name, module)
+    }
+    return module
+  }
+
+  const moduleSql = overviewModuleSql('f.path')
+  for (const row of rows(
+    db,
+    `SELECT m.module AS module, count(*) AS files
+       FROM (SELECT ${moduleSql} AS module FROM files f WHERE ${fileScope}) m
+      GROUP BY m.module`,
+  )) {
+    const name = String(row['module'])
+    moduleOf(name).files = Number(row['files'])
+  }
+
+  const nodeModuleSql = overviewModuleSql('n.file_path')
+  for (const row of rows(
+    db,
+    `SELECT m.module AS module, count(*) AS symbols,
+            COALESCE(SUM(CASE WHEN m.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS exported
+       FROM (SELECT ${nodeModuleSql} AS module, n.is_exported AS is_exported
+               FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}) m
+      GROUP BY m.module`,
+  )) {
+    const module = moduleOf(String(row['module']))
+    module.symbols = Number(row['symbols'])
+    module.exported = Number(row['exported'])
+  }
+
+  for (const row of rows(
+    db,
+    `WITH scoped_nodes AS (
+       SELECT n.id AS id, ${nodeModuleSql} AS module
+         FROM nodes n WHERE ${nodeScope}
+     ), cross_edges AS (
+       SELECT sm.module AS source_module, tm.module AS target_module, e.kind AS kind
+         FROM edges e
+         JOIN scoped_nodes sm ON sm.id = e.source
+         JOIN scoped_nodes tm ON tm.id = e.target
+        WHERE e.kind <> 'contains' AND sm.module <> tm.module
+     )
+     SELECT 'out' AS direction, source_module AS module, kind, count(*) AS c FROM cross_edges GROUP BY source_module, kind
+     UNION ALL
+     SELECT 'in' AS direction, target_module AS module, kind, count(*) AS c FROM cross_edges GROUP BY target_module, kind`,
+  )) {
+    const direction = row['direction'] === 'in' ? 'in' : 'out'
+    const key = `${direction}${overviewEdgeFamily(String(row['kind']))}` as OverviewEdgeKey
+    moduleOf(String(row['module']))[key] = Number(row['c'])
+  }
+
+  const sortedModules = [...modules.values()].sort((left, right) =>
+    right.symbols - left.symbols || compareCodeUnits(left.module, right.module))
+  const moduleTotal = sortedModules.length
+  const keptModules = sortedModules.slice(0, request.limit)
+
+  const isTestExpression = testMetadata
+    ? 'CASE WHEN EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = n.id) THEN 1 ELSE 0 END'
+    : '0'
+  const hubRows = rows(
+    db,
+    `WITH scoped_nodes AS (
+       SELECT n.id AS id, ${isTestExpression} AS is_test
+         FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}
+     )
+     SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
+            n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
+            sn.is_test AS is_test,
+            (SELECT count(*) FROM edges e JOIN scoped_nodes src ON src.id = e.source
+              WHERE e.target = n.id AND e.kind <> 'contains') AS incoming,
+            (SELECT count(*) FROM edges e JOIN scoped_nodes src ON src.id = e.source
+              WHERE e.target = n.id AND e.kind = 'calls') AS incoming_calls,
+            (SELECT count(*) FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
+              WHERE e.source = n.id AND e.kind <> 'contains') AS outgoing
+       FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
+      ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
+      LIMIT ?`,
+    request.limit,
+  )
+  const hubs = hubRows.map(row => ({
+    name: String(row['name']),
+    qualifiedName: String(row['qualified_name']),
+    kind: String(row['kind']),
+    filePath: String(row['file_path']),
+    startLine: Number(row['start_line']),
+    exported: Number(row['is_exported']) !== 0,
+    ...(Number(row['is_test']) !== 0 ? { isTest: true } : {}),
+    incoming: Number(row['incoming']),
+    incomingCalls: Number(row['incoming_calls']),
+    outgoing: Number(row['outgoing']),
+  }))
+  const hubTotal = symbols
+
+  let tests: StructgraphOverviewResult['tests'] = null
+  if (testMetadata) {
+    const testFiles = scalar(db, 'SELECT count(*) AS c FROM files f WHERE EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = f.path)')
+    const testSymbols = scalar(
+      db,
+      "SELECT count(*) AS c FROM nodes n JOIN test_nodes tn ON tn.node_id = n.id WHERE n.kind <> 'file'",
+    )
+    const testEdgeWhere = `FROM edges e JOIN nodes t ON t.id = e.target
+        WHERE e.kind <> 'contains' AND t.kind <> 'file'
+          AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
+          AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
+    tests = {
+      files: testFiles,
+      symbols: testSymbols,
+      productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`),
+      edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`),
+    }
+  }
+
+  const unresolved = unresolvedCounts(db)
+
+  return {
+    kind: 'overview',
+    testMetadata,
+    scope,
+    graphFiles,
+    graphNodes,
+    graphEdges,
+    files,
+    symbols,
+    exported,
+    modules: keptModules,
+    moduleTotal,
+    modulesTruncated: moduleTotal > keptModules.length,
+    hubs,
+    hubTotal,
+    hubsTruncated: hubTotal > hubs.length,
+    limit: request.limit,
+    unresolvedTotal: unresolved?.total ?? null,
+    unresolvedLikelyInternal: unresolved?.likelyInternal ?? null,
+    tests,
   }
 }

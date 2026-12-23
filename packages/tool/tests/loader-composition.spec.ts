@@ -173,6 +173,17 @@ async function call(ctx: Context, owner: Agent, args: Record<string, unknown>, i
   return outcome.result
 }
 
+async function callIndexTool(ctx: Context, owner: Agent) {
+  const batch = await ctx.tools.execute({
+    calls: [{ type: 'tool-call', id: ToolCallId('index'), name: 'structgraph_index', arguments: '{}' }],
+    signal: new AbortController().signal,
+    agent: owner,
+  })
+  const [outcome] = batch.results
+  if (outcome === undefined) throw new Error('tool structgraph_index produced no result')
+  return outcome.result
+}
+
 describe('tool-structgraph real Loader composition through cordis.yml', () => {
   it('answers structural questions from a graph on disk', async () => {
     root = await seedProject(SEED)
@@ -363,5 +374,71 @@ describe('structgraph_index real Loader composition through cordis.yml', () => {
 
     const search = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'search')
     expect(resultText(search)).toContain('function helper')
+  }, 30_000)
+
+  it('reports modified and deleted files through real tool freshness, then clears them on reindex', async () => {
+    root = await mkdtemp(join(tmpdir(), 'dsh-tool-structgraph-freshness-'))
+    await writeFile(join(root, 'app.ts'), [
+      'export function main() {',
+      '  helper()',
+      '}',
+      'export function helper() {}',
+      '',
+    ].join('\n'))
+    const ctx = await bootWithIndexer(root)
+    const owner = agent(ctx, root)
+    const initialIndex = await callIndexTool(ctx, owner)
+    expect(initialIndex.isError).toBe(false)
+
+    const fresh = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'fresh')
+    expect(fresh.isError ? undefined : fresh.value).toMatchObject({ operation: 'search' })
+    expect(fresh.isError ? undefined : fresh.value).not.toHaveProperty('freshness')
+    expect(resultText(fresh)).not.toContain('[graph freshness]')
+    const statusBefore = await call(ctx, owner, { operation: 'status' }, 'status-before')
+    expect(statusBefore.isError ? undefined : statusBefore.value).toMatchObject({
+      operation: 'status', stale_file_count: 0, stale_file_count_truncated: false,
+    })
+    const indexedAtBefore = statusBefore.isError
+      ? undefined
+      : (statusBefore.value as { indexed_at: number | null }).indexed_at
+    expect(indexedAtBefore).toEqual(expect.any(Number))
+
+    await writeFile(join(root, 'app.ts'), 'export function main() { helper() }\nexport function helper() { return 2 }\n')
+    const modified = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'modified')
+    expect(modified.isError ? undefined : modified.value).toMatchObject({
+      operation: 'search', freshness: { stale_files: 1, stale_files_truncated: false },
+    })
+    expect(resultText(modified)).toContain('[graph freshness] 1 indexed file changed on disk or went missing since indexing.')
+
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const reindexed = await callIndexTool(ctx, owner)
+    expect(reindexed.isError).toBe(false)
+    const refreshed = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'refreshed')
+    expect(refreshed.isError ? undefined : refreshed.value).toMatchObject({ operation: 'search' })
+    expect(refreshed.isError ? undefined : refreshed.value).not.toHaveProperty('freshness')
+    expect(resultText(refreshed)).not.toContain('[graph freshness]')
+    const statusAfter = await call(ctx, owner, { operation: 'status' }, 'status-after')
+    const indexedAtAfter = statusAfter.isError
+      ? undefined
+      : (statusAfter.value as { indexed_at: number | null }).indexed_at
+    expect(indexedAtAfter).toEqual(expect.any(Number))
+    expect(indexedAtAfter as number).toBeGreaterThan(indexedAtBefore as number)
+
+    await rm(join(root, 'app.ts'))
+    const deleted = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'deleted')
+    expect(deleted.isError ? undefined : deleted.value).toMatchObject({
+      operation: 'search', freshness: { stale_files: 1, stale_files_truncated: false },
+    })
+    expect(resultText(deleted)).toContain('[graph freshness] 1 indexed file changed on disk or went missing since indexing.')
+    const reindexedAfterDelete = await callIndexTool(ctx, owner)
+    expect(reindexedAfterDelete.isError).toBe(false)
+    expect(resultText(reindexedAfterDelete)).toContain('0 files indexed')
+    const afterDelete = await call(ctx, owner, { operation: 'search', query: 'helper' }, 'after-delete')
+    expect(afterDelete.isError ? undefined : afterDelete.value).toMatchObject({ operation: 'search' })
+    expect(afterDelete.isError ? undefined : afterDelete.value).not.toHaveProperty('freshness')
+    const finalStatus = await call(ctx, owner, { operation: 'status' }, 'final-status')
+    expect(finalStatus.isError ? undefined : finalStatus.value).toMatchObject({
+      operation: 'status', stale_file_count: 0, stale_file_count_truncated: false,
+    })
   }, 30_000)
 })

@@ -11,7 +11,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
@@ -37,7 +37,7 @@ import { clearCommandRuns, commandRunHint, recordCommandRun } from '../src/comma
 import { renderStructgraph } from '../src/render.ts'
 import type { StructgraphToolValue } from '../src/schema.ts'
 import { readSlice } from '../src/source.ts'
-import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, readGitChangedPaths } from '../src/changed-files.ts'
+import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from '../src/changed-files.ts'
 import type { GitSpawnPort, GitSpawnSpec } from '../src/changed-files.ts'
 
 const roots: string[] = []
@@ -501,7 +501,7 @@ describe('result rendering', () => {
       related: [], files: [],
     })
     expect(context).toContain('Entry points (1 of 3 shown):')
-    expect(context).toContain('entry points may be incomplete')
+    expect(context).toContain('results may be incomplete')
     expect(renderStructgraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], total: 3, truncated: true, related: [], files: [],
     })).toContain('(1 of 3 shown)')
@@ -852,6 +852,92 @@ describe('result rendering', () => {
     expect(context).toContain('Entry points (1 shown; more may exist):')
   })
 
+  it('renders review fallback without a reason and with affected callers', () => {
+    const fallback = {
+      ...base, operation: 'review', mode: 'changed', source: 'staleness',
+      files: [], hunks: [], hunks_total: 0, hunks_truncated: false,
+      affected: [], tests: null, tests_total: null, tests_truncated: null,
+      skipped: [], skipped_total: null, skipped_truncated: false,
+      untracked: [], untracked_total: null, untracked_truncated: false,
+      symbols_total: 0, symbols_truncated: false, production_count: 0, test_count: 0,
+      total: 0, truncated: false,
+    }
+    const empty = renderStructgraph(fallback as unknown as StructgraphToolValue)
+    expect(empty).toContain('Review fallback (unspecified):')
+    expect(empty).toContain('Changed files from files changed since indexing (git diff unavailable):')
+    expect(empty).toContain('No indexed declarations depend on these changed files')
+    expect(empty).toContain('Indexed test reach: not computed in changed fallback')
+    expect(empty).toContain('Untracked files: unknown (git could not be queried).')
+
+    const affected = { ...symbol, via: 'calls', distance: 1, site: { path: 'app.ts', line: 1 }, route: [] }
+    const withCallers = renderStructgraph({ ...fallback, affected: [affected], total: 1 } as unknown as StructgraphToolValue)
+    expect(withCallers).toContain('Affected by these changes (1):')
+    expect(withCallers).toContain('app.ts:1')
+  })
+
+  it('renders hunk review gaps with absent test metadata and no matched hunks', () => {
+    const risk = {
+      test_metadata: false, exported: true, direct_production: 0, transitive_production: 0,
+      indexed_tests: null, direct_tests: null, transitive_tests: null,
+      direct_callers_without_indexed_test: null, direct_callers_checked: 0,
+      walk_exhausted: false, unresolved_likely_internal: null,
+    }
+    const value = {
+      ...base, operation: 'review', mode: 'hunks', source: 'git',
+      files: [], hunks: [], hunks_total: 0, hunks_truncated: false,
+      affected: [], tests: null, tests_total: null, tests_truncated: null,
+      skipped: [], skipped_total: 0, skipped_truncated: false,
+      untracked: [], untracked_total: 0, untracked_truncated: false,
+      symbols_total: 0, symbols_truncated: false, production_count: 0, test_count: 0,
+      total: 0, truncated: false, risk,
+    }
+    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    expect(text).toContain('  (no hunks matched this path filter)')
+    expect(text).toContain('  (no files with hunks matched this path filter)')
+    expect(text).toContain('No direct caller in the index reaches these matched declarations')
+    expect(text).toContain('Reachable indexed tests: unavailable (test metadata is absent from this graph).')
+    expect(text).toContain('test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero')
+    expect(text).toContain('unresolved likely-internal call sites are not recorded in this graph')
+    expect(text).toContain('Hunk matching uses indexed line ranges')
+
+    const affected = { ...symbol, via: 'calls', distance: 1, site: { path: 'app.ts', line: 1 }, route: [] }
+    const withCallers = renderStructgraph({ ...value, affected: [affected], total: 1 } as unknown as StructgraphToolValue)
+    expect(withCallers).toContain('Direct callers (test metadata absent; production/test cannot be separated) (1):')
+  })
+
+  it('renders sparse hunks, capped test reach and the walk-budget lower bound', () => {
+    const risk = {
+      test_metadata: true, exported: true, direct_production: 1, transitive_production: 1,
+      indexed_tests: 1, direct_tests: 1, transitive_tests: 0,
+      direct_callers_without_indexed_test: 0, direct_callers_checked: 1,
+      walk_exhausted: false, unresolved_likely_internal: 0,
+    }
+    const affected = { ...symbol, via: 'calls', distance: 1, site: { path: 'app.ts', line: 1 }, route: [] }
+    const cover = { ...symbol, name: 'coversMain', path: 'tests/app.spec.ts', is_test: true, via: 'calls', distance: 1, site: { path: 'tests/app.spec.ts', line: 1 }, route: [] }
+    const value = {
+      ...base, operation: 'review', mode: 'hunks', source: 'git',
+      files: [], hunks: [
+        { path: 'a.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: 'x' },
+        { path: 'b.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1 },
+      ], hunks_total: 2, hunks_truncated: false,
+      affected: [affected], tests: [cover], tests_total: null, tests_truncated: true,
+      skipped: [], skipped_total: 0, skipped_truncated: false,
+      untracked: [], untracked_total: 0, untracked_truncated: false,
+      symbols_total: 0, symbols_truncated: false, production_count: 1, test_count: 1,
+      total: 1, truncated: false, risk,
+    }
+    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    expect(text).toContain('  a.ts:')
+    expect(text).toContain('  b.ts  old 1+1 -> new 1+1')
+    expect(text).toContain('    (hunk source not included)')
+    expect(text).toContain('Direct production callers (1):')
+    expect(text).toContain('Reachable indexed tests (1 of 1 shown):')
+    expect(text).toContain('(test reach is capped or the walk budget was reached; counts are lower bounds)')
+
+    const lower = renderStructgraph({ ...value, tests: [], tests_total: 0, tests_truncated: true } as unknown as StructgraphToolValue)
+    expect(lower).toContain('The walk budget was reached, so this is a lower bound.')
+  })
+
   it('renders status file issues with missing or empty reason counts', () => {
     const baseStatus = {
       ...base, operation: 'status' as const, indexed: true, file_count: 1, symbol_count: 1,
@@ -922,6 +1008,16 @@ describe('the tool plugin', () => {
       tests: [{ node: graphNode({ name: 'testDep', filePath: 'tests/app.spec.ts', isTest: true }), distance: 1, via: 'calls' }],
       total: 1, truncated: false, ambiguous: false, candidates: [],
     },
+    explain: {
+      kind: 'explain', subject: graphNode({ signature: 'main(): void', docstring: 'Entry point.' }),
+      ambiguous: false, candidates: [], testMetadata: true,
+      callers: [relation], callersTotal: 1,
+      testCallers: [], testCallersTotal: 0,
+      callees: [relation], calleesTotal: 1,
+      testCallees: [], testCalleesTotal: 0,
+      tests: [{ node: graphNode({ name: 'testDep', filePath: 'tests/app.spec.ts', isTest: true }), distance: 1, via: 'calls' }],
+      testsTotal: 1, testsTruncated: false,
+    },
     trace: {
       kind: 'trace', from: graphNode(), to: graphNode({ name: 'far' }),
       paths: [[{ node: graphNode() }, { node: graphNode({ name: 'far' }), edge: relation.edge }]],
@@ -941,7 +1037,28 @@ describe('the tool plugin', () => {
       kind: 'unresolved', total: 1, truncated: false, likelyInternalTotal: 1,
       sites: [{ file: 'caller.ts', line: 4, column: 2, name: 'helper', source: 'fn:main', likelyExternal: false }],
     },
+    overview: {
+      kind: 'overview', testMetadata: true, scope: 'production',
+      graphFiles: 1, graphNodes: 1, graphEdges: 0, files: 1, symbols: 1, exported: 1,
+      modules: [{
+        module: '.', files: 1, symbols: 1, exported: 1,
+        outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0,
+        inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0,
+      }],
+      moduleTotal: 1, modulesTruncated: false,
+      hubs: [{
+        name: 'main', qualifiedName: 'main', kind: 'function', filePath: 'app.ts', startLine: 1,
+        exported: true, incoming: 0, incomingCalls: 0, outgoing: 0,
+      }],
+      hubTotal: 1, hubsTruncated: false, limit: 20,
+      unresolvedTotal: 0, unresolvedLikelyInternal: 0,
+      tests: { files: 0, symbols: 0, productionTargets: 0, edges: 0 },
+    },
   }
+  const healthyStatus = (root: string): Record<string, unknown> => ({
+    kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+    languages: [], formatVersion: 4, indexedAt: 1, staleFileCount: 0, staleFileCountTruncated: false,
+  })
   const seen: StructgraphRequest[] = []
   const indexed: string[] = []
   const indexReport: StructgraphIndexReport = {
@@ -1087,6 +1204,34 @@ describe('the tool plugin', () => {
       .toContain('Use structgraph for structural questions')
   })
 
+  it('gives each tool only its own output schema and keeps the combined export', async () => {
+    const root = await workspace()
+    const ctx = await mount(root)
+    const querySchema = ctx.tools.get('structgraph')?.output.schema
+    const indexSchema = ctx.tools.get('structgraph_index')?.output.schema
+    expect(querySchema).toBeDefined()
+    expect(indexSchema).toBeDefined()
+    type Member = { properties?: Record<string, { const?: string }> }
+    const queryMembers = (querySchema as unknown as { oneOf: Member[] }).oneOf
+    const indexMembers = (indexSchema as unknown as { oneOf: Member[] }).oneOf
+    expect(queryMembers).toHaveLength(18)
+    expect(queryMembers.every(member => member.properties?.operation?.const !== 'index')).toBe(true)
+    expect(indexMembers).toHaveLength(2)
+    expect(indexMembers.every(member => member.properties?.operation?.const === 'index')).toBe(true)
+    expect(ToolStructgraph.STRUCTGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(18)
+    expect(ToolStructgraph.STRUCTGRAPH_INDEX_OUTPUT_SCHEMA.oneOf).toHaveLength(2)
+    expect(ToolStructgraph.STRUCTGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(20)
+    const queryValue = { operation: 'status', project_path: root, indexed: false }
+    const indexValue = {
+      operation: 'index', project_path: root, files_indexed: 1, files_skipped: 0, files_minified: 0,
+      symbol_count: 1, edge_count: 0, unresolved_count: 0, unresolved_likely_internal_count: 0, languages: [],
+    }
+    expect(validateJsonSchemaValue(querySchema!, queryValue)).toEqual([])
+    expect(validateJsonSchemaValue(querySchema!, indexValue).length).toBeGreaterThan(0)
+    expect(validateJsonSchemaValue(indexSchema!, indexValue)).toEqual([])
+    expect(validateJsonSchemaValue(indexSchema!, queryValue).length).toBeGreaterThan(0)
+  })
+
   it('rejects "index" as an operation on the query tool', async () => {
     const root = await workspace()
     const ctx = await mount(root)
@@ -1129,7 +1274,7 @@ describe('the tool plugin', () => {
     const section = assembly.sections.find(entry => entry.name === 'tool:structgraph')
     expect(section?.text).toContain('Use structgraph for structural questions')
     expect(section?.text).toContain(
-      `The code graph for ${root} was built 2026-11-03T01:57Z from 12 files: 40 declarations, 30 relationships. 3 generated files were left out.`,
+      `A code graph is available for ${root}. Call structgraph status for counts, freshness and engine details.`,
     )
   })
 
@@ -1539,6 +1684,12 @@ describe('the tool plugin', () => {
 
   it.each([
     ['maxSourceFiles', { maxSourceFiles: 0 }],
+    ['reviewBriefRenderChars', { reviewBriefRenderChars: 0 }],
+    ['reviewBriefJsonChars', { reviewBriefJsonChars: 0 }],
+    ['explainBriefRenderChars', { explainBriefRenderChars: 0 }],
+    ['explainBriefJsonChars', { explainBriefJsonChars: 0 }],
+    ['outputBudgetRenderChars', { outputBudgetRenderChars: 0 }],
+    ['outputBudgetJsonChars', { outputBudgetJsonChars: 0 }],
     ['timeoutMs', { timeoutMs: 0 }],
     ['indexTimeoutMs', { indexTimeoutMs: 0 }],
     ['backgroundIndexThreshold', { backgroundIndexThreshold: 0 }],
@@ -2020,6 +2171,662 @@ describe('the tool plugin', () => {
       expect(text).toContain('tests/a.spec.ts:1  function testCaller (test)  [2 hops, via calls]')
       expect(text).toContain('route: main → wrapped → testCaller')
     })
+    it('parses zero-context hunks into new-side spans and reports unmappable blocks', () => {
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts',
+        'index 111..222 100644',
+        '--- a/src/a.ts',
+        '+++ b/src/a.ts',
+        '@@ -10,2 +10,3 @@ function a()',
+        '@@ -20 +21 @@',
+        '@@ -30,0 +31 @@',
+        'diff --git a/src/new.ts b/src/new.ts',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/src/new.ts',
+        '@@ -0,0 +1,2 @@',
+        'diff --git a/src/gone.ts b/src/gone.ts',
+        'deleted file mode 100644',
+        '--- a/src/gone.ts',
+        '+++ /dev/null',
+        '@@ -1 +0,0 @@',
+        'diff --git a/img.png b/img.png',
+        'Binary files a/img.png and b/img.png differ',
+        'diff --git a/old.ts b/new.ts',
+        'similarity index 90%',
+        'rename from old.ts',
+        'rename to new.ts',
+        'diff --git a/mode.ts b/mode.ts',
+        'old mode 100644',
+        'new mode 100755',
+        'diff --git a/bad.ts b/bad.ts',
+        '--- a/bad.ts',
+        '+++ b/bad.ts',
+        '@@ broken header',
+        'diff --git a/weird.ts b/weird.ts',
+        '--- weird.ts',
+        '+++ weird.ts',
+        '@@ -1 +1 @@',
+        'diff --git old.ts b/odd.ts',
+        '--- old.ts',
+        '+++ b/odd.ts',
+        '@@ -1 +1 @@',
+        'diff --git malformed-without-second-path',
+        '...',
+        '@@ -1 +1 @@',
+        'diff --git a/dup.ts b/dup.ts',
+        '--- a/dup.ts',
+        '+++ b/dup.ts',
+        '@@ -1 +1 @@',
+        'diff --git a/dup.ts b/dup.ts',
+        '--- a/dup.ts',
+        '+++ b/dup.ts',
+        '@@ -5,2 +5,2 @@',
+        'diff --git a/del.ts b/del.ts',
+        '--- a/del.ts',
+        '+++ b/del.ts',
+        '@@ -1,2 +0,0 @@',
+        'diff --git a/src/a.ts b/src/a.ts',
+        '--- a/src/a.ts',
+        '+++ b/src/a.ts',
+        '@@ -40 +40 @@',
+      ].join('\n')
+      const parsed = parseUnifiedDiff(diff)
+      expect(parsed.files).toEqual([
+        { path: 'src/a.ts', spans: [{ start: 10, end: 12 }, { start: 21, end: 21 }, { start: 31, end: 31 }, { start: 40, end: 40 }] },
+        { path: 'src/new.ts', spans: [{ start: 1, end: 2 }] },
+        { path: 'weird.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'odd.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'dup.ts', spans: [{ start: 1, end: 1 }, { start: 5, end: 6 }] },
+        { path: 'del.ts', spans: [{ start: 1, end: 1 }] },
+      ])
+      expect(parsed.hunks[0]).toEqual({ path: 'src/a.ts', oldStart: 10, oldLines: 2, newStart: 10, newLines: 3 })
+      expect(parsed.hunks[1]).toEqual({ path: 'src/a.ts', oldStart: 20, oldLines: 1, newStart: 21, newLines: 1 })
+      expect(parsed.hunks.find(hunk => hunk.path === 'src/new.ts')).toEqual({ path: 'src/new.ts', oldStart: 0, oldLines: 0, newStart: 1, newLines: 2 })
+      expect(parsed.hunks.find(hunk => hunk.path === 'del.ts')).toEqual({ path: 'del.ts', oldStart: 1, oldLines: 2, newStart: 0, newLines: 0 })
+      expect(parsed.skipped).toEqual([
+        { path: 'src/gone.ts', reason: 'deleted' },
+        { path: 'img.png', reason: 'binary' },
+        { path: 'new.ts', reason: 'rename' },
+        { path: 'mode.ts', reason: 'hunkless' },
+        { path: 'bad.ts', reason: 'unparsed' },
+      ])
+      expect(parseUnifiedDiff('')).toEqual({ files: [], hunks: [], skipped: [] })
+      expect(parseUnifiedDiff('leading text\n@@ -1 +1 @@\n')).toEqual({ files: [], hunks: [], skipped: [] })
+    })
+
+    it('reads a review diff through git and refuses clipped, failed or cancelled output', async () => {
+      const root = '/workspace'
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts',
+        '--- a/src/a.ts',
+        '+++ b/src/a.ts',
+        '@@ -3 +3 @@',
+      ].join('\n')
+      const { port, specs } = gitPort([{ text: diff }, { text: 'notes.txt\0new.ts\0' }])
+      const review = await readGitReview(port, root)
+      expect(review).toEqual({
+        files: [{ path: 'src/a.ts', spans: [{ start: 3, end: 3 }] }],
+        hunks: [{ path: 'src/a.ts', oldStart: 3, oldLines: 1, newStart: 3, newLines: 1 }],
+        skipped: [],
+        untracked: ['notes.txt', 'new.ts'],
+      })
+      expect(specs.map(spec => spec.argv)).toEqual([
+        ['git', '-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--unified=0', '--no-renames', '--relative', 'HEAD', '--'],
+        ['git', 'ls-files', '--others', '--exclude-standard', '-z'],
+      ])
+      expect(await readGitReview(null, root)).toBeUndefined()
+      expect(await readGitReview({}, root)).toBeUndefined()
+      const aborted = new AbortController()
+      aborted.abort()
+      const { port: preAborted, specs: noSpecs } = gitPort([])
+      expect(await readGitReview(preAborted, root, aborted.signal)).toBeUndefined()
+      expect(noSpecs).toHaveLength(0)
+      expect(await readGitReview(gitPort([{ text: diff, exitCode: 1 }]).port, root)).toBeUndefined()
+      expect(await readGitReview(gitPort([{ text: diff }, { text: 'x\0', lossy: true }]).port, root)).toBeUndefined()
+      expect(await readGitReview(gitPort([{ text: diff, lossy: true }]).port, root)).toBeUndefined()
+      expect(await readGitReview(gitPort([{ noStdout: true }]).port, root)).toBeUndefined()
+    })
+
+    function graphRisk(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        testMetadata: true, directProduction: 1, transitiveProduction: 2,
+        indexedTests: 2, directTests: 1, transitiveTests: 1,
+        directCallersWithoutIndexedTest: 1, directCallersChecked: 1, walkExhausted: false,
+        unresolvedLikelyInternal: 3, changedSymbols: 2, changedExported: 1,
+        changedProductionSymbols: 2, symbolsWithoutIndexedTest: 1, ...overrides,
+      }
+    }
+
+    it('runs a hunk-matched review with a shared source budget, explicit omissions and risk', async () => {
+      const root = await workspace({
+        'src/a.ts': 'line1\nline2\nline3\n',
+        'src/new.ts': 'export const n = 1\n',
+        'src/b.ts': 'b\n',
+        'src/caller.ts': 'prodCaller()\n',
+        'tests/a.spec.ts': 'testCaller()\n',
+      })
+      const edited = graphNode({
+        id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
+      })
+      const prodCaller = graphNode({
+        id: StructgraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
+      })
+      const testCaller = graphNode({
+        id: StructgraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
+        filePath: 'tests/a.spec.ts', isTest: true,
+      })
+      const edgeTo = (target: string) => ({
+        source: StructgraphNodeId('fn:edited'), target: StructgraphNodeId(target), kind: 'calls', line: 1,
+      })
+      const reviewAnswer = {
+        kind: 'review',
+        files: [
+          { path: 'src/a.ts', indexed: true, symbols: [edited], spans: [{ start: 1, end: 1 }] },
+          { path: 'src/new.ts', indexed: false, symbols: [], spans: [{ start: 1, end: 1 }] },
+        ],
+        entries: [{
+          node: prodCaller, distance: 1, via: 'calls', edge: edgeTo('fn:prodCaller'),
+          site: { file: 'src/caller.ts', line: 1, column: 0 },
+          path: [{ node: edited }, { node: prodCaller, edge: edgeTo('fn:prodCaller') }],
+        }],
+        total: 1, truncated: false,
+        tests: [{
+          node: testCaller, distance: 1, via: 'calls', edge: edgeTo('fn:testCaller'),
+          site: { file: 'tests/a.spec.ts', line: 1, column: 0 },
+          path: [{ node: edited }, { node: testCaller, edge: edgeTo('fn:testCaller') }],
+        }],
+        testsTotal: 1, testsTruncated: false, productionCount: 1, testCount: 1,
+        risk: graphRisk(),
+      }
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1 +1 @@', '-old', '+line1',
+        'diff --git a/src/missing.ts b/src/missing.ts', '--- a/src/missing.ts', '+++ b/src/missing.ts', '@@ -1 +1 @@', '-a', '+b',
+        'diff --git a/src/deleted.ts b/src/deleted.ts', '--- a/src/deleted.ts', '+++ b/src/deleted.ts', '@@ -1 +0,0 @@', '-gone',
+        'diff --git a/src/new.ts b/src/new.ts', '--- /dev/null', '+++ b/src/new.ts', '@@ -0,0 +1 @@', '+export const n = 1',
+        'diff --git a/src/b.ts b/src/b.ts', '--- a/src/b.ts', '+++ b/src/b.ts', '@@ -1 +1 @@', '-old', '+b',
+        'diff --git a/img.png b/img.png', 'Binary files a/img.png and b/img.png differ',
+      ].join('\n') + '\n'
+      const git = gitPort([{ text: diff }, { text: 'notes.txt\0' }])
+      const ctx = await mount(root, { updateCheck: false, maxTotalSourceChars: 10 }, {
+        subprocess: git.port, answers: { review: reviewAnswer },
+      })
+      const result = await call(ctx, agent(ctx, root), { operation: 'review', depth: 2, limit: 10 })
+      expect(result.isError).toBe(false)
+      const value = result.isError ? undefined : result.value as Record<string, any>
+      expect(value).toMatchObject({
+        operation: 'review', project_path: root, mode: 'hunks', source: 'git',
+        hunks_total: 5, hunks_truncated: false, symbols_total: 1, symbols_truncated: false,
+        production_count: 1, test_count: 1, total: 1, truncated: false,
+        skipped: [{ path: 'img.png', reason: 'binary' }], skipped_total: 1, skipped_truncated: false,
+        untracked: ['notes.txt'], untracked_total: 1, untracked_truncated: false,
+      })
+      expect(value?.hunks).toMatchObject([
+        { path: 'src/a.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: 'line1', code_start_line: 1 },
+        { path: 'src/missing.ts', source_omitted: 'unreadable' },
+        { path: 'src/deleted.ts', source_omitted: 'deletion_only' },
+        { path: 'src/new.ts', code_start_line: 1, code_truncated: true },
+        { path: 'src/b.ts', source_omitted: 'budget' },
+      ])
+      expect(value?.hunks[3].code).toHaveLength(5)
+      expect(value?.hunks[3]).not.toHaveProperty('source_omitted')
+      expect(value?.files[1]).toMatchObject({ path: 'src/new.ts', indexed: false, symbols: [], symbols_total: 0, symbols_truncated: false })
+      expect(value?.affected[0]).toMatchObject({ name: 'prodCaller', distance: 1 })
+      expect(value?.affected[0].site_code).toBeUndefined()
+      expect(value?.tests[0]).toMatchObject({ name: 'testCaller', is_test: true, distance: 1 })
+      expect(value?.tests[0].site_code).toBeUndefined()
+      expect(value?.risk).toMatchObject({
+        test_metadata: true, changed_symbols: 2, changed_exported: 1, changed_production_symbols: 2,
+        symbols_without_indexed_test: 1, indexed_tests: 2, direct_callers_without_indexed_test: 1,
+        unresolved_likely_internal: 3,
+      })
+      const reviewRequest = seen.find(request => request.operation === 'review')
+      expect(reviewRequest).toMatchObject({ operation: 'review', projectRoot: root, depth: 2, limit: 10 })
+      expect((reviewRequest as { files?: unknown }).files).toEqual([
+        { path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'src/missing.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'src/deleted.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'src/new.ts', spans: [{ start: 1, end: 1 }] },
+        { path: 'src/b.ts', spans: [{ start: 1, end: 1 }] },
+      ])
+      const text = resultText(result)
+      expect(text).toContain(`Review for ${root} (hunk-matched; zero-context new-side line spans):`)
+      expect(text).toContain('Hunks (5):')
+      expect(text).toContain('src/a.ts  old 1+1 -> new 1+1')
+      expect(text).toContain('    (hunk source unavailable: the file could not be read)')
+      expect(text).toContain('    (deletion-only hunk; anchored at new-side deletion point line 1; matching may hit an adjacent declaration)')
+      expect(text).toContain('    (hunk source truncated; narrow the review or raise max_source_chars)')
+      expect(text).toContain('    (hunk source omitted: source budget spent; narrow the review or raise max_source_chars)')
+      expect(text).toContain('Intersecting declarations: 1 across 2 files.')
+      expect(text).toContain('Direct production callers (1):')
+      expect(text).toContain('Reachable indexed tests (1):')
+      expect(text).toContain('call site src/caller.ts:1:0: (source not included — the call-site source budget is spent or the file could not be read)')
+      expect(text).toContain('call site tests/a.spec.ts:1:0: (source not included — the call-site source budget is spent or the file could not be read)')
+      expect(text).not.toContain('prodCaller()')
+      expect(text).not.toContain('testCaller()')
+      expect(text).toContain('no indexed test reaches 1 of 1 checked direct production dependents (1 total; at most 20 checked)')
+      expect(text).toContain('Graph-only risk:')
+      expect(text).toContain('Hunk matching uses indexed line ranges:')
+      expect(text).toContain('Skipped tracked changes:')
+      expect(text).toContain('Untracked files — no diff hunks, so not matched here:')
+    })
+
+    it('caps review hunks and intersecting declarations while keeping totals and full opt-in', async () => {
+      const root = await workspace({ 'src/a.ts': 'a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\n' })
+      const symbols = Array.from({ length: 12 }, (_, index) => graphNode({
+        id: StructgraphNodeId(`fn:s${index}`), name: `s${index}`, qualifiedName: `s${index}`, filePath: 'src/a.ts',
+      }))
+      const reviewAnswer = {
+        kind: 'review',
+        files: [{ path: 'src/a.ts', indexed: true, symbols, spans: [{ start: 1, end: 3 }] }],
+        entries: [], total: 0, truncated: false, tests: [], testsTotal: 0, testsTruncated: false,
+        productionCount: 0, testCount: 0, risk: graphRisk({
+          directProduction: 0, transitiveProduction: 0, indexedTests: 0, directTests: 0, transitiveTests: 0,
+          directCallersWithoutIndexedTest: 0, directCallersChecked: 0, changedSymbols: 12, changedExported: 12,
+          changedProductionSymbols: 12, symbolsWithoutIndexedTest: 12, unresolvedLikelyInternal: 0,
+        }),
+      }
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1,3 +1,3 @@', '--- a', '+++ b',
+        '@@ -8,2 +8,2 @@', '--- c', '+++ d',
+      ].join('\n') + '\n'
+      const git = gitPort([
+        { text: diff }, { text: '' },
+        { text: diff }, { text: '' },
+        { text: diff }, { text: '' },
+      ])
+      const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
+      const owner = agent(ctx, root)
+      const first = await call(ctx, owner, { operation: 'review', limit: 1 }, 'review-default')
+      const firstValue = valueOf(first)
+      expect(firstValue).toMatchObject({ hunks_total: 2, hunks_truncated: true, symbols_total: 12, symbols_truncated: true })
+      expect((firstValue.hunks as unknown[])).toHaveLength(1)
+      expect((firstValue.files as { symbols: unknown[] }[])[0].symbols).toHaveLength(10)
+      const firstText = resultText(first)
+      expect(firstText).toContain('Hunks (1 of 2 shown):')
+      expect(firstText).toContain('1 more hunks not shown; raise limit. Callers, reachable tests and risk cover all parsed hunks.')
+      expect(firstText).toContain('Intersecting declarations: 12 across 1 file (per-file lists capped; pass include_symbols: "full" to expand).')
+      expect(firstText).toContain('(showing 10 of 12 intersecting declarations; pass include_symbols: "full" to list all)')
+      expect(firstText).toContain('No direct production caller in the index reaches these matched declarations within the searched depth.')
+      expect(firstText).toContain('No indexed test reaches these matched declarations within the searched depth.')
+      expect(firstText).not.toContain('no indexed test reaches 0 of')
+
+      const second = await call(ctx, owner, { operation: 'review', limit: 1, include_symbols: 'full' }, 'review-full')
+      const secondValue = valueOf(second)
+      expect(secondValue).toMatchObject({ symbols_total: 12, symbols_truncated: false })
+      expect((secondValue.files as { symbols: unknown[] }[])[0].symbols).toHaveLength(12)
+      expect(resultText(second)).not.toContain('pass include_symbols: "full" to list all')
+
+      const third = await call(ctx, owner, { operation: 'review', limit: 1, include_symbols: false }, 'review-omitted')
+      const thirdValue = valueOf(third)
+      expect(thirdValue).toMatchObject({ symbols_total: 12, symbols_truncated: true })
+      expect((thirdValue.files as { symbols: unknown[] }[])[0].symbols).toEqual([])
+      expect(resultText(third)).toContain('(12 intersecting declarations omitted; pass include_symbols: "full" to list them)')
+      expect(seen.filter(request => request.operation === 'review')).toHaveLength(3)
+    })
+
+    it('falls back to whole-file changed semantics with an explicit reason and known lists', async () => {
+      const emptyRoot = await workspace()
+      const emptyChanged = {
+        kind: 'changed', source: 'git', files: [], entries: [], total: 0, truncated: false,
+        ambiguous: false, candidates: [], productionCount: 0, testCount: 0,
+      }
+      const emptyGit = gitPort([{ text: '' }, { text: '' }])
+      const emptyCtx = await mount(emptyRoot, { updateCheck: false }, {
+        subprocess: emptyGit.port, answers: { changed: emptyChanged },
+      })
+      const emptyResult = await call(emptyCtx, agent(emptyCtx, emptyRoot), { operation: 'review' })
+      expect(emptyResult.isError).toBe(false)
+      const emptyValue = valueOf(emptyResult)
+      expect(emptyValue).toMatchObject({
+        mode: 'changed', fallback_reason: 'empty_diff', source: 'git', files: [], hunks: [],
+        hunks_total: 0, hunks_truncated: false, tests: null, tests_total: null, tests_truncated: null,
+        skipped: [], skipped_total: 0, skipped_truncated: false,
+        untracked: [], untracked_total: 0, untracked_truncated: false,
+      })
+      expect(emptyValue).not.toHaveProperty('risk')
+      expect(emptyGit.specs).toHaveLength(2)
+      expect(seen.find(request => request.operation === 'changed')).toMatchObject({
+        operation: 'changed', projectRoot: emptyRoot, files: [], source: 'git',
+      })
+      const emptyText = resultText(emptyResult)
+      expect(emptyText).toContain('Review fallback (empty_diff): precise hunk matching was unavailable, so this uses whole-file changed semantics and is NOT hunk-matched.')
+      expect(emptyText).toContain('Changed files from git diff:')
+      expect(emptyText).toContain('No changed files were reported by git diff or the graph store.')
+      expect(emptyText).toContain('No indexed declarations depend on these changed files within the searched depth.')
+      expect(emptyText).toContain('Indexed test reach: not computed in changed fallback; use tests or impact on a matched symbol.')
+      expect(emptyText).toContain('Untracked files: none reported.')
+      expect(emptyText).not.toContain('Skipped tracked changes')
+
+      const listRoot = await workspace()
+      const skippedPaths = Array.from({ length: 11 }, (_, index) => `img${index}.png`)
+      const untrackedPaths = Array.from({ length: 11 }, (_, index) => `notes${index}.txt`)
+      const listDiff = skippedPaths.map(path => [
+        `diff --git a/${path} b/${path}`, `Binary files a/${path} and b/${path} differ`,
+      ].join('\n')).join('\n') + '\n'
+      const listChanged = {
+        kind: 'changed', source: 'git',
+        files: [{ path: 'img0.png', indexed: false, symbols: [] }],
+        entries: [], total: 0, truncated: false, ambiguous: false, candidates: [], productionCount: 0, testCount: 0,
+      }
+      const listGit = gitPort([{ text: listDiff }, { text: untrackedPaths.map(path => path + '\0').join('') }])
+      const listCtx = await mount(listRoot, { updateCheck: false }, {
+        subprocess: listGit.port, answers: { changed: listChanged },
+      })
+      const listResult = await call(listCtx, agent(listCtx, listRoot), { operation: 'review' })
+      const listValue = valueOf(listResult)
+      expect(listValue).toMatchObject({
+        mode: 'changed', fallback_reason: 'no_hunks', source: 'git',
+        skipped_total: 11, skipped_truncated: true, untracked_total: 11, untracked_truncated: true,
+        production_count: 0, test_count: 0,
+      })
+      expect(listValue.skipped).toHaveLength(10)
+      expect(listValue.untracked).toHaveLength(10)
+      expect((listValue.files as { spans: unknown[] }[])[0].spans).toEqual([])
+      const listRequest = seen.filter(request => request.operation === 'changed').at(-1)
+      expect(listRequest).toMatchObject({
+        operation: 'changed', projectRoot: listRoot, source: 'git',
+        files: [...skippedPaths, ...untrackedPaths],
+      })
+      const listText = resultText(listResult)
+      expect(listText).toContain('Review fallback (no_hunks):')
+      expect(listText).toContain('  img0.png (not indexed)')
+      expect(listText).toContain('    (no indexed declarations)')
+      expect(listText).toContain('Skipped tracked changes (showing first 10):')
+      expect(listText).toContain('  (more skipped paths not shown; review only maps files with usable text hunks)')
+      expect(listText).toContain('Untracked files (showing first 10) — no diff hunks, so not matched here:')
+      expect(listText).toContain('  (more untracked paths not shown; use changed or explore for whole files)')
+
+      const failRoot = await workspace()
+      const failChanged = {
+        kind: 'changed', source: 'staleness', files: [], entries: [], total: 0, truncated: false,
+        ambiguous: false, candidates: [], productionCount: 0, testCount: 0, risk: graphRisk({
+          testMetadata: false, directProduction: null, transitiveProduction: null, indexedTests: null,
+          directTests: null, transitiveTests: null, directCallersWithoutIndexedTest: null,
+          directCallersChecked: 0, changedSymbols: 0, changedExported: 0, changedProductionSymbols: null,
+          symbolsWithoutIndexedTest: null, unresolvedLikelyInternal: null,
+        }),
+      }
+      const failGit = gitPort([{ exitCode: 1 }, { exitCode: 1 }])
+      const failCtx = await mount(failRoot, { updateCheck: false }, {
+        subprocess: failGit.port, answers: { changed: failChanged },
+      })
+      const failResult = await call(failCtx, agent(failCtx, failRoot), { operation: 'review' })
+      const failValue = valueOf(failResult)
+      expect(failValue).toMatchObject({
+        mode: 'changed', fallback_reason: 'git_unavailable', source: 'staleness',
+        skipped: [], skipped_total: null, skipped_truncated: false,
+        untracked: [], untracked_total: null, untracked_truncated: false,
+      })
+      expect(failValue.risk).toMatchObject({ test_metadata: false, unresolved_likely_internal: null })
+      expect(failGit.specs).toHaveLength(2)
+      const failRequest = seen.filter(request => request.operation === 'changed').at(-1)
+      expect(failRequest).toMatchObject({ operation: 'changed', projectRoot: failRoot })
+      expect(failRequest).not.toHaveProperty('files')
+      expect(failRequest).not.toHaveProperty('source')
+      const failText = resultText(failResult)
+      expect(failText).toContain('Review fallback (git_unavailable):')
+      expect(failText).toContain('Changed files from files changed since indexing (git diff unavailable):')
+      expect(failText).toContain('Untracked files: unknown (git could not be queried).')
+      expect(failText).toContain('test metadata is absent from this graph')
+      expect(failText).not.toContain('Skipped tracked changes')
+    })
+
+    it('filters review hunks, skipped and untracked paths to the supplied scope', async () => {
+      const root = await workspace({ 'src/a.ts': 'a\n', 'tests/a.spec.ts': 't\n' })
+      const edited = graphNode({
+        id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
+      })
+      const reviewAnswer = {
+        kind: 'review',
+        files: [{ path: 'src/a.ts', indexed: true, symbols: [edited], spans: [{ start: 1, end: 1 }] }],
+        entries: [], total: 0, truncated: false, tests: [], testsTotal: 0, testsTruncated: false,
+        productionCount: 0, testCount: 0, risk: graphRisk({
+          directProduction: 0, transitiveProduction: 0, indexedTests: 0, directTests: 0, transitiveTests: 0,
+          directCallersWithoutIndexedTest: 0, directCallersChecked: 0, changedSymbols: 1, changedExported: 1,
+          changedProductionSymbols: 1, symbolsWithoutIndexedTest: 1, unresolvedLikelyInternal: 0,
+        }),
+      }
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1 +1 @@', '-a', '+a',
+        'diff --git a/tests/a.spec.ts b/tests/a.spec.ts', '--- a/tests/a.spec.ts', '+++ b/tests/a.spec.ts', '@@ -1 +1 @@', '-t', '+t',
+        'diff --git a/img.png b/img.png', 'Binary files a/img.png and b/img.png differ',
+      ].join('\n') + '\n'
+      const git = gitPort([
+        { text: diff }, { text: 'src/a.ts\0tests/a.spec.ts\0notes.txt\0' },
+        { text: diff }, { text: 'src/a.ts\0tests/a.spec.ts\0notes.txt\0' },
+        { text: diff }, { text: 'src/a.ts\0tests/a.spec.ts\0notes.txt\0' },
+      ])
+      const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
+      const owner = agent(ctx, root)
+      const prefix = await call(ctx, owner, { operation: 'review', path: './src/' }, 'review-prefix')
+      const prefixValue = valueOf(prefix)
+      expect(prefixValue).toMatchObject({
+        hunks_total: 1, skipped_total: 0, skipped_truncated: false,
+        untracked: ['src/a.ts'], untracked_total: 1, untracked_truncated: false,
+      })
+      expect((prefixValue.hunks as { path: string }[]).map(hunk => hunk.path)).toEqual(['src/a.ts'])
+      expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
+        operation: 'review', projectRoot: root, path: './src/',
+        files: [{ path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
+      })
+      const prefixText = resultText(prefix)
+      expect(prefixText).toContain('  src/a.ts  old 1+1 -> new 1+1')
+      expect(prefixText).not.toContain('tests/a.spec.ts  old')
+      expect(prefixText).not.toContain('img.png')
+      expect(prefixText).not.toContain('notes.txt')
+
+      const all = await call(ctx, owner, { operation: 'review', path: './' }, 'review-all')
+      const allValue = valueOf(all)
+      expect(allValue).toMatchObject({ hunks_total: 2, skipped_total: 1, untracked_total: 3 })
+      expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
+        files: [
+          { path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
+          { path: 'tests/a.spec.ts', spans: [{ start: 1, end: 1 }] },
+        ],
+      })
+
+      const exact = await call(ctx, owner, { operation: 'review', path: 'src/a.ts' }, 'review-exact')
+      const exactValue = valueOf(exact)
+      expect(exactValue).toMatchObject({ hunks_total: 1, skipped_total: 0, untracked: ['src/a.ts'], untracked_total: 1 })
+      expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
+        path: 'src/a.ts', files: [{ path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
+      })
+    })
+
+    it('falls back with scoped files, callers and opted-in symbol lists', async () => {
+      const root = await workspace({
+        'src/caller.ts': 'prodCaller()\n',
+        'tests/a.spec.ts': 'testCaller()\n',
+        'src/a.ts': 'export function a() {}\n',
+        'src/test.spec.ts': 'export function testEdited() {}\n',
+        'other/x.ts': 'ignored\n',
+      })
+      const editedNodes = Array.from({ length: 12 }, (_, index) => graphNode({
+        id: StructgraphNodeId(`fn:edited${index}`), name: `edited${index}`, qualifiedName: `edited${index}`,
+        filePath: 'src/a.ts', startLine: index + 1, endLine: index + 1,
+      }))
+      const testEdited = graphNode({
+        id: StructgraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
+        filePath: 'src/test.spec.ts', isTest: true,
+      })
+      const prodCaller = graphNode({
+        id: StructgraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
+      })
+      const testCaller = graphNode({
+        id: StructgraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
+        filePath: 'tests/a.spec.ts', isTest: true,
+      })
+      const changedAnswer = {
+        kind: 'changed', source: 'git',
+        files: [
+          { path: 'src/a.ts', indexed: true, symbols: editedNodes },
+          { path: 'src/test.spec.ts', indexed: true, isTest: true, symbols: [testEdited] },
+          { path: 'other/x.ts', indexed: true, symbols: [graphNode({ name: 'ignored', filePath: 'other/x.ts' })] },
+        ],
+        entries: [
+          { node: prodCaller, distance: 1, via: 'calls', site: { file: 'src/caller.ts', line: 1, column: 2 } },
+          { node: testCaller, distance: 1, via: 'calls', site: { file: 'tests/a.spec.ts', line: 1, column: 0 } },
+        ],
+        total: 2, truncated: false, ambiguous: false, candidates: [],
+        // productionCount/testCount are omitted on purpose: the tool derives them from affected.
+      }
+      const diff = [
+        'diff --git a/src/img.png b/src/img.png',
+        'Binary files a/src/img.png and b/src/img.png differ',
+      ].join('\n') + '\n'
+      const git = gitPort([
+        { text: diff }, { text: '' },
+        { text: diff }, { text: '' },
+      ])
+      const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { changed: changedAnswer } })
+      const owner = agent(ctx, root)
+      const full = await call(ctx, owner, { operation: 'review', path: 'src', include_symbols: 'full' }, 'review-fallback-full')
+      const fullValue = valueOf(full)
+      expect(fullValue).toMatchObject({
+        mode: 'changed', fallback_reason: 'no_hunks', source: 'git', tests: null, tests_total: null,
+        symbols_total: 13, symbols_truncated: false, production_count: 1, test_count: 1, total: 2, truncated: false,
+        skipped: [{ path: 'src/img.png', reason: 'binary' }], skipped_total: 1, skipped_truncated: false,
+        files: [
+          { path: 'src/a.ts', symbols_total: 12, symbols_truncated: false },
+          { path: 'src/test.spec.ts', is_test: true, symbols_total: 1, symbols_truncated: false },
+        ],
+        affected: [
+          { name: 'prodCaller', site_code: 'prodCaller()' },
+          { name: 'testCaller', is_test: true, site_code: 'testCaller()' },
+        ],
+      })
+      expect((fullValue.files as { symbols: unknown[] }[])[0]?.symbols).toHaveLength(12)
+      expect(seen.filter(request => request.operation === 'changed').at(-1)).toMatchObject({
+        operation: 'changed', projectRoot: root, path: 'src', files: ['src/img.png'], source: 'git',
+      })
+      const fullText = resultText(full)
+      expect(fullText).toContain('Affected by these changes (2):')
+      expect(fullText).toContain('src/test.spec.ts (test)')
+      expect(fullText).not.toContain('other/x.ts')
+
+      const none = await call(ctx, owner, { operation: 'review', path: 'src', include_symbols: false }, 'review-fallback-none')
+      const noneValue = valueOf(none)
+      expect(noneValue).toMatchObject({
+        symbols_total: 13, symbols_truncated: true,
+        files: [
+          { path: 'src/a.ts', symbols: [], symbols_total: 12, symbols_truncated: true },
+          { path: 'src/test.spec.ts', is_test: true, symbols: [], symbols_total: 1, symbols_truncated: true },
+        ],
+      })
+      expect(resultText(none)).toContain('(12 indexed declarations omitted; pass include_symbols: "full" to list them)')
+    })
+
+    it('marks test files in hunk-matched review answers', async () => {
+      const root = await workspace({ 'tests/a.spec.ts': 'test()\n' })
+      const testEdited = graphNode({
+        id: StructgraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
+        filePath: 'tests/a.spec.ts', isTest: true,
+      })
+      const diff = [
+        'diff --git a/tests/a.spec.ts b/tests/a.spec.ts',
+        '--- a/tests/a.spec.ts',
+        '+++ b/tests/a.spec.ts',
+        '@@ -1 +1 @@',
+      ].join('\n') + '\n'
+      const git = gitPort([{ text: diff }, { text: '' }])
+      const reviewAnswer = {
+        kind: 'review',
+        files: [{ path: 'tests/a.spec.ts', indexed: true, isTest: true, symbols: [testEdited], spans: [{ start: 1, end: 1 }] }],
+        entries: [], total: 0, truncated: false, tests: [], testsTotal: 0, testsTruncated: false,
+        productionCount: 0, testCount: 0,
+        risk: graphRisk({
+          directProduction: 0, transitiveProduction: 0, indexedTests: 0, directTests: 0, transitiveTests: 0,
+          directCallersWithoutIndexedTest: 0, directCallersChecked: 0, changedSymbols: 1, changedExported: 0,
+          changedProductionSymbols: 0, symbolsWithoutIndexedTest: 0, unresolvedLikelyInternal: 0,
+        }),
+      }
+      const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
+      const result = await call(ctx, agent(ctx, root), { operation: 'review' }, 'review-test-file')
+      const value = valueOf(result)
+      expect(value).toMatchObject({ mode: 'hunks', symbols_total: 1, files: [{ path: 'tests/a.spec.ts', is_test: true }] })
+      expect(resultText(result)).toContain('tests/a.spec.ts (test)')
+      expect(resultText(result)).toContain('Intersecting declarations: 1 across 1 file.')
+    })
+
+    it('reduces a large review to a bounded brief and expands it with full and include_symbols', async () => {
+      const line1 = 'a'.repeat(300)
+      const line3 = 'c'.repeat(300)
+      const root = await workspace({ 'src/a.ts': `${line1}\nb\n${line3}\n`, 'src/caller.ts': 'prodCaller()\n', 'tests/a.spec.ts': 'testCaller()\n' })
+      const diff = [
+        'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts',
+        '@@ -1 +1 @@', '-old', '+a', '@@ -3 +3 @@', '-old', '+c',
+      ].join('\n') + '\n'
+      const edited = graphNode({ id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts' })
+      const extraSymbols = Array.from({ length: 11 }, (_, index) => `edited${index + 2}`).map((name) => graphNode({
+        id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: 'src/a.ts', startLine: 2,
+      }))
+      const prodCallers = Array.from({ length: 8 }, (_, index) => graphNode({
+        id: StructgraphNodeId(`fn:prodCaller${index}`), name: `prodCaller${index}`, qualifiedName: `prodCaller${index}`, filePath: 'src/caller.ts',
+      }))
+      const testCallers = Array.from({ length: 5 }, (_, index) => graphNode({
+        id: StructgraphNodeId(`fn:testCaller${index}`), name: `testCaller${index}`, qualifiedName: `testCaller${index}`, filePath: 'tests/a.spec.ts', isTest: true,
+      }))
+      const edgeTo = (target: string) => ({ source: StructgraphNodeId('fn:edited'), target: StructgraphNodeId(target), kind: 'calls', line: 1 })
+      const affectedEntry = (node: ReturnType<typeof graphNode>) => ({
+        node, distance: 1, via: 'calls', edge: edgeTo(node.id),
+        site: { file: node.filePath, line: 1, column: 0 },
+        path: [{ node: edited }, { node, edge: edgeTo(node.id) }],
+      })
+      const reviewAnswer = {
+        kind: 'review',
+        files: [{ path: 'src/a.ts', indexed: true, symbols: [edited, ...extraSymbols], spans: [{ start: 1, end: 1 }, { start: 3, end: 3 }] }],
+        entries: prodCallers.map(affectedEntry),
+        total: 8, truncated: false,
+        tests: testCallers.map(affectedEntry),
+        testsTotal: 5, testsTruncated: false, productionCount: 8, testCount: 5,
+        risk: graphRisk({ directProduction: 8, transitiveProduction: 1, indexedTests: 5, directTests: 2, transitiveTests: 3, directCallersWithoutIndexedTest: 1, directCallersChecked: 8, changedSymbols: 12, changedExported: 12, changedProductionSymbols: 12, symbolsWithoutIndexedTest: 1 }),
+      }
+      const ctxFull = await mount(root, { updateCheck: false }, { subprocess: gitPort([{ text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
+      const fullResult = await call(ctxFull, agent(ctxFull, root), { operation: 'review' }, 'review-brief-full')
+      const fullValue = valueOf(fullResult)
+      expect(fullValue.brief).toBeUndefined()
+      const fullRender = resultText(fullResult).length
+      const fullJson = JSON.stringify(fullValue).length
+      expect(fullRender).toBeGreaterThan(3000)
+      expect(fullJson).toBeGreaterThan(6000)
+      const renderBudget = 3000
+      const jsonBudget = 6000
+      const ctx = await mount(root, { updateCheck: false, reviewBriefRenderChars: renderBudget, reviewBriefJsonChars: jsonBudget }, { subprocess: gitPort([{ text: diff }, { text: '' }, { text: diff }, { text: '' }, { text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
+      const owner = agent(ctx, root)
+      const briefResult = await call(ctx, owner, { operation: 'review' }, 'review-brief-default')
+      const brief = valueOf(briefResult)
+      expect(brief.brief).toBe(true)
+      expect(brief.brief_budget_exceeded).toBeUndefined()
+      expect(resultText(briefResult).length).toBeLessThanOrEqual(renderBudget)
+      expect(JSON.stringify(brief).length).toBeLessThanOrEqual(jsonBudget)
+      expect((brief.files as unknown[]).length).toBe(1)
+      expect((brief.files as any[])[0]).toMatchObject({ path: 'src/a.ts', symbols_total: 12, symbols_truncated: true, spans_total: 2 })
+      expect((brief.files as any[])[0].symbols.length).toBeLessThanOrEqual(2)
+      expect(resultText(briefResult)).toContain('Review brief:')
+      const fullAgain = await call(ctx, owner, { operation: 'review', full: true }, 'review-brief-expanded')
+      const expanded = valueOf(fullAgain)
+      expect(expanded.brief).toBeUndefined()
+      expect((expanded.files as any[])[0].symbols).toHaveLength(10)
+      expect(expanded.affected).toHaveLength(8)
+      expect(expanded.tests).toHaveLength(5)
+      expect(resultText(fullAgain).length).toBeGreaterThan(renderBudget)
+      const omittedResult = await call(ctx, owner, { operation: 'review', include_symbols: false }, 'review-brief-omitted')
+      const omitted = valueOf(omittedResult)
+      expect(omitted.brief).toBe(true)
+      expect((omitted.files as any[])[0].symbols).toEqual([])
+      expect((omitted.files as any[])[0].symbols_truncated).toBe(true)
+      expect(omitted.symbols_truncated).toBe(true)
+      expect(resultText(omittedResult)).toContain('12 intersecting declarations omitted from this brief')
+      const wideCtx = await mount(root, { updateCheck: false, reviewBriefRenderChars: fullRender - 1, reviewBriefJsonChars: fullJson - 1 }, { subprocess: gitPort([{ text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
+      const wideResult = await call(wideCtx, agent(wideCtx, root), { operation: 'review', include_symbols: 'full' }, 'review-brief-wide-symbols')
+      const wide = valueOf(wideResult)
+      expect(wide.brief).toBe(true)
+      expect((wide.files as any[])[0].symbols).toHaveLength(12)
+      expect((wide.files as any[])[0].symbols_truncated).toBe(false)
+      expect(resultText(wideResult).length).toBeLessThanOrEqual(fullRender - 1)
+      expect(JSON.stringify(wide).length).toBeLessThanOrEqual(fullJson - 1)
+    })
   })
 
   describe('background indexing', () => {
@@ -2355,6 +3162,736 @@ describe('the tool plugin', () => {
     ])
     expect(resultText(result)).toContain('call site app.ts:1: alph …')
   })
+
+  it('caps changed file symbols by default and expands or omits them on request', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const nodes = Array.from({ length: 12 }, (_, index) => graphNode({
+      id: StructgraphNodeId(`fn:sym${index}`), name: `sym${index}`, qualifiedName: `sym${index}`,
+    }))
+    const changedAnswer = {
+      kind: 'changed', source: 'staleness', files: [{ path: 'app.ts', indexed: true, symbols: nodes }],
+      entries: [], total: 0, truncated: false, ambiguous: false, candidates: [], productionCount: 0, testCount: 0,
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { changed: changedAnswer } })
+    const owner = agent(ctx, root)
+    type ChangedValue = { files: { path: string; symbols: { name: string }[]; symbols_total: number; symbols_truncated: boolean }[] }
+
+    const capped = await call(ctx, owner, { operation: 'changed' }, 'changed-default')
+    const cappedValue = valueOf(capped) as unknown as ChangedValue
+    expect(cappedValue.files[0]).toMatchObject({ symbols_total: 12, symbols_truncated: true })
+    expect(cappedValue.files[0]!.symbols.map(symbol => symbol.name)).toEqual(nodes.slice(0, 10).map(node => node.name))
+    expect(resultText(capped)).toContain('showing 10 of 12 indexed declarations; pass include_symbols: "full" to list all')
+
+    const full = await call(ctx, owner, { operation: 'changed', include_symbols: 'full' }, 'changed-full')
+    const fullValue = valueOf(full) as unknown as ChangedValue
+    expect(fullValue.files[0]).toMatchObject({ symbols_total: 12, symbols_truncated: false })
+    expect(fullValue.files[0]!.symbols).toHaveLength(12)
+    expect(resultText(full)).toContain('sym11')
+    expect(resultText(full)).not.toContain('showing 10 of 12')
+
+    const omitted = await call(ctx, owner, { operation: 'changed', include_symbols: false }, 'changed-false')
+    const omittedValue = valueOf(omitted) as unknown as ChangedValue
+    expect(omittedValue.files[0]).toMatchObject({ symbols: [], symbols_total: 12, symbols_truncated: true })
+    expect(resultText(omitted)).toContain('(12 indexed declarations omitted; pass include_symbols: "full" to list them)')
+  })
+
+  it('includes docstrings only for single-symbol operations unless explicitly requested', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const docNode = graphNode({ signature: 'main()', docstring: 'Explains the entry point' })
+    const callerNode = graphNode({ name: 'caller', filePath: 'caller.ts', docstring: 'Caller documentation' })
+    const callerRelation = { ...relation, node: callerNode }
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      search: { kind: 'search', nodes: [docNode], total: 1, truncated: false },
+      node: { kind: 'node', node: docNode, incoming: [], outgoing: [], alternatives: [], ambiguous: false, candidates: [] },
+      outline: { kind: 'outline', file: 'app.ts', nodes: [docNode], total: 1, truncated: false },
+      symbol_at: { kind: 'symbol_at', symbol: docNode, ambiguous: false, candidates: [] },
+      callers: { kind: 'callers', subject: docNode, relations: [callerRelation], total: 1, truncated: false },
+    } })
+    const owner = agent(ctx, root)
+    type SymbolValue = { symbols: { docstring?: string }[] }
+    type NodeValue = { symbol: { docstring?: string } }
+    type RelationValue = { relations: { docstring?: string }[] }
+
+    const searchDefault = await call(ctx, owner, { operation: 'search', query: 'main' }, 'search-doc-default')
+    expect((valueOf(searchDefault) as unknown as SymbolValue).symbols[0]?.docstring).toBeUndefined()
+    expect(resultText(searchDefault)).not.toContain('Explains the entry point')
+    const searchOptIn = await call(ctx, owner, { operation: 'search', query: 'main', include_docstrings: true }, 'search-doc-in')
+    expect((valueOf(searchOptIn) as unknown as SymbolValue).symbols[0]?.docstring).toContain('Explains the entry point')
+
+    const nodeDefault = await call(ctx, owner, { operation: 'node', symbol: 'main' }, 'node-doc-default')
+    expect((valueOf(nodeDefault) as unknown as NodeValue).symbol.docstring).toContain('Explains the entry point')
+    const nodeOptOut = await call(ctx, owner, { operation: 'node', symbol: 'main', include_docstrings: false }, 'node-doc-out')
+    expect((valueOf(nodeOptOut) as unknown as NodeValue).symbol.docstring).toBeUndefined()
+
+    const outline = await call(ctx, owner, { operation: 'outline', file: 'app.ts' }, 'outline-doc-default')
+    expect((valueOf(outline) as unknown as SymbolValue).symbols[0]?.docstring).toContain('Explains the entry point')
+    const at = await call(ctx, owner, { operation: 'symbol_at', file: 'app.ts', line: 1 }, 'at-doc-default')
+    expect((valueOf(at) as unknown as NodeValue).symbol.docstring).toContain('Explains the entry point')
+
+    const callersDefault = await call(ctx, owner, { operation: 'callers', symbol: 'main' }, 'callers-doc-default')
+    expect((valueOf(callersDefault) as unknown as RelationValue).relations[0]?.docstring).toBeUndefined()
+    const callersOptIn = await call(ctx, owner, { operation: 'callers', symbol: 'main', include_docstrings: true }, 'callers-doc-in')
+    expect((valueOf(callersOptIn) as unknown as RelationValue).relations[0]?.docstring).toContain('Caller documentation')
+  })
+
+  it('omits healthy freshness from the answer and keeps a stale warning', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const healthy = {
+      kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+      languages: [{ language: 'typescript', fileCount: 1 }], formatVersion: 4, indexedAt: 1,
+      staleFileCount: 0, staleFileCountTruncated: false,
+    }
+    const freshCtx = await mount(root, { updateCheck: false }, { answers: { status: healthy } })
+    const fresh = await call(freshCtx, agent(freshCtx, root), { operation: 'search', query: 'main' }, 'fresh-envelope')
+    expect(valueOf(fresh)).not.toHaveProperty('freshness')
+    expect(resultText(fresh)).not.toContain('graph freshness')
+  })
+
+  it('keeps the freshness envelope when files changed since indexing', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const stale = {
+      kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+      languages: [{ language: 'typescript', fileCount: 1 }], formatVersion: 4, indexedAt: 1,
+      staleFileCount: 2, staleFileCountTruncated: false,
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { status: stale } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'search', query: 'main' }, 'stale-envelope')
+    expect(valueOf(result).freshness).toMatchObject({ stale_files: 2, rebuilding: false, live_rebuild: true })
+    expect(resultText(result)).toContain('graph freshness')
+  })
+
+  it('omits test and generated source from explore by default and includes it on request', async () => {
+    const root = await workspace({
+      'src/a.ts': 'export function a() {}\n', 'src/b.ts': 'export function b() {}\n',
+      'src/c.ts': 'export function c() {}\n', 'src/d.ts': 'export function d() {}\n',
+      'tests/t.spec.ts': 'export function testA() {}\n', 'dist/gen.js': 'function gen() {}\n',
+    })
+    const nodes = [
+      graphNode({ id: StructgraphNodeId('fn:testA'), name: 'testA', qualifiedName: 'testA', filePath: 'tests/t.spec.ts', isTest: true }),
+      graphNode({ id: StructgraphNodeId('fn:gen'), name: 'gen', qualifiedName: 'gen', filePath: 'dist/gen.js' }),
+      graphNode({ id: StructgraphNodeId('fn:a'), name: 'a', qualifiedName: 'a', filePath: 'src/a.ts' }),
+      graphNode({ id: StructgraphNodeId('fn:b'), name: 'b', qualifiedName: 'b', filePath: 'src/b.ts' }),
+      graphNode({ id: StructgraphNodeId('fn:c'), name: 'c', qualifiedName: 'c', filePath: 'src/c.ts' }),
+      graphNode({ id: StructgraphNodeId('fn:d'), name: 'd', qualifiedName: 'd', filePath: 'src/d.ts' }),
+    ]
+    const ctx = await mount(root, { updateCheck: false, maxSourceFiles: 10 }, { answers: {
+      search: { kind: 'search', nodes, total: nodes.length, truncated: false },
+    } })
+    const owner = agent(ctx, root)
+    type ExploreValue = { files: { path: string; code: string | null; source_omitted?: string }[]; files_total: number; files_truncated: boolean; truncated: boolean }
+
+    const result = await call(ctx, owner, { operation: 'explore', query: 'a' }, 'explore-omitted')
+    const value = valueOf(result) as unknown as ExploreValue
+    expect(value).toMatchObject({ files_total: 6, files_truncated: true, truncated: true })
+    expect(value.files.map(file => file.path)).toEqual(['tests/t.spec.ts', 'dist/gen.js', 'src/a.ts'])
+    expect(value.files[0]).toMatchObject({ code: null, source_omitted: 'test' })
+    expect(value.files[1]).toMatchObject({ code: null, source_omitted: 'generated' })
+    expect(value.files[2]?.code).toContain('export function a')
+    expect(resultText(result)).toContain('source omitted (test file; pass include_tests: true to include it)')
+    expect(resultText(result)).toContain('source omitted (generated or vendored path; pass include_generated: true to include it)')
+
+    const included = await call(ctx, owner, {
+      operation: 'explore', query: 'a', include_tests: true, include_generated: true, max_source_files: 6,
+    }, 'explore-included')
+    const includedValue = valueOf(included) as unknown as ExploreValue
+    expect(includedValue).toMatchObject({ files_total: 6, files_truncated: false, truncated: false })
+    expect(includedValue.files).toHaveLength(6)
+    expect(includedValue.files[0]?.code).toContain('export function testA')
+    expect(includedValue.files[1]?.code).toContain('function gen')
+  })
+
+  it('enforces per-file and total source budgets in explore and labels what was omitted', async () => {
+    const longLine = 'x'.repeat(6000)
+    const root = await workspace({
+      'src/a.ts': longLine, 'src/b.ts': longLine, 'src/c.ts': longLine, 'src/d.ts': longLine,
+    })
+    const nodes = ['a', 'b', 'c', 'd'].map(name => graphNode({
+      id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
+    }))
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      search: { kind: 'search', nodes, total: nodes.length, truncated: false },
+    } })
+    const owner = agent(ctx, root)
+    type ExploreValue = { files: { path: string; code: string | null; truncated: boolean; source_omitted?: string }[]; files_total: number; files_truncated: boolean }
+
+    const result = await call(ctx, owner, { operation: 'explore', query: 'x' }, 'explore-budget')
+    const value = valueOf(result) as unknown as ExploreValue
+    expect(value).toMatchObject({ files_total: 4, files_truncated: true })
+    expect(value.files).toHaveLength(3)
+    expect(value.files[0]?.code).toHaveLength(4000)
+    expect(value.files[0]).toMatchObject({ truncated: true })
+    expect(value.files[1]?.code).toHaveLength(4000)
+    expect(value.files[2]).toMatchObject({ code: null, source_omitted: 'budget' })
+    expect(resultText(result)).toContain('(source truncated)')
+    expect(resultText(result)).toContain('source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)')
+    expect(resultText(result)).toContain('1 more matching file not shown; narrow the query or path, or raise max_source_files')
+
+    const all = await call(ctx, owner, { operation: 'explore', query: 'x', max_source_files: 4 }, 'explore-budget-all')
+    const allValue = valueOf(all) as unknown as ExploreValue
+    expect(allValue).toMatchObject({ files_total: 4, files_truncated: false })
+    expect(allValue.files[2]).toMatchObject({ code: null, source_omitted: 'budget' })
+    expect(allValue.files[3]).toMatchObject({ code: null, source_omitted: 'budget' })
+
+    const narrow = await call(ctx, owner, { operation: 'explore', query: 'x', max_source_chars: 100 }, 'explore-budget-chars')
+    const narrowValue = valueOf(narrow) as unknown as ExploreValue
+    expect(narrowValue.files[0]?.code).toHaveLength(100)
+    expect(narrowValue.files[0]).toMatchObject({ truncated: true })
+  })
+
+  it('bounds context source files and exposes the total and expansion hint', async () => {
+    const root = await workspace({
+      'src/a.ts': 'export function a() {}\n', 'src/b.ts': 'export function b() {}\n',
+      'src/c.ts': 'export function c() {}\n', 'src/d.ts': 'export function d() {}\n',
+    })
+    const nodes = ['a', 'b', 'c', 'd'].map(name => graphNode({
+      id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
+    }))
+    const subject = nodes[0]!
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      search: { kind: 'search', nodes, total: nodes.length, truncated: false },
+      callers: { kind: 'callers', subject, relations: [], total: 0, truncated: false },
+      callees: { kind: 'callees', subject, relations: [], total: 0, truncated: false },
+    } })
+    const owner = agent(ctx, root)
+    type ContextValue = { files: { path: string; code: string | null }[]; files_total: number; files_truncated: boolean; truncated: boolean }
+
+    const result = await call(ctx, owner, { operation: 'context', task: 'main' }, 'context-budget')
+    const value = valueOf(result) as unknown as ContextValue
+    expect(value).toMatchObject({ files_total: 4, files_truncated: true, truncated: true })
+    expect(value.files.map(file => file.path)).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts'])
+    expect(value.files.every(file => typeof file.code === 'string')).toBe(true)
+    expect(resultText(result)).toContain('Source files (3 of 4):')
+    expect(resultText(result)).toContain('1 more matching file not shown; narrow the task or path, or raise max_source_files')
+    expect(resultText(result)).toContain('results may be incomplete')
+
+    const all = await call(ctx, owner, { operation: 'context', task: 'main', max_source_files: 4 }, 'context-all')
+    const allValue = valueOf(all) as unknown as ContextValue
+    expect(allValue).toMatchObject({ files_total: 4, files_truncated: false, truncated: false })
+    expect(allValue.files).toHaveLength(4)
+    expect(resultText(all)).toContain('Source files (4):')
+    expect(resultText(all)).not.toContain('more matching file')
+
+    const narrower = await call(ctx, owner, { operation: 'context', task: 'main', max_source_files: 2 }, 'context-two-more')
+    expect(resultText(narrower)).toContain('2 more matching files not shown; narrow the task or path, or raise max_source_files')
+  })
+  it('maps overview to snake_case and renders bounded modules, hubs and test clues', async () => {
+    const root = await workspace({ 'src/a.ts': 'export function alpha() {}\n' })
+    const production = {
+      kind: 'overview', testMetadata: true, scope: 'production',
+      graphFiles: 7, graphNodes: 9, graphEdges: 12,
+      files: 6, symbols: 6, exported: 2,
+      modules: [
+        { module: 'packages/tool', files: 2, symbols: 2, exported: 1, outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 1, outOther: 0, inCalls: 0, inImports: 0, inReferences: 1, inTypeOf: 0, inOther: 0 },
+        { module: '.', files: 1, symbols: 1, exported: 0, outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 1, inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 1, inOther: 0 },
+      ],
+      moduleTotal: 5, modulesTruncated: true,
+      hubs: [
+        { name: 'alpha', qualifiedName: 'src/a.ts:alpha', kind: 'function', filePath: 'src/a.ts', startLine: 1, exported: true, incoming: 2, incomingCalls: 1, outgoing: 2 },
+        { name: 'beta', qualifiedName: 'src/b.ts:beta', kind: 'function', filePath: 'src/b.ts', startLine: 3, exported: false, incoming: 1, incomingCalls: 0, outgoing: 0 },
+      ],
+      hubTotal: 6, hubsTruncated: true, limit: 2,
+      unresolvedTotal: 3, unresolvedLikelyInternal: 1,
+      tests: { files: 1, symbols: 2, productionTargets: 3, edges: 4 },
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { overview: production, status: healthyStatus(root) } })
+    const owner = agent(ctx, root)
+    const result = await call(ctx, owner, { operation: 'overview', limit: 2 }, 'overview-mapped')
+    expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, limit: 2 })
+    const value = valueOf(result)
+    expect(value).toMatchObject({
+      operation: 'overview', project_path: root, test_metadata: true, scope: 'production',
+      graph_files: 7, graph_nodes: 9, graph_edges: 12, files: 6, symbols: 6, exported: 2,
+      module_total: 5, modules_truncated: true, hub_total: 6, hubs_truncated: true, limit: 2,
+      unresolved_total: 3, unresolved_likely_internal: 1,
+      tests: { files: 1, symbols: 2, production_targets: 3, edges: 4 },
+    })
+    expect(value.modules).toEqual([
+      { module: 'packages/tool', files: 2, symbols: 2, exported: 1, out_calls: 1, out_imports: 0, out_references: 0, out_type_of: 1, out_other: 0, in_calls: 0, in_imports: 0, in_references: 1, in_type_of: 0, in_other: 0 },
+      { module: '.', files: 1, symbols: 1, exported: 0, out_calls: 0, out_imports: 0, out_references: 0, out_type_of: 0, out_other: 1, in_calls: 0, in_imports: 0, in_references: 0, in_type_of: 1, in_other: 0 },
+    ])
+    expect(value.hubs).toEqual([
+      { name: 'alpha', qualified_name: 'src/a.ts:alpha', kind: 'function', path: 'src/a.ts', line: 1, exported: true, incoming: 2, incoming_calls: 1, outgoing: 2 },
+      { name: 'beta', qualified_name: 'src/b.ts:beta', kind: 'function', path: 'src/b.ts', line: 3, exported: false, incoming: 1, incoming_calls: 0, outgoing: 0 },
+    ])
+    const text = resultText(result)
+    expect(text).toContain(`Code graph overview for ${root}: 7 files, 9 nodes, 12 relationships.`)
+    expect(text).toContain('Scope: production scope (test declarations excluded) — 6 files, 6 symbols, 2 exported.')
+    expect(text).toContain('Test metadata is present; pass include_tests: true to include test code in modules and hubs.')
+    expect(text).toContain('Modules by symbols (2 of 5 shown) (directory groups; cross-module edges only, contains excluded):')
+    expect(text).toContain('  packages/tool  files 2, symbols 2, exported 1 | out calls/imports/references/type_of/other 1/0/0/1/0 | in calls/imports/references/type_of/other 0/0/1/0/0')
+    expect(text).toContain('  (3 more modules not shown; raise limit for more, up to 200.)')
+    expect(text).toContain('Hubs by incoming edges (2 of 6 shown):')
+    expect(text).toContain('  alpha (function) src/a.ts:1  in 2 (calls 1), out 2')
+    expect(text).toContain('  beta (function) src/b.ts:3  in 1 (calls 0), out 0 (local)')
+    expect(text).toContain('  (4 more symbols not shown; raise limit for more, up to 200.)')
+    expect(text).toContain('Test clues (graph presence only, not coverage): 1 test files, 2 test symbols; 4 resolved test→production edges touch 3 production symbols.')
+    expect(text).toContain('Unresolved call sites: 3 total, 1 likely internal (possible missing edges); fall back to grep/read for those names.')
+    expect(text).toContain('Counts cover resolved graph edges only.')
+  })
+
+  it('renders overview without test metadata, clues or unresolved data as explicit gaps', async () => {
+    const root = await workspace()
+    const empty = {
+      kind: 'overview', testMetadata: false, scope: 'all',
+      graphFiles: 2, graphNodes: 3, graphEdges: 1, files: 2, symbols: 3, exported: 1,
+      modules: [], moduleTotal: 0, modulesTruncated: false,
+      hubs: [], hubTotal: 0, hubsTruncated: false, limit: 20,
+      unresolvedTotal: null, unresolvedLikelyInternal: null, tests: null,
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { overview: empty, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'overview' }, 'overview-empty')
+    const value = valueOf(result)
+    expect(value).toMatchObject({
+      operation: 'overview', test_metadata: false, scope: 'all', tests: null,
+      unresolved_total: null, unresolved_likely_internal: null, modules: [], hubs: [],
+    })
+    const text = resultText(result)
+    expect(text).toContain('Test metadata is absent from this graph, so test and production code cannot be separated; figures cover the whole graph and no test clues are reported.')
+    expect(text).toContain('No indexed files in this scope.')
+    expect(text).toContain('No indexed symbols in this scope.')
+    expect(text).toContain('Test clues: unavailable in this graph.')
+    expect(text).toContain('Unresolved call sites: this graph does not record them.')
+  })
+
+  it('includes test code in overview modules and hubs only when requested', async () => {
+    const root = await workspace()
+    const all = {
+      kind: 'overview', testMetadata: true, scope: 'all',
+      graphFiles: 3, graphNodes: 5, graphEdges: 4, files: 3, symbols: 5, exported: 1,
+      modules: [{ module: 'packages/tool', files: 3, symbols: 5, exported: 1, outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0, inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0 }],
+      moduleTotal: 1, modulesTruncated: false,
+      hubs: [
+        { name: 'alpha', qualifiedName: 'src/a.ts:alpha', kind: 'function', filePath: 'src/a.ts', startLine: 1, exported: true, incoming: 2, incomingCalls: 1, outgoing: 1 },
+        { name: 'tester', qualifiedName: 'tests/t.spec.ts:tester', kind: 'function', filePath: 'tests/t.spec.ts', startLine: 4, exported: false, isTest: true, incoming: 1, incomingCalls: 1, outgoing: 0 },
+      ],
+      hubTotal: 2, hubsTruncated: false, limit: 20,
+      unresolvedTotal: 0, unresolvedLikelyInternal: 0,
+      tests: { files: 1, symbols: 1, productionTargets: 1, edges: 1 },
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { overview: all, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'overview', include_tests: true }, 'overview-tests')
+    expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, includeTests: true, limit: 20 })
+    const value = valueOf(result)
+    expect(value).toMatchObject({ scope: 'all', modules_truncated: false, hubs_truncated: false })
+    expect((value.hubs as { is_test?: boolean }[])[1]?.is_test).toBe(true)
+    const text = resultText(result)
+    expect(text).toContain('Scope: all declarations — 3 files, 5 symbols, 1 exported.')
+    expect(text).toContain('Scope includes test code; pass include_tests: false (the default) for production only.')
+    expect(text).toContain('Modules by symbols (1) (directory groups; cross-module edges only, contains excluded):')
+    expect(text).toContain('Hubs by incoming edges (2):')
+    expect(text).toContain('  tester (function) tests/t.spec.ts:4  in 1 (calls 1), out 0 (local) (test)')
+    expect(text).toContain('Unresolved call sites: 0 total, 0 likely internal (possible missing edges); fall back to grep/read for those names.')
+  })
+
+  it('projects and renders a compact graph-only risk summary for a symbol', async () => {
+    const root = await workspace()
+    const risk = {
+      testMetadata: true, exported: true,
+      directProduction: 2, transitiveProduction: 3,
+      indexedTests: 1, directTests: 0, transitiveTests: 1,
+      directCallersWithoutIndexedTest: 1, directCallersChecked: 2,
+      walkExhausted: false, unresolvedLikelyInternal: 4,
+    }
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { impact: { ...(answers.impact as object), risk }, status: healthyStatus(root) },
+    })
+    const result = await call(ctx, agent(ctx, root), { operation: 'impact', symbol: 'main' })
+    const value = valueOf(result)
+    expect(value.risk).toEqual({
+      test_metadata: true, exported: true,
+      direct_production: 2, transitive_production: 3,
+      indexed_tests: 1, direct_tests: 0, transitive_tests: 1,
+      direct_callers_without_indexed_test: 1, direct_callers_checked: 2,
+      walk_exhausted: false, unresolved_likely_internal: 4,
+    })
+    const text = resultText(result)
+    expect(text).toContain('Risk (within searched depth): exported symbol; direct production dependents 2; transitive production dependents 3; indexed tests 1 (direct 0, transitive 1); no indexed test reaches 1 of 2 checked direct production dependents (2 total; at most 20 checked); unresolved likely-internal call sites 4 (graph-wide).')
+    expect(text).toContain('Graph-only risk: dynamic/unresolved calls and external callers may be missing; no indexed test reaching a symbol or caller is not proof it is untested.')
+    expect(text).not.toContain('Walk budget reached:')
+  })
+
+  it('reports absent test metadata as unknown rather than zero in a risk summary', async () => {
+    const root = await workspace()
+    const risk = {
+      testMetadata: false, exported: false,
+      directProduction: null, transitiveProduction: null,
+      indexedTests: null, directTests: null, transitiveTests: null,
+      directCallersWithoutIndexedTest: null, directCallersChecked: 0,
+      walkExhausted: false, unresolvedLikelyInternal: null,
+    }
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { impact: { ...(answers.impact as object), risk }, status: healthyStatus(root) },
+    })
+    const result = await call(ctx, agent(ctx, root), { operation: 'impact', symbol: 'main' })
+    const value = valueOf(result)
+    expect(value.risk).toEqual({
+      test_metadata: false, exported: false,
+      direct_production: null, transitive_production: null,
+      indexed_tests: null, direct_tests: null, transitive_tests: null,
+      direct_callers_without_indexed_test: null, direct_callers_checked: 0,
+      walk_exhausted: false, unresolved_likely_internal: null,
+    })
+    const text = resultText(result)
+    expect(text).toContain('Risk: local (not exported) symbol; test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero; unresolved likely-internal call sites are not recorded in this graph.')
+    expect(text).toContain('Graph-only risk:')
+  })
+
+  it('renders zero direct dependents once and flags a walk budget as a lower bound', async () => {
+    const root = await workspace()
+    const risk = {
+      testMetadata: true, exported: true,
+      directProduction: 0, transitiveProduction: 0,
+      indexedTests: 1, directTests: 1, transitiveTests: 0,
+      directCallersWithoutIndexedTest: 0, directCallersChecked: 0,
+      walkExhausted: true, unresolvedLikelyInternal: 0,
+    }
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { tests: { ...(answers.tests as object), risk }, status: healthyStatus(root) },
+    })
+    const result = await call(ctx, agent(ctx, root), { operation: 'tests', symbol: 'main' })
+    const text = resultText(result)
+    expect(text).toContain('Risk (within searched depth): exported symbol; direct production dependents 0; transitive production dependents 0; indexed tests 1 (direct 1, transitive 0); unresolved likely-internal call sites 0 (graph-wide).')
+    expect(text.match(/direct production dependents 0/g)).toHaveLength(1)
+    expect(text).toContain('Walk budget reached: fan-in and indexed-test counts are lower bounds, and unchecked dependents are unknown.')
+  })
+
+  it('projects and renders a changed risk summary within the path scope', async () => {
+    const root = await workspace()
+    const risk = {
+      testMetadata: true,
+      directProduction: 1, transitiveProduction: 2,
+      indexedTests: 2, directTests: 1, transitiveTests: 1,
+      directCallersWithoutIndexedTest: 1, directCallersChecked: 1,
+      walkExhausted: false, unresolvedLikelyInternal: null,
+      changedSymbols: 4, changedExported: 2,
+      changedProductionSymbols: 3, symbolsWithoutIndexedTest: 2,
+    }
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { changed: { ...(answers.changed as object), risk }, status: healthyStatus(root) },
+    })
+    const result = await call(ctx, agent(ctx, root), { operation: 'changed', files: ['app.ts'] })
+    const value = valueOf(result)
+    expect(value.risk).toEqual({
+      test_metadata: true,
+      direct_production: 1, transitive_production: 2,
+      indexed_tests: 2, direct_tests: 1, transitive_tests: 1,
+      direct_callers_without_indexed_test: 1, direct_callers_checked: 1,
+      walk_exhausted: false, unresolved_likely_internal: null,
+      changed_symbols: 4, changed_exported: 2,
+      changed_production_symbols: 3, symbols_without_indexed_test: 2,
+    })
+    const text = resultText(result)
+    expect(text).toContain('Risk (within searched depth, path scope): 4 changed declarations (2 exported); no indexed test reaches 2 of 3 changed production symbols; indexed tests reaching changed symbols 2 (direct 1, transitive 1); no indexed test reaches 1 of 1 checked direct production dependents (1 total; at most 20 checked); unresolved likely-internal call sites are not recorded in this graph.')
+    expect(text).toContain('Graph-only risk:')
+  })
+
+  it('reports changed risk without test metadata as unknown', async () => {
+    const root = await workspace()
+    const unknown = {
+      testMetadata: false,
+      directProduction: null, transitiveProduction: null,
+      indexedTests: null, directTests: null, transitiveTests: null,
+      directCallersWithoutIndexedTest: null, directCallersChecked: 0,
+      walkExhausted: false, unresolvedLikelyInternal: 5,
+      changedSymbols: 1, changedExported: 0,
+      changedProductionSymbols: null, symbolsWithoutIndexedTest: null,
+    }
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { changed: { ...(answers.changed as object), risk: unknown }, status: healthyStatus(root) },
+    })
+    const result = await call(ctx, agent(ctx, root), { operation: 'changed' })
+    expect(resultText(result)).toContain('Risk: 1 changed declarations (0 exported); test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero; unresolved likely-internal call sites 5 (graph-wide).')
+  })
+
+  it('maps and renders a compact explain briefing with default docstrings and opt-in neighbours', async () => {
+    const root = await workspace()
+    const risk = {
+      testMetadata: true, exported: true, directProduction: 1, transitiveProduction: 0,
+      indexedTests: 1, directTests: 1, transitiveTests: 0,
+      directCallersWithoutIndexedTest: 0, directCallersChecked: 1,
+      walkExhausted: false, unresolvedLikelyInternal: 2,
+    }
+    const explainAnswer = {
+      kind: 'explain',
+      subject: graphNode({ name: 'target', qualifiedName: 'target', filePath: 'src/lib.ts', startLine: 3, endLine: 9, signature: 'target(input: string): number', docstring: 'The target docs.', isExported: true }),
+      ambiguous: false, candidates: [], testMetadata: true,
+      callers: [{ node: graphNode({ name: 'prodCaller', filePath: 'src/app.ts', docstring: 'Caller docs.' }), edge: { source: StructgraphNodeId('fn:prodCaller'), target: StructgraphNodeId('fn:target'), kind: 'calls', line: 12 }, siteCount: 2 }],
+      callersTotal: 1,
+      testCallers: [{ node: graphNode({ name: 'testCaller', filePath: 'tests/lib.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:testCaller'), target: StructgraphNodeId('fn:target'), kind: 'calls', line: 4 }, siteCount: 1 }],
+      testCallersTotal: 1,
+      callees: [{ node: graphNode({ name: 'prodCallee', filePath: 'src/helper.ts' }), edge: { source: StructgraphNodeId('fn:target'), target: StructgraphNodeId('fn:prodCallee'), kind: 'calls', line: 20 }, siteCount: 1 }],
+      calleesTotal: 1,
+      testCallees: [{ node: graphNode({ name: 'testCallee', filePath: 'tests/helper.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:target'), target: StructgraphNodeId('fn:testCallee'), kind: 'calls', line: 8 }, siteCount: 1 }],
+      testCalleesTotal: 1,
+      tests: [{ node: graphNode({ name: 'coversTarget', filePath: 'tests/lib.spec.ts', isTest: true }), distance: 1, via: 'calls' }],
+      testsTotal: 1, testsTruncated: false,
+      risk,
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { explain: explainAnswer, status: healthyStatus(root) } })
+    const owner = agent(ctx, root)
+    const result = await call(ctx, owner, { operation: 'explain', symbol: 'target', path: 'src/lib.ts', limit: 3 }, 'explain-mapped')
+    expect(result.isError).toBe(false)
+    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'target', path: 'src/lib.ts', limit: 3 })
+    const value = valueOf(result) as Record<string, any>
+    expect(value).toMatchObject({
+      operation: 'explain', project_path: root,
+      symbol: { name: 'target', path: 'src/lib.ts', line: 3, signature: 'target(input: string): number', docstring: 'The target docs.' },
+      ambiguous: false, test_metadata: true,
+      callers_total: 1, callers_truncated: false, test_callers_total: 1, test_callers_truncated: false,
+      callees_total: 1, callees_truncated: false, test_callees_total: 1, test_callees_truncated: false,
+      tests_total: 1, tests_truncated: false, candidates_total: 0, candidates_truncated: false,
+      risk: {
+        test_metadata: true, exported: true, direct_production: 1, transitive_production: 0,
+        indexed_tests: 1, direct_tests: 1, transitive_tests: 0,
+        direct_callers_without_indexed_test: 0, direct_callers_checked: 1,
+        walk_exhausted: false, unresolved_likely_internal: 2,
+      },
+    })
+    expect(value.callers[0]).toMatchObject({ name: 'prodCaller', via: 'calls', site_line: 12, site_count: 2 })
+    expect(value.callers[0].docstring).toBeUndefined()
+    expect(value.test_callers[0]).toMatchObject({ name: 'testCaller', is_test: true, site_line: 4, site_count: 1 })
+    expect(value.test_callees[0]).toMatchObject({ name: 'testCallee', is_test: true, site_line: 8, site_count: 1 })
+    const text = resultText(result)
+    expect(text).toContain('Explain src/lib.ts:3  function target  target(input: string): number:')
+    expect(text).toContain('  The target docs.')
+    expect(text).toContain('Direct production callers (1):')
+    expect(text).toContain('  src/app.ts:1  function prodCaller  [call at src/app.ts:12]  ×2 calls')
+    expect(text).toContain('Direct test callers (1):')
+    expect(text).toContain('  tests/lib.spec.ts:1  function testCaller (test)  [call at tests/lib.spec.ts:4]')
+    expect(text).toContain('Direct production callees (1):')
+    expect(text).toContain('Direct test callees (1):')
+    expect(text).toContain('  tests/helper.spec.ts:1  function testCallee (test)  [call at tests/helper.spec.ts:8]')
+    expect(text).toContain('Reachable indexed tests (1):')
+    expect(text).toContain('Risk (within searched depth): exported symbol;')
+    expect(text).not.toContain('Graph-only risk:')
+    expect(text).toContain('Graph-only briefing: callers and callees are direct calls edges only (not references, imports or instantiates). Dynamic or unresolved calls and external callers may be missing; no indexed test reaching a symbol or caller is not proof it is untested. Use grep/read when a result looks incomplete.')
+    expect(text).not.toContain('Explain brief:')
+
+    const detailed = await call(ctx, owner, { operation: 'explain', symbol: 'target', include_docstrings: true }, 'explain-docstrings')
+    expect((valueOf(detailed) as Record<string, any>).callers[0].docstring).toBe('Caller docs.')
+    const plain = await call(ctx, owner, { operation: 'explain', symbol: 'target', include_docstrings: false }, 'explain-plain')
+    const plainValue = valueOf(plain) as Record<string, any>
+    expect(plainValue.symbol.docstring).toBeUndefined()
+    expect(plainValue.callers[0].docstring).toBeUndefined()
+    expect(resultText(plain)).not.toContain('The target docs.')
+  })
+
+  it('lists ambiguous explain candidates without guessing and forwards path', async () => {
+    const root = await workspace()
+    const runA = graphNode({ id: StructgraphNodeId('fn:runA'), name: 'run', qualifiedName: 'src/a.ts:run', filePath: 'src/a.ts' })
+    const runB = graphNode({ id: StructgraphNodeId('fn:runB'), name: 'run', qualifiedName: 'src/b.ts:run', filePath: 'src/b.ts' })
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      explain: {
+        kind: 'explain', subject: null, ambiguous: true, candidates: [runA, runB], testMetadata: true,
+        callers: [], callersTotal: 0, testCallers: [], testCallersTotal: 0,
+        callees: [], calleesTotal: 0, testCallees: [], testCalleesTotal: 0,
+        tests: [], testsTotal: 0, testsTruncated: false,
+      },
+      status: healthyStatus(root),
+    } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'run' }, 'explain-ambiguous')
+    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'run' })
+    const value = valueOf(result) as Record<string, any>
+    expect(value).toMatchObject({
+      operation: 'explain', symbol: null, ambiguous: true, candidates_total: 2, candidates_truncated: false,
+      callers_total: 0, test_callers_total: 0, callees_total: 0, test_callees_total: 0,
+      tests_total: 0, tests_truncated: false,
+    })
+    expect(value).not.toHaveProperty('risk')
+    expect(value.candidates.map((candidate: { path: string }) => candidate.path)).toEqual(['src/a.ts', 'src/b.ts'])
+    const text = resultText(result)
+    expect(text).toContain('Ambiguous name (2):')
+    expect(text).toContain('  src/a.ts:1  function run')
+    expect(text).toContain('Re-run with "path" set to the file or directory of the declaration you mean; no symbol was guessed.')
+    expect(text).not.toContain('No indexed test reaches')
+    expect(text).not.toContain('Graph-only briefing')
+  })
+
+  it('keeps explain test groups and reach unknown on a graph without test metadata', async () => {
+    const root = await workspace()
+    const unknownRisk = {
+      testMetadata: false, exported: false, directProduction: null, transitiveProduction: null,
+      indexedTests: null, directTests: null, transitiveTests: null,
+      directCallersWithoutIndexedTest: null, directCallersChecked: 0,
+      walkExhausted: false, unresolvedLikelyInternal: null,
+    }
+    const testCallerRelation = { node: graphNode({ name: 'testCaller', filePath: 'tests/app.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:testCaller'), target: StructgraphNodeId('fn:main'), kind: 'calls', line: 8 }, siteCount: 1 }
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      explain: {
+        kind: 'explain', subject: graphNode({ isExported: false }), ambiguous: false, candidates: [], testMetadata: false,
+        callers: [relation, testCallerRelation], callersTotal: 2,
+        testCallers: null, testCallersTotal: null,
+        callees: [], calleesTotal: 0, testCallees: null, testCalleesTotal: null,
+        tests: null, testsTotal: null, testsTruncated: null,
+        risk: unknownRisk,
+      },
+      status: healthyStatus(root),
+    } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-old-graph')
+    const value = valueOf(result) as Record<string, any>
+    expect(value).toMatchObject({
+      test_metadata: false, callers_total: 2, test_callers: null, test_callers_total: null, test_callers_truncated: null,
+      callees_total: 0, test_callees: null, test_callees_total: null, test_callees_truncated: null,
+      tests: null, tests_total: null, tests_truncated: null,
+      risk: { test_metadata: false, exported: false, direct_production: null, indexed_tests: null, unresolved_likely_internal: null },
+    })
+    expect(value.callers).toHaveLength(2)
+    const text = resultText(result)
+    expect(text).toContain('Direct callers (test metadata absent; production/test cannot be separated) (2):')
+    expect(text).toContain('Direct callees (test metadata absent; production/test cannot be separated): none in the index.')
+    expect(text).toContain('Reachable indexed tests: unavailable (test metadata is absent from this graph).')
+    expect(text).toContain('Risk: local (not exported) symbol; test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero; unresolved likely-internal call sites are not recorded in this graph.')
+    expect(text).toContain('Graph-only briefing:')
+    expect(text).not.toContain('Direct test callers')
+    expect(text).not.toContain('No indexed test reaches')
+  })
+
+  it('trims a large explain answer to its hard character budgets and preserves totals', async () => {
+    const root = await workspace()
+    const long = 'VeryLongProductionCallerNameThatConsumesTheCharacterBudget'
+    const callers = Array.from({ length: 30 }, (_, index) => ({
+      node: graphNode({ name: `${long}${index}`, qualifiedName: `${long}${index}`, filePath: `src/callers/file${index}.ts` }),
+      edge: { source: StructgraphNodeId(`fn:c${index}`), target: StructgraphNodeId('fn:main'), kind: 'calls', line: index + 1 },
+      siteCount: 1,
+    }))
+    const tests = Array.from({ length: 12 }, (_, index) => ({
+      node: graphNode({ name: `VeryLongIndexedTestName${index}`, qualifiedName: `VeryLongIndexedTestName${index}`, filePath: `tests/file${index}.spec.ts`, isTest: true }),
+      distance: 1, via: 'calls',
+    }))
+    const risk = {
+      testMetadata: true, exported: true, directProduction: 30, transitiveProduction: 0,
+      indexedTests: 12, directTests: 12, transitiveTests: 0,
+      directCallersWithoutIndexedTest: 30, directCallersChecked: 20,
+      walkExhausted: false, unresolvedLikelyInternal: 1,
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: {
+      explain: {
+        kind: 'explain', subject: graphNode(), ambiguous: false, candidates: [], testMetadata: true,
+        callers, callersTotal: callers.length, testCallers: [], testCallersTotal: 0,
+        callees: [], calleesTotal: 0, testCallees: [], testCalleesTotal: 0,
+        tests, testsTotal: tests.length, testsTruncated: false, risk,
+      },
+      status: healthyStatus(root),
+    } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main', limit: 30 }, 'explain-budget')
+    expect(result.isError).toBe(false)
+    const value = valueOf(result) as Record<string, any>
+    const text = resultText(result)
+    expect(value.brief).toBe(true)
+    expect(value.callers_total).toBe(30)
+    expect(value.tests_total).toBe(12)
+    expect(value.callers.length).toBeGreaterThan(0)
+    expect(value.callers.length).toBeLessThan(30)
+    expect(value.callers_truncated).toBe(true)
+    expect(value.tests.length).toBeLessThan(12)
+    expect(value.tests_truncated).toBe(true)
+    expect(value.brief_trimmed).toContain('callers')
+    expect(value.brief_trimmed).toContain('tests')
+    expect(value.callers.length).toBeLessThanOrEqual(30)
+    expect(text.length).toBeLessThanOrEqual(2500)
+    expect(JSON.stringify(value).length).toBeLessThanOrEqual(6000)
+    expect(text).toContain('Explain brief: lists are trimmed to the configured character budget; totals, truncated flags and brief_trimmed still name what was shortened.')
+    expect(text).toContain('trimmed to fit the brief character budget')
+    expect(text).not.toContain('No indexed test reaches')
+    expect(value.risk).toMatchObject({ direct_production: 30, indexed_tests: 12, direct_callers_without_indexed_test: 30, direct_callers_checked: 20 })
+  })
+
+  it('keeps every fact and flags a brief whose skeleton exceeds the configured budget', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false, explainBriefRenderChars: 1, explainBriefJsonChars: 1 }, { answers: { status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-tiny')
+    expect(result.isError).toBe(false)
+    const value = valueOf(result) as Record<string, any>
+    expect(value).toMatchObject({
+      brief: true, brief_budget_exceeded: true, callers: [], callers_total: 1, callees: [], callees_total: 1,
+      tests: [], tests_total: 1, test_callers: [], test_callers_total: 0,
+      symbol: { name: 'main' },
+    })
+    const text = resultText(result)
+    expect(text).toContain('Explain brief: lists are trimmed to the configured character budget; totals, truncated flags and brief_trimmed still name what was shortened.')
+    expect(text).toContain('Brief budget exceeded: subject, risk and totals alone exceed the configured budget; nothing was hidden. Raise explainBriefRenderChars/explainBriefJsonChars in config, or use node/callers directly.')
+    expect(text).toContain('Direct production callers: 1 exist but are omitted from this brief')
+    expect(text).toContain('Reachable indexed tests: 1 exist but are omitted from this brief')
+  })
+
+  it('holds large changed, explore and context answers to the configured output budgets and restores them with full', async () => {
+    const files = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`src/f${index}.ts`, 'const value = ' + 'a'.repeat(2000)]))
+    const root = await workspace(files)
+    const bigSearch = {
+      kind: 'search', total: 8, truncated: false,
+      nodes: Array.from({ length: 8 }, (_, index) => graphNode({
+        id: StructgraphNodeId(`fn:main${index}`), name: `main${index}`, qualifiedName: `main${index}`, filePath: `src/f${index}.ts`,
+      })),
+    }
+    const bigChanged = {
+      kind: 'changed', source: 'staleness', total: 4, truncated: false, ambiguous: false, candidates: [], productionCount: 4, testCount: 0,
+      files: Array.from({ length: 4 }, (_, index) => ({
+        path: `src/f${index}.ts`, indexed: true,
+        symbols: Array.from({ length: 12 }, (_, inner) => graphNode({
+          id: StructgraphNodeId(`fn:ch${index}_${inner}`), name: `ch${index}_${inner}`, qualifiedName: `ch${index}_${inner}`, filePath: `src/f${index}.ts`,
+        })),
+      })),
+      entries: Array.from({ length: 4 }, (_, index) => ({
+        node: graphNode({ id: StructgraphNodeId(`fn:dep${index}`), name: `dep${index}`, qualifiedName: `dep${index}` }), distance: 1, via: 'calls',
+      })),
+    }
+    const ctx = await mount(root, { updateCheck: false, outputBudgetRenderChars: 300, outputBudgetJsonChars: 600 }, {
+      answers: { status: healthyStatus(root), changed: bigChanged, search: bigSearch },
+    })
+    const owner = agent(ctx, root)
+
+    const changed = await call(ctx, owner, { operation: 'changed' }, 'changed-budget')
+    const changedValue = valueOf(changed)
+    expect(changedValue.truncated_by).toBe('budget')
+    expect(changedValue.budget_reason).toBe('both')
+    expect(changedValue.budget_omitted.length).toBeGreaterThan(0)
+    expect(changedValue.total).toBe(4)
+    expect(changedValue.files_total === undefined || changedValue.files_total === 4).toBe(true)
+    expect((changedValue.files as unknown[]).length).toBeLessThanOrEqual(4)
+    const changedText = resultText(changed)
+    expect(changedText).toContain('Output budget (both):')
+    expect(changedText).toContain('Budget exceeded:')
+    const changedFull = await call(ctx, owner, { operation: 'changed', full: true }, 'changed-full')
+    const changedFullValue = valueOf(changedFull)
+    expect(changedFullValue.truncated_by).toBeUndefined()
+    expect((changedFullValue.files as unknown[])).toHaveLength(4)
+    expect((changedFullValue.affected as unknown[])).toHaveLength(4)
+    expect((changedFullValue.files as Array<{ symbols: unknown[] }>)[0].symbols).toHaveLength(10)
+    expect(resultText(changedFull)).not.toContain('Output budget (')
+
+    const explore = await call(ctx, owner, { operation: 'explore', query: 'main' }, 'explore-budget')
+    const exploreValue = valueOf(explore)
+    expect(exploreValue.truncated_by).toBe('budget')
+    expect(exploreValue.budget_omitted).toContain('files[].source')
+    expect((exploreValue.files as unknown[]).length).toBeLessThanOrEqual(3)
+    expect(resultText(explore)).toContain('Output budget (both):')
+    const exploreFull = await call(ctx, owner, { operation: 'explore', query: 'main', full: true }, 'explore-full')
+    const exploreFullValue = valueOf(exploreFull)
+    expect(exploreFullValue.truncated_by).toBeUndefined()
+    expect(exploreFullValue.files).toHaveLength(3)
+    expect((exploreFullValue.files as Array<{ code: string | null }>)[0].code).toBeTruthy()
+
+    const context = await call(ctx, owner, { operation: 'context', task: 'main' }, 'context-budget')
+    const contextValue = valueOf(context)
+    expect(contextValue.truncated_by).toBe('budget')
+    expect(contextValue.budget_omitted.length).toBeGreaterThan(0)
+    expect(resultText(context)).toContain('Output budget (both):')
+    const contextFull = await call(ctx, owner, { operation: 'context', task: 'main', full: true }, 'context-full')
+    const contextFullValue = valueOf(contextFull)
+    expect(contextFullValue.truncated_by).toBeUndefined()
+    expect(contextFullValue.entry_points).toHaveLength(8)
+    expect(contextFullValue.files).toHaveLength(3)
+  })
+
+  it('leaves small queries untrimmed under the default output budgets', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false }, { answers: { status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'search', query: 'main' }, 'search-small')
+    expect(result.isError).toBe(false)
+    const value = valueOf(result)
+    expect(value.truncated_by).toBeUndefined()
+    expect(resultText(result)).not.toContain('Output budget (')
+  })
 })
 
 describe('status against a root no store claims', () => {
@@ -2689,6 +4226,86 @@ describe('rendering permutations of an otherwise identical answer', () => {
     })
     expect(text).toContain('(source truncated)')
   })
+
+  it('appends a risk summary to empty impact and tests answers', () => {
+    const risk = {
+      test_metadata: true, exported: true,
+      direct_production: 0, transitive_production: 0,
+      indexed_tests: 0, direct_tests: 0, transitive_tests: 0,
+      direct_callers_without_indexed_test: 0, direct_callers_checked: 0,
+      walk_exhausted: false, unresolved_likely_internal: 0,
+    }
+    const impactText = renderStructgraph({
+      ...base, operation: 'impact', symbol, affected: [], total: 0, truncated: false,
+      production_count: 0, test_count: 0, risk,
+    })
+    expect(impactText).toContain('Risk (within searched depth): exported symbol;')
+    const testsText = renderStructgraph({
+      ...base, operation: 'tests', symbol, tests: [], total: 0, truncated: false, risk,
+    })
+    expect(testsText).toContain('Risk (within searched depth): exported symbol;')
+  })
+
+  it('renders explain lookups with no match or an omitted candidate list', () => {
+    const empty = {
+      ...base, operation: 'explain', symbol: null, ambiguous: false, candidates: [], candidates_total: 0, candidates_truncated: false,
+      test_metadata: true, callers: [], callers_total: 0, callers_truncated: false,
+      test_callers: [], test_callers_total: 0, test_callers_truncated: false,
+      callees: [], callees_total: 0, callees_truncated: false,
+      test_callees: [], test_callees_total: 0, test_callees_truncated: false,
+      tests: [], tests_total: 0, tests_truncated: false,
+    }
+    const none = renderStructgraph(empty as unknown as StructgraphToolValue)
+    expect(none).toContain('No declaration matches in /repo.')
+    expect(none).toContain('An empty graph answer is not proof the code is absent')
+    expect(none).not.toContain('Graph-only briefing')
+    const tied = renderStructgraph({ ...empty, ambiguous: true } as unknown as StructgraphToolValue)
+    expect(tied).toContain('No declaration matches in /repo.')
+    const omitted = renderStructgraph({ ...empty, ambiguous: true, candidates_total: 3, brief: true } as unknown as StructgraphToolValue)
+    expect(omitted).toContain('Ambiguous name: 3 declarations match equally in the index, but the candidate list is omitted from this brief; pass path to narrow the lookup.')
+    expect(omitted).toContain('Explain brief:')
+  })
+
+  it('renders explain non-brief gaps with explicit totals and capped lists', () => {
+    const value = {
+      ...base, operation: 'explain', symbol, ambiguous: false, candidates: [], candidates_total: 0, candidates_truncated: false,
+      test_metadata: true,
+      callers: [{ ...relation, site_path: 'src/site.ts' }, { ...symbol, via: 'calls', site_count: 1 }], callers_total: 5, callers_truncated: true,
+      test_callers: [], test_callers_total: 2, test_callers_truncated: false,
+      callees: [], callees_total: 3, callees_truncated: false,
+      test_callees: [], test_callees_total: 0, test_callees_truncated: false,
+      tests: [], tests_total: 4, tests_truncated: false,
+    }
+    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    expect(text).toContain('  app.ts:1  function main  [call at src/site.ts:4]  ×2 calls')
+    expect(text).toContain('  (capped by limit; raise limit or narrow with path)')
+    expect(text).toContain('Direct test callers: 2 exist but are not listed here; raise limit or narrow with path.')
+    expect(text).toContain('Direct production callees: 3 exist but are not listed here; raise limit or narrow with path.')
+    expect(text).toContain('Reachable indexed tests: 4 exist but are not listed here; some matched entries could not be projected. Pass path to narrow, or call tests directly.')
+  })
+
+  it('renders explain empty test reach and a non-brief truncated test list', () => {
+    const value = {
+      ...base, operation: 'explain', symbol, ambiguous: false, candidates: [], candidates_total: 0, candidates_truncated: false,
+      test_metadata: true,
+      callers: [], callers_total: 0, callers_truncated: false,
+      test_callers: [], test_callers_total: 0, test_callers_truncated: false,
+      callees: [], callees_total: 0, callees_truncated: false,
+      test_callees: [], test_callees_total: 0, test_callees_truncated: false,
+      tests: [], tests_total: 0, tests_truncated: false,
+    }
+    const none = renderStructgraph(value as unknown as StructgraphToolValue)
+    expect(none).toContain('No indexed test reaches main within the searched depth. This is not proof it is untested')
+    expect(none).not.toContain('The walk budget was reached')
+    const lower = renderStructgraph({ ...value, tests_truncated: true } as unknown as StructgraphToolValue)
+    expect(lower).toContain('The walk budget was reached, so this is a lower bound.')
+    const cover = { ...symbol, name: 'coversMain', path: 'tests/app.spec.ts', is_test: true, via: 'calls', distance: 1, site: { path: 'tests/app.spec.ts', line: 1 }, route: [] }
+    const many = renderStructgraph({ ...value, tests: [cover], tests_total: 5, tests_truncated: true } as unknown as StructgraphToolValue)
+    expect(many).toContain('Reachable indexed tests (1 of 5 shown):')
+    expect(many).toContain('  (test reach is capped by limit or the walk budget; counts are lower bounds)')
+  })
+
+
 })
 
 // ---------------------------------------------------------------------------

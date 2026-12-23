@@ -1,20 +1,24 @@
 /**
  * Workspace-wide, two-pass call resolution over every file's raw extraction.
  *
- * Pass 1 collects every definition into a name index. Pass 2 resolves each call site's callee name,
- * in order: (1) the enclosing file imports that name from a relative specifier resolving to a file
- * this run indexed — that file's matching declaration wins; (2) otherwise exactly one definition **in
- * the calling file itself** carries the name — lexical scope settles it before the workspace gets a
- * say, which is what keeps a helper declared in two test files (or a `render` in two components) from
- * being counted as ambiguous; (3) otherwise exactly one definition workspace-wide carries the name —
- * it wins; (4) otherwise the call is recorded in `unresolved` and no `calls` edge is written. An
- * ambiguous edge is worse than a missing one: the model acts on `callers` output, so a confidently
+ * Pass 1 collects every definition into a name index. Pass 2 resolves each bare call site's callee
+ * name, in order: (1) the enclosing file imports that name from a relative specifier resolving to a
+ * file this run indexed — that file's matching declaration wins; (2) otherwise exactly one definition
+ * **in the calling file itself** carries the name — lexical scope settles it before the workspace gets
+ * a say, which is what keeps a helper declared in two test files (or a `render` in two components)
+ * from being counted as ambiguous; (3) otherwise exactly one definition workspace-wide carries the
+ * name — it wins; (4) otherwise the call is recorded in `unresolved` and no `calls` edge is written.
+ * An ambiguous edge is worse than a missing one: the model acts on `callers` output, so a confidently
  * wrong caller sends it to edit the wrong file, while a missing caller merely sends it back to text
  * search.
  *
- * Rule 2 is restricted to bare calls. A member call (`x.map()`) names a property of a receiver whose
- * type this resolver does not track, so a same-named local declaration winning it would be a guess
- * rather than a scope resolution — exactly the kind of confidently wrong edge rule 4 exists to avoid.
+ * Rules 2 and 3 are restricted to bare calls. A member call (`x.map()`) names a property of a
+ * receiver whose type this resolver does not track, so neither a same-file declaration nor a
+ * workspace-unique declaration is evidence of its target: letting the workspace-unique tier win was
+ * what resolved `.get()`/`.set()` calls in unrelated files and languages onto the one test helper
+ * that happened to declare that name. Rule 1 still applies when the file explicitly imports the
+ * callee's local name; a member call nothing settles is recorded in `unresolved` (as likely
+ * external) and gets no `calls` edge.
  *
  * Rule 4's `unresolved` entries are not one uniform signal. Each carries {@link UnresolvedRef.likelyExternal},
  * which is true for a member call (no type information behind its receiver) or a name the file itself
@@ -119,6 +123,21 @@ const RESOLUTION_SUFFIXES: Record<string, readonly string[]> = {
   javascript: ['.js', '.jsx', '.mjs', '.cjs', '/index.js', '/index.jsx'],
   jsx: ['.jsx', '.js', '/index.jsx', '/index.js'],
   python: ['.py', '/__init__.py'],
+  // Solidity imports are source-file-relative (`import "./A.sol"` / `import {A} from "../A"`), with
+  // the conventional `.sol` suffix when the specifier omits one. `ecmascriptRelativeBase` already
+  // implements exactly that dot-relative path join.
+  solidity: ['.sol'],
+  // Bash `source`/`.` only resolves when its static argument is dot-relative. The join is relative
+  // to the importing script's directory; the shell's runtime cwd is unknown to the indexer, so bare
+  // `source lib.sh` is recorded as an import reference but never becomes an edge. Extensionless
+  // `./lib` tries `.sh` then `.bash`.
+  bash: ['.sh', '.bash'],
+  // A Vue SFC's script blocks are TypeScript/JavaScript: their own relative imports may name another
+  // `.vue` component explicitly (`./Badge.vue`, resolved by the exact-path check first) or omit the
+  // extension for a `.ts`/`.js` module next to them. The `.vue` suffix also lets an extensionless
+  // component import resolve when no script module shares its name; the script suffixes follow the
+  // TypeScript/JavaScript convention this package already uses for those languages.
+  vue: ['.vue', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '/index.vue', '/index.ts', '/index.tsx', '/index.js', '/index.jsx'],
 }
 
 /**
@@ -136,6 +155,10 @@ function resolveSpecifier(
   language: string,
   indexed: ReadonlySet<string>,
 ): string | undefined {
+  // ReScript modules are compile-time paths rooted at a source file, not relative to the importing
+  // file. `open Foo.Bar` / `include Helper` names the first module segment and the resolver maps it
+  // to a uniquely named `Foo.res`/`Helper.res` in the workspace (see `rescriptModuleTarget`).
+  if (language === 'rescript') return rescriptModuleTarget(specifier, indexed)
   const suffixes = RESOLUTION_SUFFIXES[language]
   if (suffixes === undefined) return undefined
   const fromDir = posix.dirname(fromPath)
@@ -147,6 +170,28 @@ function resolveSpecifier(
     if (indexed.has(candidate)) return candidate
   }
   return undefined
+}
+
+/**
+ * Resolve a ReScript module path (`Foo` or `Foo.Bar` from `open`/`include`) to an indexed source
+ * file. ReScript resolves modules by their unit name, not relative to the importer, so every indexed
+ * basename matching `<first-segment>.res` or `<first-segment>.resi` is a candidate. A unique
+ * candidate directory yields the implementation file when both variants exist, otherwise the
+ * interface; zero candidates (external package, or a module not in this workspace) and candidates
+ * in two directories both yield `undefined` — a missing edge is preferable to guessing a path.
+ * This models top-level compilation units only; nested modules, `module type` references, path
+ * aliases and compiler build configuration are not inspected.
+ */
+function rescriptModuleTarget(specifier: string, indexed: ReadonlySet<string>): string | undefined {
+  const moduleName = specifier.split('.')[0] as string
+  const candidates = [...indexed].filter((path) => {
+    const base = posix.basename(path)
+    return base === `${moduleName}.res` || base === `${moduleName}.resi`
+  })
+  if (candidates.length === 0) return undefined
+  const directories = new Set(candidates.map(path => posix.dirname(path)))
+  if (directories.size !== 1) return undefined
+  return candidates.find(path => path.endsWith('.res')) ?? candidates[0]
 }
 
 /** The ECMAScript relative-import base path, or `undefined` when `specifier` is not relative. */
@@ -419,7 +464,19 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
     const localByName = indexByName(mustGet(nodesByFile, file.path))
     for (const call of file.extraction.calls) {
       const callerId = call.callerKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, call.callerKey)
-      const resolved = resolveName(call.calleeName, bindings, nodesByFile, call.isMemberCall ? undefined : localByName, nameIndex)
+      // A member call keeps only the explicit-import tier: its callee names a property of a receiver
+      // whose type this resolver cannot track, so the same-file and workspace-unique tiers are
+      // skipped (see the module comment). That stops `.get()`/`.set()` in an unrelated file from
+      // landing on the one test helper that happens to declare that name.
+      const resolved = resolveName(
+        call.calleeName,
+        bindings,
+        nodesByFile,
+        call.isMemberCall ? undefined : localByName,
+        nameIndex,
+        undefined,
+        !call.isMemberCall,
+      )
       if (resolved === undefined) {
         const likelyExternal = call.isMemberCall || importedLocalNames.has(call.calleeName)
         unresolved.push({ source: callerId, filePath: file.path, calleeName: call.calleeName, line: call.line, col: call.column, likelyExternal })
@@ -460,8 +517,8 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
 }
 
 /**
- * Resolve a bare name to exactly one declaration, or `undefined` per rule 4 — shared by call
- * resolution (against the workspace-wide, any-kind `nameIndex`) and `extends`/`implements` resolution
+ * Resolve a name to exactly one declaration, or `undefined` per rule 4 — shared by call resolution
+ * (against the workspace-wide, any-kind `nameIndex`) and `extends`/`implements` resolution
  * (against the `class`/`interface`-only {@link buildTypeNameIndex}); the rule itself (an imported
  * binding wins if unambiguous in its target file, else a same-file declaration when the caller passes
  * one, else a workspace-wide-unique name wins) does not depend on which candidate pool the caller
@@ -472,6 +529,8 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
  * @param localByName - the calling file's own declarations, or `undefined` to skip the same-file tier
  *   (the caller decides: member calls and heritage references do not get it).
  * @param nameIndex - the workspace-wide candidate pool this reference resolves against.
+ * @param allowWorkspaceWide - whether the workspace-unique tier may settle this reference; member
+ *   calls pass `false` because a unique name says nothing about an untyped receiver's member.
  * @returns the winning declaration's node id, or `undefined` when nothing settles it.
  */
 function resolveName(
@@ -481,6 +540,7 @@ function resolveName(
   localByName: ReadonlyMap<string, GraphNode[]> | undefined,
   nameIndex: ReadonlyMap<string, GraphNode[]>,
   allowedKinds?: ReadonlySet<string>,
+  allowWorkspaceWide = true,
 ): string | undefined {
   const bound = bindings.byLocalName.get(calleeName)
   if (bound !== undefined) {
@@ -495,6 +555,7 @@ function resolveName(
   // whenever exactly one declaration carries it, no matter how many other files reuse the name.
   const local = localByName?.get(calleeName)
   if (local !== undefined && local.length === 1) return local[0]?.id
+  if (!allowWorkspaceWide) return undefined
   const workspaceWide = nameIndex.get(calleeName) ?? []
   return workspaceWide.length === 1 ? workspaceWide[0]?.id : undefined
 }

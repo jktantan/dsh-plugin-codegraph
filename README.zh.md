@@ -89,7 +89,7 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 
 ## 支持哪些语言
 
-十八种,全部内置,不需要按语言单独配置。语法按需加载,所以纯 Go 项目不会白白加载 Python 那一套。
+二十三种,全部内置,不需要按语言单独配置。语法按需加载,所以纯 Go 项目不会白白加载 Python 那一套。
 
 | 语言 | 扩展名 | 语言 | 扩展名 |
 |---|---|---|---|
@@ -102,8 +102,23 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 | Java | `.java` | Zig | `.zig` |
 | Kotlin | `.kt` `.kts` | Swift | `.swift` |
 | Dart | `.dart` | Scala | `.scala` `.sc` |
+| Lua | `.lua` | | |
+| Solidity | `.sol` | | |
+| Bash | `.sh` `.bash` | | |
+| Vue | `.vue` | | |
+| ReScript | `.res` `.resi` | | |
+
+Vue 单文件组件(`.vue`)复用现有的 JavaScript、JSX、TypeScript 与 TSX 语法，不新增 wasm 语法包。扫描顶层 `<script>` 与 `<script setup>` 块，并按 `lang` 属性选择语法(`js`/`javascript`、`ts`/`typescript`、`jsx`、`tsx`；未写 `lang` 按 JavaScript)。这些块里的声明、导入、调用、继承、类型引用与实例化都保留映射到 `.vue` 原文件的行列坐标。模板与样式内容会被忽略：不建立模板表达式的调用图，也不抽取 CSS。多个 script 块会聚合，且定义 key 带块序号前缀，避免块内相同位置冲突。未闭合的标签或注释、畸形的 script 标记，以及受支持 script 块中的语法错误会记为解析问题，但可恢复内容仍会被索引；未知 `lang` 会被跳过。相对导入可解析工作区内已索引的 `.vue` 组件以及 `.ts`/`.tsx`/`.js`/`.jsx` 模块(含 index 变体)。Vue 抽取只在 JS 引擎中运行；Rust addon 仍只覆盖原四种语言。
+
+ReScript(`.res`、`.resi`)使用 `tree-sitter-wasms` 0.1.13 随包分发的 `tree-sitter-rescript.wasm`(ABI 14;上游 `rescript-lang/tree-sitter-rescript` 提交 `6376fa028f31aa4e26ca2c8f007e322cd2a5eb4a`,MIT © 2021 Victor Nakoryakov;许可与来源见 [`packages/tree-sitter/grammars/`](packages/tree-sitter/grammars/tree-sitter-rescript.PROVENANCE.md))。模块(含嵌套模块)记为 `namespace`,类型绑定记为 `type_alias`,记录字段 `field`,变体构造器 `enum_member`,异常 `error`,`external` 声明 `function`,模块作用域 `let` 在函数体为函数时记 `function` 否则记 `variable`;局部 `let`、解构模式、记录字面量字段与装饰器不抽取。调用覆盖裸值、模块限定名、成员表达式以及管道内嵌套的调用表达式(不带括号的 `->` 不算调用)。`open`、`include` 与 `include module type of` 记为通配导入引用:解析器把模块路径的首段映射到唯一的已索引 `Name.res`;同目录没有实现文件时回退 `Name.resi`;找不到模块或同名模块位于多个目录时不形成边,嵌套模块与别名不解析。通配导入不会绑定裸调用名,裸调用仍走原有的同文件/工作区唯一规则。ReScript 没有逐声明导出关键字,`isExported` 恒为 false。该内置语法对探测到的顶层 `let` 形态需要末尾换行(缺换行的 `let x = 1` 会产生语法错误):源码原样解析,此类错误走正常解析问题路径。ReScript 抽取只在 JS 引擎中运行;Rust addon 仍只覆盖原四种语言。
 
 **但存储端不挑语言,只认格式。** 用 `codegraph` CLI 在旧布局 `.codegraph/` 工作区里为其他语言建出来的 schema-v4 图,本插件照样查得动。表里没有的语言,在这种工作区用 CLI 建索引、用插件查,是可行的组合。
+
+Lua 使用随包内置的上游 v0.5.0 语法构建(MIT;来源、校验和及内置原因见 [`packages/tree-sitter/grammars/`](packages/tree-sitter/grammars/tree-sitter-lua.PROVENANCE.md))。其字符串字面量 `require` 参数会记录为导入引用,但当前解析器不会把它们映射到已索引的 Lua 文件;Lua 抽取目前只在 JS 引擎中运行。
+
+Solidity 使用 `tree-sitter-wasms` 0.1.13 随包分发的 `tree-sitter-solidity.wasm`(ABI 14;上游 JoranHonig/tree-sitter-solidity 提交 `b239a95f94cfcc6e7b3e961bc73a28d55e214f02`,MIT © 2020 Joran Honig)。该语法较旧、AST 仍不稳定:带显式值的枚举成员、顶层事件及部分较新的 `using` 写法无法完整解析,但可恢复的声明仍会被抽取。合约映射为 `class`、接口为 `interface`、库为 `namespace`;所有 `is` 基类都记为 `extends`(语法没有 `implements`)。相对 `import` 说明符会解析到已索引的 `.sol` 文件,包括别名与省略后缀的路径;`emit` 计为调用,修饰器调用头不计为调用点。Solidity 抽取只在 JS 引擎中运行;Rust addon 仍只覆盖原四种语言。
+
+Bash(`.sh`、`.bash`)使用随包内置的上游 v0.25.1 语法构建(MIT;来源、校验和及内置原因见 [`packages/tree-sitter/grammars/`](packages/tree-sitter/grammars/tree-sitter-bash.PROVENANCE.md))。`tree-sitter-wasms` 0.1.13 的二进制即使换新解析器也会在合法的 `case ... esac` 上崩溃,因此改为随包分发上游发布资产。函数与顶层赋值(`A=1`、`export B=2`、`readonly`、`declare`、数组赋值及裸 `export NAME`)记为定义;函数内局部变量和下标目标不计入。每条 shell 命令都是 `command` 节点,所以只有当首词是本文件声明的函数名时才记为调用——外部工具、内建命令以及 `sudo`/`command`/`env` 包装器都不算调用。`source`/`.` 命令带单个静态字面量参数时记录为导入;只有点相对路径(相对导入脚本解析,因为运行时 cwd 未知)会形成边。动态/展开参数、`alias` 定义、条件或计算分派,以及首参之后的额外参数都不抽取。`export` 标记的是环境变量而非模块导出,所以 `isExported` 恒为 false。Bash 抽取只在 JS 引擎中运行;Rust addon 仍只覆盖原四种语言。
 
 ## 自动索引
 
@@ -138,7 +153,7 @@ structgraph查一次就能全部答上来。本插件把两半都带齐了:一�
 | **重复索引成本** | 解析缓存,337 文件 991ms → 45ms | 本机未测 |
 | **后台建索引** | 超过约 1000 文件转 `ctx.jobs` | 本机未测 |
 | **入仓构建产物** | 按形状跳过(`.min.` 或平均行长 > 500) | 本机未测 |
-| **语言** | 18 种内置语法 | 40+,含 ArkTS、Vue、Svelte、Solidity、Terraform |
+| **语言** | 23 种内置语法 | 40+,含 ArkTS、Svelte、Terraform |
 | **磁盘格式** | schema v4:新工作区 `.structgraph/structgraph.db`,旧 `.codegraph/` 工作区保持 `.codegraph/codegraph.db` | schema v4,`.codegraph/codegraph.db`(源头) |
 
 本插件加的不是"更好的图"——是同一份图,送到 DSH 能直接用它的地方:没有第二个进程、没有 MCP 管道、模型每轮免费读到状态、人有命令、有界面。

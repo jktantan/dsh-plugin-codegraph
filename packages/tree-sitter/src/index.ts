@@ -865,7 +865,7 @@ async function runIndex(
   fs: ParseCacheFileSystem,
   signal?: AbortSignal,
 ): Promise<StructgraphIndexReport> {
-  const { files, filesSkipped, filesMinified, filesReused, engine, issues } = await walkAndExtract(projectRoot, {
+  const { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues } = await walkAndExtract(projectRoot, {
     exclude: config.exclude,
     respectGitignore: config.respectGitignore,
     skipMinified: config.skipMinified,
@@ -896,7 +896,10 @@ async function runIndex(
   // Only after the graph is in place: the cache records the extractions this run actually committed,
   // so a run that failed before writing its graph leaves the previous cache — and the mtimes it was
   // built from — alone instead of vouching for a graph that was never written.
-  await writeParseCache(fs, projectRoot, files)
+  // An unchanged cache document need not be serialized and atomically rewritten. This is decided by
+  // walkAndExtract from full reuse, no leftover entries and current mtime/size — not by hashing the
+  // old JSON here, which would pay most of the same cost.
+  if (!parseCacheUnchanged) await writeParseCache(fs, projectRoot, files)
 
   const languageCounts = new Map<string, number>()
   for (const file of files) languageCounts.set(file.language, (languageCounts.get(file.language) ?? 0) + 1)

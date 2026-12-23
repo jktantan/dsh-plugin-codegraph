@@ -14,7 +14,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
 import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-structgraph-service'
-import { engineUsageText, engineValue } from './engine-usage.ts'
 
 /**
  * Read an indexing run's persisted summary.
@@ -207,11 +206,11 @@ export function watchStateHint(projectRoot: string): string {
 /**
  * The state of one workspace's index, phrased for a system prompt.
  *
- * Three outcomes, deliberately distinguished: a full summary, an index that exists without a summary
- * (built by an older run or another indexer), and no index at all. Collapsing the middle case into
- * "no index" would invite a rebuild of a graph that is already there. A recorded watcher degradation
- * is appended to whichever of the three it is: "the graph exists but nothing refreshes it" is a fact
- * about this workspace, not a replacement for what the graph contains.
+ * Two coarse outcomes: a graph is available (with or without a current summary) or none exists. The
+ * wording deliberately leaves out timestamps, counts and engine details, because those change on
+ * every rebuild and would invalidate the prompt prefix each time; `status` reports them on demand.
+ * A recorded watcher degradation is appended to either outcome: "the graph exists but nothing
+ * refreshes it" is a fact about this workspace, not a replacement for what the graph contains.
  * @param projectRoot - the session's workspace root, when it has one.
  * @returns one sentence naming the state, or the reason no state can be named.
  */
@@ -231,14 +230,8 @@ export function indexStatusHint(projectRoot: string | undefined): string {
  */
 function indexStatusSummary(projectRoot: string): string {
   const status = readIndexStatus(projectRoot)
-  if (status !== undefined) {
-    const skipped = status.filesMinified === 0 ? '' : ` ${status.filesMinified} generated files were left out.`
-    const engine = status.engine === undefined ? '' : ` ${engineUsageText(engineValue(status.engine))}`
-    return `The code graph for ${projectRoot} was built ${formatIndexedAt(status.indexedAt)} from ${status.filesIndexed} files: `
-      + `${status.nodeCount} declarations, ${status.edgeCount} relationships.${skipped}${engine}`
-  }
-  if (existsSync(graphPaths(projectRoot).database)) {
-    return `A code graph exists for ${projectRoot} but predates this plugin's status summary — call structgraph status for its size and freshness.`
+  if (status !== undefined || existsSync(graphPaths(projectRoot).database)) {
+    return `A code graph is available for ${projectRoot}. Call structgraph status for counts, freshness and engine details.`
   }
   return `No code graph exists for ${projectRoot} yet. Call structgraph_index once to build one; queries fail until then.`
 }

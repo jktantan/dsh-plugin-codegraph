@@ -1,8 +1,9 @@
 /**
  * Model-facing `structgraph` tool family over `ctx.structgraph` and `ctx.fs`. The `structgraph` tool is
- * read-only, with fifteen operations: the thirteen the seam answers directly (including `changed`
- * and `tests` for change/test-aware impact and `unresolved` for missing edges), plus `explore` and
- * `context`, which compose graph queries with source reads because a graph store returns positions
+ * read-only, with eighteen operations: the sixteen the seam answers directly (including `explain`
+ * for a one-call symbol briefing, `overview` for a module/hub map, `review` for hunk-matched change context, `changed` and `tests` for
+ * change/test-aware impact and `unresolved` for missing edges), plus `explore` and `context`,
+ * which compose graph queries with source reads because a graph store returns positions
  * and cannot reach a workspace's bytes. A second tool, `structgraph_index`, builds or refreshes the graph on
  * explicit request; it is separate so it can carry its own, much larger timeout budget than a query
  * — `defineTool`'s `timeoutMs` is fixed per registration, not per call, so one operation cannot borrow
@@ -24,21 +25,25 @@ import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { assertNever, StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphIndexReport, StructgraphNode, StructgraphRelation } from '@jktantan/dsh-plugin-structgraph-service'
+import type { StructgraphIndexReport, StructgraphNode, StructgraphRelation, StructgraphRisk } from '@jktantan/dsh-plugin-structgraph-service'
 import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { registerCommands } from './command.ts'
-import { readGitChangedPaths } from './changed-files.ts'
+import { readGitChangedPaths, readGitReview } from './changed-files.ts'
+import type { GitReviewSkip } from './changed-files.ts'
 import { engineValue } from './engine-usage.ts'
-import { declarationsOnly, groupByFile, mergeByHits, mergeRelations, taskTerms } from './compose.ts'
+import { declarationsOnly, groupByFile, isGeneratedPath, mergeByHits, mergeRelations, taskTerms } from './compose.ts'
 import type { FileGroup } from './compose.ts'
 import { registerPanelRoutes } from './panel.ts'
 import { toAffected, toHop, toRelation, toSymbol } from './projection.ts'
 import type { AffectedView, HopView, ProjectionLimits, RelationView, SiteSnippet, SymbolView } from './projection.ts'
 import { renderStructgraph } from './render.ts'
-import { STRUCTGRAPH_INDEX_PARAMETERS, STRUCTGRAPH_OUTPUT_SCHEMA, STRUCTGRAPH_PARAMETERS } from './schema.ts'
-import type { StructgraphIndexToolArgs, StructgraphToolArgs, StructgraphToolValue, StructgraphValueFor } from './schema.ts'
+import { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from './explain-brief.ts'
+import { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from './review-brief.ts'
+import { applyOutputBudget, OUTPUT_BUDGET_JSON_CHARS, OUTPUT_BUDGET_RENDER_CHARS } from './output-budget.ts'
+import { STRUCTGRAPH_INDEX_OUTPUT_SCHEMA, STRUCTGRAPH_INDEX_PARAMETERS, STRUCTGRAPH_PARAMETERS, STRUCTGRAPH_QUERY_OUTPUT_SCHEMA } from './schema.ts'
+import type { StructgraphIndexToolArgs, StructgraphIndexValue, StructgraphQueryValue, StructgraphToolArgs, StructgraphValueFor } from './schema.ts'
 import { readSlice } from './source.ts'
 import type { SourceLimits } from './source.ts'
 import { agentIdOf, indexStatusHint, readIndexFailureFile, readIndexStatus, readWatchState, sessionIdOf, workspaceOf } from './status-hint.ts'
@@ -48,11 +53,15 @@ import { createUpdateChecker, defaultStateFile, DEFAULT_UPDATE_CHECK_INTERVAL_MS
 import type { UpdateChecker } from './version-check.ts'
 
 export {
+  STRUCTGRAPH_INDEX_OUTPUT_SCHEMA,
   STRUCTGRAPH_INDEX_PARAMETERS,
   STRUCTGRAPH_OPERATIONS,
   STRUCTGRAPH_OUTPUT_SCHEMA,
   STRUCTGRAPH_PARAMETERS,
+  STRUCTGRAPH_QUERY_OUTPUT_SCHEMA,
   type StructgraphIndexToolArgs,
+  type StructgraphIndexValue,
+  type StructgraphQueryValue,
   type StructgraphToolArgs,
   type StructgraphToolOperation,
   type StructgraphToolValue,
@@ -75,9 +84,12 @@ export type {
   PanelWebServer,
 } from './panel.ts'
 export { toAffected, toHop, toRelation, toSymbol } from './projection.ts'
-export { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, readGitChangedPaths } from './changed-files.ts'
-export type { GitSpawnHandle, GitSpawnPort, GitSpawnSpec } from './changed-files.ts'
+export { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from './changed-files.ts'
+export type { GitReviewChange, GitReviewFile, GitReviewHunk, GitReviewSkip, GitSpawnHandle, GitSpawnPort, GitSpawnSpec } from './changed-files.ts'
 export { renderStructgraph } from './render.ts'
+export { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from './explain-brief.ts'
+export type { ExplainBriefLimits, ExplainValue } from './explain-brief.ts'
+export { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from './review-brief.ts'
 export { readSlice } from './source.ts'
 export { formatIndexedAt, indexStatusHint, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from './status-hint.ts'
 export { clearCommandRuns, commandRunHint, COMMAND_LOG_WINDOW_MS, recentCommandRun, recordCommandRun } from './command-log.ts'
@@ -104,9 +116,27 @@ export const DEFAULT_STRUCTGRAPH_INDEX_TIMEOUT_MS = 300_000
  */
 export const DEFAULT_BACKGROUND_INDEX_THRESHOLD = 1000
 
+/** Files `explore` and `context` read source from when the model does not ask for more. */
+export const DEFAULT_SOURCE_FILES = 3
+
+/** Characters of source `explore` and `context` carry per file when the model does not ask for more. */
+export const DEFAULT_SOURCE_CHARS = 4000
+
+/** Declarations `changed` lists per file by default; `include_symbols: 'full'` lifts the cap. */
+export const DEFAULT_CHANGED_SYMBOLS = 10
+
+/** Entries each caller, callee and reachable-test list carries in `explain` when no `limit` is given. */
+export const DEFAULT_EXPLAIN_LIMIT = 5
+
+/** Paths named per list in a `review` answer; totals and truncation flags always carry the rest. */
+export const REVIEW_LIST_CAP = 10
+
+/** Why a `review` answer fell back to the existing changed semantics. */
+type ReviewFallbackReason = 'git_unavailable' | 'empty_diff' | 'no_hunks'
+
 /** The stable system-prompt guidance positioning the code graph against search and read. */
 export const STRUCTGRAPH_PROMPT_TEXT =
-  'Use structgraph for structural questions about code: where a symbol is declared, what calls it, what it calls, what a change to it reaches, and how one symbol reaches another. It answers from a pre-built index, so it is both faster and more precise than grepping for a name, which also matches comments, strings, and unrelated identifiers. Use search/read instead for literal text, and when structgraph reports no index for a workspace. Operations: search finds declarations; node shows one symbol with its callers, callees, alternatives and source; outline lists every declaration in one file in source order; symbol_at maps a file:line (add column when the position is ambiguous) to the innermost declaration; callers, callees, impact and trace include call-site source, and impact entries also give their route; impact distinguishes test callers by is_test and reports production_count/test_count; tests lists the indexed tests depending on a symbol; changed maps the changed files of the current workspace (git diff when available, otherwise files changed since indexing) to affected symbols and groups test callers; unresolved lists call sites the indexer could not resolve, i.e. possible missing edges. Narrow an ambiguous name with path (trace uses from_path/to_path): when declarations tie the tool lists the candidates and asks for a path instead of guessing. When status reports no index, call structgraph_index once to build one — it runs on its own, longer timeout budget than a query. In a large workspace that run becomes a background job instead of blocking: the call returns a job id, and job_output reads its report. Re-indexing reuses the previous parse for every file that did not change, so repeating it after an edit is cheap. Before editing, check callers/callees/impact for the symbols you will touch; after editing files, run structgraph_index before querying again. Results reflect the last time the workspace was indexed; a declaration added since then is absent. A [graph freshness] line on a query result means the graph is stale, being rebuilt, or not live-rebuilt: old line numbers and edges may be wrong, so refresh with structgraph_index and re-run the query. An empty or suspiciously incomplete answer (also check unresolved) can mean a missing edge: fall back to text search (grep/read) to confirm instead of concluding the code is absent. Use files and status for skipped, excluded, failed or partially parsed files: status reports counts by reason and files lists their paths and reasons, so never treat a file missing from the graph as proof that it does not exist.'
+  'Use structgraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when structgraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true to return the complete pre-brief detail, or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. List-heavy queries (search, callers, callees, impact, changed, tests, files, outline, unresolved, explore, context, overview) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists say how many exist. Pass full: true to skip this trim, raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. When status reports no index, call structgraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run structgraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.'
 
 /** Plugin configuration: the defaults and caps the seam requires the consumer to own. */
 export interface Config {
@@ -120,15 +150,33 @@ export interface Config {
   maxDepth?: number
   /** Distinct paths `trace` returns (default 5). */
   maxPaths?: number
-  /** Files whose source `explore` and `context` return (default 5). */
+  /**
+   * Upper bound on files whose source `explore` and `context` read. A call reads at most 3 files
+   * unless `max_source_files` raises that, never past this cap (default 5).
+   */
   maxSourceFiles?: number
   /** Lines of source carried per file (default 200). */
   maxSourceLines?: number
   /**
-   * Characters of source carried per file, and the shared budget for call-site snippets on
-   * callers/callees/impact/trace (default 8000).
+   * Upper bound on characters of source carried per file. `explore` and `context` start at 4000
+   * unless `max_source_chars` raises that, never past this cap; callers/callees/impact/changed/tests/trace
+   * also share it as the total budget for call-site snippets (default 8000).
    */
   maxSourceChars?: number
+  /** Total characters of source one `explore` or `context` answer may carry (default 8000). */
+  maxTotalSourceChars?: number
+  /** Rendered character target above which a large `review` answer is reduced to a brief (default 12000). */
+  reviewBriefRenderChars?: number
+  /** JSON character target above which a large `review` answer is reduced to a brief (default 24000). */
+  reviewBriefJsonChars?: number
+  /** Rendered character target above which an `explain` answer is reduced to a brief (default 2500). */
+  explainBriefRenderChars?: number
+  /** JSON character target above which an `explain` answer is reduced to a brief (default 6000). */
+  explainBriefJsonChars?: number
+  /** Rendered-character hard cap for list-heavy query answers; `full: true` skips it (default 12000). */
+  outputBudgetRenderChars?: number
+  /** JSON-character hard cap for list-heavy query answers; `full: true` skips it (default 24000). */
+  outputBudgetJsonChars?: number
   /** Characters of documentation carried per symbol (default 400). */
   maxDocstringChars?: number
   /** Characters of signature carried per symbol (default 200). */
@@ -191,6 +239,13 @@ export const Config: z<Config> = z.object({
   maxSourceFiles: z.number().default(5),
   maxSourceLines: z.number().default(200),
   maxSourceChars: z.number().default(8000),
+  maxTotalSourceChars: z.number().default(8000),
+  reviewBriefRenderChars: z.number().default(REVIEW_BRIEF_RENDER_CHARS),
+  reviewBriefJsonChars: z.number().default(REVIEW_BRIEF_JSON_CHARS),
+  explainBriefRenderChars: z.number().default(EXPLAIN_BRIEF_RENDER_CHARS),
+  explainBriefJsonChars: z.number().default(EXPLAIN_BRIEF_JSON_CHARS),
+  outputBudgetRenderChars: z.number().default(OUTPUT_BUDGET_RENDER_CHARS),
+  outputBudgetJsonChars: z.number().default(OUTPUT_BUDGET_JSON_CHARS),
   maxDocstringChars: z.number().default(400),
   maxSignatureChars: z.number().default(200),
   maxContextTerms: z.number().default(6),
@@ -258,6 +313,27 @@ function bounded(value: number | undefined, fallback: number, max: number): numb
   return Math.min(max, Math.max(1, Math.trunc(value)))
 }
 
+/** Project the store's risk summary into the tool's snake_case value. */
+function toRiskView(risk: StructgraphRisk) {
+  return {
+    test_metadata: risk.testMetadata,
+    ...risk.exported === undefined ? {} : { exported: risk.exported },
+    direct_production: risk.directProduction,
+    transitive_production: risk.transitiveProduction,
+    indexed_tests: risk.indexedTests,
+    direct_tests: risk.directTests,
+    transitive_tests: risk.transitiveTests,
+    direct_callers_without_indexed_test: risk.directCallersWithoutIndexedTest,
+    direct_callers_checked: risk.directCallersChecked,
+    walk_exhausted: risk.walkExhausted,
+    unresolved_likely_internal: risk.unresolvedLikelyInternal,
+    ...risk.changedSymbols === undefined ? {} : { changed_symbols: risk.changedSymbols },
+    ...risk.changedExported === undefined ? {} : { changed_exported: risk.changedExported },
+    ...risk.changedProductionSymbols === undefined ? {} : { changed_production_symbols: risk.changedProductionSymbols },
+    ...risk.symbolsWithoutIndexedTest === undefined ? {} : { symbols_without_indexed_test: risk.symbolsWithoutIndexedTest },
+  }
+}
+
 /**
  * Register the `structgraph` tool and its system-prompt guidance.
  * @param ctx - the plugin context (must inject `tools`, `structgraph`, `fs`, `systemPrompt`).
@@ -268,6 +344,10 @@ export function apply(ctx: Context, config: Config): void {
   for (const field of [
     'defaultLimit', 'maxLimit', 'defaultDepth', 'maxDepth', 'maxPaths', 'maxSourceFiles',
     'maxSourceLines', 'maxSourceChars', 'maxDocstringChars', 'maxSignatureChars', 'maxContextTerms',
+    'maxTotalSourceChars',
+    'reviewBriefRenderChars', 'reviewBriefJsonChars',
+    'explainBriefRenderChars', 'explainBriefJsonChars',
+    'outputBudgetRenderChars', 'outputBudgetJsonChars',
   ] as const) {
     assertPositiveInteger(field, resolved[field])
   }
@@ -310,10 +390,10 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: 'structgraph',
     description:
-      'Query a pre-built index of the workspace\'s declarations and their relationships. Find where a symbol is declared, what calls it, what it calls, what a change to it can affect, and how one symbol reaches another. More precise than text search: it matches declarations, not occurrences in comments or strings. Answers reflect the last time the workspace was indexed.',
+      'Query a pre-built index of the workspace\'s declarations and relationships: where a symbol is declared, what calls it, what it calls, what a change can affect, and how symbols reach each other. Matches declarations, not comments or strings. Answers reflect the last index.',
     parameters: STRUCTGRAPH_PARAMETERS,
     output: {
-      schema: STRUCTGRAPH_OUTPUT_SCHEMA,
+      schema: STRUCTGRAPH_QUERY_OUTPUT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: renderStructgraph(value) }],
     },
     timeoutMs: resolved.timeoutMs,
@@ -333,10 +413,10 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: 'structgraph_index',
     description:
-      'Build or refresh the structgraph index for a workspace, so the structgraph tool can answer. Indexing a large workspace can take minutes, so this runs on its own timeout budget, separate from structgraph\'s query operations. A large run may be handed to a background job and answer immediately with that job\'s id; read its report with job_output.',
+      'Build or refresh the structgraph index for a workspace so structgraph can answer. A large run may return a background job id; read its report with job_output.',
     parameters: STRUCTGRAPH_INDEX_PARAMETERS,
     output: {
-      schema: STRUCTGRAPH_OUTPUT_SCHEMA,
+      schema: STRUCTGRAPH_INDEX_OUTPUT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: renderStructgraph(value) }],
     },
     timeoutMs: resolved.indexTimeoutMs,
@@ -480,7 +560,7 @@ async function runIndex(
   config: ResolvedConfig,
   args: StructgraphIndexToolArgs,
   exec: ToolExecution,
-): Promise<StructgraphToolValue> {
+): Promise<StructgraphIndexValue> {
   const root = resolvedProjectRoot(args.project_path, exec)
   const jobId = startBackgroundIndex(ctx, config, root, exec)
   if (jobId !== undefined) {
@@ -742,14 +822,36 @@ async function run(
   config: ResolvedConfig,
   args: StructgraphToolArgs,
   exec: ToolExecution,
-): Promise<StructgraphToolValue> {
+): Promise<StructgraphQueryValue> {
   const root = projectRoot(args, exec)
   const value = await dispatch(ctx, config, args, exec, root)
-  // `status` already IS the freshness report and `index` is the build itself; every other answer
+  // `status` already IS the freshness report; every other answer
   // carries the freshness of the graph that produced it, attached here so each operation cannot
   // forget it and the store's result vocabulary stays about the graph rather than about disk drift.
-  if (value.operation === 'status' || value.operation === 'index') return value
-  return withFreshness(ctx, root, value, exec.signal)
+  if (value.operation === 'status') return value
+  const answer = await withFreshness(ctx, root, value, exec.signal)
+  if (answer.operation === 'explain') {
+    return applyExplainBrief(answer, {
+      renderChars: config.explainBriefRenderChars,
+      jsonChars: config.explainBriefJsonChars,
+    })
+  }
+  if (answer.operation === 'review') {
+    if (args.full === true) return answer
+    return applyReviewBrief(answer, {
+      renderChars: config.reviewBriefRenderChars,
+      jsonChars: config.reviewBriefJsonChars,
+    }, {
+      symbolsPerFile: args.include_symbols === false
+        ? 0
+        : args.include_symbols === 'full' ? Number.MAX_SAFE_INTEGER : REVIEW_BRIEF_SYMBOLS_PER_FILE,
+    })
+  }
+  if (args.full === true) return answer
+  return applyOutputBudget(answer, {
+    renderChars: config.outputBudgetRenderChars,
+    jsonChars: config.outputBudgetJsonChars,
+  })
 }
 
 /**
@@ -767,12 +869,18 @@ async function dispatch(
   args: StructgraphToolArgs,
   exec: ToolExecution,
   root: string,
-): Promise<StructgraphToolValue> {
+): Promise<StructgraphQueryValue> {
   const limit = bounded(args.limit, config.defaultLimit, config.maxLimit)
   const depth = bounded(args.depth, config.defaultDepth, config.maxDepth)
+  const maxSourceFiles = bounded(args.max_source_files, Math.min(DEFAULT_SOURCE_FILES, config.maxSourceFiles), config.maxSourceFiles)
+  const maxSourceChars = bounded(args.max_source_chars, Math.min(DEFAULT_SOURCE_CHARS, config.maxSourceChars), config.maxSourceChars)
+  // Only `node`, `outline` and `symbol_at` show a docstring on their own; the other operations
+  // return many symbols at once, where the prose repeats what the signature and source already say.
+  const defaultDocstrings = args.operation === 'node' || args.operation === 'outline' || args.operation === 'symbol_at'
   const projection: ProjectionLimits = {
     maxDocstringChars: config.maxDocstringChars,
     maxSignatureChars: config.maxSignatureChars,
+    includeDocstrings: args.include_docstrings ?? defaultDocstrings,
   }
   const source: SourceLimits = { maxLines: config.maxSourceLines, maxChars: config.maxSourceChars }
   const signal = exec.signal
@@ -876,6 +984,7 @@ async function dispatch(
         candidates: (result.candidates ?? []).map(node => toSymbol(node, projection)),
         production_count: productionCount,
         test_count: testCount,
+        ...result.risk === undefined ? {} : { risk: toRiskView(result.risk) },
         total: result.total,
         truncated: result.truncated,
       }
@@ -896,12 +1005,20 @@ async function dispatch(
         const snippet = await readSite(ctx, root, entry.site?.file, entry.site?.line, budget, signal)
         affected.push(toAffected(entry, projection, snippet))
       }
-      const files = result.files.map(file => ({
-        path: file.path,
-        indexed: file.indexed,
-        ...file.isTest === true ? { is_test: true as const } : {},
-        symbols: file.symbols.map(node => toSymbol(node, projection)),
-      }))
+      const files = result.files.map(file => {
+        const symbolsTotal = file.symbols.length
+        const symbols = args.include_symbols === false
+          ? []
+          : file.symbols.slice(0, args.include_symbols === 'full' ? symbolsTotal : DEFAULT_CHANGED_SYMBOLS)
+        return {
+          path: file.path,
+          indexed: file.indexed,
+          ...file.isTest === true ? { is_test: true as const } : {},
+          symbols: symbols.map(node => toSymbol(node, projection)),
+          symbols_total: symbolsTotal,
+          symbols_truncated: symbols.length < symbolsTotal,
+        }
+      })
       return {
         operation: 'changed',
         project_path: root,
@@ -911,6 +1028,7 @@ async function dispatch(
         ambiguous: result.ambiguous ?? false,
         production_count: result.productionCount ?? affected.filter(entry => entry.is_test !== true).length,
         test_count: result.testCount ?? affected.filter(entry => entry.is_test === true).length,
+        ...result.risk === undefined ? {} : { risk: toRiskView(result.risk) },
         total: result.total,
         truncated: result.truncated,
       }
@@ -937,8 +1055,53 @@ async function dispatch(
         tests,
         ambiguous: result.ambiguous ?? false,
         candidates: (result.candidates ?? []).map(node => toSymbol(node, projection)),
+        ...result.risk === undefined ? {} : { risk: toRiskView(result.risk) },
         total: result.total,
         truncated: result.truncated,
+      }
+    }
+    case 'explain': {
+      const explainLimit = bounded(args.limit, DEFAULT_EXPLAIN_LIMIT, config.maxLimit)
+      const result = await ctx.structgraph.query({
+        operation: 'explain',
+        projectRoot: root,
+        symbol: required(args, 'symbol'),
+        ...args.path === undefined ? {} : { path: args.path },
+        depth,
+        limit: explainLimit,
+      }, signal)
+      // The subject is the one symbol whose docstring explains the briefing; its neighbours keep
+      // the compact projection unless the caller explicitly opts into docstrings everywhere.
+      const subjectProjection: ProjectionLimits = { ...projection, includeDocstrings: args.include_docstrings ?? true }
+      const detailProjection: ProjectionLimits = { ...projection, includeDocstrings: args.include_docstrings === true }
+      const testCallers = result.testCallers === null ? null : result.testCallers.map(relation => toRelation(relation, detailProjection))
+      const testCallees = result.testCallees === null ? null : result.testCallees.map(relation => toRelation(relation, detailProjection))
+      const tests = result.tests === null ? null : result.tests.map(entry => toAffected(entry, detailProjection))
+      return {
+        operation: 'explain',
+        project_path: root,
+        symbol: result.subject === null ? null : toSymbol(result.subject, subjectProjection),
+        ambiguous: result.ambiguous,
+        candidates: result.candidates.map(node => toSymbol(node, subjectProjection)),
+        candidates_total: result.candidates.length,
+        candidates_truncated: false,
+        test_metadata: result.testMetadata,
+        callers: result.callers.map(relation => toRelation(relation, detailProjection)),
+        callers_total: result.callersTotal,
+        callers_truncated: result.callers.length < result.callersTotal,
+        test_callers: testCallers,
+        test_callers_total: result.testCallers === null ? null : result.testCallersTotal!,
+        test_callers_truncated: testCallers === null ? null : testCallers.length < result.testCallersTotal!,
+        callees: result.callees.map(relation => toRelation(relation, detailProjection)),
+        callees_total: result.calleesTotal,
+        callees_truncated: result.callees.length < result.calleesTotal,
+        test_callees: testCallees,
+        test_callees_total: result.testCallees === null ? null : result.testCalleesTotal!,
+        test_callees_truncated: testCallees === null ? null : testCallees.length < result.testCalleesTotal!,
+        tests,
+        tests_total: result.testsTotal,
+        tests_truncated: tests === null ? null : result.testsTruncated!,
+        ...result.risk === undefined ? {} : { risk: toRiskView(result.risk) },
       }
     }
     case 'trace': {
@@ -1121,6 +1284,196 @@ async function dispatch(
         truncated: result.truncated,
       }
     }
+    case 'overview': {
+      const result = await ctx.structgraph.query({
+        operation: 'overview',
+        projectRoot: root,
+        ...args.include_tests === true ? { includeTests: true } : {},
+        limit,
+      }, signal)
+      return {
+        operation: 'overview',
+        project_path: root,
+        test_metadata: result.testMetadata,
+        scope: result.scope,
+        graph_files: result.graphFiles,
+        graph_nodes: result.graphNodes,
+        graph_edges: result.graphEdges,
+        files: result.files,
+        symbols: result.symbols,
+        exported: result.exported,
+        modules: result.modules.map(entry => ({
+          module: entry.module,
+          files: entry.files,
+          symbols: entry.symbols,
+          exported: entry.exported,
+          out_calls: entry.outCalls,
+          out_imports: entry.outImports,
+          out_references: entry.outReferences,
+          out_type_of: entry.outTypeOf,
+          out_other: entry.outOther,
+          in_calls: entry.inCalls,
+          in_imports: entry.inImports,
+          in_references: entry.inReferences,
+          in_type_of: entry.inTypeOf,
+          in_other: entry.inOther,
+        })),
+        module_total: result.moduleTotal,
+        modules_truncated: result.modulesTruncated,
+        hubs: result.hubs.map(hub => ({
+          name: hub.name,
+          qualified_name: hub.qualifiedName,
+          kind: hub.kind,
+          path: hub.filePath,
+          line: hub.startLine,
+          exported: hub.exported,
+          ...hub.isTest === true ? { is_test: true as const } : {},
+          incoming: hub.incoming,
+          incoming_calls: hub.incomingCalls,
+          outgoing: hub.outgoing,
+        })),
+        hub_total: result.hubTotal,
+        hubs_truncated: result.hubsTruncated,
+        limit: result.limit,
+        unresolved_total: result.unresolvedTotal,
+        unresolved_likely_internal: result.unresolvedLikelyInternal,
+        tests: result.tests === null ? null : {
+          files: result.tests.files,
+          symbols: result.tests.symbols,
+          production_targets: result.tests.productionTargets,
+          edges: result.tests.edges,
+        },
+      }
+    }
+    case 'review': {
+      const diff = await readGitReview(ctx.get('subprocess'), root, signal)
+      if (diff === undefined) {
+        return reviewFallback(ctx, config, args, root, projection, depth, limit, signal, 'git_unavailable', undefined)
+      }
+      const scopedHunks = diff.hunks.filter(hunk => inReviewPath(hunk.path, args.path))
+      const scopedSkipped = diff.skipped.filter(skip => inReviewPath(skip.path, args.path))
+      const scopedUntracked = diff.untracked.filter(path => inReviewPath(path, args.path))
+      if (diff.hunks.length === 0) {
+        const reason: ReviewFallbackReason = diff.skipped.length === 0 && diff.untracked.length === 0 ? 'empty_diff' : 'no_hunks'
+        const paths = [...new Set([...scopedSkipped.map(skip => skip.path), ...scopedUntracked])]
+        return reviewFallback(ctx, config, args, root, projection, depth, limit, signal, reason, {
+          paths: reason === 'empty_diff' ? [] : paths,
+          skipped: scopedSkipped,
+          untracked: scopedUntracked,
+        })
+      }
+      const keptHunks = scopedHunks.slice(0, limit)
+      const budget: SiteBudget = { remaining: config.maxTotalSourceChars }
+      const hunks: Array<{
+        path: string
+        old_start: number
+        old_lines: number
+        new_start: number
+        new_lines: number
+        code?: string
+        code_start_line?: number
+        code_truncated?: true
+        source_omitted?: 'deletion_only' | 'budget' | 'unreadable'
+      }> = []
+      for (const hunk of keptHunks) {
+        const base = {
+          path: hunk.path,
+          old_start: hunk.oldStart,
+          old_lines: hunk.oldLines,
+          new_start: hunk.newStart,
+          new_lines: hunk.newLines,
+        }
+        if (hunk.newLines === 0) {
+          hunks.push({ ...base, source_omitted: 'deletion_only' })
+          continue
+        }
+        if (budget.remaining <= 0) {
+          hunks.push({ ...base, source_omitted: 'budget' })
+          continue
+        }
+        const slice = await readSlice(ctx, root, hunk.path, hunk.newStart, hunk.newStart + hunk.newLines - 1, {
+          maxLines: source.maxLines,
+          maxChars: Math.min(source.maxChars, budget.remaining),
+        }, signal)
+        if (slice.code === null) {
+          hunks.push({ ...base, source_omitted: 'unreadable' })
+          continue
+        }
+        budget.remaining -= slice.code.length
+        hunks.push({
+          ...base,
+          code: slice.code,
+          // readSlice sets startLine whenever code is non-null, which the branch above guarantees.
+          code_start_line: slice.startLine!,
+          ...slice.truncated ? { code_truncated: true as const } : {},
+        })
+      }
+      const requestFiles = diff.files
+        .filter(file => inReviewPath(file.path, args.path))
+        .map(file => ({ path: file.path, spans: file.spans.map(span => ({ start: span.start, end: span.end })) }))
+      const result = await ctx.structgraph.query({
+        operation: 'review',
+        projectRoot: root,
+        files: requestFiles,
+        ...args.path === undefined ? {} : { path: args.path },
+        depth,
+        limit,
+      }, signal)
+      const files = result.files.map(file => {
+        const symbolsTotal = file.symbols.length
+        const symbols = args.include_symbols === false
+          ? []
+          : file.symbols.slice(0, args.include_symbols === 'full' ? symbolsTotal : DEFAULT_CHANGED_SYMBOLS)
+        return {
+          path: file.path,
+          indexed: file.indexed,
+          ...file.isTest === true ? { is_test: true as const } : {},
+          symbols: symbols.map(node => toSymbol(node, projection)),
+          symbols_total: symbolsTotal,
+          symbols_truncated: symbols.length < symbolsTotal,
+          spans: file.spans.map(span => ({ start: span.start, end: span.end })),
+        }
+      })
+      const affected: AffectedView[] = []
+      for (const entry of result.entries) {
+        const snippet = await readSite(ctx, root, entry.site?.file, entry.site?.line, budget, signal)
+        affected.push(toAffected(entry, projection, snippet))
+      }
+      const tests: AffectedView[] = []
+      for (const entry of result.tests) {
+        const snippet = await readSite(ctx, root, entry.site?.file, entry.site?.line, budget, signal)
+        tests.push(toAffected(entry, projection, snippet))
+      }
+      const skipped = scopedSkipped.slice(0, REVIEW_LIST_CAP)
+      const untracked = scopedUntracked.slice(0, REVIEW_LIST_CAP)
+      return {
+        operation: 'review',
+        project_path: root,
+        mode: 'hunks' as const,
+        source: 'git',
+        files,
+        hunks,
+        hunks_total: scopedHunks.length,
+        hunks_truncated: scopedHunks.length > keptHunks.length,
+        affected,
+        tests,
+        tests_total: result.testsTotal,
+        tests_truncated: result.testsTruncated,
+        skipped,
+        skipped_total: scopedSkipped.length,
+        skipped_truncated: scopedSkipped.length > skipped.length,
+        untracked,
+        untracked_total: scopedUntracked.length,
+        untracked_truncated: scopedUntracked.length > untracked.length,
+        symbols_total: files.reduce((sum, file) => sum + file.symbols_total, 0),
+        symbols_truncated: files.some(file => file.symbols_truncated),
+        production_count: result.productionCount,
+        test_count: result.testCount,
+        risk: toRiskView(result.risk),
+        total: result.total,
+        truncated: result.truncated,
+      }
+    }
     case 'explore': {
       const result = await ctx.structgraph.query({
         operation: 'search',
@@ -1130,13 +1483,26 @@ async function dispatch(
         limit,
       }, signal)
       const declarations = declarationsOnly(result.nodes)
-      const groups = groupByFile(declarations, config.maxSourceFiles)
+      const filesTotal = countFiles(declarations)
+      const groups = groupByFile(declarations, maxSourceFiles)
+      const budget: SourceBudget = { remaining: config.maxTotalSourceChars }
+      const options: SourceReadOptions = {
+        includeTests: args.include_tests === true,
+        includeGenerated: args.include_generated === true,
+        budget,
+      }
+      const files: ExploredFileView[] = []
+      for (const group of groups) {
+        files.push(await explored(ctx, root, group, projection, { ...source, maxChars: maxSourceChars }, options, signal))
+      }
       return {
         operation: 'explore',
         project_path: root,
-        files: await Promise.all(groups.map(group => explored(ctx, root, group, projection, source, signal))),
+        files,
+        files_total: filesTotal,
+        files_truncated: groups.length < filesTotal,
         total: result.total,
-        truncated: result.truncated || groups.length < countFiles(declarations),
+        truncated: result.truncated || groups.length < filesTotal,
       }
     }
     case 'context': {
@@ -1151,19 +1517,32 @@ async function dispatch(
       }, signal)))
       const merged = mergeByHits(searched.map(result => declarationsOnly(result.nodes)), Number.MAX_SAFE_INTEGER)
       const ranked = merged.slice(0, limit).map(scored => scored.node)
-      const related = await relatedTo(ctx, root, ranked, config, signal)
-      const groups = groupByFile(ranked, config.maxSourceFiles)
+      const related = await relatedTo(ctx, root, ranked, config, maxSourceFiles, signal)
+      const filesTotal = countFiles(ranked)
+      const groups = groupByFile(ranked, maxSourceFiles)
+      const budget: SourceBudget = { remaining: config.maxTotalSourceChars }
+      const options: SourceReadOptions = {
+        includeTests: args.include_tests === true,
+        includeGenerated: args.include_generated === true,
+        budget,
+      }
+      const files: ExploredFileView[] = []
+      for (const group of groups) {
+        files.push(await explored(ctx, root, group, projection, { ...source, maxChars: maxSourceChars }, options, signal))
+      }
       return {
         operation: 'context',
         project_path: root,
         task,
         entry_points: ranked.map(node => toSymbol(node, projection)),
         related: related.map(relation => toRelation(relation, projection)),
-        files: await Promise.all(groups.map(group => explored(ctx, root, group, projection, source, signal))),
+        files,
+        files_total: filesTotal,
+        files_truncated: groups.length < filesTotal,
         total: merged.length,
         // Any term that had more matches than its page, or a merge that hit the entry-point limit,
         // means the list a caller sees may be shorter than the task's real neighbourhood.
-        truncated: searched.some(result => result.truncated) || merged.length > limit,
+        truncated: searched.some(result => result.truncated) || merged.length > limit || groups.length < filesTotal,
       }
     }
     /* v8 ignore next -- exhaustive over the parameter schema's closed operation enum; unreachable. */
@@ -1175,6 +1554,28 @@ async function dispatch(
 /** How much call-site source one query answer may carry, in characters, shared by all its sites. */
 interface SiteBudget {
   remaining: number
+}
+
+/** Characters of file source one `explore` or `context` answer may still add. */
+interface SourceBudget {
+  remaining: number
+}
+
+/** Which source `explore` and `context` may read, and the shared budget they spend. */
+interface SourceReadOptions {
+  includeTests: boolean
+  includeGenerated: boolean
+  budget: SourceBudget
+}
+
+/** The source-and-symbols view of one file, including why its source was left out. */
+interface ExploredFileView {
+  path: string
+  symbols: SymbolView[]
+  code: string | null
+  code_start_line?: number
+  truncated: boolean
+  source_omitted?: 'test' | 'generated' | 'budget'
 }
 
 /**
@@ -1247,9 +1648,9 @@ function beginRebuild(root: string): () => void {
 async function withFreshness(
   ctx: Context,
   root: string,
-  value: StructgraphToolValue,
+  value: StructgraphQueryValue,
   signal?: AbortSignal,
-): Promise<StructgraphToolValue> {
+): Promise<StructgraphQueryValue> {
   let state: { indexedAt: number | null; staleFileCount: number; staleFileCountTruncated: boolean } | undefined
   try {
     if (await ctx.structgraph.available(root, signal)) {
@@ -1266,14 +1667,21 @@ async function withFreshness(
   const rebuilding = (rebuildsInFlight.get(root)?.size ?? 0) > 0
   if (state === undefined && !rebuilding) return value
   const watch = readWatchState(root)
+  const liveRebuild = watch === undefined || watch.watching
+  // A healthy graph is the common case and its freshness says nothing the answer does not already
+  // assume. Warnings still travel with the value whenever a rebuild is pending, files drifted, or
+  // watching stopped; only the all-clear envelope is dropped.
+  if (state !== undefined && state.staleFileCount === 0 && !state.staleFileCountTruncated && !rebuilding && liveRebuild) {
+    return value
+  }
   const freshness = {
     indexed_at: state?.indexedAt ?? null,
     stale_files: state?.staleFileCount ?? 0,
     stale_files_truncated: state?.staleFileCountTruncated ?? false,
     rebuilding,
-    live_rebuild: watch === undefined || watch.watching,
+    live_rebuild: liveRebuild,
   }
-  return { ...value, freshness } as StructgraphToolValue
+  return { ...value, freshness } as StructgraphQueryValue
 }
 
 /** How many distinct files a ranked result set spans. */
@@ -1281,25 +1689,141 @@ function countFiles(nodes: readonly StructgraphNode[]): number {
   return new Set(nodes.map(node => node.filePath)).size
 }
 
-/** Read one file group's source and pair it with the declarations that selected it. */
+/** Whether a project-relative path is inside the review's optional path scope. */
+function inReviewPath(path: string, scope: string | undefined): boolean {
+  if (scope === undefined) return true
+  const normalized = scope.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '')
+  return normalized === '' || path === normalized || path.startsWith(`${normalized}/`)
+}
+
+/** Diff facts the fallback needs when no hunk can be used. */
+interface ReviewFallbackKnown {
+  readonly paths: readonly string[]
+  readonly skipped: readonly GitReviewSkip[]
+  readonly untracked: readonly string[]
+}
+
+/**
+ * Fall back to the existing changed semantics when git or the hunk parser cannot supply a precise
+ * diff. The answer says `mode: changed` and names the reason, so a caller never mistakes it for a
+ * hunk-matched review. Known skipped/untracked lists are preserved and capped with totals; when git
+ * itself is unavailable those lists are unknown (null), not empty.
+ */
+async function reviewFallback(
+  ctx: Context,
+  config: ResolvedConfig,
+  args: StructgraphToolArgs,
+  root: string,
+  projection: ProjectionLimits,
+  depth: number,
+  limit: number,
+  signal: AbortSignal | undefined,
+  reason: ReviewFallbackReason,
+  known: ReviewFallbackKnown | undefined,
+): Promise<StructgraphQueryValue> {
+  const gitFiles = known === undefined
+    ? await readGitChangedPaths(ctx.get('subprocess'), root, signal)
+    : known.paths
+  const result = await ctx.structgraph.query({
+    operation: 'changed',
+    projectRoot: root,
+    ...gitFiles === undefined ? {} : { files: gitFiles, source: 'git' as const },
+    ...args.path === undefined ? {} : { path: args.path },
+    depth,
+    limit,
+  }, signal)
+  const budget: SiteBudget = { remaining: config.maxSourceChars }
+  const affected: AffectedView[] = []
+  for (const entry of result.entries) {
+    const snippet = await readSite(ctx, root, entry.site?.file, entry.site?.line, budget, signal)
+    affected.push(toAffected(entry, projection, snippet))
+  }
+  const files = result.files.filter(file => inReviewPath(file.path, args.path)).map(file => {
+    const symbolsTotal = file.symbols.length
+    const symbols = args.include_symbols === false
+      ? []
+      : file.symbols.slice(0, args.include_symbols === 'full' ? symbolsTotal : DEFAULT_CHANGED_SYMBOLS)
+    return {
+      path: file.path,
+      indexed: file.indexed,
+      ...file.isTest === true ? { is_test: true as const } : {},
+      symbols: symbols.map(node => toSymbol(node, projection)),
+      symbols_total: symbolsTotal,
+      symbols_truncated: symbols.length < symbolsTotal,
+      spans: [] as { start: number; end: number }[],
+    }
+  })
+  const skippedAll = known?.skipped ?? []
+  const untrackedAll = known?.untracked ?? []
+  const skipped = skippedAll.slice(0, REVIEW_LIST_CAP)
+  const untracked = untrackedAll.slice(0, REVIEW_LIST_CAP)
+  const symbolsTotal = files.reduce((sum, file) => sum + file.symbols_total, 0)
+  return {
+    operation: 'review',
+    project_path: root,
+    mode: 'changed' as const,
+    fallback_reason: reason,
+    source: result.source,
+    files,
+    hunks: [],
+    hunks_total: 0,
+    hunks_truncated: false,
+    affected,
+    tests: null,
+    tests_total: null,
+    tests_truncated: null,
+    skipped,
+    skipped_total: known === undefined ? null : skippedAll.length,
+    skipped_truncated: skippedAll.length > skipped.length,
+    untracked,
+    untracked_total: known === undefined ? null : untrackedAll.length,
+    untracked_truncated: untrackedAll.length > untracked.length,
+    symbols_total: symbolsTotal,
+    symbols_truncated: files.some(file => file.symbols_truncated),
+    production_count: result.productionCount ?? affected.filter(entry => entry.is_test !== true).length,
+    test_count: result.testCount ?? affected.filter(entry => entry.is_test === true).length,
+    ...result.risk === undefined ? {} : { risk: toRiskView(result.risk) },
+    total: result.total,
+    truncated: result.truncated,
+  }
+}
+
+/**
+ * Read one file group's source and pair it with the declarations that selected it.
+ *
+ * Test files and generated or vendored paths are omitted by default so the budget buys the code
+ * the reader owns; both are opt-in per call. When the shared budget is spent, the file and its
+ * symbols stay in the answer with `source_omitted: 'budget'`, never an empty code string.
+ */
 async function explored(
   ctx: Context,
   root: string,
   group: FileGroup,
   projection: ProjectionLimits,
   source: SourceLimits,
+  options: SourceReadOptions,
   signal?: AbortSignal,
-): Promise<{
-  path: string
-  symbols: SymbolView[]
-  code: string | null
-  code_start_line?: number
-  truncated: boolean
-}> {
-  const slice = await readSlice(ctx, root, group.path, group.startLine, group.endLine, source, signal)
-  return {
+): Promise<ExploredFileView> {
+  const view = {
     path: group.path,
     symbols: group.nodes.map(node => toSymbol(node, projection)),
+  }
+  if (group.nodes.some(node => node.isTest === true) && !options.includeTests) {
+    return { ...view, code: null, truncated: false, source_omitted: 'test' }
+  }
+  if (isGeneratedPath(group.path) && !options.includeGenerated) {
+    return { ...view, code: null, truncated: false, source_omitted: 'generated' }
+  }
+  if (options.budget.remaining <= 0) {
+    return { ...view, code: null, truncated: false, source_omitted: 'budget' }
+  }
+  const slice = await readSlice(
+    ctx, root, group.path, group.startLine, group.endLine,
+    { ...source, maxChars: Math.min(source.maxChars, options.budget.remaining) }, signal,
+  )
+  if (slice.code !== null) options.budget.remaining -= slice.code.length
+  return {
+    ...view,
     code: slice.code,
     ...slice.startLine === undefined ? {} : { code_start_line: slice.startLine },
     truncated: slice.truncated,
@@ -1315,6 +1839,7 @@ async function explored(
  * @param root - the project root.
  * @param ranked - the task's matched declarations, most relevant first.
  * @param config - the resolved plugin configuration.
+  * @param maxSourceFiles - how many top declarations have their relations expanded.
  * @param signal - aborts the queries.
  * @returns the merged relations.
  */
@@ -1323,9 +1848,10 @@ async function relatedTo(
   root: string,
   ranked: readonly StructgraphNode[],
   config: ResolvedConfig,
+  maxSourceFiles: number,
   signal?: AbortSignal,
 ): Promise<StructgraphRelation[]> {
-  const seeds = ranked.slice(0, config.maxSourceFiles)
+  const seeds = ranked.slice(0, maxSourceFiles)
   const batches = await Promise.all(seeds.flatMap(node => (['callers', 'callees'] as const).map(
     async operation => (await ctx.structgraph.query({
       operation,

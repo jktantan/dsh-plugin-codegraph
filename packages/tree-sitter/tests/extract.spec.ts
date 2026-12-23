@@ -2032,3 +2032,624 @@ object Main {
     expect(extraction.heritage).toEqual([])
   })
 })
+
+describe('Lua extraction', () => {
+  const SOURCE = `
+local M = {}
+
+local function localAdd(a, b)
+  return a + b
+end
+
+function M.dot(a)
+  return localAdd(a, 1)
+end
+
+function M:colon(a)
+  local hidden = a
+  local hiddenTable = { hiddenField = 1 }
+  return self.value + hidden
+end
+
+function a.b.c:d(x)
+  return x
+end
+
+local helper = function(n)
+  return n * 2
+end
+
+M.assigned = function(n)
+  return helper(n)
+end
+
+M.value = 42
+top = 1
+local uninitialized
+local a, b = 1
+local imported = require("mod.name")
+
+local Config = {
+  name = "demo",
+  nested = { enabled = true, nestedFn = function() end },
+  handler = function() return M.dot(1) end,
+  shorthand,
+  ["quoted"] = 1,
+  [dynamicKey] = 2,
+  [1] = 3,
+  42,
+}
+
+require 'side.effect'
+require("")
+require([[long.module]])
+require("a", "b")
+require()
+require(M.name)
+M:require("member")
+M.dot("not require")
+print(M.dot(1))
+M:colon(2)
+helper(3)
+unresolvedGlobal(M.value)
+M["bracket"]()
+M[1]()
+`
+
+  it('extracts module bindings, functions, methods, and fields with their kinds and containers', async () => {
+    const { extraction } = await extract('.lua', SOURCE)
+    expect(extraction.definitions.map(def => ({ name: def.name, kind: def.kind }))).toEqual([
+      { name: 'M', kind: 'variable' },
+      { name: 'localAdd', kind: 'function' },
+      { name: 'dot', kind: 'method' },
+      { name: 'colon', kind: 'method' },
+      { name: 'd', kind: 'method' },
+      { name: 'helper', kind: 'function' },
+      { name: 'assigned', kind: 'method' },
+      { name: 'value', kind: 'field' },
+      { name: 'top', kind: 'variable' },
+      { name: 'uninitialized', kind: 'variable' },
+      { name: 'a', kind: 'variable' },
+      { name: 'b', kind: 'variable' },
+      { name: 'imported', kind: 'variable' },
+      { name: 'Config', kind: 'variable' },
+      { name: 'name', kind: 'field' },
+      { name: 'nested', kind: 'field' },
+      { name: 'enabled', kind: 'field' },
+      { name: 'nestedFn', kind: 'method' },
+      { name: 'handler', kind: 'method' },
+    ])
+    // Module-level values, fields, and methods are all part of a Lua table's public surface;
+    // the language has no export keyword this package can test, matching Python's precedent.
+    expect(extraction.definitions.every(def => !def.isExported)).toBe(true)
+  })
+
+  it('keeps nested table fields under their table container and excludes function-local bindings', async () => {
+    const { extraction } = await extract('.lua', SOURCE)
+    expect(extraction.definitions).toContainEqual(expect.objectContaining({ name: 'nestedFn', kind: 'method', container: ['Config', 'nested'] }))
+    expect(extraction.definitions).toContainEqual(expect.objectContaining({ name: 'enabled', kind: 'field', container: ['Config', 'nested'] }))
+    expect(extraction.definitions).toContainEqual(expect.objectContaining({ name: 'handler', kind: 'method', container: ['Config'] }))
+    // Not declarations: function parameters, locals inside a body, computed/quoted keys, and
+    // shorthand entries have no unambiguous simple name this package can record.
+    const names = extraction.definitions.map(def => def.name)
+    for (const excluded of ['hidden', 'hiddenTable', 'hiddenField', 'shorthand', 'quoted', 'dynamicKey', '1']) {
+      expect(names).not.toContain(excluded)
+    }
+  })
+
+  it('extracts bare, dotted, and colon calls with their trust level and enclosing caller', async () => {
+    const { extraction } = await extract('.lua', SOURCE)
+    const keyOf = (name: string): string | undefined => extraction.definitions.find(def => def.name === name)?.key
+    expect(extraction.calls.map(call => ({ callee: call.calleeName, member: call.isMemberCall }))).toEqual([
+      { callee: 'localAdd', member: false },
+      { callee: 'helper', member: false },
+      { callee: 'require', member: false },
+      { callee: 'dot', member: true },
+      { callee: 'require', member: false },
+      { callee: 'require', member: false },
+      { callee: 'require', member: false },
+      { callee: 'require', member: false },
+      { callee: 'require', member: false },
+      { callee: 'require', member: false },
+      { callee: 'require', member: true },
+      { callee: 'dot', member: true },
+      { callee: 'print', member: false },
+      { callee: 'dot', member: true },
+      { callee: 'colon', member: true },
+      { callee: 'helper', member: false },
+      { callee: 'unresolvedGlobal', member: false },
+    ])
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'localAdd', callerKey: keyOf('dot') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'helper', callerKey: keyOf('assigned') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'dot', callerKey: keyOf('handler') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'print', callerKey: null }))
+  })
+
+  it('attributes assignment values by position, including nested function declarations', async () => {
+    const source = [
+      'local f, g = function() return math.abs(1) end, function() return tostring(2) end',
+      'local only = math.max(1, 2), function() return type(1) end',
+      'local factory = function()',
+      '  local function inner() return helper() end',
+      '  return inner',
+      'end',
+    ].join('\n')
+    const { extraction } = await extract('.lua', source)
+    const keyOf = (name: string): string | undefined => extraction.definitions.find(def => def.name === name)?.key
+    expect(extraction.definitions).toContainEqual(expect.objectContaining({ name: 'inner', kind: 'function', container: ['factory'], parentKey: keyOf('factory') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'abs', callerKey: keyOf('f') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'tostring', callerKey: keyOf('g') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'max', callerKey: keyOf('only') }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'type', callerKey: null }))
+    expect(extraction.calls).toContainEqual(expect.objectContaining({ calleeName: 'helper', callerKey: keyOf('inner') }))
+  })
+
+  it('records string require arguments as side-effect imports and ignores other shapes', async () => {
+    const { extraction } = await extract('.lua', SOURCE)
+    expect(extraction.imports).toEqual([
+      { localName: '', importedName: '*', specifier: 'mod.name' },
+      { localName: '', importedName: '*', specifier: 'side.effect' },
+      { localName: '', importedName: '*', specifier: '' },
+      { localName: '', importedName: '*', specifier: 'long.module' },
+    ])
+  })
+
+  it('ignores bracket-index and parenthesized callees whose name is not a simple identifier', async () => {
+    const { extraction } = await extract('.lua', 'local t = {}\nt["f"]()\nt[1]()\nt[other]()\nlocal x = (t.f)()\n')
+    expect(extraction.calls).toEqual([])
+  })
+
+  it('returns empty extractions for an empty source', async () => {
+    const { extraction } = await extract('.lua', '')
+    expect(extraction).toMatchObject({ definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] })
+  })
+
+  it('does not throw on a syntax-error tree and still extracts what the grammar recovered', async () => {
+    const { extraction } = await extract('.lua', 'local function broken(\n')
+    expect(extraction.calls).toEqual([])
+    expect(extraction.imports).toEqual([])
+  })
+})
+
+describe('Solidity extraction', () => {
+  const SOURCE = "import \"./Base.sol\";\nimport {Iface as LocalIface, Helpers} from \"./Deps.sol\";\nimport {First, Second} from \"./Pair.sol\";\nimport \"./AliasOnly.sol\" as AliasOnly;\nimport * as LibAlias from \"./Lib.sol\";\n\ninterface IThing {\n    function ping(uint x) external returns (uint);\n}\n\ninterface IChild is IThing {\n    function extra() external;\n}\n\nlibrary MathLib {\n    function double(uint x) internal pure returns (uint) {\n        return x * 2;\n    }\n}\n\nabstract contract Base is IThing, LocalIface(1), Ns.Remote {\n    uint public constant LIMIT = 10;\n    address immutable owner;\n    mapping(address => uint) public balances;\n    uint[] values;\n\n    enum Color { Red, Green, Blue }\n\n    struct Config {\n        uint count;\n        address who;\n        mapping(address => uint) weights;\n    }\n\n    event Updated(address indexed who, uint amount);\n    error BadAmount(uint code);\n\n    modifier onlyOwner(address who) {\n        require(who == owner);\n        _;\n    }\n\n    constructor(address who) public {\n        owner = who;\n    }\n\n    receive() external payable {}\n\n    fallback() external {}\n\n    function ping(uint x) external returns (uint) {\n        return double(x);\n    }\n\n    function run(uint x) public returns (uint) {\n        uint local = helper(x);\n        emit Updated(owner, local);\n        new D(1);\n        new uint[](2);\n        this.g{value: 1}(2);\n        other.call{gas: 1}(x);\n        payable(who).transfer(1);\n        foo({a: 1});\n        MathLib.double(x);\n        super.ping(x);\n        return local;\n    }\n\n    function helper(uint v) internal pure returns (uint) {\n        return MathLib.double(v);\n    }\n}\n\nfunction freeFn(uint x) pure returns (uint) {\n    return x;\n}\n"
+
+  const def = (extraction: FileExtraction, name: string, container: string[]) =>
+    extraction.definitions.find(candidate => candidate.name === name && candidate.container.join('.') === container.join('.'))
+
+  it('extracts Solidity declarations with their seam kinds and metadata', async () => {
+    const { extraction } = await extract('.sol', SOURCE)
+    expect(extraction.definitions.map(d => d.kind + ':' + d.name)).toEqual([
+      'interface:IThing',
+      'method:ping',
+      'interface:IChild',
+      'method:extra',
+      'namespace:MathLib',
+      'method:double',
+      'class:Base',
+      'constant:LIMIT',
+      'field:owner',
+      'field:balances',
+      'field:values',
+      'enum:Color',
+      'enum_member:Red',
+      'enum_member:Green',
+      'enum_member:Blue',
+      'struct:Config',
+      'field:count',
+      'field:who',
+      'field:weights',
+      'event:Updated',
+      'error:BadAmount',
+      'modifier:onlyOwner',
+      'method:constructor',
+      'method:receive',
+      'method:fallback',
+      'method:ping',
+      'method:run',
+      'method:helper',
+      'function:freeFn',
+    ])
+    expect(def(extraction, 'Base', [])).toMatchObject({
+      kind: 'class', parentKey: null, isAbstract: true, visibility: null, isExported: false,
+      isAsync: false, isStatic: false, signature: null, docstring: null, typeParameters: [], decorators: [],
+    })
+    expect(def(extraction, 'MathLib', [])).toMatchObject({ kind: 'namespace', isAbstract: false })
+    expect(def(extraction, 'IThing', [])).toMatchObject({ kind: 'interface' })
+    expect(def(extraction, 'IChild', [])).toMatchObject({ kind: 'interface' })
+    expect(def(extraction, 'ping', ['IThing'])).toMatchObject({ kind: 'method', visibility: 'external' })
+    expect(def(extraction, 'LIMIT', ['Base'])).toMatchObject({ kind: 'constant', visibility: 'public' })
+    expect(def(extraction, 'owner', ['Base'])).toMatchObject({ kind: 'field', visibility: null })
+    expect(def(extraction, 'balances', ['Base'])).toMatchObject({ kind: 'field', visibility: 'public' })
+    expect(def(extraction, 'values', ['Base'])).toMatchObject({ kind: 'field', visibility: null })
+    expect(def(extraction, 'ping', ['Base'])).toMatchObject({ kind: 'method', visibility: 'external' })
+    expect(def(extraction, 'run', ['Base'])).toMatchObject({ kind: 'method', visibility: 'public' })
+    expect(def(extraction, 'helper', ['Base'])).toMatchObject({ kind: 'method', visibility: 'internal' })
+    expect(def(extraction, 'onlyOwner', ['Base'])).toMatchObject({ kind: 'modifier', visibility: null })
+    expect(def(extraction, 'constructor', ['Base'])).toMatchObject({ kind: 'method', visibility: 'public' })
+    expect(def(extraction, 'receive', ['Base'])).toMatchObject({ kind: 'method', visibility: 'external' })
+    expect(def(extraction, 'fallback', ['Base'])).toMatchObject({ kind: 'method', visibility: 'external' })
+    expect(def(extraction, 'Updated', ['Base'])).toMatchObject({ kind: 'event' })
+    expect(def(extraction, 'BadAmount', ['Base'])).toMatchObject({ kind: 'error' })
+    expect(def(extraction, 'freeFn', [])).toMatchObject({ kind: 'function', parentKey: null })
+    expect(def(extraction, 'Red', ['Base', 'Color'])).toMatchObject({
+      kind: 'enum_member', parentKey: def(extraction, 'Color', ['Base'])?.key,
+    })
+    expect(def(extraction, 'count', ['Base', 'Config'])).toMatchObject({
+      kind: 'field', parentKey: def(extraction, 'Config', ['Base'])?.key,
+    })
+    expect(def(extraction, 'double', ['MathLib'])).toMatchObject({
+      kind: 'method', parentKey: def(extraction, 'MathLib', [])?.key,
+    })
+    for (const definition of extraction.definitions) {
+      expect(definition).toMatchObject({
+        isExported: false, isAsync: false, isStatic: false, signature: null, docstring: null,
+        typeParameters: [], decorators: [],
+      })
+    }
+  })
+
+  it('extracts aliased, braced, namespace, alias-only, and side-effect imports', async () => {
+    const { extraction } = await extract('.sol', SOURCE)
+    expect(extraction.imports).toEqual([
+      { localName: '', importedName: '*', specifier: './Base.sol' },
+      { localName: 'LocalIface', importedName: 'Iface', specifier: './Deps.sol' },
+      { localName: 'Helpers', importedName: 'Helpers', specifier: './Deps.sol' },
+      { localName: 'First', importedName: 'First', specifier: './Pair.sol' },
+      { localName: 'Second', importedName: 'Second', specifier: './Pair.sol' },
+      { localName: 'AliasOnly', importedName: '*', specifier: './AliasOnly.sol' },
+      { localName: 'LibAlias', importedName: '*', specifier: './Lib.sol' },
+    ])
+  })
+
+  it('extracts extends heritage from contracts and interfaces, skipping qualified bases', async () => {
+    const { extraction } = await extract('.sol', SOURCE)
+    expect(extraction.heritage).toEqual([
+      { sourceKey: def(extraction, 'IChild', [])?.key, targetName: 'IThing', relation: 'extends' },
+      { sourceKey: def(extraction, 'Base', [])?.key, targetName: 'IThing', relation: 'extends' },
+      { sourceKey: def(extraction, 'Base', [])?.key, targetName: 'LocalIface', relation: 'extends' },
+    ])
+  })
+
+  it('records calls for call expressions, emits, new expressions, and call options', async () => {
+    const { extraction } = await extract('.sol', SOURCE)
+    expect(extraction.calls.map(call => call.calleeName + ':' + call.isMemberCall)).toEqual([
+      'require:false',
+      'double:false',
+      'helper:false',
+      'Updated:false',
+      'D:false',
+      'g:true',
+      'call:true',
+      'transfer:true',
+      'foo:false',
+      'double:true',
+      'ping:true',
+      'double:true',
+    ])
+    const onlyOwner = def(extraction, 'onlyOwner', ['Base'])
+    const basePing = def(extraction, 'ping', ['Base'])
+    const run = def(extraction, 'run', ['Base'])
+    const helper = def(extraction, 'helper', ['Base'])
+    expect(extraction.calls.filter(call => call.callerKey === onlyOwner?.key).map(call => call.calleeName))
+      .toEqual(['require'])
+    expect(extraction.calls.filter(call => call.callerKey === basePing?.key).map(call => call.calleeName))
+      .toEqual(['double'])
+    expect(extraction.calls.filter(call => call.callerKey === run?.key).map(call => call.calleeName))
+      .toEqual(['helper', 'Updated', 'D', 'g', 'call', 'transfer', 'foo', 'double', 'ping'])
+    expect(extraction.calls.filter(call => call.callerKey === helper?.key).map(call => call.calleeName))
+      .toEqual(['double'])
+  })
+
+  it('does not record modifier-invocation headers as call sites', async () => {
+    const { extraction } = await extract('.sol', 'contract C { modifier onlyOwner(address a) { _; } function f() public onlyOwner(msg.sender) {} }')
+    expect(extraction.calls).toEqual([])
+  })
+
+  it('does not throw on a syntax-error tree and keeps the enum declaration it recovers', async () => {
+    const { extraction } = await extract('.sol', 'enum E { Red = 1 }\n')
+    expect(extraction.definitions.map(d => d.kind + ':' + d.name)).toContain('enum:E')
+    expect(extraction.definitions.map(d => d.kind + ':' + d.name)).toContain('enum_member:Red')
+  })
+
+  it('returns empty extractions for an empty source', async () => {
+    const { extraction } = await extract('.sol', '')
+    expect(extraction).toMatchObject({
+      definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [],
+    })
+  })
+})
+
+describe('Bash extraction', () => {
+  const SOURCE = [
+    '# comment with fake() call',
+    'function helper() {',
+    '  local inside=1',
+    '  echo "helper"',
+    '}',
+    'build() {',
+    '  helper',
+    '  echo build',
+    '}',
+    'external() { external_tool --flag; }',
+    '',
+    'TOP=1',
+    'export PUBLIC=2',
+    'export EXPORTED_ONLY',
+    'readonly READONLY=3',
+    'declare -a ITEMS=(one two)',
+    'declare COUNT=4',
+    'arr[0]=x',
+    'PREVIEW=6 helper',
+    'env WRAPPED=7 helper',
+    'source ./lib.sh',
+    '. ./other.sh',
+    'source "./space name.sh"',
+    "source './single.sh'",
+    'source "$DIR/dynamic.sh"',
+    'source $(find_lib)',
+    'source',
+    'source ./lib.sh extra',
+    'source "${DIR}/lib.sh"',
+    'source `pwd`/x.sh',
+    'source ./noext',
+    "alias ll='ls -l'",
+    'for f in a b; do helper "$f"; done',
+    'result=$(helper)',
+    'helper | cat',
+    'external_tool arg',
+    'build',
+    './lib.sh',
+    'echo foo && helper',
+  ].join('\n')
+
+  it('extracts functions and top-level variables while rejecting local, subscript, prefix, and aliased names', async () => {
+    const { extraction } = await extract('.sh', SOURCE)
+    expect(extraction.definitions.map(definition => definition.kind + ':' + definition.name)).toEqual([
+      'function:helper',
+      'function:build',
+      'function:external',
+      'variable:TOP',
+      'variable:PUBLIC',
+      'variable:EXPORTED_ONLY',
+      'variable:READONLY',
+      'variable:ITEMS',
+      'variable:COUNT',
+      'variable:result',
+    ])
+    for (const definition of extraction.definitions) {
+      expect(definition).toMatchObject({
+        parentKey: null, container: [], isExported: false, isAsync: false, isStatic: false,
+        isAbstract: false, visibility: null, signature: null, docstring: null,
+        typeParameters: [], decorators: [],
+      })
+    }
+    const keyOf = (name: string): string | undefined => extraction.definitions.find(def => def.name === name)?.key
+    expect(extraction.calls.map(call => call.calleeName + ':' + call.isMemberCall)).toEqual([
+      'helper:false', 'helper:false', 'helper:false', 'helper:false', 'helper:false', 'build:false', 'helper:false',
+    ])
+    expect(extraction.calls.filter(call => call.callerKey === keyOf('build')).map(call => call.calleeName)).toEqual(['helper'])
+    expect(extraction.calls.filter(call => call.callerKey === keyOf('result')).map(call => call.calleeName)).toEqual(['helper'])
+    expect(extraction.calls.filter(call => call.callerKey === null).map(call => call.calleeName)).toEqual([
+      'helper', 'helper', 'helper', 'build', 'helper',
+    ])
+  })
+
+  it('records only static literal source/dot arguments, including the static prefix before extra words', async () => {
+    const { extraction } = await extract('.sh', SOURCE)
+    expect(extraction.imports).toEqual([
+      { localName: '', importedName: '*', specifier: './lib.sh' },
+      { localName: '', importedName: '*', specifier: './other.sh' },
+      { localName: '', importedName: '*', specifier: './space name.sh' },
+      { localName: '', importedName: '*', specifier: './single.sh' },
+      { localName: '', importedName: '*', specifier: './lib.sh' },
+      { localName: '', importedName: '*', specifier: './noext' },
+    ])
+  })
+
+  it('records a call to a file-local function even when it appears before the declaration', async () => {
+    const { extraction } = await extract('.sh', 'run\nrun() { echo inside; }\n')
+    expect(extraction.definitions.map(definition => definition.kind + ':' + definition.name)).toEqual(['function:run'])
+    expect(extraction.calls).toEqual([
+      expect.objectContaining({ calleeName: 'run', isMemberCall: false, callerKey: null }),
+    ])
+    expect(extraction.imports).toEqual([])
+  })
+
+  it('returns empty extractions for an empty source and does not throw on a malformed one', async () => {
+    const empty = await extract('.sh', '')
+    expect(empty.extraction).toMatchObject({
+      definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [],
+    })
+    const malformed = await extract('.sh', 'if then\n')
+    expect(malformed.extraction.definitions).toEqual([])
+    expect(malformed.extraction.calls).toEqual([])
+  })
+})
+
+describe('ReScript extraction', () => {
+  const SOURCE = [
+    "open Belt.Array",
+    "open Foo.Bar",
+    "include Helper",
+    "include module type of Types",
+    "",
+    "module Outer = {",
+    "  let nested = (x) => x",
+    "  type status = Active | Inactive(int)",
+    "  module Inner = {",
+    "    let deep = 1",
+    "  }",
+    "}",
+    "",
+    "module Alias = Helper",
+    "",
+    "type person = {",
+    "  @field name: string,",
+    "  age: int,",
+    "}",
+    "",
+    "type choice = First | Second(string)",
+    "",
+    "exception NotFound(string)",
+    "",
+    "@decorator",
+    "external log: string => unit = \"console.log\"",
+    "",
+    "let greeting = \"hello\"",
+    "",
+    "let add = (a, b) => a + b",
+    "",
+    "let rec fact = (n) => n",
+    "",
+    "let answer: int = 42",
+    "",
+    "let greetUser = (name) => {",
+    "  let localOnly = 1",
+    "  let helper = (x) => x",
+    "  helper(localOnly)",
+    "}",
+    "",
+    "let run = () => {",
+    "  let local = add(1, 2)",
+    "  log(greeting)",
+    "  Outer.nested(local)",
+    "  local->fact(3)",
+    "  local->Helper.greet(2)",
+    "  obj.name(1)",
+    "  Helper.greet(\"A\")",
+    "  local->log",
+    "  Helper.greet",
+    "}",
+    "",
+    "module type SIG = {",
+    "  let required: int",
+    "}",
+    "",
+    "let (a, b) = (1, 2)",
+    "let {name} = person",
+    "let objValue = {name: \"a\", age: 1}",
+    "",
+  ].join('\n')
+
+  const defs = async () => {
+    const { extraction } = await extract('.res', SOURCE)
+    const keyOf = (name: string): string | undefined => extraction.definitions.find(def => def.name === name)?.key
+    return { extraction, keyOf }
+  }
+
+  it('extracts modules, types, constructors, exceptions, externals, fields, and top-level bindings', async () => {
+    const { extraction, keyOf } = await defs()
+    expect(extraction.definitions.map(definition => definition.kind + ':' + definition.name)).toEqual([
+      'namespace:Outer',
+      'function:nested',
+      'type_alias:status',
+      'enum_member:Active',
+      'enum_member:Inactive',
+      'namespace:Inner',
+      'variable:deep',
+      'namespace:Alias',
+      'type_alias:person',
+      'field:name',
+      'field:age',
+      'type_alias:choice',
+      'enum_member:First',
+      'enum_member:Second',
+      'error:NotFound',
+      'function:log',
+      'variable:greeting',
+      'function:add',
+      'function:fact',
+      'variable:answer',
+      'function:greetUser',
+      'function:run',
+      'namespace:SIG',
+      'variable:required',
+      'variable:objValue',
+    ])
+    const get = (name: string) => extraction.definitions.find(def => def.name === name)
+    expect(get('Outer')).toMatchObject({
+      parentKey: null, container: [], startLine: 6, startColumn: 7,
+    })
+    expect(get('nested')).toMatchObject({ parentKey: keyOf('Outer'), container: ['Outer'] })
+    expect(get('status')).toMatchObject({ parentKey: keyOf('Outer'), container: ['Outer'] })
+    expect(get('Active')).toMatchObject({ parentKey: keyOf('status'), container: ['Outer', 'status'] })
+    expect(get('Inactive')).toMatchObject({ parentKey: keyOf('status'), container: ['Outer', 'status'] })
+    expect(get('Inner')).toMatchObject({ parentKey: keyOf('Outer'), container: ['Outer'] })
+    expect(get('deep')).toMatchObject({ parentKey: keyOf('Inner'), container: ['Outer', 'Inner'] })
+    expect(get('Alias')).toMatchObject({ kind: 'namespace', parentKey: null, container: [] })
+    expect(get('name')).toMatchObject({ parentKey: keyOf('person'), container: ['person'], startLine: 17, startColumn: 9 })
+    expect(get('age')).toMatchObject({ parentKey: keyOf('person'), container: ['person'] })
+    expect(get('First')).toMatchObject({ parentKey: keyOf('choice'), container: ['choice'] })
+    expect(get('Second')).toMatchObject({ parentKey: keyOf('choice'), container: ['choice'] })
+    expect(get('NotFound')).toMatchObject({ startLine: 23, startColumn: 0 })
+    expect(get('log')).toMatchObject({ kind: 'function', startLine: 26, startColumn: 0 })
+    expect(get('greeting')).toMatchObject({ startLine: 28, startColumn: 4, parentKey: null })
+    expect(get('add')).toMatchObject({ startLine: 30, startColumn: 4, parentKey: null })
+    expect(get('required')).toMatchObject({
+      kind: 'variable', parentKey: keyOf('SIG'), container: ['SIG'], startLine: 55, startColumn: 6,
+    })
+    // Local lets, destructuring patterns, and record-literal fields are not module API declarations;
+    // `module type` bindings have no body, so their `let x: int` signature is a variable.
+    expect(extraction.definitions.map(definition => definition.name)).not.toContain('localOnly')
+    expect(extraction.definitions.map(definition => definition.name)).not.toContain('helper')
+    expect(extraction.definitions.map(definition => definition.name)).not.toContain('a')
+    expect(extraction.definitions.map(definition => definition.name)).not.toContain('b')
+    expect(extraction.definitions.map(definition => definition.name)).not.toContain('objValue.name')
+    for (const definition of extraction.definitions) {
+      expect(definition).toMatchObject({
+        isExported: false, isAsync: false, isStatic: false, isAbstract: false, visibility: null,
+        signature: null, docstring: null, typeParameters: [], decorators: [],
+      })
+    }
+  })
+
+  it('records bare, qualified, member, and piped call expressions with their enclosing binding', async () => {
+    const { extraction, keyOf } = await defs()
+    expect(extraction.calls.map(call => call.calleeName + ':' + call.isMemberCall)).toEqual([
+      'helper:false',
+      'add:false',
+      'log:false',
+      'nested:true',
+      'fact:false',
+      'greet:true',
+      'name:true',
+      'greet:true',
+    ])
+    expect(extraction.calls.map(call => [call.calleeName, call.callerKey, call.line])).toEqual([
+      ['helper', keyOf('greetUser'), 39],
+      ['add', keyOf('run'), 43],
+      ['log', keyOf('run'), 44],
+      ['nested', keyOf('run'), 45],
+      ['fact', keyOf('run'), 46],
+      ['greet', keyOf('run'), 47],
+      ['name', keyOf('run'), 48],
+      ['greet', keyOf('run'), 49],
+    ])
+    expect(extraction.calls.filter(call => call.callerKey === keyOf('greetUser')).map(call => call.calleeName))
+      .toEqual(['helper'])
+    expect(extraction.calls.filter(call => call.callerKey === keyOf('run')).map(call => call.calleeName))
+      .toEqual(['add', 'log', 'nested', 'fact', 'greet', 'name', 'greet'])
+  })
+
+  it('records open and include targets as wildcard imports', async () => {
+    const { extraction } = await defs()
+    expect(extraction.imports).toEqual([
+      { localName: '', importedName: '*', specifier: 'Belt.Array' },
+      { localName: '', importedName: '*', specifier: 'Foo.Bar' },
+      { localName: '', importedName: '*', specifier: 'Helper' },
+      { localName: '', importedName: '*', specifier: 'Types' },
+    ])
+  })
+
+  it('returns empty extractions for an empty source and does not throw on a malformed one', async () => {
+    const empty = await extract('.res', '')
+    expect(empty.extraction).toMatchObject({
+      definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [],
+    })
+    const malformed = await extract('.res', 'let = =>\n')
+    expect(malformed.extraction.definitions).toEqual([])
+    expect(malformed.extraction.calls).toEqual([])
+    expect(malformed.extraction.imports).toEqual([])
+  })
+})

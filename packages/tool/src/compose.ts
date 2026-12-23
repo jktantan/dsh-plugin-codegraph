@@ -73,6 +73,29 @@ export function declarationsOnly(nodes: readonly StructgraphNode[]): Structgraph
   return nodes.filter(node => !STRUCTURAL_KINDS.has(node.kind))
 }
 
+/**
+ * Whether a workspace-relative path names generated or vendored output rather than hand-written code.
+ *
+ * `explore` and `context` read source to make a graph answer actionable, but a generated bundle or a
+ * vendored tree spends that budget on code the reader did not write and should not edit. Matching is
+ * by whole path segment (so `builder.ts` is not `build`), plus the conventional generated filename
+ * markers. The decision is reversible per call with `include_generated`.
+ * @param path - a workspace-relative path using either separator.
+ * @returns true when the path looks generated or vendored.
+ */
+export function isGeneratedPath(path: string): boolean {
+  const normalized = path.replaceAll('\\', '/')
+  const segments = normalized.split('/')
+  const generatedDirs = new Set([
+    'dist', 'build', 'out', 'generated', 'gen', '__generated__', 'vendor', 'node_modules',
+    'coverage', '.next', 'target',
+  ])
+  if (segments.some(segment => generatedDirs.has(segment.toLowerCase()))) return true
+  // split always yields at least one segment, so the last one is never undefined.
+  const name = segments.at(-1)!.toLowerCase()
+  return ['.min.', '.bundle.', '.generated.', '_generated.'].some(marker => name.includes(marker))
+}
+
 /** A node with the evidence that it matched. */
 export interface ScoredNode {
   /** The matched declaration. */

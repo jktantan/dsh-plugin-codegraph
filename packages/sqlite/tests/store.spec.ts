@@ -10,7 +10,7 @@ import { DATABASE_RELATIVE_PATH, GraphPool, databasePath, openGraph } from '../s
 import { toEdge, toFile, toNode } from '../src/rows.ts'
 import { ftsPhrase, likeAnywhere, normalizeScope } from '../src/sql.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
-import { changed, files, impact, node, relations, search, status, tests as testsQuery, trace } from '../src/queries.ts'
+import { changed, explain, files, impact, node, relations, review, search, status, tests as testsQuery, trace } from '../src/queries.ts'
 import { seedProject, writeGraphAt } from './fixture.ts'
 
 const roots: string[] = []
@@ -371,6 +371,30 @@ describe('graph queries', () => {
   })
 })
 
+/** A change in src/lib.ts at line 12: one exported declaration with direct and transitive tests. */
+const REVIEW_SEED = {
+  nodes: [
+    { id: 'file:lib', kind: 'file', name: 'lib.ts', qualifiedName: 'src/lib.ts', filePath: 'src/lib.ts' },
+    { id: 'fn:target', kind: 'function', name: 'target', filePath: 'src/lib.ts', startLine: 10, endLine: 20, isExported: true },
+    { id: 'fn:other', kind: 'function', name: 'other', filePath: 'src/lib.ts', startLine: 30, endLine: 35 },
+    { id: 'fn:prodCaller', kind: 'function', name: 'prodCaller', filePath: 'src/app.ts', startLine: 1, endLine: 5 },
+    { id: 'fn:prodWrapper', kind: 'function', name: 'prodWrapper', filePath: 'src/app.ts', startLine: 10, endLine: 12 },
+    { id: 'fn:testCaller', kind: 'function', name: 'testCaller', filePath: 'tests/lib.test.ts', startLine: 1, endLine: 5, isTest: true },
+    { id: 'fn:testCaller2', kind: 'function', name: 'testCaller2', filePath: 'tests/lib.test.ts', startLine: 8, endLine: 12, isTest: true },
+  ],
+  edges: [
+    { source: 'fn:prodCaller', target: 'fn:target', kind: 'calls', line: 12 },
+    { source: 'fn:prodWrapper', target: 'fn:prodCaller', kind: 'calls', line: 11 },
+    { source: 'fn:testCaller', target: 'fn:target', kind: 'calls', line: 3 },
+    { source: 'fn:testCaller2', target: 'fn:prodWrapper', kind: 'calls', line: 8 },
+  ],
+  files: [
+    { path: 'src/lib.ts', nodeCount: 2 },
+    { path: 'src/app.ts', nodeCount: 2 },
+    { path: 'tests/lib.test.ts', nodeCount: 2, isTest: true },
+  ],
+}
+
 /** One production declaration, one production caller and one test caller of it. */
 const TEST_SEED = {
   nodes: [
@@ -436,6 +460,192 @@ describe('test awareness and change surface', () => {
     db.close()
   })
 
+  it('briefs a symbol with direct production/test callers, callees and indexed test reach in one query', async () => {
+    const root = await project({
+      nodes: [
+        { id: 'fn:target', kind: 'function', name: 'target', qualifiedName: 'target', filePath: 'src/lib.ts', signature: 'target(): void', docstring: 'The target.', isExported: true },
+        { id: 'fn:prodCallerA', kind: 'function', name: 'prodCallerA', filePath: 'src/app.ts' },
+        { id: 'fn:prodCallerB', kind: 'function', name: 'prodCallerB', filePath: 'src/app.ts' },
+        { id: 'fn:testCallerA', kind: 'function', name: 'testCallerA', filePath: 'tests/lib.test.ts', isTest: true },
+        { id: 'fn:testCallerB', kind: 'function', name: 'testCallerB', filePath: 'tests/lib.test.ts', isTest: true },
+        { id: 'fn:prodCallee', kind: 'function', name: 'prodCallee', filePath: 'src/helper.ts' },
+        { id: 'fn:testCallee', kind: 'function', name: 'testCallee', filePath: 'tests/lib.test.ts', isTest: true },
+        { id: 'fn:referenceOnly', kind: 'function', name: 'referenceOnly', filePath: 'src/app.ts' },
+      ],
+      edges: [
+        { source: 'fn:prodCallerA', target: 'fn:target', kind: 'calls', line: 2 },
+        { source: 'fn:prodCallerA', target: 'fn:target', kind: 'calls', line: 3 },
+        { source: 'fn:prodCallerB', target: 'fn:target', kind: 'calls', line: 4 },
+        { source: 'fn:testCallerA', target: 'fn:target', kind: 'calls', line: 5 },
+        { source: 'fn:testCallerB', target: 'fn:target', kind: 'calls', line: 6 },
+        { source: 'fn:target', target: 'fn:prodCallee', kind: 'calls', line: 7 },
+        { source: 'fn:target', target: 'fn:testCallee', kind: 'calls', line: 8 },
+        { source: 'fn:referenceOnly', target: 'fn:target', kind: 'references', line: 9 },
+      ],
+      files: [
+        { path: 'src/lib.ts', nodeCount: 1 },
+        { path: 'src/app.ts', nodeCount: 3 },
+        { path: 'src/helper.ts', nodeCount: 1 },
+        { path: 'tests/lib.test.ts', nodeCount: 3, isTest: true },
+      ],
+    })
+    const db = openGraph(root)
+    const full = explain(db, { operation: 'explain', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(full.subject).toMatchObject({ id: 'fn:target', name: 'target', signature: 'target(): void', docstring: 'The target.', isExported: true })
+    expect(full.ambiguous).toBe(false)
+    expect(full.candidates).toEqual([])
+    expect(full.testMetadata).toBe(true)
+    expect(full.callers.map(relation => relation.node.name)).toEqual(['prodCallerA', 'prodCallerB'])
+    expect(full.callers[0]?.siteCount).toBe(2)
+    expect(full.callersTotal).toBe(2)
+    expect(full.testCallers?.map(relation => relation.node.name)).toEqual(['testCallerA', 'testCallerB'])
+    expect(full.testCallersTotal).toBe(2)
+    expect(full.callees.map(relation => relation.node.name)).toEqual(['prodCallee'])
+    expect(full.calleesTotal).toBe(1)
+    expect(full.testCallees?.map(relation => relation.node.name)).toEqual(['testCallee'])
+    expect(full.testCalleesTotal).toBe(1)
+    expect(full.tests?.map(entry => entry.node.name)).toEqual(['testCallerA', 'testCallerB'])
+    expect(full.testsTotal).toBe(2)
+    expect(full.testsTruncated).toBe(false)
+    expect(full.risk).toEqual({
+      testMetadata: true,
+      exported: true,
+      directProduction: 3,
+      transitiveProduction: 0,
+      indexedTests: 2,
+      directTests: 2,
+      transitiveTests: 0,
+      directCallersWithoutIndexedTest: 3,
+      directCallersChecked: 3,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+    })
+
+    const capped = explain(db, { operation: 'explain', ...AT(root), symbol: 'target', depth: 5, limit: 1 }, impactWalk(db))
+    expect(capped.callers.map(relation => relation.node.name)).toEqual(['prodCallerA'])
+    expect(capped.callersTotal).toBe(2)
+    expect(capped.testCallers?.map(relation => relation.node.name)).toEqual(['testCallerA'])
+    expect(capped.testCallersTotal).toBe(2)
+    expect(capped.callees).toHaveLength(1)
+    expect(capped.testCallees).toHaveLength(1)
+    expect(capped.tests?.map(entry => entry.node.name)).toEqual(['testCallerA'])
+    expect(capped.testsTotal).toBe(2)
+    expect(capped.testsTruncated).toBe(true)
+    expect(capped.risk).toMatchObject({ directProduction: 3, indexedTests: 2, directCallersWithoutIndexedTest: 3 })
+    db.close()
+  })
+
+  it('lists ambiguous explain candidates without guessing and resolves them with path', async () => {
+    const root = await project({
+      nodes: [
+        { id: 'fn:runA', kind: 'function', name: 'run', qualifiedName: 'run', filePath: 'src/a.ts', isExported: true },
+        { id: 'fn:runB', kind: 'function', name: 'run', qualifiedName: 'run', filePath: 'src/b.ts', isExported: true },
+        { id: 'fn:caller', kind: 'function', name: 'caller', filePath: 'src/use.ts' },
+      ],
+      edges: [
+        { source: 'fn:caller', target: 'fn:runA', kind: 'calls', line: 3 },
+      ],
+      files: [
+        { path: 'src/a.ts', nodeCount: 1 },
+        { path: 'src/b.ts', nodeCount: 1 },
+        { path: 'src/use.ts', nodeCount: 1 },
+      ],
+    })
+    const db = openGraph(root)
+    const ambiguous = explain(db, { operation: 'explain', ...AT(root), symbol: 'run', depth: 5, limit: 10 }, impactWalk(db))
+    expect(ambiguous.subject).toBeNull()
+    expect(ambiguous.ambiguous).toBe(true)
+    expect(ambiguous.candidates.map(candidate => candidate.id).sort()).toEqual(['fn:runA', 'fn:runB'])
+    expect(ambiguous.callers).toEqual([])
+    expect(ambiguous.callersTotal).toBe(0)
+    expect(ambiguous.testCallers).toEqual([])
+    expect(ambiguous.testCallersTotal).toBe(0)
+    expect(ambiguous.callees).toEqual([])
+    expect(ambiguous.calleesTotal).toBe(0)
+    expect(ambiguous.testCallees).toEqual([])
+    expect(ambiguous.testCalleesTotal).toBe(0)
+    expect(ambiguous.tests).toEqual([])
+    expect(ambiguous.testsTotal).toBe(0)
+    expect(ambiguous.testsTruncated).toBe(false)
+    expect(ambiguous.testMetadata).toBe(true)
+    expect(ambiguous.risk).toBeUndefined()
+
+    const resolved = explain(db, { operation: 'explain', ...AT(root), symbol: 'run', path: 'src/a.ts', depth: 5, limit: 10 }, impactWalk(db))
+    expect(resolved.subject?.id).toBe('fn:runA')
+    expect(resolved.ambiguous).toBe(false)
+    expect(resolved.callers.map(relation => relation.node.name)).toEqual(['caller'])
+    expect(resolved.callersTotal).toBe(1)
+    expect(resolved.tests).toEqual([])
+    expect(resolved.risk).toMatchObject({ testMetadata: true, exported: true, directProduction: 1, indexedTests: 0 })
+
+    const missing = explain(db, { operation: 'explain', ...AT(root), symbol: 'nowhere', depth: 5, limit: 10 }, impactWalk(db))
+    expect(missing.subject).toBeNull()
+    expect(missing.ambiguous).toBe(false)
+    expect(missing.candidates).toEqual([])
+    expect(missing.risk).toBeUndefined()
+    db.close()
+  })
+
+  it('marks explain test groups and test reach as unknown on a graph without test metadata', async () => {
+    const root = await project(TEST_SEED)
+    const writer = new DatabaseSync(databasePath(root))
+    writer.exec('DROP TABLE test_nodes; DROP TABLE test_files;')
+    writer.close()
+    const db = openGraph(root)
+    const result = explain(db, { operation: 'explain', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(result.subject?.name).toBe('target')
+    expect(result.testMetadata).toBe(false)
+    expect(result.callers.map(relation => relation.node.name)).toEqual(['prodCaller', 'testCaller'])
+    expect(result.callersTotal).toBe(2)
+    expect(result.testCallers).toBeNull()
+    expect(result.testCallersTotal).toBeNull()
+    expect(result.callees).toEqual([])
+    expect(result.calleesTotal).toBe(0)
+    expect(result.testCallees).toBeNull()
+    expect(result.testCalleesTotal).toBeNull()
+    expect(result.tests).toBeNull()
+    expect(result.testsTotal).toBeNull()
+    expect(result.testsTruncated).toBeNull()
+    expect(result.risk).toEqual({
+      testMetadata: false,
+      exported: true,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+    })
+    const missing = explain(db, { operation: 'explain', ...AT(root), symbol: 'nowhere', depth: 5, limit: 10 }, impactWalk(db))
+    expect(missing).toMatchObject({
+      subject: null, ambiguous: false, candidates: [], testMetadata: false,
+      callers: [], testCallers: null, testCallersTotal: null,
+      callees: [], testCallees: null, testCalleesTotal: null,
+      tests: null, testsTotal: null, testsTruncated: null,
+    })
+    expect(missing.risk).toBeUndefined()
+    db.close()
+  })
+
+  it('reports a lower bound when the explain walk is exhausted', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const base = impactWalk(db)
+    const partial = (origin: string, depth: number, budget?: number) => {
+      const result = base(origin, depth, budget)
+      return budget === undefined ? { ...result, exhausted: true } : result
+    }
+    const result = explain(db, { operation: 'explain', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, partial)
+    expect(result.tests?.map(entry => entry.node.name)).toEqual(['testCaller'])
+    expect(result.testsTotal).toBe(1)
+    expect(result.testsTruncated).toBe(true)
+    expect(result.risk).toMatchObject({ walkExhausted: true, directCallersChecked: 1, directCallersWithoutIndexedTest: 1 })
+    db.close()
+  })
+
   it('maps explicit changed files to declarations and groups their affected callers', async () => {
     const root = await project(TEST_SEED)
     const db = openGraph(root)
@@ -456,6 +666,407 @@ describe('test awareness and change surface', () => {
     db.close()
   })
 
+  it('matches review spans to declarations and reports direct callers, reachable tests and risk', async () => {
+    const root = await project(REVIEW_SEED)
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'src/lib.ts', spans: [{ start: 12, end: 14 }] }],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.kind).toBe('review')
+    expect(result.files).toEqual([{
+      path: 'src/lib.ts', indexed: true,
+      symbols: [expect.objectContaining({ name: 'target', startLine: 10, endLine: 20 })],
+      spans: [{ start: 12, end: 14 }],
+    }])
+    expect(result.entries.map(entry => entry.node.name)).toEqual(['prodCaller'])
+    expect(result.total).toBe(1)
+    expect(result.truncated).toBe(false)
+    expect(result.tests.map(entry => entry.node.name).sort()).toEqual(['testCaller', 'testCaller2'])
+    expect(result.testsTotal).toBe(2)
+    expect(result.testsTruncated).toBe(false)
+    expect(result.productionCount).toBe(1)
+    expect(result.testCount).toBe(2)
+    expect(result.risk).toEqual({
+      testMetadata: true,
+      directProduction: 1,
+      transitiveProduction: 1,
+      indexedTests: 2,
+      directTests: 1,
+      transitiveTests: 1,
+      directCallersWithoutIndexedTest: 0,
+      directCallersChecked: 1,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+      changedSymbols: 1,
+      changedExported: 1,
+      changedProductionSymbols: 1,
+      symbolsWithoutIndexedTest: 0,
+    })
+    db.close()
+  })
+
+  it('caps review callers and tests independently and keeps totals ahead of the caps', async () => {
+    const root = await project(REVIEW_SEED)
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'src/lib.ts', spans: [{ start: 12, end: 14 }] }],
+      depth: 5, limit: 1,
+    }, impactWalk(db))
+    expect(result.entries.map(entry => entry.node.name)).toEqual(['prodCaller'])
+    expect(result.total).toBe(1)
+    expect(result.truncated).toBe(false)
+    expect(result.tests).toHaveLength(1)
+    expect(result.testsTotal).toBe(2)
+    expect(result.testsTruncated).toBe(true)
+    expect(result.productionCount).toBe(1)
+    expect(result.testCount).toBe(1)
+    db.close()
+  })
+
+  it('returns an empty review surface when no declaration intersects the supplied spans', async () => {
+    const root = await project(REVIEW_SEED)
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'src/lib.ts', spans: [{ start: 1, end: 2 }] }],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.files[0]?.symbols).toEqual([])
+    expect(result.entries).toEqual([])
+    expect(result.tests).toEqual([])
+    expect(result.total).toBe(0)
+    expect(result.testsTotal).toBe(0)
+    expect(result.risk).toMatchObject({
+      testMetadata: true, changedSymbols: 0, changedExported: 0, changedProductionSymbols: 0,
+      symbolsWithoutIndexedTest: 0, directProduction: 0, transitiveProduction: 0, indexedTests: 0,
+      directCallersWithoutIndexedTest: 0, directCallersChecked: 0,
+    })
+    db.close()
+  })
+
+  it('marks a reviewed test file as test code', async () => {
+    const root = await project(REVIEW_SEED)
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'tests/lib.test.ts', spans: [{ start: 1, end: 5 }] }],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.files[0]?.isTest).toBe(true)
+    expect(result.files[0]?.symbols.map(symbol => symbol.name)).toEqual(['testCaller'])
+    db.close()
+  })
+
+  it('deduplicates a caller reached from two changed declarations and flags an exhausted walk', async () => {
+    const root = await project({
+      nodes: [
+        { id: 'fn:a', kind: 'function', name: 'a', filePath: 'a.ts', startLine: 1, endLine: 2 },
+        { id: 'fn:b', kind: 'function', name: 'b', filePath: 'a.ts', startLine: 3, endLine: 4 },
+        { id: 'fn:caller', kind: 'function', name: 'caller', filePath: 'app.ts', startLine: 1, endLine: 2 },
+        { id: 'fn:test', kind: 'function', name: 'test', filePath: 'tests/a.spec.ts', startLine: 1, endLine: 2, isTest: true },
+      ],
+      edges: [
+        { source: 'fn:caller', target: 'fn:a', kind: 'calls', line: 1 },
+        { source: 'fn:caller', target: 'fn:b', kind: 'calls', line: 2 },
+        { source: 'fn:test', target: 'fn:caller', kind: 'calls', line: 3 },
+      ],
+      files: [
+        { path: 'a.ts', nodeCount: 2 },
+        { path: 'app.ts', nodeCount: 1 },
+        { path: 'tests/a.spec.ts', nodeCount: 1, isTest: true },
+      ],
+    })
+    const db = openGraph(root)
+    const request = {
+      operation: 'review' as const, ...AT(root),
+      files: [{ path: 'a.ts', spans: [{ start: 1, end: 4 }] }],
+      depth: 5, limit: 10,
+    }
+    const result = review(db, request, (origin, depth, budget) => walkImpact(db, origin, depth, budget ?? 100))
+    expect(result.entries.map(entry => entry.node.name)).toEqual(['caller'])
+    expect(result.tests.map(entry => entry.node.name)).toEqual(['test'])
+    expect(result.total).toBe(1)
+    expect(result.testsTotal).toBe(1)
+    expect(result.risk.walkExhausted).toBe(false)
+    expect(result.risk.directCallersWithoutIndexedTest).toBe(0)
+
+    const exhausted = review(db, request, (origin, depth) => walkImpact(db, origin, depth, 1))
+    expect(exhausted.entries.map(entry => entry.node.name)).toEqual(['caller'])
+    expect(exhausted.truncated).toBe(true)
+    expect(exhausted.risk.walkExhausted).toBe(true)
+    expect(exhausted.risk.directCallersChecked).toBe(1)
+    db.close()
+  })
+
+  it('deduplicates review files, drops unnormalizable paths and applies the path scope before risk', async () => {
+    const root = await project(REVIEW_SEED)
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root), path: 'src/app.ts',
+      files: [
+        { path: 'src/lib.ts', spans: [{ start: 12, end: 14 }] },
+        { path: 'src/lib.ts', spans: [{ start: 30, end: 31 }] },
+        { path: '.', spans: [{ start: 1, end: 1 }] },
+      ],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.files).toEqual([])
+    expect(result.entries).toEqual([])
+    expect(result.tests).toEqual([])
+    expect(result.testsTotal).toBe(0)
+    expect(result.risk).toMatchObject({
+      testMetadata: true, changedSymbols: 0, changedExported: 0, changedProductionSymbols: 0,
+      directProduction: 0, transitiveProduction: 0, indexedTests: 0, symbolsWithoutIndexedTest: 0,
+    })
+
+    const scoped = review(db, {
+      operation: 'review', ...AT(root), path: 'src',
+      files: [
+        { path: 'src/lib.ts', spans: [{ start: 12, end: 14 }] },
+        { path: 'tests/lib.test.ts', spans: [{ start: 1, end: 5 }] },
+      ],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(scoped.files.map(file => file.path)).toEqual(['src/lib.ts'])
+    expect(scoped.entries.map(entry => entry.node.name)).toEqual(['prodCaller'])
+    expect(scoped.tests).toEqual([])
+    expect(scoped.testsTotal).toBe(0)
+    expect(scoped.risk).toMatchObject({
+      testMetadata: true, changedSymbols: 1, changedExported: 1, changedProductionSymbols: 1,
+      directProduction: 1, transitiveProduction: 1, indexedTests: 0, directTests: 0, transitiveTests: 0,
+      symbolsWithoutIndexedTest: 1, directCallersWithoutIndexedTest: 0, directCallersChecked: 1,
+    })
+    db.close()
+  })
+
+  it('marks review test reach and test symbols as unknown on graphs without test metadata', async () => {
+    const root = await project(REVIEW_SEED)
+    const writer = new DatabaseSync(databasePath(root))
+    writer.exec('DROP TABLE test_nodes; DROP TABLE test_files;')
+    writer.close()
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'src/lib.ts', spans: [{ start: 12, end: 14 }] }],
+      depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(result.entries.map(entry => entry.node.name).sort()).toEqual(['prodCaller', 'testCaller'])
+    expect(result.tests).toEqual([])
+    expect(result.risk).toEqual({
+      testMetadata: false,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+      changedSymbols: 1,
+      changedExported: 1,
+      changedProductionSymbols: null,
+      symbolsWithoutIndexedTest: null,
+    })
+    db.close()
+  })
+
+  it('attaches graph-only risk facts to impact and tests without changing their entries', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const surface = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(surface.entries.map(entry => entry.node.name).sort()).toEqual(['prodCaller', 'testCaller'])
+    expect(surface.risk).toEqual({
+      testMetadata: true,
+      exported: true,
+      directProduction: 1,
+      transitiveProduction: 0,
+      indexedTests: 1,
+      directTests: 1,
+      transitiveTests: 0,
+      directCallersWithoutIndexedTest: 1,
+      directCallersChecked: 1,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+    })
+    const related = testsQuery(db, { operation: 'tests', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(related.risk).toEqual(surface.risk)
+    expect(related.tests.map(entry => entry.node.name)).toEqual(['testCaller'])
+
+    const local = impact(db, { operation: 'impact', ...AT(root), symbol: 'prodCaller', depth: 5, limit: 10 }, impactWalk(db))
+    expect(local.entries).toEqual([])
+    expect(local.risk).toMatchObject({
+      testMetadata: true, exported: false,
+      directProduction: 0, transitiveProduction: 0, indexedTests: 0,
+      directTests: 0, transitiveTests: 0,
+      directCallersWithoutIndexedTest: 0, directCallersChecked: 0,
+      walkExhausted: false,
+    })
+    db.close()
+  })
+
+  it('counts transitive production and test dependents and a test reaching a direct caller', async () => {
+    const root = await project({
+      nodes: [
+        { id: 'fn:target', kind: 'function', name: 'target', filePath: 'src/lib.ts', isExported: true },
+        { id: 'fn:prodCaller', kind: 'function', name: 'prodCaller', filePath: 'src/app.ts' },
+        { id: 'fn:prodWrapper', kind: 'function', name: 'prodWrapper', filePath: 'src/app.ts' },
+        { id: 'fn:testCaller', kind: 'function', name: 'testCaller', filePath: 'tests/lib.test.ts', isTest: true },
+        { id: 'fn:testCoveringCaller', kind: 'function', name: 'testCoveringCaller', filePath: 'tests/lib.test.ts', isTest: true },
+      ],
+      edges: [
+        { source: 'fn:prodCaller', target: 'fn:target', kind: 'calls', line: 2 },
+        { source: 'fn:prodWrapper', target: 'fn:prodCaller', kind: 'calls', line: 3 },
+        { source: 'fn:testCaller', target: 'fn:target', kind: 'calls', line: 4 },
+        { source: 'fn:testCoveringCaller', target: 'fn:prodCaller', kind: 'calls', line: 5 },
+      ],
+      files: [
+        { path: 'src/lib.ts', nodeCount: 1 },
+        { path: 'src/app.ts', nodeCount: 2 },
+        { path: 'tests/lib.test.ts', nodeCount: 2, isTest: true },
+      ],
+    })
+    const db = openGraph(root)
+    const result = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(result.risk).toEqual({
+      testMetadata: true,
+      exported: true,
+      directProduction: 1,
+      transitiveProduction: 1,
+      indexedTests: 2,
+      directTests: 1,
+      transitiveTests: 1,
+      directCallersWithoutIndexedTest: 0,
+      directCallersChecked: 1,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+    })
+    db.close()
+  })
+
+  it('checks at most twenty direct production callers and treats an exhausted test walk as unknown', async () => {
+    const callers = Array.from({ length: 21 }, (_, index) => `fn:c${index + 1}`)
+    const root = await project({
+      nodes: [
+        { id: 'fn:target', kind: 'function', name: 'target', filePath: 'src/lib.ts', isExported: true },
+        ...callers.map((id, index) => ({ id, kind: 'function', name: `c${index + 1}`, filePath: 'src/app.ts' })),
+      ],
+      edges: callers.map((id, index) => ({ source: id, target: 'fn:target', kind: 'calls', line: index + 1 })),
+      files: [{ path: 'src/lib.ts', nodeCount: 1 }, { path: 'src/app.ts', nodeCount: 21 }],
+    })
+    const db = openGraph(root)
+    const complete = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(complete.risk).toMatchObject({
+      testMetadata: true, exported: true,
+      directProduction: 21, indexedTests: 0,
+      directCallersChecked: 20, directCallersWithoutIndexedTest: 20,
+      walkExhausted: false,
+    })
+
+    const baseWalk = impactWalk(db)
+    const exhaustedWalk = (origin: string, depth: number, budget?: number) => {
+      if (origin === 'fn:c1' && budget === 1000) return { hits: [], exhausted: true }
+      return baseWalk(origin, depth, budget)
+    }
+    const partial = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, exhaustedWalk)
+    expect(partial.risk).toMatchObject({
+      directProduction: 21, directCallersChecked: 19,
+      directCallersWithoutIndexedTest: 19, walkExhausted: true,
+    })
+
+    const changedPartial = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 10,
+    }, exhaustedWalk)
+    expect(changedPartial.risk).toMatchObject({
+      directCallersChecked: 19, directCallersWithoutIndexedTest: 19, walkExhausted: true,
+    })
+    db.close()
+  })
+
+  it('scopes changed risk to the path filter and keeps test symbols out of production counts', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const scoped = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], path: 'src', source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(scoped.entries.map(entry => entry.node.name)).toEqual(['prodCaller'])
+    expect(scoped.productionCount).toBe(1)
+    expect(scoped.testCount).toBe(0)
+    expect(scoped.risk).toEqual({
+      testMetadata: true,
+      directProduction: 1,
+      transitiveProduction: 0,
+      indexedTests: 0,
+      directTests: 0,
+      transitiveTests: 0,
+      directCallersWithoutIndexedTest: 1,
+      directCallersChecked: 1,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+      changedSymbols: 1,
+      changedExported: 1,
+      changedProductionSymbols: 1,
+      symbolsWithoutIndexedTest: 1,
+    })
+
+    const both = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts', 'tests/lib.test.ts'], source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(both.risk).toMatchObject({
+      changedSymbols: 2, changedExported: 1,
+      changedProductionSymbols: 1, symbolsWithoutIndexedTest: 0,
+      directProduction: 1, indexedTests: 1, directTests: 1, transitiveTests: 0,
+    })
+    db.close()
+  })
+
+  it('reports an exhausted changed walk as a lower bound', async () => {
+    const root = await project(TEST_SEED)
+    const db = openGraph(root)
+    const baseWalk = impactWalk(db)
+    const exhaustedWalk = (origin: string, depth: number, budget?: number) => {
+      if (origin === 'fn:target' && budget === undefined) return { hits: [], exhausted: true }
+      return baseWalk(origin, depth, budget)
+    }
+    const result = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 10,
+    }, exhaustedWalk)
+    expect(result.truncated).toBe(true)
+    expect(result.risk).toMatchObject({
+      testMetadata: true,
+      directProduction: 0, indexedTests: 0,
+      directCallersChecked: 0, directCallersWithoutIndexedTest: 0,
+      walkExhausted: true,
+      changedSymbols: 1, changedExported: 1,
+      changedProductionSymbols: 1, symbolsWithoutIndexedTest: 1,
+    })
+    db.close()
+  })
+
+  it('passes graph-wide likely-internal unresolved counts into risk', async () => {
+    const root = await project(TEST_SEED)
+    const writer = new DatabaseSync(databasePath(root))
+    writer.exec(`CREATE TABLE unresolved_refs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, file_path TEXT NOT NULL,
+      callee_name TEXT NOT NULL, line INTEGER, col INTEGER, likely_external INTEGER DEFAULT 0)`)
+    const insert = writer.prepare('INSERT INTO unresolved_refs (source, file_path, callee_name, likely_external) VALUES (?, ?, ?, ?)')
+    insert.run('fn:prodCaller', 'src/app.ts', 'missingA', 0)
+    insert.run('fn:prodCaller', 'src/app.ts', 'missingB', null)
+    insert.run('fn:prodCaller', 'src/app.ts', 'external', 1)
+    writer.close()
+    const db = openGraph(root)
+    const result = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
+    expect(result.risk?.unresolvedLikelyInternal).toBe(2)
+    const change = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(change.risk?.unresolvedLikelyInternal).toBe(2)
+    db.close()
+  })
+
   it('reports an unindexed changed file without inventing symbols', async () => {
     const root = await project(TEST_SEED)
     const db = openGraph(root)
@@ -466,6 +1077,15 @@ describe('test awareness and change surface', () => {
     expect(result.entries).toEqual([])
     expect(result.testCount).toBe(0)
     expect(result.productionCount).toBe(0)
+    expect(result.risk).toMatchObject({
+      testMetadata: true,
+      directProduction: 0, transitiveProduction: 0, indexedTests: 0,
+      directTests: 0, transitiveTests: 0,
+      directCallersWithoutIndexedTest: 0, directCallersChecked: 0,
+      walkExhausted: false,
+      changedSymbols: 0, changedExported: 0,
+      changedProductionSymbols: 0, symbolsWithoutIndexedTest: 0,
+    })
     db.close()
   })
 
@@ -529,8 +1149,41 @@ describe('test awareness and change surface', () => {
     const surface = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
     expect(surface.entries).toHaveLength(2)
     expect(surface.testCount).toBe(0)
+    expect(surface.risk).toEqual({
+      testMetadata: false,
+      exported: true,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+    })
     const related = testsQuery(db, { operation: 'tests', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, impactWalk(db))
     expect(related.tests).toEqual([])
+    expect(related.risk).toEqual(surface.risk)
+    const change = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 10,
+    }, impactWalk(db))
+    expect(change.risk).toEqual({
+      testMetadata: false,
+      directProduction: null,
+      transitiveProduction: null,
+      indexedTests: null,
+      directTests: null,
+      transitiveTests: null,
+      directCallersWithoutIndexedTest: null,
+      directCallersChecked: 0,
+      walkExhausted: false,
+      unresolvedLikelyInternal: null,
+      changedSymbols: 1,
+      changedExported: 1,
+      changedProductionSymbols: null,
+      symbolsWithoutIndexedTest: null,
+    })
     expect(status(db, root, 100).fileIssueCount ?? 0).toBe(0)
     db.close()
   })
@@ -630,6 +1283,12 @@ describe('the store plugin', () => {
       .resolves.toMatchObject({ kind: 'tests' })
     await expect(ctx.structgraph.query({ operation: 'files', projectRoot: root, limit: 5 })).resolves
       .toMatchObject({ kind: 'files' })
+    await expect(ctx.structgraph.query({ operation: 'overview', projectRoot: root, limit: 5 })).resolves
+      .toMatchObject({ kind: 'overview' })
+    await expect(ctx.structgraph.query({ operation: 'review', projectRoot: root, files: [{ path: 'src/app.ts', spans: [{ start: 1, end: 5 }] }], depth: 1, limit: 5 })).resolves
+      .toMatchObject({ kind: 'review' })
+    await expect(ctx.structgraph.query({ operation: 'explain', projectRoot: root, symbol: 'main', depth: 1, limit: 5 })).resolves
+      .toMatchObject({ kind: 'explain' })
   })
 
   it('claims only roots that carry a graph', async () => {
@@ -692,6 +1351,28 @@ describe('graphs that are not internally consistent', () => {
     expect(result.entries).toEqual([])
     expect(result.total).toBe(1)
     expect(result.truncated).toBe(true)
+    db.close()
+  })
+
+  it('drops dangling review callers and tests while keeping the pre-projection totals', async () => {
+    const root = await project(DANGLING)
+    const writer = new DatabaseSync(databasePath(root))
+    writer.exec("INSERT INTO test_nodes (node_id) VALUES ('fn:ghostTest')")
+    writer.exec("INSERT INTO edges (source,target,kind,line) VALUES ('fn:ghostTest','fn:live','calls',4)")
+    writer.close()
+    const db = openGraph(root)
+    const result = review(db, {
+      operation: 'review', ...AT(root),
+      files: [{ path: 'a.ts', spans: [{ start: 1, end: 2 }] }],
+      depth: 1, limit: 10,
+    }, (origin, depth) => walkImpact(db, origin, depth, 100))
+    expect(result.files[0]?.symbols.map(symbol => symbol.name)).toEqual(['live'])
+    expect(result.entries).toEqual([])
+    expect(result.total).toBe(1)
+    expect(result.truncated).toBe(true)
+    expect(result.tests).toEqual([])
+    expect(result.testsTotal).toBe(1)
+    expect(result.testsTruncated).toBe(true)
     db.close()
   })
 

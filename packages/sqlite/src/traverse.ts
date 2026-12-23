@@ -78,7 +78,7 @@ export interface ImpactHit {
  * The reverse-reachability walk as `impact` receives it. Injected rather than called directly so the
  * traversal budget stays with the plugin that configures it.
  */
-export type ImpactWalk = (origin: StructgraphNodeId, depth: number) => {
+export type ImpactWalk = (origin: StructgraphNodeId, depth: number, budget?: number) => {
   hits: ImpactHit[]
   exhausted: boolean
 }
@@ -132,7 +132,10 @@ function neighbours(
   const rows = db.prepare(
     `SELECT e.source, e.target, e.kind, e.line, e.col FROM edges e
       WHERE e.${from} IN (${placeholders(ids.length)})
-        AND e.kind IN (${placeholders(kinds.length)})`,
+        AND e.kind IN (${placeholders(kinds.length)})
+      -- Edge id is the stable discovery order: optional lookup indexes must not change
+      -- which first arrival wins an impact route or how tied shortest paths are ordered.
+      ORDER BY e.id`,
   ).all(...ids, ...kinds) as Record<string, unknown>[]
   return rows.map(row => ({
     node: row[to] as StructgraphNodeId,

@@ -19,6 +19,8 @@ export interface ProjectionLimits {
   readonly maxDocstringChars: number
   /** Largest signature carried per symbol, in characters. */
   readonly maxSignatureChars: number
+  /** Carry docstrings when true; callers omit them for search/relation projections unless asked. */
+  readonly includeDocstrings?: boolean
 }
 
 /** Cut a string to a cap, marking the cut so a truncated value never reads as complete. */
@@ -59,7 +61,9 @@ export function toSymbol(node: StructgraphNode, limits: ProjectionLimits): Symbo
     exported: node.isExported,
     ...node.isTest === true ? { is_test: true } : {},
     ...node.signature === undefined ? {} : { signature: clip(node.signature, limits.maxSignatureChars) },
-    ...node.docstring === undefined ? {} : { docstring: clip(node.docstring, limits.maxDocstringChars) },
+    ...node.docstring === undefined || limits.includeDocstrings === false
+      ? {}
+      : { docstring: clip(node.docstring, limits.maxDocstringChars) },
   }
 }
 

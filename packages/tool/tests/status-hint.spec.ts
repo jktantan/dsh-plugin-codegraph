@@ -127,33 +127,29 @@ describe('indexStatusHint', () => {
     )
   })
 
-  it('reports size, age, and skipped artifacts from the summary', async () => {
+  it('reports only stable availability from the summary', async () => {
     const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
     expect(indexStatusHint(root)).toBe(
-      `The code graph for ${root} was built 2026-11-03T01:57Z from 337 files: 3074 declarations, 6786 relationships. `
-      + '23 generated files were left out.',
+      `A code graph is available for ${root}. Call structgraph status for counts, freshness and engine details.`,
     )
   })
 
-  it('appends the recorded engine usage after the size and skipped-artifact clauses', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...STATUS, engine: ENGINE }) })
-    expect(indexStatusHint(root)).toBe(
-      `The code graph for ${root} was built 2026-11-03T01:57Z from 337 files: 3074 declarations, 6786 relationships. `
-      + '23 generated files were left out. '
-      + 'Extraction engine: requested auto, actual mixed; Rust extracted 4 files, JavaScript fallback 3 files (native unavailable 1, declined 2).',
+  it('keeps the prompt text unchanged when only counts, age or engine usage change', async () => {
+    const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
+    const before = indexStatusHint(root)
+    await writeFile(
+      join(root, '.structgraph/status.json'),
+      JSON.stringify({ ...STATUS, indexedAt: STATUS.indexedAt + 60_000, nodeCount: 9, edgeCount: 10, filesMinified: 0, engine: ENGINE }),
     )
+    expect(indexStatusHint(root)).toBe(before)
+    expect(before).not.toContain(String(STATUS.nodeCount))
+    expect(before).not.toContain('Extraction engine')
   })
 
-  it('omits the artifact clause when nothing was skipped', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...STATUS, filesMinified: 0 }) })
-    expect(indexStatusHint(root)).toContain('6786 relationships.')
-    expect(indexStatusHint(root)).not.toContain('generated files')
-  })
-
-  it('distinguishes an index without a summary from no index at all', async () => {
+  it('uses the same availability sentence for an index without a summary', async () => {
     const withGraph = await workspace({ '.structgraph/structgraph.db': '' })
     expect(indexStatusHint(withGraph)).toBe(
-      `A code graph exists for ${withGraph} but predates this plugin's status summary — call structgraph status for its size and freshness.`,
+      `A code graph is available for ${withGraph}. Call structgraph status for counts, freshness and engine details.`,
     )
   })
 
@@ -164,7 +160,7 @@ describe('indexStatusHint', () => {
     )
   })
 
-  it('appends a watcher degradation to the summary instead of replacing it', async () => {
+  it('appends a watcher degradation to the availability line instead of replacing it', async () => {
     // "The graph exists" and "nothing refreshes it" are both facts about this workspace; a prompt
     // line that dropped either half would mislead about the graph or about the editing loop.
     const root = await workspace({
@@ -172,7 +168,7 @@ describe('indexStatusHint', () => {
       '.structgraph/watch-state.json': JSON.stringify(WATCH),
     })
     const hint = indexStatusHint(root)
-    expect(hint).toContain('3074 declarations, 6786 relationships.')
+    expect(hint).toContain(`A code graph is available for ${root}.`)
     expect(hint).toContain('Live rebuilding is NOT running')
     expect(hint).toContain('WATCH_COST_EXCEEDED')
   })

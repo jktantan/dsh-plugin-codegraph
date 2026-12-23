@@ -164,6 +164,64 @@ describe('resolveWorkspace', () => {
     ])
   })
 
+  it.each(['get', 'set', 'fn'])('does not let a workspace-unique %s win a member call from another file', (name) => {
+    const files = [
+      file('src/caller.ts', [], [
+        { callerKey: null, calleeName: name, line: 4, column: 8, isMemberCall: true },
+      ]),
+      file('tests/helpers.spec.ts', [def({ key: '1:0', name })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls')).toEqual([])
+    expect(graph.unresolved).toEqual([
+      { source: 'file:src/caller.ts', filePath: 'src/caller.ts', calleeName: name, line: 4, col: 8, likelyExternal: true },
+    ])
+  })
+
+  it('still resolves a member call through an explicit import binding', () => {
+    const files = [
+      file('a.ts', [], [
+        { callerKey: null, calleeName: 'bar', line: 3, column: 4, isMemberCall: true },
+      ], [
+        { localName: 'bar', importedName: 'bar', specifier: './b' },
+      ]),
+      file('b.ts', [def({ key: '1:0', name: 'bar' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:a.ts', target: 'b.ts:1:0', kind: 'calls' }))
+    expect(graph.unresolved).toEqual([])
+  })
+
+  it('does not let a workspace-unique same-file declaration win a member call', () => {
+    const files = [
+      file('a.ts', [def({ key: '1:0', name: 'get' })], [
+        { callerKey: null, calleeName: 'get', line: 3, column: 1, isMemberCall: true },
+      ]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls')).toEqual([])
+    expect(graph.unresolved).toEqual([
+      { source: 'file:a.ts', filePath: 'a.ts', calleeName: 'get', line: 3, col: 1, likelyExternal: true },
+    ])
+  })
+
+  it('keeps the workspace-unique tier for a bare call, including one into a test file', () => {
+    const files = [
+      file('src/caller.ts', [], [
+        { callerKey: null, calleeName: 'get', line: 4, column: 8, isMemberCall: false },
+        { callerKey: null, calleeName: 'unique', line: 5, column: 2, isMemberCall: false },
+      ]),
+      file('tests/helpers.spec.ts', [def({ key: '1:0', name: 'get' })]),
+      file('src/other.ts', [def({ key: '1:0', name: 'unique' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls')).toEqual([
+      expect.objectContaining({ source: 'file:src/caller.ts', target: 'tests/helpers.spec.ts:1:0', kind: 'calls' }),
+      expect.objectContaining({ source: 'file:src/caller.ts', target: 'src/other.ts:1:0', kind: 'calls' }),
+    ])
+    expect(graph.unresolved).toEqual([])
+  })
+
   it('falls through to the workspace-wide rule when the calling file declares the name twice', () => {
     const files = [
       file('a.ts', [
@@ -532,10 +590,14 @@ describe('influence edge defaults', () => {
     const widget = def({ key: '1:0', name: 'Widget', kind: 'class' })
     const service = def({ key: '2:0', name: 'Service', kind: 'class', startLine: 2 })
     const consumer = file('b.ts', [])
-    consumer.extraction.typeReferences = [
+    const consumerExtraction: {
+      typeReferences: FileExtraction['typeReferences']
+      instantiations: FileExtraction['instantiations']
+    } = consumer.extraction
+    consumerExtraction.typeReferences = [
       { sourceKey: null, targetName: 'Widget', line: 1, column: 0, relation: 'references' },
     ]
-    consumer.extraction.instantiations = [
+    consumerExtraction.instantiations = [
       { sourceKey: null, calleeName: 'Service', line: 2, column: 0 },
     ]
     const graph = resolveWorkspace([file('a.ts', [widget, service]), consumer], NOW)
@@ -549,8 +611,131 @@ describe('influence edge defaults', () => {
 
   it('treats an extraction without the optional influence arrays as having none', () => {
     const legacy = file('c.ts', [def({ key: '1:0', name: 'Legacy' })])
-    legacy.extraction = { definitions: legacy.extraction.definitions, calls: [], imports: [], heritage: [] } as unknown as FileExtraction
+    const legacyExtraction: { extraction: FileExtraction } = legacy
+    legacyExtraction.extraction = { definitions: legacy.extraction.definitions, calls: [], imports: [], heritage: [] } as unknown as FileExtraction
     const graph = resolveWorkspace([legacy], NOW)
     expect(graph.edges.filter(edge => edge.kind === 'references' || edge.kind === 'instantiates')).toEqual([])
+  })
+
+  it('resolves extensionless Bash source paths to a sibling .sh file, preferring .sh over .bash', () => {
+    const files = [
+      { ...file('scripts/main.sh', [], [], [{ localName: '', importedName: '*', specifier: './lib' }]), language: 'bash' },
+      { ...file('scripts/lib.sh', [def({ key: '1:0', name: 'helper' })]), language: 'bash' },
+      { ...file('scripts/lib.bash', [def({ key: '1:0', name: 'other' })]), language: 'bash' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual({
+      source: 'file:scripts/main.sh', target: 'file:scripts/lib.sh', kind: 'imports', provenance: 'tree-sitter',
+    })
+  })
+
+  it('resolves a parent-relative Bash source path to a .bash file when no .sh file exists', () => {
+    const files = [
+      { ...file('src/main.bash', [], [], [{ localName: '', importedName: '*', specifier: '../lib/helpers' }]), language: 'bash' },
+      { ...file('lib/helpers.bash', [def({ key: '1:0', name: 'helper' })]), language: 'bash' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual({
+      source: 'file:src/main.bash', target: 'file:lib/helpers.bash', kind: 'imports', provenance: 'tree-sitter',
+    })
+  })
+
+  it('never resolves a bare or absolute Bash source specifier to an indexed file', () => {
+    const files = [
+      {
+        ...file('scripts/main.sh', [], [], [
+          { localName: '', importedName: '*', specifier: 'lib.sh' },
+          { localName: '', importedName: '*', specifier: '/tmp/abs.sh' },
+          { localName: '', importedName: '*', specifier: './missing' },
+        ]),
+        language: 'bash',
+      },
+      { ...file('scripts/lib.sh', [def({ key: '1:0', name: 'helper' })]), language: 'bash' },
+      { ...file('tmp/abs.sh', [def({ key: '1:0', name: 'absolute' })]), language: 'bash' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'imports')).toEqual([])
+  })
+})
+
+describe('Vue SFC script import resolution', () => {
+  it('resolves explicit .vue imports and script modules, preferring a sibling .vue component before .ts', () => {
+    const files = [
+      {
+        ...file('src/App.vue', [], [], [
+          { localName: 'Counter', importedName: 'default', specifier: './Counter.vue' },
+          { localName: 'format', importedName: 'format', specifier: './format' },
+          { localName: 'Widget', importedName: 'default', specifier: './Widget' },
+          { localName: 'shared', importedName: 'shared', specifier: './shared' },
+          { localName: 'missing', importedName: 'missing', specifier: './missing' },
+        ]),
+        language: 'vue',
+      },
+      { ...file('src/Counter.vue', [def({ key: '1:0', name: 'Counter' })]), language: 'vue' },
+      { ...file('src/Widget.vue', [def({ key: '1:0', name: 'Widget' })]), language: 'vue' },
+      { ...file('src/format.ts', [def({ key: '1:0', name: 'format' })]), language: 'typescript' },
+      { ...file('src/shared.vue', [def({ key: '1:0', name: 'shared' })]), language: 'vue' },
+      { ...file('src/shared.ts', [def({ key: '1:0', name: 'shared' })]), language: 'typescript' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const imports = graph.edges.filter(edge => edge.kind === 'imports').map(edge => `${edge.source} -> ${edge.target}`)
+    expect(imports).toEqual([
+      'file:src/App.vue -> file:src/Counter.vue',
+      'file:src/App.vue -> file:src/format.ts',
+      'file:src/App.vue -> file:src/Widget.vue',
+      'file:src/App.vue -> file:src/shared.vue',
+    ])
+  })
+})
+
+describe('ReScript module import resolution', () => {
+  it('resolves open/include module paths by unique source name, preferring .res and falling back to .resi', () => {
+    const files: ExtractedFile[] = [
+      {
+        ...file('src/App.res', [], [], [
+          { localName: '', importedName: '*', specifier: 'Helper' },
+          { localName: '', importedName: '*', specifier: 'Types' },
+          { localName: '', importedName: '*', specifier: 'Unique.Nested' },
+          { localName: '', importedName: '*', specifier: 'Dup' },
+          { localName: '', importedName: '*', specifier: 'Missing' },
+        ]),
+        language: 'rescript',
+      },
+      { ...file('src/Helper.res', [def({ key: '1:0', name: 'greet' })]), language: 'rescript' },
+      { ...file('src/Helper.resi', []), language: 'rescript' },
+      { ...file('src/Types.resi', []), language: 'rescript' },
+      { ...file('src/a/Dup.res', []), language: 'rescript' },
+      { ...file('src/b/Dup.resi', []), language: 'rescript' },
+      { ...file('src/Unique.res', []), language: 'rescript' },
+      { ...file('src/Note.txt', []), language: 'text' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const imports = graph.edges.filter(edge => edge.kind === 'imports').map(edge => `${edge.source} -> ${edge.target}`)
+    expect(imports).toEqual([
+      'file:src/App.res -> file:src/Helper.res',
+      'file:src/App.res -> file:src/Types.resi',
+      'file:src/App.res -> file:src/Unique.res',
+    ])
+  })
+
+  it('does not bind bare callees through a wildcard open, so an ambiguous shared name stays unresolved', () => {
+    const files: ExtractedFile[] = [
+      {
+        ...file('src/App.res', [def({ key: '1:0', name: 'run' })], [
+          { callerKey: '1:0', calleeName: 'shared', line: 2, column: 2, isMemberCall: false },
+        ], [
+          { localName: '', importedName: '*', specifier: 'Helper' },
+        ]),
+        language: 'rescript',
+      },
+      { ...file('src/Helper.res', [def({ key: '1:0', name: 'shared' })]), language: 'rescript' },
+      { ...file('src/Other.res', [def({ key: '1:0', name: 'shared' })]), language: 'rescript' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.some(edge => edge.kind === 'imports' && edge.source === 'file:src/App.res' && edge.target === 'file:src/Helper.res')).toBe(true)
+    expect(graph.edges.filter(edge => edge.kind === 'calls' && edge.source === 'file:src/App.res')).toEqual([])
+    expect(graph.unresolved).toContainEqual(expect.objectContaining({
+      filePath: 'src/App.res', calleeName: 'shared', likelyExternal: false,
+    }))
   })
 })

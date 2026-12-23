@@ -44,16 +44,29 @@
  * trade than a few dozen lines of regex, and the blocks read here are short and
  * fixed in shape.
  *
- * Usage: node scripts/check-release-versions.mjs [repo-root]
+ * Platform packages also have to describe the artifact the loader looks for: the
+ * package name is `<napi.packageName>-<target>`, `main` is
+ * `<napi.binaryName>.<target>.node`, `os`/`cpu` match the target, and `files`
+ * ships that binary. `--require-binaries` additionally makes the gate fail when a
+ * package directory does not contain that `.node` file; publish.yml uses it after
+ * downloading the build artifacts, while test jobs omit it because they run before
+ * the addon is built.
+ *
+ * Usage: node scripts/check-release-versions.mjs [--require-binaries] [repo-root]
  * Exit 0 prints one line `ok <version>`; any mismatch prints every problem and
  * sets exit code 1.
  */
 
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const REPO_ROOT = resolve(process.argv[2] ?? resolve(dirname(fileURLToPath(import.meta.url)), '..'))
+const cliArguments = process.argv.slice(2)
+const REQUIRE_BINARIES = cliArguments.includes('--require-binaries')
+const REPO_ROOT = resolve(
+  cliArguments.find(argument => !argument.startsWith('--'))
+    ?? resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+)
 const WORKSPACE_FILE = 'pnpm-workspace.yaml'
 const LOCKFILE = 'pnpm-lock.yaml'
 const EXCLUDE_KEY = 'minimumReleaseAgeExclude'
@@ -63,6 +76,14 @@ const MIT_MARKERS = [
   'Permission is hereby granted, free of charge',
   'THE SOFTWARE IS PROVIDED "AS IS"',
 ]
+/** napi-rs target suffix -> the npm `os`/`cpu` pair that platform package targets. */
+const ADDON_PLATFORMS = new Map([
+  ['darwin-arm64', { os: 'darwin', cpu: 'arm64' }],
+  ['darwin-x64', { os: 'darwin', cpu: 'x64' }],
+  ['linux-x64-gnu', { os: 'linux', cpu: 'x64' }],
+  ['linux-arm64-gnu', { os: 'linux', cpu: 'arm64' }],
+  ['win32-x64-msvc', { os: 'win32', cpu: 'x64' }],
+])
 
 const problems = []
 
@@ -332,6 +353,64 @@ function filesWhitelistAllows(files, name) {
   return files.some(entry => typeof entry === 'string' && (entry.replace(/^\.\//, '') === name || entry === '*'))
 }
 
+function sameSingleValue(actual, expected) {
+  return Array.isArray(actual) && actual.length === 1 && actual[0] === expected
+}
+
+/**
+ * Checks that a platform manifest names the binary the addon loader resolves on that
+ * target. A tarball with a mismatched `main` or `os`/`cpu` still installs, then silently
+ * falls back to JS at runtime, so this is a release gate rather than a publishing detail.
+ */
+function checkAddonManifestShape(crateDir, target, manifestPath, manifest) {
+  const platform = ADDON_PLATFORMS.get(target)
+  if (platform === undefined) {
+    complain(`${manifestPath}: unknown napi-rs target suffix "${target}" — add its os/cpu mapping to the release gate`)
+    return
+  }
+
+  const crateManifestPath = `${crateDir}/package.json`
+  const crateManifest = readJsonQuietly(crateManifestPath)
+  const napi = crateManifest?.napi
+  const packageName = napi?.packageName
+  const binaryName = napi?.binaryName
+  if (typeof packageName !== 'string' || packageName === '' || typeof binaryName !== 'string' || binaryName === '') {
+    complain(`${crateManifestPath}: needs non-empty "napi.packageName" and "napi.binaryName" strings so the platform package shape can be checked`)
+    return
+  }
+
+  const expectedName = `${packageName}-${target}`
+  const expectedMain = `${binaryName}.${target}.node`
+  if (manifest.name !== expectedName) {
+    complain(`${manifestPath}: "name" must be "${expectedName}" (found ${JSON.stringify(manifest.name)})`)
+  }
+  if (manifest.main !== expectedMain) {
+    complain(`${manifestPath}: "main" must be "${expectedMain}" (found ${JSON.stringify(manifest.main)})`)
+  }
+  if (!sameSingleValue(manifest.os, platform.os)) {
+    complain(`${manifestPath}: "os" must be [${JSON.stringify(platform.os)}] (found ${JSON.stringify(manifest.os)})`)
+  }
+  if (!sameSingleValue(manifest.cpu, platform.cpu)) {
+    complain(`${manifestPath}: "cpu" must be [${JSON.stringify(platform.cpu)}] (found ${JSON.stringify(manifest.cpu)})`)
+  }
+  if (!Array.isArray(manifest.files)) {
+    complain(`${manifestPath}: "files" must be an array including "${expectedMain}"`)
+  } else if (!filesWhitelistAllows(manifest.files, expectedMain)) {
+    complain(`${manifestPath}: "files" must include "${expectedMain}" so the npm tarball ships the addon`)
+  }
+
+  if (REQUIRE_BINARIES) {
+    const binaryPath = `${manifestPath.slice(0, manifestPath.lastIndexOf('/'))}/${expectedMain}`
+    try {
+      if (!statSync(join(REPO_ROOT, binaryPath)).isFile()) {
+        complain(`${binaryPath}: required native binary is not a regular file`)
+      }
+    } catch (error) {
+      complain(`${binaryPath}: required native binary is missing (${error.code ?? error.message})`)
+    }
+  }
+}
+
 /** A tolerant manifest read for files the version pass already reported on. */
 function readJsonQuietly(relativePath) {
   try {
@@ -502,6 +581,7 @@ function main() {
         const manifest = readManifest(manifestPath)
         const version = versionOf(manifestPath, manifest)
         if (manifest === undefined) continue
+        checkAddonManifestShape(`crates/${crate}`, target, manifestPath, manifest)
 
         const name = manifest.name
         if (typeof name !== 'string' || name === '') {
@@ -516,6 +596,10 @@ function main() {
           complain(`${manifestPath}: version "${version}" does not match "${expected}"`)
         }
       }
+    }
+
+    if (REQUIRE_BINARIES && addons.size === 0) {
+      complain('--require-binaries: no platform addon package manifests were found under crates/*/npm/*')
     }
 
     // --- every holder pins exactly the addons, at the release version -------

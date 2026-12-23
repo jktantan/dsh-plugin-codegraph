@@ -58,7 +58,7 @@ function makeFixture(): string {
   mkdirSync(join(root, 'scripts'), { recursive: true })
   copyFileSync(scriptPath, join(root, 'scripts', 'check-release-versions.mjs'))
   writeJson(root, 'package.json', { name: 'fixture-root', version: '0.0.0', private: true, license: 'MIT' })
-  writeFileSync(join(root, 'pnpm-workspace.yaml'), 'minimumReleaseAgeExclude:\n  - demo-target@1.0.0\n  - demo-target\n')
+  writeFileSync(join(root, 'pnpm-workspace.yaml'), 'minimumReleaseAgeExclude:\n  - demo-win32-x64-msvc@1.0.0\n  - demo-win32-x64-msvc\n')
   writeFixtureFile(root, 'LICENSE', rootLicense)
 
   writeJson(root, 'packages/demo/package.json', {
@@ -84,26 +84,35 @@ function makeFixture(): string {
     'checksum = "fixture"',
     '',
   ].join('\n'))
-  writeJson(root, 'crates/native/package.json', { name: 'native', version: '1.0.0', private: true, license: 'MIT' })
+  writeJson(root, 'crates/native/package.json', {
+    name: 'native',
+    version: '1.0.0',
+    private: true,
+    license: 'MIT',
+    napi: { binaryName: 'demo', packageName: 'demo' },
+  })
   writeFixtureFile(root, 'crates/native/LICENSE', rootLicense)
   writeFixtureFile(root, 'crates/native/THIRD-PARTY-NOTICES', FIXTURE_NOTICES)
 
-  const addonDir = 'crates/native/npm/demo-target'
+  const addonDir = 'crates/native/npm/win32-x64-msvc'
   writeJson(root, `${addonDir}/package.json`, {
-    name: 'demo-target',
+    name: 'demo-win32-x64-msvc',
     version: '1.0.0',
     license: 'MIT',
-    files: ['demo.node', 'LICENSE', 'THIRD-PARTY-NOTICES'],
+    os: ['win32'],
+    cpu: ['x64'],
+    main: 'demo.win32-x64-msvc.node',
+    files: ['demo.win32-x64-msvc.node', 'LICENSE', 'THIRD-PARTY-NOTICES'],
   })
   writeFixtureFile(root, `${addonDir}/LICENSE`, rootLicense)
   writeFixtureFile(root, `${addonDir}/THIRD-PARTY-NOTICES`, FIXTURE_NOTICES)
-  writeFixtureFile(root, `${addonDir}/demo.node`, 'not a real binary')
+  writeFixtureFile(root, `${addonDir}/demo.win32-x64-msvc.node`, 'not a real binary')
 
   return root
 }
 
-function runGate(root?: string) {
-  const args = [scriptPath]
+function runGate(root?: string, ...flags: string[]) {
+  const args = [scriptPath, ...flags]
   if (root !== undefined) args.push(root)
   return spawnSync(process.execPath, args, { encoding: 'utf8' })
 }
@@ -158,39 +167,42 @@ describe('release license gate', () => {
 
   it('fails when a native platform package loses its LICENSE', () => {
     const fixture = makeFixture()
-    rmSync(join(fixture, 'crates/native/npm/demo-target/LICENSE'))
+    rmSync(join(fixture, 'crates/native/npm/win32-x64-msvc/LICENSE'))
     const result = runGate(fixture)
     expect(result.status).toBe(1)
-    expectFailure(result.stderr, 'crates/native/npm/demo-target/LICENSE')
+    expectFailure(result.stderr, 'crates/native/npm/win32-x64-msvc/LICENSE')
   })
 
   it('fails when a native platform package loses THIRD-PARTY-NOTICES', () => {
     const fixture = makeFixture()
-    rmSync(join(fixture, 'crates/native/npm/demo-target/THIRD-PARTY-NOTICES'))
+    rmSync(join(fixture, 'crates/native/npm/win32-x64-msvc/THIRD-PARTY-NOTICES'))
     const result = runGate(fixture)
     expect(result.status).toBe(1)
-    expectFailure(result.stderr, 'crates/native/npm/demo-target/THIRD-PARTY-NOTICES')
+    expectFailure(result.stderr, 'crates/native/npm/win32-x64-msvc/THIRD-PARTY-NOTICES')
   })
 
   it('fails when the platform files whitelist would omit the notices from the tarball', () => {
     const fixture = makeFixture()
-    writeJson(fixture, 'crates/native/npm/demo-target/package.json', {
-      name: 'demo-target',
+    writeJson(fixture, 'crates/native/npm/win32-x64-msvc/package.json', {
+      name: 'demo-win32-x64-msvc',
       version: '1.0.0',
       license: 'MIT',
-      files: ['demo.node'],
+      os: ['win32'],
+      cpu: ['x64'],
+      main: 'demo.win32-x64-msvc.node',
+      files: ['demo.win32-x64-msvc.node'],
     })
     const result = runGate(fixture)
     expect(result.status).toBe(1)
-    expectFailure(result.stderr, 'crates/native/npm/demo-target/package.json', 'THIRD-PARTY-NOTICES')
+    expectFailure(result.stderr, 'crates/native/npm/win32-x64-msvc/package.json', 'THIRD-PARTY-NOTICES')
   })
 
   it('fails when a platform THIRD-PARTY-NOTICES drifts from the crate-root copy', () => {
     const fixture = makeFixture()
-    writeFixtureFile(fixture, 'crates/native/npm/demo-target/THIRD-PARTY-NOTICES', FIXTURE_NOTICES + 'extra\n')
+    writeFixtureFile(fixture, 'crates/native/npm/win32-x64-msvc/THIRD-PARTY-NOTICES', FIXTURE_NOTICES + 'extra\n')
     const result = runGate(fixture)
     expect(result.status).toBe(1)
-    expectFailure(result.stderr, 'crates/native/npm/demo-target/THIRD-PARTY-NOTICES')
+    expectFailure(result.stderr, 'crates/native/npm/win32-x64-msvc/THIRD-PARTY-NOTICES')
   })
 
   it('fails when the crate root loses the source THIRD-PARTY-NOTICES', () => {
@@ -224,5 +236,45 @@ describe('release license gate', () => {
     const result = runGate(fixture)
     expect(result.status).toBe(1)
     expectFailure(result.stderr, 'crates/native/THIRD-PARTY-NOTICES', 'does not list locked dependency unlisted-dependency 9.9.9')
+  })
+
+  it('fails when a platform manifest main does not name the binary the target loader imports', () => {
+    const fixture = makeFixture()
+    const manifestPath = 'crates/native/npm/win32-x64-msvc/package.json'
+    const manifest = JSON.parse(readFileSync(join(fixture, manifestPath), 'utf8'))
+    writeJson(fixture, manifestPath, { ...manifest, main: 'demo.node' })
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, manifestPath, 'must be "demo.win32-x64-msvc.node"')
+  })
+
+  it('fails when a platform manifest name, os or cpu disagrees with its target directory', () => {
+    const fixture = makeFixture()
+    const manifestPath = 'crates/native/npm/win32-x64-msvc/package.json'
+    const manifest = JSON.parse(readFileSync(join(fixture, manifestPath), 'utf8'))
+    writeJson(fixture, manifestPath, { ...manifest, name: 'demo-wrong', os: ['linux'], cpu: ['arm64'] })
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(
+      result.stderr,
+      'must be "demo-win32-x64-msvc"',
+      '"os" must be ["win32"]',
+      '"cpu" must be ["x64"]',
+    )
+  })
+
+  it('requires the expected binary beside the manifest only when --require-binaries is given', () => {
+    const fixture = makeFixture()
+    const binaryPath = 'crates/native/npm/win32-x64-msvc/demo.win32-x64-msvc.node'
+    const accepted = runGate(fixture, '--require-binaries')
+    expect(accepted.stderr).toBe('')
+    expect(accepted.status).toBe(0)
+
+    rmSync(join(fixture, binaryPath))
+    // Test jobs run the gate before the addon exists, so a missing binary is only an error when requested.
+    expect(runGate(fixture).status).toBe(0)
+    const result = runGate(fixture, '--require-binaries')
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, `${binaryPath}: required native binary is missing`)
   })
 })

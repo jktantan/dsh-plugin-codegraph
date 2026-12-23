@@ -11,6 +11,7 @@
  */
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { Language, Parser } from 'web-tree-sitter'
 import type { LanguageSpec } from './languages.ts'
 
@@ -34,9 +35,15 @@ const loaded = new Map<string, Promise<Language>>()
 export async function loadGrammar(spec: LanguageSpec): Promise<Language> {
   let pending = loaded.get(spec.language)
   if (pending === undefined) {
+    const wasmFile = spec.wasmFile
+    if (wasmFile === undefined) {
+      throw new Error(`structgraph-tree-sitter: ${spec.language} has no standalone grammar; embedded scripts must be parsed by their own language grammar`)
+    }
     pending = (async () => {
       await ensureInitialized()
-      const wasmPath = require.resolve(`tree-sitter-wasms/out/${spec.wasmFile}`)
+      const wasmPath = spec.vendoredWasmPath === undefined
+        ? require.resolve(`tree-sitter-wasms/out/${wasmFile}`)
+        : fileURLToPath(new URL(`../${spec.vendoredWasmPath}`, import.meta.url))
       return Language.load(wasmPath)
     })()
     loaded.set(spec.language, pending)
