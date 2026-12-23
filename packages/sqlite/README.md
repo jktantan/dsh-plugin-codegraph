@@ -2,6 +2,8 @@
 
 Read-only SQLite store for the code-graph seam. Serves structural queries from the schema-v4 graph at `.structgraph/structgraph.db` — or `.codegraph/codegraph.db` for a workspace that already has a legacy `.codegraph/` directory. The format is the same one the `codegraph` CLI writes; the store opens it read-only and gates on its recorded format version.
 
+Queries are synchronous over a bounded connection pool except `status`: it reads a status snapshot, closes that connection, then checks up to `maxStalenessChecks` candidate files asynchronously in small batches, marking the count truncated when there are more. SQLite secondary indexes are optional accelerators built by the writer when the graph crosses its threshold; the reader uses them when present and gives the same ordering without them. Graphs built by older/external writers may lack optional test or unresolved metadata tables: the newer risk/overview summary reports those values as unknown (`null`) rather than inventing zero, while the established base query fields keep their previous shapes. Configuration and query semantics are documented in the [project README](https://github.com/jktantan/dsh-plugin-structgraph#readme).
+
 Part of **[@jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph)** — structural code intelligence for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 Most users should install the bundle instead, which mounts this package and its siblings in one layer:

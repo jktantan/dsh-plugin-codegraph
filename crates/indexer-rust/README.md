@@ -55,9 +55,11 @@ The suffix is the published platform suffix: `darwin-arm64`, `darwin-x64`,
 checkout candidates use `nativeArtifactName(...)` so they agree with the packaged `main`.
 
 `target/` and `artifacts/` are gitignored: building the addon is a local/CI step, not a
-committed artifact.
+committed artifact. A checkout that has not built the addon uses the JavaScript extractor;
+published installs receive a prebuilt optional binary for one of the five platform packages.
 
-Two environment facts this command depends on, both verified on this host:
+Two environment facts this command depended on, both verified on the original Apple-silicon
+development host (a Windows build uses the MSVC toolchain):
 
 1. **`npx @napi-rs/cli …` does not run the CLI.** The package's binary is named `napi`,
    and npm cannot pick it from the bare package name (`npm error could not determine
@@ -116,7 +118,7 @@ are exactly the files the addon omits (see the contract above): the JS grammar s
 recovers into an error-free tree where 0.25 produces `ERROR` nodes, and letting each side
 own its own recovery is what keeps the two results equal.
 
-## Measured parity against `/Users/admin/www/adx-admin-backend`
+## Historical measured parity against `/Users/admin/www/adx-admin-backend` (Apple-silicon development host)
 
 File set comes from the JS walker itself (`walkAndExtract` with the indexer's defaults), so
 both engines see one identical batch.
@@ -144,7 +146,7 @@ call). With the policy in place the returned set matches field for field, and th
 previously-differing `src/pages/ad-slot/ConfigAdSlotPage.tsx` turns out to parse cleanly in
 both grammars and its extraction is byte-identical.
 
-## Timing (same 336 files, 2,966,770 bytes, Apple silicon, 8 cores)
+## Historical timing (same 336 files, 2,966,770 bytes, Apple silicon, 8 cores; not re-measured for this revision)
 
 | phase | JS / WASM | Rust native (serial) |
 |---|---|---|
@@ -162,7 +164,10 @@ while the addon omits the 2 its grammar cannot parse, so the ratio is, if anythi
 flattering to Rust — though those two files are a rounding error (2 of 336).
 
 The indexer's quoted baseline (425 ms parse + 491 ms extract) was measured on different
-hardware/run conditions; the table is this host, re-measured by `tools/parity-adx.mjs`.
+hardware/run conditions; the table is the original development host, re-measured by
+`tools/parity-adx.mjs`. Treat the parity and timing figures as history, not as a benchmark of
+the current Windows checkout: no native addon was built or benchmarked here, and absent a
+compatible optional package the plugin falls back to JavaScript.
 
 ## Layout
 

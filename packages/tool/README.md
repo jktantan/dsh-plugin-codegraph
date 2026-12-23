@@ -1,6 +1,12 @@
 # @jktantan/dsh-plugin-structgraph-tool
 
-The model-facing tools: a read-only `structgraph` tool with ten structural query operations, plus a `structgraph_index` tool that builds or refreshes the index on its own, much larger timeout budget.
+The model-facing tools: a read-only `structgraph` tool with eighteen structural query operations, plus a separate `structgraph_index` tool that builds or refreshes the index with its own, much larger timeout budget. Both tools declare only their own output schema (query vs index) so Code Mode programs receive structured values without loading the other tool's result union.
+
+Queries cover declarations, relationships, impact, tests, changed files, git-diff-aware `review` hunks, compact `overview` and single-symbol `explain`. Results carry a graph-only risk summary where applicable, with explicit unknowns when old graphs lack test metadata. Large `review` answers default to a bounded brief (12,000 render / 24,000 JSON characters), `explain` to 2,500 / 6,000, and list-heavy operations to a general 12,000 / 24,000 output budget; totals, truncation flags and omission reasons stay visible. `full: true` skips the brief or output-budget trim for `review` and list-heavy queries (never for `explain`), and raising configured caps or narrowing parameters restores detail; explicit `limit`, `path` and `include_symbols` still bound what can be returned. `explore` and `context` apply source-file, per-file and total source-character caps, skipping test and generated-file source by default unless explicitly requested.
+
+`structgraph_index` runs synchronously below `backgroundIndexThreshold` and dispatches through the host job registry at or above it so a large rebuild does not hold the tool call open; `job_output` or the returned job handle collects the result.
+
+The package also registers the `/structgraph` human command and HTTP state/reindex routes for the status panel (both optional when the host lacks the corresponding services), and contributes a compact status hint to the system prompt only on coarse state changes. The [project README](https://github.com/jktantan/dsh-plugin-structgraph#readme) has the operation reference, defaults and configuration.
 
 Part of **[@jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph)** — structural code intelligence for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 

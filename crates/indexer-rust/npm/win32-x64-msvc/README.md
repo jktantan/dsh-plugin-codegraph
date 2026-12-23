@@ -4,6 +4,8 @@ Native tree-sitter extraction engine for [@jktantan/dsh-plugin-structgraph](http
 
 It is installed automatically as an optional dependency of `@jktantan/dsh-plugin-structgraph-tree-sitter`; do not depend on it directly. When no prebuilt addon matches the host, the plugin falls back to its JavaScript extractor.
 
+The `.node` binary is staged for this platform package by the publish workflow from a native build; a source checkout does not contain it. The addon covers TypeScript/TSX/JavaScript/JSX extraction only — other languages, files whose parse tree contains errors, and hosts without the matching optional package fall back to the JavaScript extractor.
+
 ## Contents
 
 - `structgraph-indexer.win32-x64-msvc.node` — the compiled napi addon for this platform.
