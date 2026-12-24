@@ -18,7 +18,8 @@
       "signature": "export function Counter()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "12:7",
@@ -38,7 +39,8 @@
       "signature": "export function List({ items })",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     }
   ],
   "calls": [
@@ -47,21 +49,25 @@
       "calleeName": "useState",
       "line": 4,
       "column": 20,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "2:7",
       "calleeName": "setN",
       "line": 8,
       "column": 29,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "12:7",
       "calleeName": "map",
       "line": 14,
       "column": 14,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "items",
+      "argumentCount": 1
     }
   ],
   "imports": [

@@ -58,7 +58,8 @@
       "signature": "function outer()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "21:6",
@@ -186,7 +187,8 @@
       "signature": "ordinary()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "33:0",
@@ -301,21 +303,26 @@
       "calleeName": "parse",
       "line": 6,
       "column": 0,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "obj",
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "forEach",
       "line": 17,
       "column": 0,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "arr",
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "compute",
       "line": 18,
       "column": 16,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [

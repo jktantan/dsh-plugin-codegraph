@@ -104,7 +104,8 @@
       "signature": "constructor()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "5:2",
@@ -126,7 +127,8 @@
       "signature": "async load()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "7:0",
@@ -195,7 +197,8 @@
       "calleeName": "fetch",
       "line": 6,
       "column": 24,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [],

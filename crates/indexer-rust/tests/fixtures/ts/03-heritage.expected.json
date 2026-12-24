@@ -147,7 +147,8 @@
       "calleeName": "mixin",
       "line": 4,
       "column": 20,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [],

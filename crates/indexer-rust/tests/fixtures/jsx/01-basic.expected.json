@@ -18,7 +18,8 @@
       "signature": "function App()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     }
   ],
   "calls": [],

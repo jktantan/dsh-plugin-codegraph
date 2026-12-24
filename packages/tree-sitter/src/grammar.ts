@@ -1,7 +1,8 @@
 /**
  * Lazy, process-cached grammar loading. `Parser.init()` boots one Emscripten runtime shared by every
- * grammar; each `Language` loads its `tree-sitter-wasms` binary, or a vendored override named
- * by `vendoredWasmPath`, only the first time a matching file is seen.
+ * grammar; each `Language` loads the vendored binary named by `vendoredWasmPath` only the first
+ * time a matching file is seen. Every shipped grammar is vendored: the package carries only the
+ * wasm files it supports instead of depending on an aggregate grammar package at runtime.
  *
  * Loading is lazy and per-language for a concrete reason: the reference implementation this package
  * targets loads its full grammar set eagerly and must run its bundled Node with `--liftoff-only` to
@@ -10,12 +11,9 @@
  * @module @jktantan/dsh-plugin-structgraph-tree-sitter/grammar
  */
 
-import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { Language, Parser } from 'web-tree-sitter'
 import type { LanguageSpec } from './languages.ts'
-
-const require = createRequire(import.meta.url)
 
 let initialized: Promise<void> | undefined
 
@@ -41,9 +39,10 @@ export async function loadGrammar(spec: LanguageSpec): Promise<Language> {
     }
     pending = (async () => {
       await ensureInitialized()
-      const wasmPath = spec.vendoredWasmPath === undefined
-        ? require.resolve(`tree-sitter-wasms/out/${wasmFile}`)
-        : fileURLToPath(new URL(`../${spec.vendoredWasmPath}`, import.meta.url))
+      if (spec.vendoredWasmPath === undefined) {
+        throw new Error(`structgraph-tree-sitter: ${spec.language} names ${wasmFile} but has no vendoredWasmPath`)
+      }
+      const wasmPath = fileURLToPath(new URL(`../${spec.vendoredWasmPath}`, import.meta.url))
       return Language.load(wasmPath)
     })()
     loaded.set(spec.language, pending)

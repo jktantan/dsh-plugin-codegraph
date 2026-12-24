@@ -357,6 +357,109 @@ describe('walkAndExtract engine modes', () => {
     }
   })
 
+  it('offers Vue script blocks to the native engine and merges their remapped extraction', async () => {
+    const root = await writeProject({
+      'App.vue': '<template><div /></template>\n<script setup lang="ts">\nexport const n = 1\n</script>\n<script>\nexport const m = 2\n</script>\n',
+    })
+    const seen: { path: string; language: string; text: string }[] = []
+    installRustEngineForTests({
+      extractWorkspace: async (inputs) => {
+        seen.push(...inputs)
+        return JSON.stringify({
+          results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
+          supported: ['typescript', 'javascript'],
+        })
+      },
+    })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(seen.map(input => ({ language: input.language, text: input.text }))).toEqual([
+        { language: 'typescript', text: '\nexport const n = 1\n' },
+        { language: 'javascript', text: '\nexport const m = 2\n' },
+      ])
+      expect(seen.every(input => input.path.startsWith('App.vue'))).toBe(true)
+      expect(files[0]?.extraction).toStrictEqual(EMPTY_EXTRACTION)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'rust', nativeFiles: 1,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it('falls back the whole Vue SFC when the native engine declines one script block', async () => {
+    const root = await writeProject({
+      'App.vue': '<script>\nexport const a = 1\n</script>\n<script setup lang="ts">\nexport const b = 2\n</script>\n',
+    })
+    const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
+    installRustEngineForTests({
+      extractWorkspace: async inputs => JSON.stringify({
+        results: inputs.slice(0, 1).map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
+        supported: ['javascript'],
+      }),
+    })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(files).toStrictEqual(js.files)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 1, unsupportedLanguage: 0 },
+      })
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it('keeps malformed Vue markup as parseError on native hits and skips unsupported script langs', async () => {
+    const root = await writeProject({
+      'Empty.vue': '<template><div /></template>\n',
+      'Mixed.vue': '<script lang="coffee">\nexport const ignored = 1\n</script>\n<script>\nexport const kept = 1\n</script>\n<!-- unclosed',
+    })
+    const seen: { path: string; language: string; text: string }[] = []
+    installRustEngineForTests({
+      extractWorkspace: async (inputs) => {
+        seen.push(...inputs)
+        return JSON.stringify({
+          results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })),
+          supported: ['javascript'],
+        })
+      },
+    })
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'rust' }, fs)
+      expect(seen).toEqual([{ path: 'Mixed.vue\u0000vue:1', language: 'javascript', text: '\nexport const kept = 1\n' }])
+      expect(files.find(file => file.path === 'Empty.vue')?.extraction).toStrictEqual(EMPTY_EXTRACTION)
+      expect(files.find(file => file.path === 'Empty.vue')?.parseError).toBeUndefined()
+      expect(files.find(file => file.path === 'Mixed.vue')?.extraction).toStrictEqual(EMPTY_EXTRACTION)
+      expect(files.find(file => file.path === 'Mixed.vue')?.parseError).toBe(true)
+      expect(engine).toStrictEqual({
+        requested: 'rust', actual: 'rust', nativeFiles: 2,
+        fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+    } finally {
+      installRustEngineForTests(undefined)
+    }
+  })
+
+  it('attributes Vue to unavailable when no native addon is installed', async () => {
+    const root = await writeProject({ 'App.vue': '<script>\nexport const a = 1\n</script>\n' })
+    const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    installRustEngineForTests(null)
+    try {
+      const { files, engine } = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
+      expect(files).toStrictEqual(js.files)
+      expect(engine).toStrictEqual({
+        requested: 'auto', actual: 'js', nativeFiles: 0,
+        fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+      })
+    } finally {
+      installRustEngineForTests(undefined)
+      error.mockRestore()
+    }
+  })
+
   it('never consults the native engine on `js`', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() { return 1 }\n' })
     const called = vi.fn(async () => JSON.stringify({ results: [], supported: [] }))

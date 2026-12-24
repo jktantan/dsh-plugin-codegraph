@@ -41,7 +41,7 @@ export interface IndexEngineUsage {
     readonly invalidResponse: number
     /** The addon answered, but declined this supported file (for example, a parse-error tree). */
     readonly declined: number
-    /** The file's language is outside the native addon's four-language set. */
+    /** The file's language is outside the native path's set. Vue SFCs are native-capable through their script blocks; other non-ECMAScript/non-Java languages land here. */
     readonly unsupportedLanguage: number
   }
 }

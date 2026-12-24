@@ -12,7 +12,7 @@ and is covered by the LICENSE file shipped alongside this notice.
 
 How this inventory was compiled and checked (audited 2026-12-22)
 ------------------------------------------------------------------
-- Components: every registry package in crates/indexer-rust/Cargo.lock (60 crates), at
+- Components: every registry package in crates/indexer-rust/Cargo.lock (61 crates), at
   the exact locked version. This is the complete Cargo dependency set (normal, build and
   proc-macro dependencies for all targets), deliberately broader than the subset linked
   into any one .node binary. The local workspace crate is excluded.
@@ -24,11 +24,12 @@ How this inventory was compiled and checked (audited 2026-12-22)
   contains a copyright line, the entry says so and none is made up. The Cargo.toml
   authors field is shown for identification only: it is not a copyright notice and is
   never presented as one.
-- Six crates publish no license file in their .crate tarball: napi, napi-build,
-  napi-derive, napi-derive-backend, napi-sys and tree-sitter-typescript. Each declares
-  MIT in Cargo.toml. Their upstream repository LICENSE was fetched on 2026-12-22 from
-  GitHub; the copyright lines shown for those six come from that upstream file, whose
-  full text and retrieval URL are in Appendix B.
+- Seven crates publish no license file in their .crate tarball: napi, napi-build,
+  napi-derive, napi-derive-backend, napi-sys, tree-sitter-java and tree-sitter-typescript.
+  Each declares MIT in Cargo.toml. Their upstream repository LICENSE was fetched from
+  GitHub (tree-sitter-java on 2026-12-24; the others on 2026-12-22); the copyright lines
+  shown for those seven come from that upstream file, whose full text and retrieval URL
+  are in Appendix B.
 - No NOTICE file was present in any of the 60 published .crate tarballs.
 - Where a crate bundles further license files beneath src/ (tree-sitter, regex-syntax),
   they are listed too and their full texts are reproduced in Appendix A.
@@ -36,7 +37,7 @@ How this inventory was compiled and checked (audited 2026-12-22)
 The component list follows. License texts are in section 2 (Appendix A) and section 3
 (Appendix B). A license reference in square brackets points to the exact text.
 
-1. COMPONENTS (60)
+1. COMPONENTS (61)
 ------------------
 
 1. aho-corasick 1.1.5
@@ -496,21 +497,29 @@ The component list follows. License texts are in section 2 (Appendix A) and sect
      - src/wasm-stdlib/libc/LICENSE [Appendix A.9]: Copyright © 1999-2019, Arm Limited.
      - src/wasm-stdlib/libc/LICENSE [Appendix A.9]: Copyright © 1994 David Burren. It is licensed under a BSD license.
 
-54. tree-sitter-javascript 0.25.0
+54. tree-sitter-java 0.23.5
+   License (Cargo.toml): MIT (no license file is included in the published .crate tarball)
+   Repository: https://github.com/tree-sitter/tree-sitter-java
+   Authors (Cargo.toml): Ayman Nadeem <ayman.nadeem@gmail.com>; Max Brunsfeld <maxbrunsfeld@gmail.com>
+   Copyright lines from the upstream repository LICENSE (fetched 2026-12-24):
+     - Copyright (c) 2017 Ayman Nadeem
+   Full upstream license text and source URL: Appendix B.3 (tree-sitter-java repository LICENSE)
+
+55. tree-sitter-javascript 0.25.0
    License (Cargo.toml): MIT
    Repository: https://github.com/tree-sitter/tree-sitter-javascript
    Authors (Cargo.toml): Max Brunsfeld <maxbrunsfeld@gmail.com>; Amaan Qureshi <amaanq12@gmail.com>
    License files in the .crate tarball, with copyright lines copied verbatim:
      - LICENSE [Appendix A.1]: Copyright (c) 2014 Max Brunsfeld
 
-55. tree-sitter-language 0.1.9
+56. tree-sitter-language 0.1.9
    License (Cargo.toml): MIT
    Repository: https://github.com/tree-sitter/tree-sitter
    Authors (Cargo.toml): Max Brunsfeld <maxbrunsfeld@gmail.com>; Amaan Qureshi <amaanq12@gmail.com>
    License files in the .crate tarball, with copyright lines copied verbatim:
      - LICENSE [Appendix A.1]: Copyright (c) 2018 Max Brunsfeld
 
-56. tree-sitter-typescript 0.23.2
+57. tree-sitter-typescript 0.23.2
    License (Cargo.toml): MIT (no license file is included in the published .crate tarball)
    Repository: https://github.com/tree-sitter/tree-sitter-typescript
    Authors (Cargo.toml): Max Brunsfeld <maxbrunsfeld@gmail.com>; Amaan Qureshi <amaanq12@gmail.com>
@@ -518,7 +527,7 @@ The component list follows. License texts are in section 2 (Appendix A) and sect
      - Copyright (c) 2017 Max Brunsfeld
    Full upstream license text and source URL: Appendix B.2 (tree-sitter-typescript repository LICENSE)
 
-57. unicode-ident 1.0.27
+58. unicode-ident 1.0.27
    License (Cargo.toml): (MIT OR Apache-2.0) AND Unicode-3.0
    Repository: https://github.com/dtolnay/unicode-ident
    Authors (Cargo.toml): David Tolnay <dtolnay@gmail.com>
@@ -527,7 +536,7 @@ The component list follows. License texts are in section 2 (Appendix A) and sect
      - LICENSE-MIT [Appendix A.1]: no copyright line
      - LICENSE-UNICODE [Appendix A.6]: Copyright © 1991-2023 Unicode, Inc.
 
-58. unicode-segmentation 1.13.3
+59. unicode-segmentation 1.13.3
    License (Cargo.toml): MIT OR Apache-2.0
    Repository: https://github.com/unicode-rs/unicode-segmentation
    Authors (Cargo.toml): kwantam <kwantam@gmail.com>; Manish Goregaokar <manishsmail@gmail.com>
@@ -536,7 +545,7 @@ The component list follows. License texts are in section 2 (Appendix A) and sect
      - LICENSE-APACHE [Appendix A.2]: no copyright line
      - LICENSE-MIT [Appendix A.1]: Copyright (c) 2015 The Rust Project Developers
 
-59. windows-link 0.2.1
+60. windows-link 0.2.1
    License (Cargo.toml): MIT OR Apache-2.0
    Repository: https://github.com/microsoft/windows-rs
    Authors (Cargo.toml): (no authors field)
@@ -544,7 +553,7 @@ The component list follows. License texts are in section 2 (Appendix A) and sect
      - license-apache-2.0 [Appendix A.2]: Copyright (c) Microsoft Corporation.
      - license-mit [Appendix A.1]: Copyright (c) Microsoft Corporation.
 
-60. zmij 1.0.23
+61. zmij 1.0.23
    License (Cargo.toml): MIT
    Repository: https://github.com/dtolnay/zmij
    Authors (Cargo.toml): David Tolnay <dtolnay@gmail.com>
@@ -1657,6 +1666,38 @@ Reproduced verbatim below.
 The MIT License (MIT)
 
 Copyright (c) 2017 Max Brunsfeld
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+B.3 tree-sitter-java repository LICENSE
+----------------------------------------
+The crate declares MIT in Cargo.toml and ships no license file in its .crate tarball.
+The tree-sitter-java repository LICENSE was retrieved on 2026-12-24 from:
+  https://raw.githubusercontent.com/tree-sitter/tree-sitter-java/master/LICENSE
+  https://github.com/tree-sitter/tree-sitter-java/blob/master/LICENSE
+SHA-256 of the fetched text (LF line endings): 52ed137b039cd9c46409bc22e89938af911c95b157feae2d040b51e6084369a7
+It is the MIT License with the copyright line Copyright (c) 2017 Ayman Nadeem.
+Reproduced verbatim below.
+
+MIT License
+
+Copyright (c) 2017 Ayman Nadeem
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

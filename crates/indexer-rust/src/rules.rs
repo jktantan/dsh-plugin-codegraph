@@ -542,12 +542,124 @@ pub fn common_js_exported_names(source: &SourceText, root: &Node) -> HashSet<Str
     names
 }
 
-/// `isExported` for the ECMAScript-family grammars.
-///
-/// The JS version's language-specific branches above this fallback all check for
-/// languages this crate never handles (`go`/`java`/`csharp`/`c`/`cpp`/`python`/…), so
-/// the fallback is the whole rule here: a CommonJS export assignment, or an enclosing
-/// `export_statement` before the search is cut off by a statement or class body.
+/// Java's `modifiers` node for a declaration: its own named child, or — for a
+/// `variable_declarator`, which carries none itself — the enclosing declaration's.
+pub fn java_modifiers_node<'t>(node: &Node<'t>) -> Option<Node<'t>> {
+    if let Some(own) = named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "modifiers")
+    {
+        return Some(own);
+    }
+    let parent = node.parent()?;
+    named_children(&parent)
+        .into_iter()
+        .find(|child| child.kind() == "modifiers")
+}
+
+/// Whether a Java declaration carries `keyword` among its `modifiers`.
+pub fn java_has_modifier(source: &SourceText, node: &Node, keyword: &str) -> bool {
+    java_modifiers_node(node)
+        .map(|modifiers| has_keyword_child(source, &modifiers, keyword))
+        .unwrap_or(false)
+}
+
+/// `javaImports`: one `import_declaration`'s binding. Wildcard imports bind no
+/// local name, matching the JS extractor's `{ localName: '', importedName: '*' }`.
+pub fn java_imports(source: &SourceText, node: &Node) -> Vec<RawImport> {
+    let children = named_children(node);
+    let Some(path) = children
+        .iter()
+        .find(|child| child.kind() == "scoped_identifier" || child.kind() == "identifier")
+        .copied()
+    else {
+        return Vec::new();
+    };
+    let specifier = source.node_text(&path).to_string();
+    if children.iter().any(|child| child.kind() == "asterisk") {
+        return vec![RawImport {
+            local_name: String::new(),
+            imported_name: "*".to_string(),
+            specifier,
+        }];
+    }
+    let local_name = if path.kind() == "scoped_identifier" {
+        path.child_by_field_name("name")
+            .map(|name| source.node_text(&name).to_string())
+            .unwrap_or_else(|| specifier.clone())
+    } else {
+        specifier.clone()
+    };
+    vec![RawImport {
+        local_name,
+        imported_name: "*".to_string(),
+        specifier,
+    }]
+}
+
+/// `javaClassHeritage`: a Java class or record's `superclass` and `interfaces`.
+pub fn java_class_heritage(
+    source: &SourceText,
+    node: &Node,
+    source_key: &str,
+) -> Vec<RawHeritageRef> {
+    let mut refs = Vec::new();
+    if let Some(superclass) = node.child_by_field_name("superclass") {
+        if let Some(target) = named_children(&superclass).into_iter().next() {
+            if is_heritage_name(&target) {
+                refs.push(RawHeritageRef {
+                    source_key: source_key.to_string(),
+                    target_name: source.node_text(&target).to_string(),
+                    relation: "extends".to_string(),
+                });
+            }
+        }
+    }
+    if let Some(interfaces) = node.child_by_field_name("interfaces") {
+        if let Some(type_list) = named_children(&interfaces).into_iter().next() {
+            for implemented in named_children(&type_list) {
+                if is_heritage_name(&implemented) {
+                    refs.push(RawHeritageRef {
+                        source_key: source_key.to_string(),
+                        target_name: source.node_text(&implemented).to_string(),
+                        relation: "implements".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    refs
+}
+
+/// `javaInterfaceHeritage`: a Java interface's `extends` targets.
+pub fn java_interface_heritage(
+    source: &SourceText,
+    node: &Node,
+    source_key: &str,
+) -> Vec<RawHeritageRef> {
+    let Some(clause) = named_children(node)
+        .into_iter()
+        .find(|child| child.kind() == "extends_interfaces")
+    else {
+        return Vec::new();
+    };
+    let Some(type_list) = named_children(&clause).into_iter().next() else {
+        return Vec::new();
+    };
+    named_children(&type_list)
+        .into_iter()
+        .filter(is_heritage_name)
+        .map(|target| RawHeritageRef {
+            source_key: source_key.to_string(),
+            target_name: source.node_text(&target).to_string(),
+            relation: "extends".to_string(),
+        })
+        .collect()
+}
+
+/// `isExported` for the supported grammars: Java marks a declaration exported by
+/// an explicit `public` modifier; ECMAScript uses a CommonJS export assignment or an
+/// enclosing `export_statement` before the search is cut off by a statement or class body.
 pub fn is_exported(
     source: &SourceText,
     node: &Node,
@@ -555,10 +667,12 @@ pub fn is_exported(
     name: &str,
     common_js_exports: &HashSet<String>,
 ) -> bool {
+    if language == "java" {
+        return java_has_modifier(source, node, "public");
+    }
     if !crate::languages::is_supported(language) {
         return false;
     }
-    let _ = source;
     if common_js_exports.contains(name) {
         return true;
     }

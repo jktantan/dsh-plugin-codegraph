@@ -174,9 +174,6 @@ importers:
       '@jktantan/dsh-plugin-structgraph-service':
         specifier: workspace:^
         version: link:../service
-      tree-sitter-wasms:
-        specifier: ^0.1.13
-        version: 0.1.13
       web-tree-sitter:
         specifier: ^0.25.10
         version: 0.25.10
@@ -187,6 +184,9 @@ importers:
       '@deepseek-ai/dsh-invariants':
         specifier: 0.1.0-rc.6
         version: 0.1.0-rc.6(@deepseek-ai/cordis@4.2.1)
+      tree-sitter-wasm:
+        specifier: 2.0.5
+        version: 2.0.5
     optionalDependencies:
       '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64':
         specifier: 0.6.5
@@ -912,8 +912,8 @@ packages:
     resolution: {integrity: sha512-yau8yJdTt989Mm0Bd/236QnzEiPf2xLLTqUZRUJOo/3CB078LSwzei343DgtJVmfJKJE3TMINY1u42SQsP6mXw==}
     engines: {node: '>=14.0.0'}
 
-  tree-sitter-wasms@0.1.13:
-    resolution: {integrity: sha512-wT+cR6DwaIz80/vho3AvSF0N4txuNx/5bcRKoXouOfClpxh/qqrF4URNLQXbbt8MaAxeksZcZd1j8gcGjc+QxQ==}
+  tree-sitter-wasm@2.0.5:
+    resolution: {integrity: sha512-aBpAQT6mm1ARdBq8sD2ynKk01GPDwmq7F8sZsz5CbfVi8ucYFfAF/IkZlHyGMfa13LSnjvSERcWHWgQmrYO8Yg==}
 
   tsconfck@3.1.6:
     resolution: {integrity: sha512-ks6Vjr/jEw0P1gmOVwutM3B7fWxoWBL2KRDb1JfqGVawBmO5UsvmWOQFGHBPl5yxYz4eERr19E6L7NMv+Fej4w==}
@@ -1651,7 +1651,7 @@ snapshots:
 
   tinyrainbow@3.1.1: {}
 
-  tree-sitter-wasms@0.1.13: {}
+  tree-sitter-wasm@2.0.5: {}
 
   tsconfck@3.1.6(typescript@5.9.2):
     optionalDependencies:

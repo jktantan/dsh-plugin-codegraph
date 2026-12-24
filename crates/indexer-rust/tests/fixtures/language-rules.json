@@ -7,6 +7,7 @@
       ".cts"
     ],
     "wasmFile": "tree-sitter-typescript.wasm",
+    "vendoredWasmPath": "grammars/tree-sitter-typescript.wasm",
     "definitions": [
       {
         "nodeType": "function_declaration",
@@ -112,6 +113,7 @@
       ".tsx"
     ],
     "wasmFile": "tree-sitter-tsx.wasm",
+    "vendoredWasmPath": "grammars/tree-sitter-tsx.wasm",
     "definitions": [
       {
         "nodeType": "function_declaration",
@@ -219,6 +221,7 @@
       ".cjs"
     ],
     "wasmFile": "tree-sitter-javascript.wasm",
+    "vendoredWasmPath": "grammars/tree-sitter-javascript.wasm",
     "definitions": [
       {
         "nodeType": "function_declaration",
@@ -298,6 +301,7 @@
       ".jsx"
     ],
     "wasmFile": "tree-sitter-javascript.wasm",
+    "vendoredWasmPath": "grammars/tree-sitter-javascript.wasm",
     "definitions": [
       {
         "nodeType": "function_declaration",
@@ -369,6 +373,75 @@
       "function_expression",
       "arrow_function",
       "generator_function"
+    ]
+  },
+  {
+    "language": "java",
+    "extensions": [
+      ".java"
+    ],
+    "wasmFile": "tree-sitter-java.wasm",
+    "vendoredWasmPath": "grammars/tree-sitter-java.wasm",
+    "definitions": [
+      {
+        "nodeType": "class_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "record_declaration",
+        "kind": "class",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "interface_declaration",
+        "kind": "interface",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "enum_declaration",
+        "kind": "enum",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "enum_constant",
+        "kind": "enum_member",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "method_declaration",
+        "kind": "method",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "constructor_declaration",
+        "kind": "method",
+        "nameField": "name"
+      },
+      {
+        "nodeType": "variable_declarator",
+        "kind": "field",
+        "nameField": "name",
+        "parentType": "field_declaration",
+        "scopeRestricted": true
+      },
+      {
+        "nodeType": "variable_declarator",
+        "kind": "variable",
+        "nameField": "name",
+        "parentType": "local_variable_declaration",
+        "scopeRestricted": true
+      }
+    ],
+    "callTypes": [
+      "method_invocation"
+    ],
+    "callFunctionField": "name",
+    "importTypes": [
+      "import_declaration"
+    ],
+    "bareFunctionScopeTypes": [
+      "lambda_expression"
     ]
   }
 ]

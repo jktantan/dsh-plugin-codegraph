@@ -40,7 +40,8 @@
       "typeParameters": [
         "T extends Item"
       ],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     }
   ],
   "calls": [
@@ -49,21 +50,26 @@
       "calleeName": "useMemo",
       "line": 6,
       "column": 14,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 2
     },
     {
       "callerKey": "4:7",
       "calleeName": "map",
       "line": 6,
       "column": 28,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "items",
+      "argumentCount": 1
     },
     {
       "callerKey": "4:7",
       "calleeName": "map",
       "line": 7,
       "column": 14,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "ids",
+      "argumentCount": 1
     }
   ],
   "imports": [

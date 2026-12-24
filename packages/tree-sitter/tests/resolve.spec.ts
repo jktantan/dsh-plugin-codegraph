@@ -45,6 +45,17 @@ function file(
   }
 }
 
+function javaFile(
+  path: string,
+  definitions: RawDefinition[],
+  calls: RawCall[] = [],
+  imports: RawImport[] = [],
+  extra: Partial<FileExtraction> = {},
+): ExtractedFile {
+  const base = file(path, definitions, calls, imports)
+  return { ...base, language: 'java', extraction: { ...base.extraction, ...extra } }
+}
+
 describe('resolveWorkspace', () => {
   it('writes a file node and a contains edge for each top-level definition', () => {
     const files = [file('a.ts', [def({ key: '1:0', name: 'foo' })])]
@@ -360,6 +371,238 @@ describe('resolveWorkspace', () => {
     ]
     const graph = resolveWorkspace(files, NOW)
     expect(graph.edges).toContainEqual(expect.objectContaining({ target: 'pkg/bar.py:1:0', kind: 'calls' }))
+  })
+
+  it('resolves a Java class import to its package file and uses it for instantiations and type references', () => {
+    const files = [
+      javaFile(
+        'src/main/java/com/app/Use.java',
+        [],
+        [],
+        [{ localName: 'Widget', importedName: '*', specifier: 'com.app.Widget' }],
+        {
+          instantiations: [{ sourceKey: null, calleeName: 'Widget', line: 4, column: 10 }],
+          typeReferences: [{ sourceKey: null, targetName: 'Widget', line: 3, column: 10, relation: 'references' }],
+        },
+      ),
+      javaFile('src/main/java/com/app/Widget.java', [def({ key: '0:0', name: 'Widget', kind: 'class' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:src/main/java/com/app/Use.java', target: 'file:src/main/java/com/app/Widget.java', kind: 'imports' }))
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:src/main/java/com/app/Use.java', target: 'src/main/java/com/app/Widget.java:1:0', kind: 'instantiates' }))
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:src/main/java/com/app/Use.java', target: 'src/main/java/com/app/Widget.java:1:0', kind: 'references' }))
+  })
+
+  it('resolves a Java static method import and a nested-class import to the declaring file', () => {
+    const files = [
+      javaFile(
+        'src/main/java/com/app/Use.java',
+        [],
+        [{ callerKey: null, calleeName: 'make', line: 5, column: 4, isMemberCall: false }],
+        [
+          { localName: 'make', importedName: '*', specifier: 'com.app.Widget.make' },
+          { localName: 'Inner', importedName: '*', specifier: 'com.app.Widget.Inner' },
+        ],
+        {
+          instantiations: [{ sourceKey: null, calleeName: 'Inner', line: 7, column: 10 }],
+        },
+      ),
+      javaFile('src/main/java/com/app/Widget.java', [
+        def({ key: '1:0', name: 'Widget', kind: 'class', startLine: 1, startColumn: 0 }),
+        def({ key: '2:2', name: 'make', kind: 'method', parentKey: '1:0', container: ['Widget'], startLine: 2, startColumn: 2 }),
+        def({ key: '3:2', name: 'Inner', kind: 'class', parentKey: '1:0', container: ['Widget'], startLine: 3, startColumn: 2 }),
+      ]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:src/main/java/com/app/Use.java', target: 'src/main/java/com/app/Widget.java:2:2', kind: 'calls' }))
+    expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'file:src/main/java/com/app/Use.java', target: 'src/main/java/com/app/Widget.java:3:2', kind: 'instantiates' }))
+  })
+
+  it('resolves a Java wildcard package import to every indexed Java file in that package', () => {
+    const files = [
+      javaFile('src/main/java/com/app/Use.java', [], [], [{ localName: '', importedName: '*', specifier: 'com.app' }]),
+      javaFile('src/main/java/com/app/Widget.java', [def({ key: '0:0', name: 'Widget', kind: 'class' })]),
+      javaFile('src/main/java/com/app/Other.java', [def({ key: '0:0', name: 'Other', kind: 'class' })]),
+      javaFile('src/main/java/com/other/Widget.java', [def({ key: '0:0', name: 'Widget', kind: 'class' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const imports = graph.edges.filter(edge => edge.kind === 'imports').map(edge => edge.target).sort()
+    expect(imports).toEqual(['file:src/main/java/com/app/Other.java', 'file:src/main/java/com/app/Widget.java'])
+  })
+
+  it('resolves this, super, and known-type member calls without guessing untyped receivers', () => {
+    const files = [
+      file('a.ts', [
+        def({ key: '1:0', name: 'Base', kind: 'class', startLine: 1, startColumn: 0 }),
+        def({ key: '2:2', name: 'baseMethod', kind: 'method', parentKey: '1:0', container: ['Base'], startLine: 2, startColumn: 2 }),
+        def({ key: '3:0', name: 'Child', kind: 'class', startLine: 3, startColumn: 0 }),
+        def({ key: '4:2', name: 'run', kind: 'method', parentKey: '3:0', container: ['Child'], startLine: 4, startColumn: 2 }),
+        def({ key: '5:2', name: 'helper', kind: 'method', parentKey: '3:0', container: ['Child'], startLine: 5, startColumn: 2 }),
+      ], [
+        { callerKey: '4:2', calleeName: 'helper', line: 5, column: 4, isMemberCall: true, receiverName: 'this' },
+        { callerKey: '4:2', calleeName: 'baseMethod', line: 6, column: 4, isMemberCall: true, receiverName: 'super' },
+        { callerKey: '4:2', calleeName: 'helper', line: 7, column: 4, isMemberCall: true, receiverName: 'Child' },
+        { callerKey: '4:2', calleeName: 'missing', line: 8, column: 4, isMemberCall: true, receiverName: 'this' },
+        { callerKey: '4:2', calleeName: 'unknown', line: 9, column: 4, isMemberCall: true, receiverName: 'obj' },
+      ], [], [
+        { sourceKey: '3:0', targetName: 'Base', relation: 'extends' },
+      ]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const calls = graph.edges.filter(edge => edge.kind === 'calls').map(edge => edge.target)
+    expect(calls).toEqual(['a.ts:5:2', 'a.ts:2:2', 'a.ts:5:2'])
+    expect(graph.unresolved).toEqual([
+      expect.objectContaining({ calleeName: 'missing', likelyExternal: false }),
+      expect.objectContaining({ calleeName: 'unknown', likelyExternal: true }),
+    ])
+  })
+
+  it('resolves Java this and static-type receiver calls through imports', () => {
+    const files = [
+      javaFile(
+        'src/main/java/com/app/Use.java',
+        [
+          def({ key: '1:0', name: 'Use', kind: 'class', startLine: 1, startColumn: 0 }),
+          def({ key: '2:2', name: 'run', kind: 'method', parentKey: '1:0', container: ['Use'], startLine: 2, startColumn: 2 }),
+          def({ key: '3:2', name: 'helper', kind: 'method', parentKey: '1:0', container: ['Use'], startLine: 3, startColumn: 2 }),
+        ],
+        [
+          { callerKey: '2:2', calleeName: 'helper', line: 4, column: 4, isMemberCall: true, receiverName: 'this' },
+          { callerKey: '2:2', calleeName: 'staticCall', line: 5, column: 4, isMemberCall: true, receiverName: 'Bar' },
+        ],
+        [{ localName: 'Bar', importedName: '*', specifier: 'com.app.Bar' }],
+      ),
+      javaFile('src/main/java/com/app/Bar.java', [
+        def({ key: '1:0', name: 'Bar', kind: 'class', startLine: 1, startColumn: 0 }),
+        def({ key: '2:2', name: 'staticCall', kind: 'method', parentKey: '1:0', container: ['Bar'], startLine: 2, startColumn: 2 }),
+      ]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls').map(edge => edge.target)).toEqual([
+      'src/main/java/com/app/Use.java:3:2',
+      'src/main/java/com/app/Bar.java:2:2',
+    ])
+    expect(graph.unresolved).toEqual([])
+  })
+
+  it('keeps known-receiver misses internal without guessing unresolved super or top-level receivers', () => {
+    const files = [file('a.ts', [
+      def({ key: '1:0', name: 'Base', kind: 'class', startLine: 1, startColumn: 0 }),
+      def({ key: '2:0', name: 'NoBase', kind: 'class', startLine: 2, startColumn: 0 }),
+      def({ key: '3:2', name: 'run', kind: 'method', parentKey: '2:0', container: ['NoBase'], startLine: 3, startColumn: 2 }),
+      def({ key: '4:0', name: 'ExtUnknown', kind: 'class', startLine: 4, startColumn: 0 }),
+      def({ key: '5:2', name: 'run', kind: 'method', parentKey: '4:0', container: ['ExtUnknown'], startLine: 5, startColumn: 2 }),
+      def({ key: '6:0', name: 'ExtBase', kind: 'class', startLine: 6, startColumn: 0 }),
+      def({ key: '7:2', name: 'run', kind: 'method', parentKey: '6:0', container: ['ExtBase'], startLine: 7, startColumn: 2 }),
+      def({ key: '8:0', name: 'top', kind: 'function', startLine: 8, startColumn: 0 }),
+    ], [
+      { callerKey: '3:2', calleeName: 'missing', line: 3, column: 4, isMemberCall: true, receiverName: 'super' },
+      { callerKey: '5:2', calleeName: 'missing', line: 5, column: 4, isMemberCall: true, receiverName: 'super' },
+      { callerKey: '7:2', calleeName: 'missing', line: 7, column: 4, isMemberCall: true, receiverName: 'super' },
+      { callerKey: '8:0', calleeName: 'orphan', line: 8, column: 4, isMemberCall: true, receiverName: 'this' },
+      { callerKey: null, calleeName: 'orphanTop', line: 9, column: 0, isMemberCall: true, receiverName: 'this' },
+    ], [], [
+      { sourceKey: '4:0', targetName: 'MissingBase', relation: 'extends' },
+      { sourceKey: '6:0', targetName: 'Base', relation: 'extends' },
+    ])]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls')).toEqual([])
+    expect(graph.unresolved).toEqual([
+      expect.objectContaining({ calleeName: 'missing', likelyExternal: false }),
+      expect.objectContaining({ calleeName: 'missing', likelyExternal: false }),
+      expect.objectContaining({ calleeName: 'missing', likelyExternal: false }),
+      expect.objectContaining({ calleeName: 'orphan', likelyExternal: true }),
+      expect.objectContaining({ calleeName: 'orphanTop', likelyExternal: true }),
+    ])
+  })
+
+  it('disambiguates overloaded same-file functions and members by argument count', () => {
+    const files = [file('a.ts', [
+      def({ key: '1:0', name: 'over', kind: 'function', startLine: 1, startColumn: 0, parameterCount: 1 }),
+      def({ key: '2:0', name: 'over', kind: 'function', startLine: 2, startColumn: 0, parameterCount: 2 }),
+      def({ key: '3:0', name: 'Foo', kind: 'class', startLine: 3, startColumn: 0 }),
+      def({ key: '4:2', name: 'run', kind: 'method', parentKey: '3:0', container: ['Foo'], startLine: 4, startColumn: 2, parameterCount: 0 }),
+      def({ key: '5:2', name: 'calc', kind: 'method', parentKey: '3:0', container: ['Foo'], startLine: 5, startColumn: 2, parameterCount: 1 }),
+      def({ key: '6:2', name: 'calc', kind: 'method', parentKey: '3:0', container: ['Foo'], startLine: 6, startColumn: 2, parameterCount: 2 }),
+    ], [
+      { callerKey: '4:2', calleeName: 'over', line: 4, column: 4, isMemberCall: false, argumentCount: 2 },
+      { callerKey: '4:2', calleeName: 'calc', line: 5, column: 4, isMemberCall: true, receiverName: 'this', argumentCount: 1 },
+      { callerKey: '4:2', calleeName: 'calc', line: 6, column: 4, isMemberCall: true, receiverName: 'this', argumentCount: 3 },
+      { callerKey: '4:2', calleeName: 'over', line: 7, column: 4, isMemberCall: false, argumentCount: 4 },
+    ])]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'calls').map(edge => edge.target)).toEqual(['a.ts:2:0', 'a.ts:5:2'])
+    expect(graph.unresolved).toEqual([
+      expect.objectContaining({ calleeName: 'calc', likelyExternal: false }),
+      expect.objectContaining({ calleeName: 'over', likelyExternal: false }),
+    ])
+  })
+
+  it('emits overrides edges from implementation methods to base/interface methods and pairs overloads by arity', () => {
+    const files = [file('a.ts', [
+      def({ key: '1:0', name: 'Iface', kind: 'interface', startLine: 1, startColumn: 0 }),
+      def({ key: '2:2', name: 'run', kind: 'method', parentKey: '1:0', container: ['Iface'], startLine: 2, startColumn: 2, parameterCount: 0 }),
+      def({ key: '3:2', name: 'calc', kind: 'method', parentKey: '1:0', container: ['Iface'], startLine: 3, startColumn: 2, parameterCount: 1 }),
+      def({ key: '4:2', name: 'calc', kind: 'method', parentKey: '1:0', container: ['Iface'], startLine: 4, startColumn: 2, parameterCount: 2 }),
+      def({ key: '5:2', name: 'ambiguous', kind: 'method', parentKey: '1:0', container: ['Iface'], startLine: 5, startColumn: 2, parameterCount: 1 }),
+      def({ key: '6:2', name: 'ambiguous', kind: 'method', parentKey: '1:0', container: ['Iface'], startLine: 6, startColumn: 2, parameterCount: 2 }),
+      def({ key: '7:0', name: 'Impl', kind: 'class', startLine: 7, startColumn: 0 }),
+      def({ key: '8:2', name: 'run', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 8, startColumn: 2, parameterCount: 0 }),
+      def({ key: '9:2', name: 'calc', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 9, startColumn: 2, parameterCount: 1 }),
+      def({ key: '10:2', name: 'calc', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 10, startColumn: 2, parameterCount: 2 }),
+      def({ key: '11:2', name: 'calc', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 11, startColumn: 2, parameterCount: 3 }),
+      def({ key: '12:2', name: 'unique', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 12, startColumn: 2, parameterCount: 0 }),
+      def({ key: '13:2', name: 'ambiguous', kind: 'method', parentKey: '7:0', container: ['Impl'], startLine: 13, startColumn: 2 }),
+      def({ key: '14:2', name: 'Inner', kind: 'class', parentKey: '7:0', container: ['Impl'], startLine: 14, startColumn: 2 }),
+      def({ key: '15:4', name: 'run', kind: 'method', parentKey: '14:2', container: ['Impl', 'Inner'], startLine: 15, startColumn: 4, parameterCount: 0 }),
+    ], [], [], [{ sourceKey: '7:0', targetName: 'Iface', relation: 'implements' }])]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges.filter(edge => edge.kind === 'overrides').map(edge => [edge.source, edge.target])).toEqual([
+      ['a.ts:8:2', 'a.ts:2:2'],
+      ['a.ts:9:2', 'a.ts:3:2'],
+      ['a.ts:10:2', 'a.ts:4:2'],
+    ])
+  })
+
+  it('resolves tsconfig/jsconfig path aliases for ECMAScript imports and ignores them for other languages', () => {
+    const files = [
+      file('src/app.ts', [], [
+        { callerKey: null, calleeName: 'util', line: 1, column: 0, isMemberCall: false },
+        { callerKey: null, calleeName: 'config', line: 2, column: 0, isMemberCall: false },
+      ], [
+        { localName: 'util', importedName: 'util', specifier: '@/lib/util' },
+        { localName: 'config', importedName: 'config', specifier: '@config' },
+        { localName: 'thing', importedName: 'thing', specifier: '@/nope' },
+        { localName: 'other', importedName: 'other', specifier: 'other-alias' },
+      ]),
+      file('src/lib/util.ts', [def({ key: '1:0', name: 'util' })]),
+      file('src/config.ts', [def({ key: '1:0', name: 'config' })]),
+      file('py/app.py', [], [], [{ localName: 'x', importedName: 'x', specifier: '@/lib/util' }]),
+    ]
+    files[3]!.language = 'python'
+    const aliases = [
+      { pattern: '@/*', targets: ['src/*'] },
+      { pattern: '@/*.json', targets: ['src/*.json'] },
+      { pattern: '@config', targets: ['src/config.ts'] },
+      { pattern: '@/nope', targets: ['src/missing/*'] },
+    ]
+    const graph = resolveWorkspace(files, NOW, { pathAliases: aliases })
+    expect(graph.edges.filter(edge => edge.kind === 'imports').map(edge => [edge.source, edge.target]).sort()).toEqual([
+      ['file:src/app.ts', 'file:src/config.ts'],
+      ['file:src/app.ts', 'file:src/lib/util.ts'],
+    ])
+    expect(graph.edges.filter(edge => edge.kind === 'calls').map(edge => edge.target).sort()).toEqual(['src/config.ts:1:0', 'src/lib/util.ts:1:0'])
+    expect(graph.unresolved).toEqual([])
+  })
+
+  it('resolves Vue template component references through script imports and declarations', () => {
+    const app = { ...file('src/App.vue', [], [], [{ localName: 'MyComp', importedName: 'MyComp', specifier: './MyComp' }]), language: 'vue' }
+    app.extraction.typeReferences.push({ sourceKey: null, targetName: 'MyComp', line: 1, column: 1, relation: 'references', template: true })
+    const files = [app, { ...file('src/MyComp.vue', [def({ key: '1:0', name: 'MyComp', kind: 'variable' })]), language: 'vue' }]
+    const graph = resolveWorkspace(files, NOW)
+    expect(graph.edges).toContainEqual(expect.objectContaining({
+      source: 'file:src/App.vue', target: 'src/MyComp.vue:1:0', kind: 'references', line: 1, col: 1,
+    }))
   })
 
   it('never resolves a Go package import to a specific declaration (importedName "*")', () => {

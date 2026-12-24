@@ -18,7 +18,8 @@
       "signature": "function crlfOne()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "1:6",
@@ -80,7 +81,8 @@
       "signature": "method()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     }
   ],
   "calls": [
@@ -89,21 +91,24 @@
       "calleeName": "helper",
       "line": 1,
       "column": 28,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     },
     {
       "callerKey": "1:6",
       "calleeName": "helper",
       "line": 2,
       "column": 23,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "3:2",
       "calleeName": "crlfOne",
       "line": 4,
       "column": 20,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     }
   ],
   "imports": [],

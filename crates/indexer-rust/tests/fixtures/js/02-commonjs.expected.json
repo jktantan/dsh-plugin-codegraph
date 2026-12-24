@@ -118,7 +118,8 @@
       "signature": "function thing()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "10:0",
@@ -138,7 +139,8 @@
       "signature": "function bar()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "11:0",
@@ -158,7 +160,8 @@
       "signature": "function whole()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "17:4",
@@ -187,63 +190,73 @@
       "calleeName": "require",
       "line": 1,
       "column": 12,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "1:6",
       "calleeName": "require",
       "line": 2,
       "column": 14,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "require",
       "line": 3,
       "column": 0,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "require",
       "line": 4,
       "column": 14,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "log",
       "line": 5,
       "column": 0,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "console",
+      "argumentCount": 1
     },
     {
       "callerKey": null,
       "calleeName": "require",
       "line": 5,
       "column": 12,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "5:6",
       "calleeName": "require",
       "line": 6,
       "column": 13,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     },
     {
       "callerKey": "6:6",
       "calleeName": "require",
       "line": 7,
       "column": 12,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 2
     },
     {
       "callerKey": "7:6",
       "calleeName": "require",
       "line": 8,
       "column": 12,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [

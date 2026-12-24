@@ -19,8 +19,9 @@ existing grammar dependency crashes in `web-tree-sitter@0.25.10` when it parses 
 process does not avoid it, so avoiding the construct is not an acceptable fix. The
 grammar maintainers' official v0.25.1 binary (ABI 15) parses `case`, arrays, heredocs,
 and the other probed shapes repeatedly across one cached `Language` and two parsers.
-Most other language entries load from `tree-sitter-wasms`; any entry that needs its own build names
-`vendoredWasmPath` in `LANGUAGE_TABLE` (see the ECMAScript, Lua and Bash provenance files).
+Every standalone grammar now loads a vendored asset named by `vendoredWasmPath` in
+`LANGUAGE_TABLE`; the other languages are copied from the `tree-sitter-wasm@2.0.5` devDependency
+and recorded in `tree-sitter-wasm.PROVENANCE.md`.
 
 No npm dependency was added for this asset. `packages/tree-sitter/package.json` ships the
 `grammars/**` directory in the published tarball, and `grammar.ts` resolves the file

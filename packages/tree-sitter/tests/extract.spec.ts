@@ -315,6 +315,17 @@ describe('ECMAScript nested new-expression callees', () => {
   })
 })
 
+it('records simple receiver names for member calls and omits them for bare or chained receivers', async () => {
+  const ts = await extract('.ts', 'class A extends B {\n  run() {\n    this.a();\n    super.b();\n    A.c();\n    obj.d();\n    this.get().e();\n    plain();\n  }\n}\n')
+  expect(ts.extraction.calls.map(call => [call.calleeName, call.receiverName])).toEqual([
+    ['a', 'this'], ['b', 'super'], ['c', 'A'], ['d', 'obj'], ['e', undefined], ['get', 'this'], ['plain', undefined],
+  ])
+  const java = await extract('.java', 'class Foo extends Base {\n  void run() {\n    this.helper();\n    super.base();\n    Bar.staticCall();\n    other.call();\n    this.get().chain();\n    bare();\n  }\n}\n')
+  expect(java.extraction.calls.map(call => [call.calleeName, call.receiverName])).toEqual([
+    ['helper', 'this'], ['base', 'super'], ['staticCall', 'Bar'], ['call', 'other'], ['chain', undefined], ['get', 'this'], ['bare', undefined],
+  ])
+})
+
 describe('Python extraction', () => {
   const SOURCE = `
 def foo(a):
@@ -669,6 +680,53 @@ enum Color { RED, GREEN }
     const byName = new Map(extraction.definitions.map(def => [def.name, def]))
     expect(byName.get('a')).toMatchObject({ kind: 'field' })
     expect(byName.get('b')).toMatchObject({ kind: 'field' })
+  })
+
+  it('extracts Java signatures, Javadoc, and annotations', async () => {
+    const { extraction } = await extract('.java', [
+      '/** Class docs. */',
+      '@Deprecated',
+      '@Service',
+      'public class Foo {',
+      '  /** Field docs. */',
+      '  @Autowired',
+      '  private Bar bar;',
+      '  /** Run docs. */',
+      '  @Override',
+      '  @SuppressWarnings("x")',
+      '  public void run(int x) {}',
+      '  /** Stop docs. */',
+      '  public abstract void stop();',
+      '}',
+      '',
+    ].join('\n'))
+    const foo = extraction.definitions.find(def => def.name === 'Foo')
+    expect(foo).toMatchObject({ signature: '@Deprecated\n@Service\npublic class Foo', docstring: 'Class docs.', decorators: ['Deprecated', 'Service'] })
+    const run = extraction.definitions.find(def => def.name === 'run')
+    expect(run).toMatchObject({ signature: '@Override\n  @SuppressWarnings("x")\n  public void run(int x)', docstring: 'Run docs.', decorators: ['Override', 'SuppressWarnings'] })
+    const stop = extraction.definitions.find(def => def.name === 'stop')
+    expect(stop).toMatchObject({ signature: 'public abstract void stop()', docstring: 'Stop docs.' })
+    const bar = extraction.definitions.find(def => def.name === 'bar')
+    expect(bar).toMatchObject({ signature: null, docstring: 'Field docs.', decorators: ['Autowired'] })
+  })
+
+  it('records Java instantiations and type references without duplicating heritage or instantiated class names', async () => {
+    const { extraction } = await extract('.java', [
+      'import java.util.List;',
+      'class Base {}',
+      'class Foo<T extends Base> extends Base {',
+      '  private java.util.List<String> names;',
+      '  void run() {',
+      '    Object a = new Foo<Base>();',
+      '    Object b = new java.util.ArrayList<String>();',
+      '    int[] xs = new int[2];',
+      '  }',
+      '}',
+      '',
+    ].join('\n'))
+    expect(extraction.instantiations.map(site => site.calleeName)).toEqual(['Foo', 'ArrayList'])
+    expect(extraction.typeReferences.map(ref => ref.targetName)).toEqual(['Base', 'List', 'String', 'Object', 'Base', 'Object', 'String'])
+    expect(extraction.typeReferences.every(ref => ref.relation === 'references')).toBe(true)
   })
 })
 

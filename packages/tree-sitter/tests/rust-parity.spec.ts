@@ -137,6 +137,41 @@ export function List({ items }) {
 }
 const Memo = React.memo(function Inner(props) { return <List {...props} /> })
 `,
+  'src/Service.java': `
+package com.example;
+
+import java.util.List;
+import static java.lang.Math.max;
+import java.util.*;
+
+public abstract class Service extends Base implements Runnable {
+    public static final int LIMIT = 10;
+    private String name;
+    protected String 变量 = "v";
+
+    public Service(String name) {
+        this.name = name;
+        run();
+    }
+
+    public void run() {
+        this.helper();
+        Math.max(1, 2);
+        int local = max(1, 2);
+    }
+
+    private void helper() {}
+    protected abstract void stop();
+}
+
+interface Runner extends Runnable, AutoCloseable {
+    void extra();
+}
+
+record Point(int x, int y) implements Shape {}
+
+enum Color { RED, GREEN }
+`,
   'src/edge.ts': `
 export const { a, b } = obj
 export function f() { if (true) { function g() { return h() } } }
@@ -420,6 +455,27 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
       fallback: { disabled: 2, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
     })
     expect(auto.files.map(file => file.path)).toEqual(['src/broken.ts', 'src/ok.ts'])
+  })
+
+  it('produces an identical walk result for Vue script blocks and falls back for an errored block', async () => {
+    const root = await writeProject({
+      'src/App.vue': '<template><div>{{ answer }}</div><Widget @click="run" /></template>\n<script setup lang="ts">\nimport { helper } from \'./helper\'\nexport function run(): number { return helper() }\n</script>\n<script>\nexport const answer = 42\n</script>\n<style scoped>\n.app { color: red; }\n</style>\n',
+      'src/Malformed.vue': '<script lang="ts">\nexport const ok = 1\n</script>\n<!-- unclosed',
+      'src/Broken.vue': '<script lang="ts">\nexport function broken( {\n</script>\n',
+      'src/helper.ts': 'export function helper() { return 1 }\n',
+    })
+    const auto = await walkAndExtract(root, { ...BASE, engine: 'auto' }, fs)
+    const js = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
+    expect(auto.files).toStrictEqual(js.files)
+    expect(auto.filesSkipped).toBe(js.filesSkipped)
+    expect(auto.filesMinified).toBe(js.filesMinified)
+    expect(auto.filesReused).toBe(js.filesReused)
+    expect(auto.engine).toStrictEqual({
+      requested: 'auto', actual: 'mixed', nativeFiles: 3,
+      fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 1, unsupportedLanguage: 0 },
+    })
+    expect(js.engine.actual).toBe('js')
+    expect(auto.files.map(file => file.path)).toEqual(js.files.map(file => file.path))
   })
 
   it.skipIf(PARITY_WORKSPACE === undefined)('produces an identical walk result over an external workspace', async () => {

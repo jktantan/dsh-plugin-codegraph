@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { LANGUAGE_TABLE, languageByName, languageFor } from '../src/languages.ts'
 
@@ -44,10 +45,12 @@ describe('languageFor', () => {
     })
   })
 
-  it('routes .sol to the bundled Solidity grammar', () => {
-    const spec = languageFor('.sol')
-    expect(spec).toMatchObject({ language: 'solidity', wasmFile: 'tree-sitter-solidity.wasm' })
-    expect(spec?.vendoredWasmPath).toBeUndefined()
+  it('routes .sol to the vendored Solidity grammar asset', () => {
+    expect(languageFor('.sol')).toMatchObject({
+      language: 'solidity',
+      wasmFile: 'tree-sitter-solidity.wasm',
+      vendoredWasmPath: 'grammars/tree-sitter-solidity.wasm',
+    })
   })
 
   it('routes .sh and .bash to the Bash entry and its vendored grammar asset', () => {
@@ -83,11 +86,24 @@ describe('languageFor', () => {
     expect(languageByName('ghost')).toBeUndefined()
   })
 
-  it('routes .res and .resi to the bundled ReScript grammar', () => {
+  it('routes .res and .resi to the vendored ReScript grammar asset', () => {
     for (const extension of ['.res', '.resi']) {
-      const spec = languageFor(extension)
-      expect(spec).toMatchObject({ language: 'rescript', wasmFile: 'tree-sitter-rescript.wasm' })
-      expect(spec?.vendoredWasmPath).toBeUndefined()
+      expect(languageFor(extension)).toMatchObject({
+        language: 'rescript',
+        wasmFile: 'tree-sitter-rescript.wasm',
+        vendoredWasmPath: 'grammars/tree-sitter-rescript.wasm',
+      })
+    }
+  })
+
+  it('gives every standalone grammar a vendored asset that exists on disk', () => {
+    const standalone = LANGUAGE_TABLE.filter(spec => spec.wasmFile !== undefined)
+    // 22 entries map to 21 files: JavaScript and JSX share one grammar.
+    expect(standalone.length).toBe(22)
+    expect(new Set(standalone.map(spec => spec.wasmFile)).size).toBe(21)
+    for (const spec of standalone) {
+      expect(spec.vendoredWasmPath, spec.language).toBe(`grammars/${spec.wasmFile}`)
+      expect(existsSync(new URL(`../${spec.vendoredWasmPath}`, import.meta.url)), spec.language).toBe(true)
     }
   })
 })

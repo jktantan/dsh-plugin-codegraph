@@ -1,8 +1,27 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { languageFor } from '../src/languages.ts'
+import { LANGUAGE_TABLE, languageFor } from '../src/languages.ts'
 import { createParser, loadGrammar } from '../src/grammar.ts'
 
 describe('grammar loading', () => {
+  it('loads every standalone grammar from its vendored asset', async () => {
+    const standalone = LANGUAGE_TABLE.filter(spec => spec.wasmFile !== undefined)
+    for (const spec of standalone) {
+      expect(spec.vendoredWasmPath, spec.language).toBe(`grammars/${spec.wasmFile}`)
+      const grammar = await loadGrammar(spec)
+      expect(grammar.abiVersion, spec.language).toBeGreaterThanOrEqual(13)
+    }
+  })
+
+  it('ships the grammars without a runtime tree-sitter-wasms dependency', () => {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    expect(manifest.dependencies?.['tree-sitter-wasms']).toBeUndefined()
+    expect(manifest.devDependencies?.['tree-sitter-wasm']).toBe('2.0.5')
+  })
+
   it('loads a real grammar and parses with it', async () => {
     const spec = languageFor('.py')
     if (spec === undefined) throw new Error('python spec missing')
@@ -59,7 +78,7 @@ describe('grammar loading', () => {
     expect(grammar.fields).toEqual(expect.arrayContaining(['arguments', 'field', 'method', 'name', 'value']))
   })
 
-  it('reuses the bundled Solidity grammar across parsers without errors', async () => {
+  it('reuses the vendored Solidity grammar across parsers without errors', async () => {
     const spec = languageFor('.sol')
     if (spec === undefined) throw new Error('solidity spec missing')
     const grammar = await loadGrammar(spec)
@@ -132,13 +151,21 @@ describe('grammar loading', () => {
     expect(grammar.fields).toEqual(expect.arrayContaining(['argument', 'body', 'condition', 'name', 'value']))
   })
 
+  it('refuses a standalone grammar entry without a vendored asset path', async () => {
+    const spec = languageFor('.py')
+    if (spec === undefined) throw new Error('python spec missing')
+    const bare = { ...spec, language: 'missing-vendor' }
+    delete bare.vendoredWasmPath
+    await expect(loadGrammar(bare)).rejects.toThrow('missing-vendor names tree-sitter-python.wasm but has no vendoredWasmPath')
+  })
+
   it('refuses to load a standalone grammar for the Vue SFC container', async () => {
     const spec = languageFor('.vue')
     if (spec === undefined) throw new Error('vue spec missing')
     await expect(loadGrammar(spec)).rejects.toThrow('has no standalone grammar; embedded scripts must be parsed by their own language grammar')
   })
 
-  it('reuses the bundled ReScript grammar across parsers and parses each shape without errors', async () => {
+  it('reuses the vendored ReScript grammar across parsers and parses each shape without errors', async () => {
     const spec = languageFor('.res')
     if (spec === undefined) throw new Error('rescript spec missing')
     const grammar = await loadGrammar(spec)
@@ -178,19 +205,17 @@ describe('grammar loading', () => {
     ]))
   })
 
-  it('shows the bundled ReScript grammar newline sensitivity for the probed top-level let shape', async () => {
+  it('parses a top-level ReScript let with and without a trailing newline', async () => {
     const spec = languageFor('.res')
     if (spec === undefined) throw new Error('rescript spec missing')
     const parser = await createParser(spec)
     try {
-      const withoutNewline = parser.parse('let x = 1')
-      if (withoutNewline === null) throw new Error('parse failed')
-      expect(withoutNewline.rootNode.hasError).toBe(true)
-      withoutNewline.delete()
-      const withNewline = parser.parse('let x = 1\n')
-      if (withNewline === null) throw new Error('parse failed')
-      expect(withNewline.rootNode.hasError).toBe(false)
-      withNewline.delete()
+      for (const source of ['let x = 1', 'let x = 1\n']) {
+        const tree = parser.parse(source)
+        if (tree === null) throw new Error('parse failed')
+        expect(tree.rootNode.hasError).toBe(false)
+        tree.delete()
+      }
     } finally {
       parser.delete()
     }

@@ -29,7 +29,8 @@
  */
 
 import { posix } from 'node:path'
-import type { FileExtraction, RawImport } from './extract.ts'
+import type { FileExtraction, RawCall, RawImport } from './extract.ts'
+import type { PathAlias } from './tsconfig-paths.ts'
 import { isTestDefinition, isTestPath } from './test-detection.ts'
 
 /** One file's extraction, positioned in the workspace. */
@@ -149,11 +150,50 @@ const RESOLUTION_SUFFIXES: Record<string, readonly string[]> = {
  * @returns the resolved path, or `undefined` when the specifier is not relative, the language has no
  * relative-import convention this package resolves, or nothing indexed matches.
  */
+const PATH_ALIAS_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue'])
+
+/**
+ * Resolve a non-relative import through compilerOptions.paths aliases (tsconfig/jsconfig).
+ * Targets are already workspace-relative POSIX paths; a matched target is tried exactly and then
+ * with the importing language's normal suffixes.
+ */
+function resolveAliasSpecifier(
+  specifier: string,
+  language: string,
+  pathAliases: readonly PathAlias[],
+  indexed: ReadonlySet<string>,
+): string | undefined {
+  if (!PATH_ALIAS_LANGUAGES.has(language)) return undefined
+  const suffixes = RESOLUTION_SUFFIXES[language]!
+  for (const alias of pathAliases) {
+    const star = alias.pattern.indexOf('*')
+    let capture: string | undefined
+    if (star === -1) {
+      if (specifier !== alias.pattern) continue
+    } else {
+      const prefix = alias.pattern.slice(0, star)
+      const suffix = alias.pattern.slice(star + 1)
+      if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue
+      capture = specifier.slice(prefix.length, specifier.length - suffix.length)
+    }
+    for (const target of alias.targets) {
+      const base = capture === undefined ? target : target.replace('*', capture)
+      if (indexed.has(base)) return base
+      for (const suffix of suffixes) {
+        const candidate = `${base}${suffix}`
+        if (indexed.has(candidate)) return candidate
+      }
+    }
+  }
+  return undefined
+}
+
 function resolveSpecifier(
   fromPath: string,
   specifier: string,
   language: string,
   indexed: ReadonlySet<string>,
+  pathAliases: readonly PathAlias[],
 ): string | undefined {
   // ReScript modules are compile-time paths rooted at a source file, not relative to the importing
   // file. `open Foo.Bar` / `include Helper` names the first module segment and the resolver maps it
@@ -163,13 +203,14 @@ function resolveSpecifier(
   if (suffixes === undefined) return undefined
   const fromDir = posix.dirname(fromPath)
   const base = language === 'python' ? pythonRelativeBase(fromDir, specifier) : ecmascriptRelativeBase(fromDir, specifier)
-  if (base === undefined) return undefined
-  if (indexed.has(base)) return base
-  for (const suffix of suffixes) {
-    const candidate = `${base}${suffix}`
-    if (indexed.has(candidate)) return candidate
+  if (base !== undefined) {
+    if (indexed.has(base)) return base
+    for (const suffix of suffixes) {
+      const candidate = `${base}${suffix}`
+      if (indexed.has(candidate)) return candidate
+    }
   }
-  return undefined
+  return resolveAliasSpecifier(specifier, language, pathAliases, indexed)
 }
 
 /**
@@ -277,6 +318,8 @@ function buildTypeNameIndex(nodesByFile: ReadonlyMap<string, GraphNode[]>): Map<
 
 /** Node kinds a `type_of`/`references` edge may land on. */
 const TYPE_REFERENCE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type_alias', 'enum'])
+/** Kinds that own a member namespace (methods/fields/constructors) for receiver-aware calls. */
+const TYPE_CONTAINER_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'enum', 'struct', 'trait'])
 /** Node kinds a `new` expression may instantiate. */
 const INSTANTIATION_KINDS: ReadonlySet<string> = new Set(['class'])
 
@@ -297,6 +340,27 @@ function buildKindNameIndex(
   return index
 }
 
+/**
+ * Resolve one Java import specifier to indexed source files. Java imports are package paths, not
+ * relative paths: try the longest prefix that names a single `<path>.java` file (so a class import
+ * `com.example.Foo`, a nested class `com.example.Outer.Inner` and a static method import
+ * `com.example.Foo.bar` all reach the declaring file), then fall back to every Java file in the
+ * package directory for a wildcard package import such as `com.example.*`.
+ * @param specifier - the dotted import specifier as extracted.
+ * @param indexed - every project-relative path this run indexed.
+ * @returns the target files, or an empty array when the import names nothing in the workspace.
+ */
+function javaImportTargets(specifier: string, indexed: ReadonlySet<string>): string[] {
+  const parts = specifier.split('.')
+  for (let keep = parts.length; keep >= 1; keep -= 1) {
+    const candidate = `${parts.slice(0, keep).join('/')}.java`
+    const matches = [...indexed].filter(path => path === candidate || path.endsWith(`/${candidate}`))
+    if (matches.length === 1) return matches
+  }
+  const marker = `/${parts.join('/')}/`
+  return [...indexed].filter(path => path.endsWith('.java') && `/${path}`.includes(marker))
+}
+
 /** One file's import bindings resolved to a workspace file, keyed by the local name they bind. */
 interface FileImportBindings {
   readonly byLocalName: ReadonlyMap<string, { readonly targetFile: string; readonly importedName: string }>
@@ -309,11 +373,21 @@ function resolveImports(
   language: string,
   imports: readonly RawImport[],
   indexed: ReadonlySet<string>,
+  pathAliases: readonly PathAlias[],
 ): FileImportBindings {
   const byLocalName = new Map<string, { targetFile: string; importedName: string }>()
   const targetFiles = new Set<string>()
   for (const binding of imports) {
-    const targetFile = resolveSpecifier(path, binding.specifier, language, indexed)
+    if (language === 'java') {
+      const targets = javaImportTargets(binding.specifier, indexed).filter(target => target !== path)
+      for (const target of targets) targetFiles.add(target)
+      const [only] = targets
+      if (binding.localName !== '' && targets.length === 1 && only !== undefined) {
+        byLocalName.set(binding.localName, { targetFile: only, importedName: binding.localName })
+      }
+      continue
+    }
+    const targetFile = resolveSpecifier(path, binding.specifier, language, indexed, pathAliases)
     if (targetFile === undefined) continue
     targetFiles.add(targetFile)
     if (binding.importedName !== '*') byLocalName.set(binding.localName, { targetFile, importedName: binding.importedName })
@@ -327,9 +401,15 @@ function resolveImports(
  * @param now - epoch milliseconds recorded as every node's `updatedAt`.
  * @returns the resolved nodes, edges, and unresolved call sites.
  */
-export function resolveWorkspace(files: readonly ExtractedFile[], now: number): ResolvedGraph {
+export function resolveWorkspace(
+  files: readonly ExtractedFile[],
+  now: number,
+  options?: { readonly pathAliases?: readonly PathAlias[] },
+): ResolvedGraph {
+  const pathAliases = options?.pathAliases ?? []
   const indexed = new Set(files.map(file => file.path))
   const nodesByFile = new Map<string, GraphNode[]>()
+  const parameterCounts = new Map<string, number>()
   const fileNodeId = new Map<string, string>()
   const defIdByKey = new Map<string, Map<string, string>>()
   const nodes: GraphNode[] = []
@@ -417,6 +497,7 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
         }
       }
       openStack.push({ key: def.key, id: nodeId })
+      if (def.parameterCount !== undefined) parameterCounts.set(nodeId, def.parameterCount)
       fileNodes.push({
         id: nodeId,
         kind: def.kind,
@@ -452,23 +533,93 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
   const typeReferenceNameIndex = buildKindNameIndex(nodesByFile, TYPE_REFERENCE_KINDS)
   const classInstantiationNameIndex = buildKindNameIndex(nodesByFile, INSTANTIATION_KINDS)
   const unresolved: UnresolvedRef[] = []
+  const nodeById = new Map(nodes.map(node => [node.id, node]))
+
+  /** The qualified name of the declaration owning `qualifiedName`, or undefined at top level. */
+  function qualifiedOwner(qualifiedName: string): string | undefined {
+    const separator = qualifiedName.indexOf('::')
+    const rest = qualifiedName.slice(separator + 2)
+    const lastDot = rest.lastIndexOf('.')
+    return lastDot === -1 ? undefined : `${qualifiedName.slice(0, separator + 2)}${rest.slice(0, lastDot)}`
+  }
+
+  /** The type-like declaration that encloses a caller, from its qualified name. */
+  function enclosingTypeNode(caller: GraphNode, fileNodes: readonly GraphNode[]): GraphNode | undefined {
+    const wanted = qualifiedOwner(caller.qualifiedName)
+    if (wanted === undefined) return undefined
+    return fileNodes.find(node => TYPE_CONTAINER_KINDS.has(node.kind) && node.qualifiedName === wanted)
+  }
+
+  /** Pick the sole candidate, or the sole candidate whose declared arity matches the call. */
+  function pickCandidate(candidates: readonly GraphNode[], argumentCount?: number): string | undefined {
+    if (candidates.length === 1) return candidates[0]!.id
+    if (argumentCount === undefined) return undefined
+    const matching = candidates.filter(node => parameterCounts.get(node.id) === argumentCount)
+    return matching.length === 1 ? matching[0]!.id : undefined
+  }
+
+  /** The unique member named `name` directly inside `typeNode`, disambiguated by arity when overloaded. */
+  function memberOfType(typeNode: GraphNode, name: string, argumentCount?: number): string | undefined {
+    const matches = nodes.filter(node => node.qualifiedName === `${typeNode.qualifiedName}.${name}`)
+    return pickCandidate(matches, argumentCount)
+  }
+
+  /**
+   * Resolve a member call only when its receiver is provably a type or `this`/`super`. An
+   * untyped variable receiver (`obj.method()`) stays unresolved rather than guessing; overloaded
+   * members also stay unresolved because the graph has no argument/type information to pick one.
+   */
+  function resolveMemberCall(
+    call: RawCall,
+    callerId: string,
+    file: ExtractedFile,
+    fileNodes: readonly GraphNode[],
+    keyToId: ReadonlyMap<string, string>,
+    bindings: FileImportBindings,
+    localTypeByName: ReadonlyMap<string, GraphNode[]>,
+  ): { readonly target: string | undefined; readonly receiverKnown: boolean } {
+    const receiver = call.receiverName
+    if (receiver === undefined) return { target: undefined, receiverKnown: false }
+    const caller = fileNodes.find(node => node.id === callerId)
+    const enclosing = caller === undefined ? undefined : enclosingTypeNode(caller, fileNodes)
+    if (receiver === 'this' || receiver === 'super') {
+      if (enclosing === undefined) return { target: undefined, receiverKnown: false }
+      if (receiver === 'this') return { target: memberOfType(enclosing, call.calleeName, call.argumentCount), receiverKnown: true }
+      const enclosingKey = [...keyToId.entries()].find(([, id]) => id === enclosing.id)?.[0] as string
+      const baseRef = file.extraction.heritage.find(ref => ref.sourceKey === enclosingKey && ref.relation === 'extends')
+      if (baseRef === undefined) return { target: undefined, receiverKnown: true }
+      const baseId = resolveName(baseRef.targetName, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+      const base = baseId === undefined ? undefined : nodeById.get(baseId)
+      return { target: base === undefined ? undefined : memberOfType(base, call.calleeName, call.argumentCount), receiverKnown: true }
+    }
+    const typeId = resolveName(receiver, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+    if (typeId === undefined) return { target: undefined, receiverKnown: false }
+    const typeNode = nodeById.get(typeId) as GraphNode
+    return { target: memberOfType(typeNode, call.calleeName, call.argumentCount), receiverKnown: true }
+  }
 
   for (const file of files) {
-    const bindings = resolveImports(file.path, file.language, file.extraction.imports, indexed)
+    const bindings = resolveImports(file.path, file.language, file.extraction.imports, indexed, pathAliases)
     for (const target of bindings.targetFiles) {
       edges.push({ source: mustGet(fileNodeId, file.path), target: mustGet(fileNodeId, target), kind: 'imports', provenance: 'tree-sitter' })
     }
 
     const keyToId = mustGet(defIdByKey, file.path)
     const importedLocalNames = new Set(file.extraction.imports.map(binding => binding.localName))
-    const localByName = indexByName(mustGet(nodesByFile, file.path))
+    const fileNodes = mustGet(nodesByFile, file.path)
+    const localByName = indexByName(fileNodes)
+    const localTypeByName = indexByName(fileNodes.filter(node => TYPE_REFERENCE_KINDS.has(node.kind)))
     for (const call of file.extraction.calls) {
       const callerId = call.callerKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, call.callerKey)
-      // A member call keeps only the explicit-import tier: its callee names a property of a receiver
-      // whose type this resolver cannot track, so the same-file and workspace-unique tiers are
-      // skipped (see the module comment). That stops `.get()`/`.set()` in an unrelated file from
-      // landing on the one test helper that happens to declare that name.
-      const resolved = resolveName(
+      // A member call is resolved only when its receiver is provably `this`, `super`, or a known
+      // type (`Foo.bar()`). Otherwise it keeps only the explicit-import tier: its callee names a
+      // property of a receiver whose type this resolver cannot track, so the same-file and
+      // workspace-unique tiers are skipped (see the module comment). That stops `.get()`/`.set()`
+      // in an unrelated file from landing on the one test helper that happens to declare that name.
+      const member = call.isMemberCall
+        ? resolveMemberCall(call, callerId, file, fileNodes, keyToId, bindings, localTypeByName)
+        : { target: undefined, receiverKnown: false }
+      const resolved = member.target ?? resolveName(
         call.calleeName,
         bindings,
         nodesByFile,
@@ -476,9 +627,11 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
         nameIndex,
         undefined,
         !call.isMemberCall,
+        call.argumentCount,
+        parameterCounts,
       )
       if (resolved === undefined) {
-        const likelyExternal = call.isMemberCall || importedLocalNames.has(call.calleeName)
+        const likelyExternal = member.receiverKnown ? false : call.isMemberCall || importedLocalNames.has(call.calleeName)
         unresolved.push({ source: callerId, filePath: file.path, calleeName: call.calleeName, line: call.line, col: call.column, likelyExternal })
         continue
       }
@@ -492,14 +645,46 @@ export function resolveWorkspace(files: readonly ExtractedFile[], now: number): 
     for (const ref of file.extraction.heritage) {
       const resolved = resolveName(ref.targetName, bindings, nodesByFile, undefined, typeNameIndex)
       if (resolved === undefined) continue
-      edges.push({ source: mustGet(keyToId, ref.sourceKey), target: resolved, kind: ref.relation, provenance: 'tree-sitter' })
+      const sourceId = mustGet(keyToId, ref.sourceKey)
+      edges.push({ source: sourceId, target: resolved, kind: ref.relation, provenance: 'tree-sitter' })
+      // A subclass/implementation method that shares a name (and, for overloads, arity) with a
+      // base/interface method overrides it. The edge points implementation -> declaration so a
+      // reverse impact walk from the interface method reaches every implementation.
+      const sourceType = nodeById.get(sourceId) as GraphNode
+      const targetType = nodeById.get(resolved) as GraphNode
+      const sourcePrefix = `${sourceType.qualifiedName}.`
+      const targetPrefix = `${targetType.qualifiedName}.`
+      for (const member of nodes) {
+        if ((member.kind !== 'method' && member.kind !== 'function') || !member.qualifiedName.startsWith(sourcePrefix)) continue
+        if (member.qualifiedName.slice(sourcePrefix.length).includes('.')) continue
+        const targets = nodes.filter(candidate => (candidate.kind === 'method' || candidate.kind === 'function')
+          && candidate.name === member.name
+          && candidate.qualifiedName.startsWith(targetPrefix)
+          && !candidate.qualifiedName.slice(targetPrefix.length).includes('.'))
+        if (targets.length === 0) continue
+        const matched = targets.length === 1
+          ? targets[0]
+          : (() => {
+              const sourceParams = parameterCounts.get(member.id)
+              if (sourceParams === undefined) return undefined
+              const same = targets.filter(candidate => parameterCounts.get(candidate.id) === sourceParams)
+              return same.length === 1 ? same[0] : undefined
+            })()
+        if (matched !== undefined) edges.push({ source: member.id, target: matched.id, kind: 'overrides', provenance: 'tree-sitter' })
+      }
     }
 
-    const fileNodes = mustGet(nodesByFile, file.path)
-    const localTypeByName = indexByName(fileNodes.filter(node => TYPE_REFERENCE_KINDS.has(node.kind)))
     for (const ref of file.extraction.typeReferences ?? []) {
       const sourceId = ref.sourceKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, ref.sourceKey)
-      const resolved = resolveName(ref.targetName, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+      const template = ref.template === true
+      const resolved = resolveName(
+        ref.targetName,
+        bindings,
+        nodesByFile,
+        template ? localByName : localTypeByName,
+        template ? nameIndex : typeReferenceNameIndex,
+        template ? undefined : TYPE_REFERENCE_KINDS,
+      )
       if (resolved === undefined || resolved === sourceId) continue
       edges.push({ source: sourceId, target: resolved, kind: ref.relation, line: ref.line, col: ref.column, provenance: 'tree-sitter' })
     }
@@ -541,7 +726,15 @@ function resolveName(
   nameIndex: ReadonlyMap<string, GraphNode[]>,
   allowedKinds?: ReadonlySet<string>,
   allowWorkspaceWide = true,
+  argumentCount?: number,
+  parameterCounts?: ReadonlyMap<string, number>,
 ): string | undefined {
+  const pick = (candidates: readonly GraphNode[]): string | undefined => {
+    if (candidates.length === 1) return candidates[0]!.id
+    if (argumentCount === undefined || parameterCounts === undefined) return undefined
+    const matching = candidates.filter(node => parameterCounts.get(node.id) === argumentCount)
+    return matching.length === 1 ? matching[0]!.id : undefined
+  }
   const bound = bindings.byLocalName.get(calleeName)
   if (bound !== undefined) {
     const allTargetNodes = mustGet(nodesByFile, bound.targetFile)
@@ -549,12 +742,17 @@ function resolveName(
     const candidates = bound.importedName === 'default'
       ? targetNodes.filter(node => node.isExported)
       : targetNodes.filter(node => node.name === bound.importedName)
-    if (candidates.length === 1) return candidates[0]?.id
+    const picked = pick(candidates)
+    if (picked !== undefined) return picked
   }
   // Lexical scope before workspace scope: a name this very file declares is the call's declaration
-  // whenever exactly one declaration carries it, no matter how many other files reuse the name.
+  // whenever exactly one declaration carries it (or one overload matches the call arity), no matter
+  // how many other files reuse the name.
   const local = localByName?.get(calleeName)
-  if (local !== undefined && local.length === 1) return local[0]?.id
+  if (local !== undefined) {
+    const picked = pick(local)
+    if (picked !== undefined) return picked
+  }
   if (!allowWorkspaceWide) return undefined
   const workspaceWide = nameIndex.get(calleeName) ?? []
   return workspaceWide.length === 1 ? workspaceWide[0]?.id : undefined

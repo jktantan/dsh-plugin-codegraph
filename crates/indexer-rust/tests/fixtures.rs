@@ -27,6 +27,7 @@ fn grammar(language: &str) -> Language {
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "javascript" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
+        "java" => tree_sitter_java::LANGUAGE.into(),
         other => panic!("fixture asks for unsupported language {other:?}"),
     }
 }
@@ -40,12 +41,13 @@ struct Fixture {
 }
 
 /// Fixture directory -> the seam language every file in it is parsed as, matching how
-/// `languageFor` routes extensions (`ts`/`tsx`/`js`/`jsx` groups).
-const GROUPS: [(&str, &str); 4] = [
+/// `languageFor` routes extensions (`ts`/`tsx`/`js`/`jsx`/`java` groups).
+const GROUPS: [(&str, &str); 5] = [
     ("ts", "typescript"),
     ("tsx", "tsx"),
     ("js", "javascript"),
     ("jsx", "jsx"),
+    ("java", "java"),
 ];
 
 fn collect_fixtures() -> Vec<Fixture> {
@@ -195,5 +197,5 @@ fn each_fixture_has_at_least_one_definition() {
         fixtures.iter().map(|fixture| fixture.language.as_str()).collect();
     let mut languages: Vec<&str> = languages.into_iter().collect();
     languages.sort_unstable();
-    assert_eq!(languages, vec!["javascript", "jsx", "tsx", "typescript"]);
+    assert_eq!(languages, vec!["java", "javascript", "jsx", "tsx", "typescript"]);
 }

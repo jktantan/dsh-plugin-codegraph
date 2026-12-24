@@ -38,7 +38,8 @@
       "signature": "export const Counter: FC<Props> = ({ title, count = 0 })",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "15:15",
@@ -58,7 +59,8 @@
       "signature": "export default function App()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     }
   ],
   "calls": [
@@ -67,14 +69,16 @@
       "calleeName": "useState",
       "line": 7,
       "column": 28,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "5:13",
       "calleeName": "setValue",
       "line": 11,
       "column": 29,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [

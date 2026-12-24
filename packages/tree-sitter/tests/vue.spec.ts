@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { languageFor } from '../src/languages.ts'
-import { extractVueFile, scanVueScriptBlocks } from '../src/vue.ts'
+import { extractVueFile, extractVueTemplate, scanVueScriptBlocks } from '../src/vue.ts'
 
 const vue = languageFor('.vue')
 if (vue?.scriptLanguages === undefined) throw new Error('vue script language map missing')
@@ -159,10 +159,11 @@ describe('Vue SFC extraction', () => {
     ])
     expect(extraction.definitions[1]).toMatchObject({ signature: 'function inc()', container: [], parentKey: null })
     expect(extraction.calls).toEqual([
-      { callerKey: '0:2:6', calleeName: 'ref', line: 6, column: 14, isMemberCall: false },
-      { callerKey: null, calleeName: 'inc', line: 10, column: 0, isMemberCall: false },
-      { callerKey: '1:2:0', calleeName: 'trim', line: 15, column: 9, isMemberCall: true },
-      { callerKey: '1:5:6', calleeName: 'format', line: 17, column: 15, isMemberCall: false },
+      { callerKey: '0:2:6', calleeName: 'ref', line: 6, column: 14, isMemberCall: false, argumentCount: 1 },
+      { callerKey: null, calleeName: 'inc', line: 10, column: 0, isMemberCall: false, argumentCount: 0 },
+      { callerKey: '1:2:0', calleeName: 'trim', line: 15, column: 9, isMemberCall: true, receiverName: 'value', argumentCount: 0 },
+      { callerKey: '1:5:6', calleeName: 'format', line: 17, column: 15, isMemberCall: false, argumentCount: 1 },
+      { callerKey: null, calleeName: 'inc', line: 2, column: 18, isMemberCall: false },
     ])
     expect(extraction.imports).toEqual([{ localName: 'ref', importedName: 'ref', specifier: 'vue' }])
     expect([extraction.heritage, extraction.instantiations, extraction.typeReferences]).toEqual([[], [], []])
@@ -179,7 +180,7 @@ describe('Vue SFC extraction', () => {
       kind: 'variable', name: 'answer', key: '0:0:6', startLine: 1, endLine: 1, startColumn: 42, endColumn: 62,
     }))
     expect(extraction.calls).toEqual([
-      { callerKey: '0:0:6', calleeName: 'compute', line: 1, column: 51, isMemberCall: false },
+      { callerKey: '0:0:6', calleeName: 'compute', line: 1, column: 51, isMemberCall: false, argumentCount: 1 },
     ])
   })
 
@@ -221,7 +222,7 @@ describe('Vue SFC extraction', () => {
     ])
     expect(extraction.definitions[4]).toMatchObject({ container: ['Card'], parentKey: '0:5:0' })
     expect(extraction.calls).toEqual([
-      { callerKey: '0:11:6', calleeName: 'make', line: 12, column: 13, isMemberCall: false },
+      { callerKey: '0:11:6', calleeName: 'make', line: 12, column: 13, isMemberCall: false, argumentCount: 0 },
     ])
     expect(extraction.imports).toEqual([
       { localName: 'Item', importedName: 'Item', specifier: './item' },
@@ -260,6 +261,53 @@ describe('Vue SFC extraction', () => {
       expect(parseError, lang).toBe(false)
       expect(extraction.definitions[0], lang).toMatchObject({ kind, name })
     }
+  })
+
+  it('extracts template component references and handler/expression calls in original coordinates', () => {
+    const source = [
+      '<template>',
+      '  <div @click="handleClick" :title="format(title)" v-if="ready" v-else-if="other" v-show="visible" v-for="item in items" v-model="model" data-x="ignored">',
+      "    <MyComp @input=\"onInput($event)\" v-on:change=\"obj.handle\" @click='single()' />",
+      '    <my-widget :value="compute(value)" v-bind:title="title" />',
+      '    <my--comp :data="if (ok) go()" />',
+      '    <!-- <Ignored @click="nope" /> -->',
+      '    {{ format(count) }} {{ obj.method(1) }}',
+      '  </div>',
+      '</template>',
+    ].join('\n')
+    const extraction = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
+    extractVueTemplate(source, extraction as never)
+    expect(extraction.typeReferences.map(ref => ref.targetName)).toEqual(['MyComp', 'MyWidget', 'MyComp'])
+    expect(extraction.typeReferences.every(ref => ref.template === true && ref.relation === 'references')).toBe(true)
+    expect(extraction.calls.map(call => [call.calleeName, call.isMemberCall, call.receiverName])).toEqual([
+      ['handleClick', false, undefined],
+      ['format', false, undefined],
+      ['onInput', false, undefined],
+      ['handle', true, 'obj'],
+      ['single', false, undefined],
+      ['compute', false, undefined],
+      ['go', false, undefined],
+      ['format', false, undefined],
+      ['method', true, 'obj'],
+    ])
+    expect(extraction.calls[0]).toMatchObject({ callerKey: null, line: 2, column: 15 })
+  })
+
+  it('ignores malformed template markup and covers template range edge shapes', () => {
+    const extraction = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
+    for (const source of [
+      '<!-- c --><template>plain</template>',
+      '</template><template><!-- inner --><div /></template>',
+      '<template>< 5</template>',
+      '<template><div</template>',
+      '<template><div /></template>',
+      '<template',
+      '<!-- unclosed',
+      '<script>const x = 1',
+      '<template><div>',
+      '<style>.x {}</style><template><span>ok</span></template>',
+    ]) extractVueTemplate(source, extraction as never)
+    expect(extraction.calls).toEqual([])
   })
 
   it('does not throw for new Foo()() in any supported script language', async () => {

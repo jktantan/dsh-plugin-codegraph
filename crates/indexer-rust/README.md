@@ -1,8 +1,9 @@
 # indexer-rust — native extraction engine
 
-A napi addon that parses TypeScript / TSX / JavaScript / JSX with tree-sitter compiled
+A napi addon that parses TypeScript / TSX / JavaScript / JSX and Java with tree-sitter compiled
 into the addon, and returns the same extraction the JS/WASM extractor in
-`packages/tree-sitter/src/extract.ts` produces.
+`packages/tree-sitter/src/extract.ts` produces. Vue SFCs are accelerated on the JS side by
+sending each supported script block to this addon as an ordinary ECMAScript input.
 
 `extract.ts` is the behaviour spec. This crate is measured against it, never the other
 way round: every fixture's expected JSON is written by running the JS extractor
@@ -13,14 +14,14 @@ way round: every fixture's expected JSON is written by running the JS extractor
 ```ts
 interface ExtractInput {
   readonly path: string
-  readonly language: 'typescript' | 'tsx' | 'javascript' | 'jsx'
+  readonly language: 'typescript' | 'tsx' | 'javascript' | 'jsx' | 'java'
   readonly text: string
 }
 declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): Promise<string>
 // => JSON: { results: [{ path, extraction: { definitions, calls, imports, heritage, instantiations, typeReferences } }], supported: string[] }
 ```
 
-- `rulesJson` is `LANGUAGE_TABLE`'s `LanguageSpec[]` for the four supported languages — the
+- `rulesJson` is `LANGUAGE_TABLE`'s `LanguageSpec[]` for the supported languages — the
   rule table is data, never duplicated in Rust. A `{ languages: [...] }` wrapper is also
   accepted; anything else is rejected.
 - `supported` lists the languages this addon can extract **given that `rulesJson`** — the
@@ -88,8 +89,12 @@ node --experimental-strip-types tools/parity-adx.mjs [root]    # real-workspace 
 cargo run --release --example bench -- <inputs.json> <rules.json>   # parse/extract/serialize split
 ```
 
-Fifteen fixtures live in `tests/fixtures/{ts,tsx,js,jsx}` (5 TS, 3 TSX, 4 JS, 3 JSX), each
-beside the `.expected.json` the JS extractor wrote for it. They cover: containers and
+Seventeen fixtures live in `tests/fixtures/{ts,tsx,js,jsx,java}` (5 TS, 3 TSX, 4 JS, 3 JSX,
+2 Java), each beside the `.expected.json` the JS extractor wrote for it. The Java fixtures
+cover classes, records, interfaces, enums, constructors, fields, methods, modifiers and
+visibility, static/wildcard/single-segment imports, heritage, calls, object creation, type
+references, and UTF-16 columns. The
+ECMAScript fixtures cover: containers and
 scope stack, arrow/function/generator definitions, class fields (public/private/static),
 enum members (bare and valued), `import` clauses (named/renamed/default/namespace/
 side-effect/empty specifier), CommonJS `require` + `module.exports`, heritage
@@ -114,9 +119,12 @@ the crate sources byte-for-byte; checksums and provenance are in `packages/tree-
 removed the old error-recovery drift (for example the 0.20 TypeScript grammar falsely marked the
 regex in `packages/tree-sitter/src/vue.ts` as a root parse error, while 0.23.2 does not).
 
-Matching grammars do not make the compiled and WASM runtimes identical: the addon still omits
-any file whose root tree has a parse error, and the walk extracts that file with JS. The native
-parity suite (including `STRUCTGRAPH_PARITY_WORKSPACE`) remains the end-to-end equality gate.
+Java uses `tree-sitter-java 0.23.5`, matched by the vendored `tree-sitter-java.wasm`; the Java
+fixtures and the real-addon parity suite pin field-for-field equality, including modifier,
+visibility, export, import, and heritage semantics. Matching grammars do not make the compiled
+and WASM runtimes identical: the addon still omits any file whose root tree has a parse error,
+and the walk extracts that file with JS. The native parity suite (including
+`STRUCTGRAPH_PARITY_WORKSPACE`) remains the end-to-end equality gate.
 
 ## Historical measured parity against `/Users/admin/www/adx-admin-backend` (Apple-silicon development host)
 

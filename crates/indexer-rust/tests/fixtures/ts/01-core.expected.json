@@ -18,7 +18,8 @@
       "signature": "export function foo(a: number): number",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "3:0",
@@ -60,7 +61,8 @@
       "signature": "static async calc(x: number)",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "8:13",
@@ -80,7 +82,8 @@
       "signature": "export const arrow = (x: number)",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "9:15",
@@ -100,7 +103,8 @@
       "signature": "export default function baz()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "12:0",
@@ -149,21 +153,24 @@
       "calleeName": "bar",
       "line": 2,
       "column": 9,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "4:2",
       "calleeName": "foo",
       "line": 6,
       "column": 11,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "8:13",
       "calleeName": "foo",
       "line": 9,
       "column": 36,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     }
   ],
   "imports": [

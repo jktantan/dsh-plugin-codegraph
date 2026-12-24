@@ -3,7 +3,7 @@
 //! `packages/tree-sitter/src/languages.ts` owns `LANGUAGE_TABLE`; this crate never
 //! keeps a second copy of it. `rules_json` is that table's JSON (a bare array of
 //! `LanguageSpec`, or an object with a `languages` array), and every rule for the
-//! four ECMAScript-family grammars is read from it at call time.
+//! supported ECMAScript-family and Java grammars is read from it at call time.
 //!
 //! Field names are `camelCase` in the wire format because they come from a
 //! TypeScript interface; each struct renames them back to Rust's `snake_case`.
@@ -13,13 +13,20 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use tree_sitter::Language;
 
-/// The four grammars this crate can load. A file in any other language is skipped
+/// The grammars this crate can load. A file in any other language is skipped
 /// (never extracted with a guess), leaving the JS side free to fall back.
-pub const SUPPORTED_LANGUAGES: [&str; 4] = ["typescript", "tsx", "javascript", "jsx"];
+pub const SUPPORTED_LANGUAGES: [&str; 5] = ["typescript", "tsx", "javascript", "jsx", "java"];
 
 /// Whether this crate ships a grammar for `language`.
 pub fn is_supported(language: &str) -> bool {
     SUPPORTED_LANGUAGES.contains(&language)
+}
+
+/// Whether `language` is one of the ECMAScript-family grammars that share the
+/// CommonJS/ESM export and import rules. Java is supported natively but uses its
+/// own modifier, import, heritage, and export rules.
+pub fn is_ecmascript(language: &str) -> bool {
+    matches!(language, "typescript" | "tsx" | "javascript" | "jsx")
 }
 
 /// The `tree-sitter` grammar backing one seam language label.
@@ -32,6 +39,7 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         "typescript" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "javascript" | "jsx" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "java" => Some(tree_sitter_java::LANGUAGE.into()),
         _ => None,
     }
 }

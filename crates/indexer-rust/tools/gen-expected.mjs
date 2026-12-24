@@ -8,7 +8,7 @@
  *   node --experimental-strip-types crates/indexer-rust/tools/gen-expected.mjs
  *
  * It also refreshes `tests/fixtures/language-rules.json` — the `LANGUAGE_TABLE` entries
- * for the four supported languages, i.e. exactly the `rulesJson` the JS side will pass
+ * for the supported languages, i.e. exactly the `rulesJson` the JS side will pass
  * to `extractWorkspace`.
  */
 
@@ -22,8 +22,8 @@ import { createParser } from '../../../packages/tree-sitter/src/grammar.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixturesRoot = join(here, '..', 'tests', 'fixtures')
-const SUPPORTED = ['typescript', 'tsx', 'javascript', 'jsx']
-const GROUPS = ['ts', 'tsx', 'js', 'jsx']
+const SUPPORTED = ['typescript', 'tsx', 'javascript', 'jsx', 'java']
+const GROUPS = ['ts', 'tsx', 'js', 'jsx', 'java']
 
 const rules = LANGUAGE_TABLE.filter(spec => SUPPORTED.includes(spec.language))
 writeFileSync(join(fixturesRoot, 'language-rules.json'), `${JSON.stringify(rules, null, 2)}\n`)

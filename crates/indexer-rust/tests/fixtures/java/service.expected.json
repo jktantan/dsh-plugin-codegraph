@@ -1,0 +1,615 @@
+{
+  "definitions": [
+    {
+      "key": "9:0",
+      "parentKey": null,
+      "kind": "class",
+      "name": "Foo",
+      "container": [],
+      "startLine": 10,
+      "endLine": 37,
+      "startColumn": 0,
+      "endColumn": 1,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": true,
+      "visibility": "public",
+      "signature": "@Deprecated\n@Service\npublic abstract class Foo extends Base implements Runnable, Serializable",
+      "docstring": "Service docs.",
+      "typeParameters": [],
+      "decorators": [
+        "Deprecated",
+        "Service"
+      ]
+    },
+    {
+      "key": "12:28",
+      "parentKey": "9:0",
+      "kind": "field",
+      "name": "X",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 13,
+      "endLine": 13,
+      "startColumn": 28,
+      "endColumn": 33,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": true,
+      "isAbstract": false,
+      "visibility": "public",
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "12:35",
+      "parentKey": "9:0",
+      "kind": "field",
+      "name": "Y",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 13,
+      "endLine": 13,
+      "startColumn": 35,
+      "endColumn": 40,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": true,
+      "isAbstract": false,
+      "visibility": "public",
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "13:19",
+      "parentKey": "9:0",
+      "kind": "field",
+      "name": "name",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 14,
+      "endLine": 14,
+      "startColumn": 19,
+      "endColumn": 23,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "private",
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "14:21",
+      "parentKey": "9:0",
+      "kind": "field",
+      "name": "变量",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 15,
+      "endLine": 15,
+      "startColumn": 21,
+      "endColumn": 29,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "protected",
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "15:25",
+      "parentKey": "9:0",
+      "kind": "field",
+      "name": "items",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 16,
+      "endLine": 16,
+      "startColumn": 25,
+      "endColumn": 30,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "private",
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "17:4",
+      "parentKey": "9:0",
+      "kind": "method",
+      "name": "Foo",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 18,
+      "endLine": 21,
+      "startColumn": 4,
+      "endColumn": 5,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "public",
+      "signature": "public Foo(String name)",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 1
+    },
+    {
+      "key": "23:4",
+      "parentKey": "9:0",
+      "kind": "method",
+      "name": "run",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 24,
+      "endLine": 32,
+      "startColumn": 4,
+      "endColumn": 5,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "public",
+      "signature": "@Override\n    public void run()",
+      "docstring": "Run docs.",
+      "typeParameters": [],
+      "decorators": [
+        "Override"
+      ],
+      "parameterCount": 0
+    },
+    {
+      "key": "33:4",
+      "parentKey": "9:0",
+      "kind": "method",
+      "name": "helper",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 34,
+      "endLine": 34,
+      "startColumn": 4,
+      "endColumn": 28,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "private",
+      "signature": "private void helper()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "34:4",
+      "parentKey": "9:0",
+      "kind": "method",
+      "name": "abstractMethod",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 35,
+      "endLine": 35,
+      "startColumn": 4,
+      "endColumn": 45,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": true,
+      "visibility": "protected",
+      "signature": "protected abstract void abstractMethod()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "35:4",
+      "parentKey": "9:0",
+      "kind": "method",
+      "name": "packageStatic",
+      "container": [
+        "Foo"
+      ],
+      "startLine": 36,
+      "endLine": 36,
+      "startColumn": 4,
+      "endColumn": 34,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": true,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "static void packageStatic()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "38:0",
+      "parentKey": null,
+      "kind": "interface",
+      "name": "Extra",
+      "container": [],
+      "startLine": 39,
+      "endLine": 42,
+      "startColumn": 0,
+      "endColumn": 1,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "interface Extra extends Runnable, AutoCloseable",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "39:4",
+      "parentKey": "38:0",
+      "kind": "method",
+      "name": "extra",
+      "container": [
+        "Extra"
+      ],
+      "startLine": 40,
+      "endLine": 40,
+      "startColumn": 4,
+      "endColumn": 17,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "void extra()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "40:4",
+      "parentKey": "38:0",
+      "kind": "method",
+      "name": "d",
+      "container": [
+        "Extra"
+      ],
+      "startLine": 41,
+      "endLine": 41,
+      "startColumn": 4,
+      "endColumn": 33,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "default int d()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "43:0",
+      "parentKey": null,
+      "kind": "class",
+      "name": "Point",
+      "container": [],
+      "startLine": 44,
+      "endLine": 46,
+      "startColumn": 0,
+      "endColumn": 1,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "record Point(int x, int y) implements Shape",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "44:4",
+      "parentKey": "43:0",
+      "kind": "method",
+      "name": "sum",
+      "container": [
+        "Point"
+      ],
+      "startLine": 45,
+      "endLine": 45,
+      "startColumn": 4,
+      "endColumn": 38,
+      "isExported": true,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": "public",
+      "signature": "public int sum()",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": [],
+      "parameterCount": 0
+    },
+    {
+      "key": "47:0",
+      "parentKey": null,
+      "kind": "enum",
+      "name": "Color",
+      "container": [],
+      "startLine": 48,
+      "endLine": 48,
+      "startColumn": 0,
+      "endColumn": 25,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "enum Color",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "47:13",
+      "parentKey": "47:0",
+      "kind": "enum_member",
+      "name": "RED",
+      "container": [
+        "Color"
+      ],
+      "startLine": 48,
+      "endLine": 48,
+      "startColumn": 13,
+      "endColumn": 16,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    },
+    {
+      "key": "47:18",
+      "parentKey": "47:0",
+      "kind": "enum_member",
+      "name": "GREEN",
+      "container": [
+        "Color"
+      ],
+      "startLine": 48,
+      "endLine": 48,
+      "startColumn": 18,
+      "endColumn": 23,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": null,
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    }
+  ],
+  "calls": [
+    {
+      "callerKey": "17:4",
+      "calleeName": "helper",
+      "line": 20,
+      "column": 8,
+      "isMemberCall": false,
+      "argumentCount": 0
+    },
+    {
+      "callerKey": "23:4",
+      "calleeName": "helper",
+      "line": 26,
+      "column": 8,
+      "isMemberCall": true,
+      "receiverName": "this",
+      "argumentCount": 0
+    },
+    {
+      "callerKey": "23:4",
+      "calleeName": "staticCall",
+      "line": 27,
+      "column": 8,
+      "isMemberCall": true,
+      "receiverName": "Bar",
+      "argumentCount": 0
+    },
+    {
+      "callerKey": "23:4",
+      "calleeName": "max",
+      "line": 28,
+      "column": 20,
+      "isMemberCall": false,
+      "argumentCount": 2
+    }
+  ],
+  "imports": [
+    {
+      "localName": "List",
+      "importedName": "*",
+      "specifier": "java.util.List"
+    },
+    {
+      "localName": "Map",
+      "importedName": "*",
+      "specifier": "java.util.Map"
+    },
+    {
+      "localName": "max",
+      "importedName": "*",
+      "specifier": "java.lang.Math.max"
+    },
+    {
+      "localName": "",
+      "importedName": "*",
+      "specifier": "java.util"
+    },
+    {
+      "localName": "Foo",
+      "importedName": "*",
+      "specifier": "Foo"
+    }
+  ],
+  "heritage": [
+    {
+      "sourceKey": "9:0",
+      "targetName": "Base",
+      "relation": "extends"
+    },
+    {
+      "sourceKey": "9:0",
+      "targetName": "Runnable",
+      "relation": "implements"
+    },
+    {
+      "sourceKey": "9:0",
+      "targetName": "Serializable",
+      "relation": "implements"
+    },
+    {
+      "sourceKey": "38:0",
+      "targetName": "Runnable",
+      "relation": "extends"
+    },
+    {
+      "sourceKey": "38:0",
+      "targetName": "AutoCloseable",
+      "relation": "extends"
+    },
+    {
+      "sourceKey": "43:0",
+      "targetName": "Shape",
+      "relation": "implements"
+    }
+  ],
+  "instantiations": [
+    {
+      "sourceKey": "23:4",
+      "calleeName": "ArrayList",
+      "line": 29,
+      "column": 34
+    },
+    {
+      "sourceKey": "23:4",
+      "calleeName": "Foo",
+      "line": 30,
+      "column": 26
+    }
+  ],
+  "typeReferences": [
+    {
+      "sourceKey": "9:0",
+      "targetName": "String",
+      "line": 14,
+      "column": 12,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "9:0",
+      "targetName": "String",
+      "line": 15,
+      "column": 14,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "9:0",
+      "targetName": "List",
+      "line": 16,
+      "column": 12,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "9:0",
+      "targetName": "String",
+      "line": 16,
+      "column": 17,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "17:4",
+      "targetName": "String",
+      "line": 18,
+      "column": 15,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "List",
+      "line": 29,
+      "column": 8,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "String",
+      "line": 29,
+      "column": 13,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "String",
+      "line": 29,
+      "column": 48,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "Foo",
+      "line": 30,
+      "column": 8,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "Base",
+      "line": 30,
+      "column": 12,
+      "relation": "references"
+    },
+    {
+      "sourceKey": "23:4",
+      "targetName": "Runnable",
+      "line": 31,
+      "column": 8,
+      "relation": "references"
+    }
+  ]
+}

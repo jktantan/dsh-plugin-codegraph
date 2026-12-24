@@ -18,7 +18,8 @@
       "signature": "function foo()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "1:6",
@@ -80,7 +81,8 @@
       "signature": "render()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     }
   ],
   "calls": [
@@ -89,28 +91,32 @@
       "calleeName": "bar",
       "line": 1,
       "column": 24,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     },
     {
       "callerKey": "1:6",
       "calleeName": "baz",
       "line": 2,
       "column": 19,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "3:2",
       "calleeName": "foo",
       "line": 4,
       "column": 20,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     },
     {
       "callerKey": null,
       "calleeName": "foo",
       "line": 6,
       "column": 0,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     }
   ],
   "imports": [],

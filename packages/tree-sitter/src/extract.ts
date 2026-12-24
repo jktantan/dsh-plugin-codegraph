@@ -50,6 +50,8 @@ export interface RawDefinition {
    * Python today.
    */
   readonly decorators: readonly string[]
+  /** Number of declared parameters for ECMAScript/Java callable definitions; absent elsewhere. */
+  readonly parameterCount?: number
 }
 
 /** One call site this file contains, before callee resolution. */
@@ -67,6 +69,15 @@ export interface RawCall {
    * separate that noise from a genuine gap in the graph when a call goes unresolved.
    */
   readonly isMemberCall: boolean
+  /**
+   * The receiver's simple name when a member call's receiver is `this`, `super`, or a bare
+   * identifier (`this.helper()`, `Foo.bar()`, `obj.method()`). Absent for bare calls and
+   * receivers the extractor cannot name statically; `resolve.ts` uses it only when it can prove
+   * the receiver is the enclosing class, `super`, or a known type.
+   */
+  readonly receiverName?: string
+  /** Number of arguments at the call site for ECMAScript/Java calls; absent elsewhere. */
+  readonly argumentCount?: number
 }
 
 /** One import binding this file introduces. */
@@ -110,6 +121,8 @@ export interface RawTypeReference {
   readonly column: number
   /** `type_of` when the reference is a variable/field's own type annotation; otherwise `references`. */
   readonly relation: 'type_of' | 'references'
+  /** True for a Vue `<template>` component usage; resolved against any declaration kind, not just types. */
+  readonly template?: boolean
 }
 
 /** Everything one file's walk produced. */
@@ -177,6 +190,120 @@ function javaModifiersNode(node: SyntaxNode): SyntaxNode | undefined {
 function javaHasModifier(node: SyntaxNode, keyword: string): boolean {
   const modifiers = javaModifiersNode(node)
   return modifiers !== undefined && hasKeywordChild(modifiers, keyword)
+}
+
+/**
+ * Declaration header text for a Java class/interface/enum/record/method/constructor: everything
+ * from the declaration start up to its `body` (or the whole header without the trailing `;`
+ * for an abstract/interface method). Field variable declarators have no header signature.
+ */
+function javaSignature(node: SyntaxNode): string | null {
+  if (!['class_declaration', 'record_declaration', 'interface_declaration', 'enum_declaration', 'method_declaration', 'constructor_declaration'].includes(node.type)) return null
+  const body = node.childForFieldName('body')
+  let text = node.text.slice(0, (body === null ? node.endIndex : body.startIndex) - node.startIndex).trim()
+  if (body === null) text = text.replace(/;\s*$/, '').trim()
+  /* v8 ignore next -- a declaration header always has non-empty text */
+  return text.length === 0 ? null : text
+}
+
+/** Cleaned Javadoc block immediately preceding a Java type, method, constructor, or field. */
+function javaDocstring(node: SyntaxNode): string | null {
+  const anchor = node.type === 'variable_declarator' ? node.parent : node
+  /* v8 ignore next -- a variable_declarator always has a parent */
+  if (anchor === null) return null
+  const comment = anchor.previousNamedSibling
+  if (comment === null || comment.type !== 'block_comment' || !comment.text.startsWith('/**')) return null
+  return cleanDocComment(comment.text)
+}
+
+/** Java annotation names applied to a declaration, in source order. */
+function javaDecorators(node: SyntaxNode): string[] {
+  const modifiers = javaModifiersNode(node)
+  if (modifiers === undefined) return []
+  return namedChildren(modifiers)
+    .filter(child => child.type === 'marker_annotation' || child.type === 'annotation')
+    .map(child => child.childForFieldName('name')?.text)
+    .filter((name): name is string => name !== undefined && name.length > 0)
+}
+
+/**
+ * The simple type name inside a Java object-creation `type` field: a bare `type_identifier`,
+ * the base of a `generic_type` (never its type arguments), or the final segment of a
+ * `scoped_type_identifier`. Returns `undefined` for other shapes.
+ */
+function javaTypeNameNode(type: SyntaxNode): SyntaxNode | undefined {
+  if (type.type === 'type_identifier') return type
+  if (type.type === 'generic_type') {
+    const base = namedChildren(type).find(child => child.type !== 'type_arguments') as SyntaxNode
+    return javaTypeNameNode(base)
+  }
+  // Only a scoped_type_identifier reaches here for a Java object-creation type; its final
+  // type_identifier is the simple class name.
+  return namedChildren(type).filter(child => child.type === 'type_identifier').at(-1)
+}
+
+/** Argument count for ECMAScript/Java calls, used to disambiguate overloads by arity. */
+function callArgumentCount(node: SyntaxNode, language: string): number | undefined {
+  if (!ECMASCRIPT_LANGUAGES.has(language) && language !== 'java') return undefined
+  const args = node.childForFieldName('arguments') as SyntaxNode
+  return namedChildren(args).length
+}
+
+/** Declared parameter count for ECMAScript/Java callable definitions, for overload arity matching. */
+function declarationParameterCount(node: SyntaxNode, language: string): number | undefined {
+  if (language === 'java') {
+    if (node.type !== 'method_declaration' && node.type !== 'constructor_declaration') return undefined
+    const params = node.childForFieldName('parameters') as SyntaxNode
+    return namedChildren(params).length
+  }
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return undefined
+  if (['function_declaration', 'function_expression', 'generator_function_declaration', 'method_definition', 'arrow_function'].includes(node.type)) {
+    const params = node.childForFieldName('parameters')
+    return params === null ? undefined : namedChildren(params).length
+  }
+  if (node.type === 'variable_declarator') {
+    const value = node.childForFieldName('value')
+    if (value !== null && (value.type === 'arrow_function' || value.type === 'function_expression' || value.type === 'generator_function')) {
+      const params = value.childForFieldName('parameters')
+      return params === null ? undefined : namedChildren(params).length
+    }
+  }
+  return undefined
+}
+
+/**
+ * The receiver's simple name for a call whose receiver is statically nameable: `this`, `super`,
+ * or a bare identifier. Java puts the receiver in `method_invocation.object`; ECMAScript wraps the
+ * callee in a `member_expression` whose `object` is the receiver. Other shapes (chained calls,
+ * field accesses, literals) return `undefined` rather than guessing.
+ */
+function callReceiverName(node: SyntaxNode, callee: SyntaxNode, language: string): string | undefined {
+  let receiver: SyntaxNode | null = null
+  if (language === 'java') {
+    receiver = node.childForFieldName('object')
+  } else if (ECMASCRIPT_LANGUAGES.has(language) && callee.type === 'member_expression') {
+    receiver = callee.childForFieldName('object')
+  }
+  if (receiver === null) return undefined
+  return receiver.type === 'this' || receiver.type === 'super' || receiver.type === 'identifier' ? receiver.text : undefined
+}
+
+/**
+ * Whether a Java `type_identifier` is part of the class being instantiated by an enclosing
+ * `object_creation_expression` (its `type` field, outside any `type_arguments`). Those are
+ * already recorded as `instantiates`, so they must not also become `references`.
+ */
+function isJavaInstantiationTypeName(node: SyntaxNode): boolean {
+  let current = node
+  for (let parent = node.parent; parent !== null; parent = parent.parent) {
+    if (parent.type === 'type_arguments') return false
+    if (parent.type === 'object_creation_expression') {
+      const type = parent.childForFieldName('type')
+      return type !== null && sameSpan(type, current)
+    }
+    current = parent
+  }
+  return false
 }
 
 /**
@@ -449,7 +576,9 @@ function kotlinHasVisibility(node: SyntaxNode, keyword: string): boolean {
  */
 function scalaHasModifier(node: SyntaxNode, keyword: string): boolean {
   const modifiers = namedChildren(node).find(child => child.type === 'modifiers')
-  return modifiers !== undefined && hasKeywordChild(modifiers, keyword)
+  return modifiers !== undefined
+    && (hasKeywordChild(modifiers, keyword)
+      || namedChildren(modifiers).some(child => child.type === 'access_modifier' && child.text === keyword))
 }
 
 /**
@@ -806,18 +935,22 @@ function dartImports(node: SyntaxNode): RawImport[] {
  * @returns every import binding this statement introduces.
  */
 function scalaImports(node: SyntaxNode): RawImport[] {
-  const path = node.childForFieldName('path')
-  // `import_declaration` always binds a `path` field — verified against a real parse for a single
-  // bare-name import, a dotted one, and a comma-separated multi-import (each still binds its own `path`);
-  // the empty-array case only satisfies `childForFieldName`'s general return type.
+  const paths: SyntaxNode[] = []
+  for (let index = 0; index < node.childCount; index += 1) {
+    if (node.fieldNameForChild(index) !== 'path') continue
+    // The grammar also labels the separator `.` tokens as `path` children; only the named segments
+    // belong in the joined prefix.
+    const child = node.child(index) as SyntaxNode
+    if (child.isNamed) paths.push(child)
+  }
+  // Every import_declaration has at least one `path` segment; the empty-array case only satisfies
+  // the indexed-access type below.
   /* v8 ignore next */
-  if (path === null) return []
-  const prefix = path.text
-  const selectors = namedChildren(node).find(child => child.type === 'import_selectors')
+  if (paths.length === 0) return []
+  const prefix = paths.map(segment => segment.text).join('.')
+  const selectors = namedChildren(node).find(child => child.type === 'namespace_selectors')
   if (selectors === undefined) {
-    const last = descendantsOfType(path, ['identifier']).at(-1)
-    // The grammar's `stable_identifier`/`identifier` path always wraps at least one `identifier`
-    // segment; the empty-array case only satisfies `Array.prototype.at`'s general return type.
+    const last = paths.at(-1)
     /* v8 ignore next */
     if (last === undefined) return []
     return [{ localName: last.text, importedName: last.text, specifier: prefix }]
@@ -1116,6 +1249,14 @@ function matchDefinition(node: SyntaxNode, definitions: readonly DefinitionRule[
  * computed or parenthesized callee, for instance).
  */
 function calleeName(callee: SyntaxNode): string | undefined {
+  // Solidity wraps nested callee expressions in an `expression` node (for example a call-options
+  // `struct_expression`'s `type` field); unwrap it and resolve the inner expression normally.
+  if (callee.type === 'expression') {
+    const inner = namedChildren(callee)[0]
+    /* v8 ignore next */
+    if (inner === undefined) return undefined
+    return calleeName(inner)
+  }
   // Rust's turbofish call (`collect::<Vec<_>>()`) wraps the real callee expression in its own
   // `generic_function` node, pairing a `function` field with a sibling `type_arguments` field for the
   // explicit generics — unwrap to the inner expression and resolve it the same way as any other call.
@@ -1502,19 +1643,14 @@ function cIncludeImports(node: SyntaxNode): RawImport[] {
  * @returns the single import binding this directive introduces.
  */
 function csharpUsingImports(node: SyntaxNode): RawImport[] {
-  const children = namedChildren(node)
-  const alias = children.find(child => child.type === 'name_equals')
-  const path = children.find(child => child.type === 'identifier' || child.type === 'qualified_name')
+  const alias = node.childForFieldName('name')
+  const path = namedChildren(node).find(child => (child.type === 'identifier' || child.type === 'qualified_name')
+    && (alias === null || !child.equals(alias)))
   // `using_directive` always wraps a dotted path per the grammar (a bare `using;` does not parse); the
   // undefined case only satisfies `Array.prototype.find`'s general return type.
   /* v8 ignore next */
   if (path === undefined) return []
-  const specifier = path.text
-  // The grammar's `name_equals` rule always wraps exactly one `identifier`; the fallback only satisfies
-  // `namedChildren`'s general array-access return type.
-  /* v8 ignore next */
-  const localName = alias === undefined ? '' : (namedChildren(alias)[0]?.text ?? '')
-  return [{ localName, importedName: '*', specifier }]
+  return [{ localName: alias?.text ?? '', importedName: '*', specifier: path.text }]
 }
 
 /**
@@ -1538,11 +1674,8 @@ function phpUseClauseBinding(clause: SyntaxNode): { readonly importedName: strin
   // satisfies `Array.prototype.at`'s general return type.
   /* v8 ignore next */
   const importedName = target.type === 'qualified_name' ? (namedChildren(target).at(-1)?.text ?? specifier) : specifier
-  const alias = namedChildren(clause).find(child => child.type === 'namespace_aliasing_clause')
-  // The grammar's `namespace_aliasing_clause` rule always wraps exactly one `name`; the fallback only
-  // satisfies `namedChildren`'s general array-access return type.
-  /* v8 ignore next */
-  const localName = alias === undefined ? importedName : (namedChildren(alias)[0]?.text ?? importedName)
+  const alias = clause.childForFieldName('alias')
+  const localName = alias?.text ?? importedName
   return { importedName, localName, specifier }
 }
 
@@ -1566,22 +1699,14 @@ function phpImports(node: SyntaxNode): RawImport[] {
     /* v8 ignore next */
     const prefixText = prefix?.text ?? ''
     return namedChildren(group)
-      .filter(child => child.type === 'namespace_use_group_clause')
+      .filter(child => child.type === 'namespace_use_clause')
       .map((clause) => {
-        // A group clause's own name is always a bare `namespace_name` (itself wrapping a single `name`
-        // token, even for a single-segment clause) — never a `qualified_name`, since the shared prefix
-        // already carries every segment before it. Verified against a real parse, not guessed.
-        const nameNode = namedChildren(clause).find(child => child.type === 'namespace_name')
-        // The grammar always binds one per `namespace_use_group_clause`; the undefined case only
-        // satisfies `Array.prototype.find`'s general return type.
-        /* v8 ignore next */
-        const segment = nameNode?.text ?? ''
-        const alias = namedChildren(clause).find(child => child.type === 'namespace_aliasing_clause')
-        // The grammar's `namespace_aliasing_clause` rule always wraps exactly one `name`; the fallback
-        // only satisfies `namedChildren`'s general array-access return type.
-        /* v8 ignore next */
-        const localName = alias === undefined ? segment : (namedChildren(alias)[0]?.text ?? segment)
-        return { localName, importedName: segment, specifier: `${prefixText}\\${segment}` }
+        const binding = phpUseClauseBinding(clause)
+        return {
+          localName: binding.localName,
+          importedName: binding.importedName,
+          specifier: `${prefixText}\\${binding.specifier}`,
+        }
       })
   }
   return namedChildren(node)
@@ -1918,18 +2043,18 @@ function rustTraitHeritage(node: SyntaxNode, sourceKey: string): RawHeritageRef[
  */
 function scalaHeritage(node: SyntaxNode, sourceKey: string): RawHeritageRef[] {
   const extendsClause = node.childForFieldName('extend')
-  const type = extendsClause === null ? null : extendsClause.childForFieldName('type')
-  if (type === null) return []
-  if (type.type !== 'compound_type') {
-    return isHeritageName(type) ? [{ sourceKey, targetName: type.text, relation: 'extends' }] : []
+  if (extendsClause === null) return []
+  const types: SyntaxNode[] = []
+  for (let index = 0; index < extendsClause.childCount; index += 1) {
+    if (extendsClause.fieldNameForChild(index) !== 'type') continue
+    types.push(extendsClause.child(index) as SyntaxNode)
   }
-  const base = type.childForFieldName('base')
   const refs: RawHeritageRef[] = []
-  if (base !== null && isHeritageName(base)) refs.push({ sourceKey, targetName: base.text, relation: 'extends' })
-  for (const mixin of namedChildren(type)) {
-    if (base !== null && mixin.equals(base)) continue
-    if (isHeritageName(mixin)) refs.push({ sourceKey, targetName: mixin.text, relation: 'implements' })
-  }
+  types.forEach((type, index) => {
+    if (isHeritageName(type)) {
+      refs.push({ sourceKey, targetName: type.text, relation: index === 0 ? 'extends' : 'implements' })
+    }
+  })
   return refs
 }
 
@@ -2314,10 +2439,14 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
             : hasKeywordChild(node, 'static'),
           isAbstract: declarationIsAbstract(node, spec.language),
           visibility: declarationVisibility(node, spec.language),
-          signature: ecmascriptSignature(node, spec.language),
-          docstring: ecmascriptDocstring(node, spec.language),
+          signature: spec.language === 'java' ? javaSignature(node) : ecmascriptSignature(node, spec.language),
+          docstring: spec.language === 'java' ? javaDocstring(node) : ecmascriptDocstring(node, spec.language),
           typeParameters: ecmascriptTypeParameters(node, spec.language),
-          decorators: pythonDecorators(node, spec.language),
+          decorators: spec.language === 'java' ? javaDecorators(node) : pythonDecorators(node, spec.language),
+          ...(() => {
+            const parameterCount = declarationParameterCount(node, spec.language)
+            return parameterCount === undefined ? {} : { parameterCount }
+          })(),
         })
         heritage.push(...extractHeritage(node, kind, key, spec.language))
         containerNames.push(nameNode.text)
@@ -2361,6 +2490,19 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
       } else if (node.type === 'type_identifier') {
         recordTypeReference(node)
       }
+    } else if (spec.language === 'java') {
+      if (node.type === 'object_creation_expression') {
+        const type = node.childForFieldName('type') as SyntaxNode
+        const nameNode = javaTypeNameNode(type) as SyntaxNode
+        instantiations.push({
+          sourceKey: containerKeys[containerKeys.length - 1]!,
+          calleeName: nameNode.text,
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+        })
+      } else if (node.type === 'type_identifier') {
+        recordJavaTypeReference(node)
+      }
     }
 
     if (spec.callTypes.includes(node.type)) {
@@ -2377,9 +2519,16 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
       // expression) resolves to a node; the `?? null` fallback exists only to match
       // `childForFieldName`'s `Node | null` shape for the other languages' branch below, not a case seen.
       /* v8 ignore next 2 */
-      const callee = spec.language === 'kotlin' ? kotlinCallee(node) ?? null
+      let callee = spec.language === 'kotlin' ? kotlinCallee(node) ?? null
         : spec.language === 'swift' ? swiftCallee(node) ?? null
         : node.childForFieldName(calleeField)
+      // Solidity's grammar wraps every callee expression in an `expression` node. Unwrap that one
+      // layer so the name and bare-vs-member checks below see the identifier, member_expression,
+      // new_expression, or struct_expression directly.
+      if (spec.language === 'solidity' && callee?.type === 'expression') {
+        /* v8 ignore next */
+        callee = namedChildren(callee)[0] ?? null
+      }
       /* v8 ignore next */
       const name = callee === null ? undefined : calleeName(callee)
       if (name !== undefined && (bashFunctions === undefined || bashFunctions.has(name))) {
@@ -2397,6 +2546,7 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
           || (spec.language === 'solidity' && callee?.type === 'new_expression')
           || callee?.type === 'value_identifier'
           || ((spec.language === 'kotlin' || spec.language === 'swift') && namedChildren(node)[0]?.type === 'simple_identifier')
+        const receiverName = callReceiverName(node, callee as SyntaxNode, spec.language)
         calls.push({
           callerKey: containerKeys[containerKeys.length - 1] ?? null,
           calleeName: name,
@@ -2417,6 +2567,11 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
           // callee; no other call-type node in LANGUAGE_TABLE binds a field named `receiver`. Verified
           // against a real parse, not guessed.
           isMemberCall: !isBareCallee || node.childForFieldName('object') !== null || node.childForFieldName('scope') !== null || node.childForFieldName('receiver') !== null,
+          ...(receiverName === undefined ? {} : { receiverName }),
+          ...(() => {
+            const argumentCount = callArgumentCount(node, spec.language)
+            return argumentCount === undefined ? {} : { argumentCount }
+          })(),
         })
       }
     }
@@ -2450,6 +2605,30 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
     for (const child of namedChildren(node)) visit(child)
     if (ownTypeParams.length > 0) typeParamScopes.pop()
     if (entersBareFunctionScope) scopeKinds.pop()
+  }
+
+  /** Record one Java `type_identifier` as a type reference unless it is a heritage clause
+   * (already an edge), a type-parameter declaration name, an instantiated class name, or a
+   * non-final segment of a scoped type name. */
+  function recordJavaTypeReference(node: SyntaxNode): void {
+    if (isJavaInstantiationTypeName(node)) return
+    const parent = node.parent
+    /* v8 ignore next -- a type_identifier visited from the tree root always has a parent */
+    if (parent === null) return
+    if (parent.type === 'type_parameter' && sameSpan(namedChildren(parent)[0] as SyntaxNode, node)) return
+    let outermost = node
+    while (outermost.parent?.type === 'scoped_type_identifier') outermost = outermost.parent
+    if (outermost !== node && !sameSpan(namedChildren(outermost).at(-1) as SyntaxNode, node)) return
+    for (let ancestor: SyntaxNode | null = parent; ancestor !== null; ancestor = ancestor.parent) {
+      if (ancestor.type === 'superclass' || ancestor.type === 'super_interfaces' || ancestor.type === 'extends_interfaces') return
+    }
+    typeReferences.push({
+      sourceKey: containerKeys[containerKeys.length - 1]!,
+      targetName: node.text,
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+      relation: 'references',
+    })
   }
 
   /** Record one ECMAScript `type_identifier` as a type reference unless it is a name being declared,

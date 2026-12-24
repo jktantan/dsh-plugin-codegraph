@@ -17,7 +17,8 @@ import type { CachedFile, ParseCacheFileSystem } from './cache.ts'
 import { createParser } from './grammar.ts'
 import { extractFile } from './extract.ts'
 import type { FileExtraction } from './extract.ts'
-import { extractVueFile } from './vue.ts'
+import { extractVueFile, extractVueTemplate, mergeVueScriptExtractions, scanVueScriptBlocks } from './vue.ts'
+import type { VueScriptScan } from './vue.ts'
 import { loadGitignore, matchesGitignore } from './gitignore.ts'
 import type { GitignoreRule } from './gitignore.ts'
 import { languageFor } from './languages.ts'
@@ -55,7 +56,9 @@ export function isExcluded(
  * exact escape hatch. `'rust'` prefers the native addon. `'auto'` is `'rust'` when the artifact loads
  * and `'js'` otherwise, which is what a deployment wants: the faster path when it exists, never a
  * failure when it does not. In both non-`'js'` modes a language the addon does not handle — and any
- * single file it declines — is still parsed by `extractFile`.
+ * single file it declines — is still parsed by `extractFile`. Vue SFCs are native-capable through
+ * their script blocks: the scanner and coordinate remapping stay in JS, and every block is sent as
+ * its own ECMAScript input. One declined block falls the whole SFC back to `extractVueFile`.
  */
 export type EngineMode = 'auto' | 'js' | 'rust'
 
@@ -413,6 +416,48 @@ function extractedFile(file: PendingFile, extraction: FileExtraction, parseError
   }
 }
 
+/** One Vue SFC's native plan: its scan plus the synthetic input paths sent for each script block. */
+interface VueRustPlan {
+  readonly scan: VueScriptScan
+  readonly blocks: readonly { readonly index: number; readonly key: string }[]
+}
+
+/** The native inputs for one pending batch, plus how to reassemble each Vue file's blocks. */
+interface PreparedRustInputs {
+  readonly inputs: readonly RustExtractInput[]
+  readonly vuePlans: ReadonlyMap<string, VueRustPlan>
+}
+
+/**
+ * Turn pending files into native inputs. Ordinary files are forwarded unchanged; a Vue SFC is
+ * scanned in JS and each supported script block is sent as its own virtual ECMAScript input, so the
+ * addon's existing four grammars accelerate Vue without any Vue-specific Rust code. A NUL separator
+ * cannot occur in a real workspace path, so virtual block keys never collide with a file path.
+ * @param pending - the files waiting for extraction.
+ * @returns the inputs to offer the addon and the plans needed to merge Vue answers back.
+ */
+function prepareRustInputs(pending: readonly PendingFile[]): PreparedRustInputs {
+  const inputs: RustExtractInput[] = []
+  const vuePlans = new Map<string, VueRustPlan>()
+  for (const file of pending) {
+    if (file.spec.scriptLanguages === undefined) {
+      inputs.push(toRustInput(file))
+      continue
+    }
+    const scan = scanVueScriptBlocks(file.text)
+    const blocks: { readonly index: number; readonly key: string }[] = []
+    for (const [index, block] of scan.blocks.entries()) {
+      const language = file.spec.scriptLanguages[block.lang]
+      if (language === undefined) continue
+      const key = `${file.path}\u0000vue:${index}`
+      blocks.push({ index, key })
+      inputs.push({ path: key, language, text: block.content })
+    }
+    vuePlans.set(file.path, { scan, blocks })
+  }
+  return { inputs, vuePlans }
+}
+
 /**
  * Extract every pending file, native engine first and `extractFile` for whatever it did not answer
  * for, returning the results in the order they were given.
@@ -451,26 +496,54 @@ async function extractPending(
     return { files, engine: { requested, actual: 'js', nativeFiles: 0, fallback } }
   }
   // Every pending file is offered to the engine, including the languages it does not handle: it drops
-  // those itself (`RUST_LANGUAGES`), so the walk never keeps a second copy of that list in sync.
+  // those itself (`RUST_LANGUAGES`), so the walk never keeps a second copy of that list in sync. Vue
+  // SFCs are expanded into their script blocks first; a block whose language the addon cannot handle
+  // stays unanswered and makes the whole SFC fall back to JS, which keeps error recovery in one place.
   const diagnostics: RustExtractionDiagnostics = {}
-  const rusted = engine === undefined
-    ? new Map<string, FileExtraction>()
-    : await extractWithRust(pending.map(toRustInput), engine, diagnostics) ?? new Map<string, FileExtraction>()
+  let rusted = new Map<string, FileExtraction>()
+  let vuePlans: ReadonlyMap<string, VueRustPlan> = new Map()
+  if (engine !== undefined) {
+    const prepared = prepareRustInputs(pending)
+    vuePlans = prepared.vuePlans
+    rusted = await extractWithRust(prepared.inputs, engine, diagnostics) ?? new Map<string, FileExtraction>()
+  }
   const extracted = new Array<ExtractedFile>(pending.length)
   const fallbackEntries: { readonly index: number; readonly file: PendingFile }[] = []
   let nativeFiles = 0
   for (const [index, file] of pending.entries()) {
-    const extraction = rusted.get(file.path)
+    let extraction = rusted.get(file.path)
+    const plan = vuePlans.get(file.path)
+    if (extraction === undefined && plan !== undefined) {
+      const parts = new Map<number, FileExtraction>()
+      let complete = true
+      for (const block of plan.blocks) {
+        const part = rusted.get(block.key)
+        if (part === undefined) {
+          complete = false
+          break
+        }
+        parts.set(block.index, part)
+      }
+      if (complete) {
+        extraction = mergeVueScriptExtractions(plan.scan, parts)
+        extractVueTemplate(file.text, extraction)
+      }
+    }
     // A hit is the addon's extraction; a miss is this one path falling back, for any of the reasons
     // `rust-engine.ts` documents — never a reason to distrust the batch. Each miss is attributed to
     // exactly one cause so the status sidecar can tell a missing binary from a declined file.
     if (extraction !== undefined) {
       nativeFiles++
-      extracted[index] = extractedFile(file, extraction)
+      // A native Vue hit can still have malformed markup outside its script blocks; the scanner's
+      // flag is the only parse-error source left, since the addon declines every errored script.
+      extracted[index] = extractedFile(file, extraction, plan?.scan.malformed === true)
       continue
     }
     fallbackEntries.push({ index, file })
-    if (!RUST_LANGUAGES.includes(file.language)) fallback.unsupportedLanguage++
+    // A Vue SFC is native-capable as a container even though its own language label never reaches
+    // the addon: its script blocks do. Only a language outside both paths is unsupported.
+    const nativeCapable = RUST_LANGUAGES.includes(file.language) || file.spec.scriptLanguages !== undefined
+    if (!nativeCapable) fallback.unsupportedLanguage++
     else if (engine === undefined) fallback.unavailable++
     else if (diagnostics.failure === 'call-failed') fallback.callFailed++
     else if (diagnostics.failure === 'invalid-response') fallback.invalidResponse++

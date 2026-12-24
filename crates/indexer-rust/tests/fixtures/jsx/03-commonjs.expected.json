@@ -38,7 +38,8 @@
       "signature": "function Widget()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     },
     {
       "key": "6:0",
@@ -58,7 +59,8 @@
       "signature": "function helper()",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 0
     }
   ],
   "calls": [
@@ -67,14 +69,16 @@
       "calleeName": "require",
       "line": 1,
       "column": 14,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "6:0",
       "calleeName": "Widget",
       "line": 7,
       "column": 27,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 0
     }
   ],
   "imports": [

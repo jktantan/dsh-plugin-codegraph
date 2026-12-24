@@ -1,0 +1,40 @@
+{
+  "definitions": [
+    {
+      "key": "2:0",
+      "parentKey": null,
+      "kind": "class",
+      "name": "Uses",
+      "container": [],
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 13,
+      "isExported": false,
+      "isAsync": false,
+      "isStatic": false,
+      "isAbstract": false,
+      "visibility": null,
+      "signature": "class Uses",
+      "docstring": null,
+      "typeParameters": [],
+      "decorators": []
+    }
+  ],
+  "calls": [],
+  "imports": [
+    {
+      "localName": "Foo",
+      "importedName": "*",
+      "specifier": "Foo"
+    },
+    {
+      "localName": "",
+      "importedName": "*",
+      "specifier": "java.lang.Math"
+    }
+  ],
+  "heritage": [],
+  "instantiations": [],
+  "typeReferences": []
+}

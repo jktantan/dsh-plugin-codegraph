@@ -1,6 +1,8 @@
 /**
  * The optional Rust extraction engine: a native addon built from `crates/indexer-rust`, used in place
- * of this package's own `extractFile` for the four ECMAScript-family grammars.
+ * of this package's own `extractFile` for the four ECMAScript-family grammars and Java. Vue SFCs ride the
+ * same path: `walk.ts` scans their script blocks in JS and sends each block as one of these four
+ * languages, then remaps the merged extraction back to the original `.vue` coordinates.
  *
  * Everything here is optional by construction. The addon is a build artifact — this package's `files`
  * list does not ship it, and a deployment without a Rust toolchain has no reason to produce one — so a
@@ -19,8 +21,8 @@ import { fileURLToPath } from 'node:url'
 import type { FileExtraction } from './extract.ts'
 import { LANGUAGE_TABLE } from './languages.ts'
 
-/** Seam language labels the addon extracts. Every other language is left to `extractFile`. */
-export const RUST_LANGUAGES: readonly string[] = ['typescript', 'tsx', 'javascript', 'jsx']
+/** Seam language labels the addon extracts. Vue script blocks are sent under these labels by `walk.ts`; every other language is left to `extractFile`. */
+export const RUST_LANGUAGES: readonly string[] = ['typescript', 'tsx', 'javascript', 'jsx', 'java']
 
 /**
  * Files handed to one addon call. The addon parses a batch across every core it can, so a large batch

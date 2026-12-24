@@ -27,7 +27,7 @@ import type { ExtractedFile } from './resolve.ts'
  * entry would otherwise be reused as if it were current, and the graph would silently keep the old
  * shape.
  */
-export const EXTRACTION_CACHE_VERSION = 3
+export const EXTRACTION_CACHE_VERSION = 7
 
 /** Path of the parse cache in the current layout. Use {@link graphPaths} for a real workspace. */
 export { EXTRACTION_CACHE_RELATIVE_PATH }

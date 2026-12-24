@@ -36,7 +36,7 @@ await check('empty batch answers an empty result list plus supported languages',
     throw new Error(`unexpected top-level keys ${JSON.stringify(Object.keys(answer))}`)
   }
   if (answer.results.length !== 0) throw new Error('expected no results')
-  if (!isDeepStrictEqual(answer.supported, ['typescript', 'tsx', 'javascript', 'jsx'])) {
+  if (!isDeepStrictEqual(answer.supported, ['typescript', 'tsx', 'javascript', 'jsx', 'java'])) {
     throw new Error(`unexpected supported ${JSON.stringify(answer.supported)}`)
   }
 })
@@ -94,7 +94,7 @@ await check('a file whose parse has errors is omitted so the JS side can fall ba
   if (!isDeepStrictEqual(paths, ['ok.ts'])) {
     throw new Error(`unexpected results ${JSON.stringify(paths)}; the broken file must be omitted`)
   }
-  if (!isDeepStrictEqual(answer.supported, ['typescript', 'tsx', 'javascript', 'jsx'])) {
+  if (!isDeepStrictEqual(answer.supported, ['typescript', 'tsx', 'javascript', 'jsx', 'java'])) {
     throw new Error('omitting a file must not change the supported language list')
   }
 })

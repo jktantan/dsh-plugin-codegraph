@@ -220,15 +220,16 @@ export interface LanguageSpec {
   readonly language: string
   /** File extensions routed to this grammar, each including the leading dot. */
   readonly extensions: readonly string[]
-  /** The `tree-sitter-wasms` package-relative wasm file this grammar loads from, unless {@link vendoredWasmPath} overrides it. Absent for a container language (Vue) whose embedded scripts are parsed with other grammars. */
+  /** The wasm file name for this grammar; every standalone grammar ships it at `grammars/<wasmFile>` via {@link vendoredWasmPath}. Absent for a container language (Vue) whose embedded scripts are parsed with other grammars. */
   readonly wasmFile?: string
   /**
-   * Present when this grammar ships its own wasm in this package instead of loading the one above
-   * from `tree-sitter-wasms` — a package-root-relative path resolved from this module's URL (`src/`
-   * at test time, `lib/` after build, both one level below the package root). Lua and Bash avoid
-   * broken upstream binaries; TypeScript, TSX, JavaScript and JSX must match the grammar versions
-   * compiled into the Rust addon so both engines parse and recover identically. See the
-   * `grammars/*.PROVENANCE.md` files for the measured reasons and checksums.
+   * Present for every standalone grammar: the package-root-relative wasm path, resolved from this
+   * module's URL (`src/` at test time, `lib/` after build, both one level below the package root).
+   * Lua and Bash keep upstream release assets that avoid broken older binaries; TypeScript, TSX,
+   * JavaScript and JSX match the grammar versions compiled into the Rust addon so both engines parse
+   * and recover identically. The remaining languages are copied from the `tree-sitter-wasm` devDependency
+   * into `grammars/` by `scripts/vendor-grammars.mjs`. See the `grammars/*.PROVENANCE.md` files for
+   * sources and checksums.
    */
   readonly vendoredWasmPath?: string
   /**
@@ -361,8 +362,8 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
   {
     language: 'jsx',
     extensions: ['.jsx'],
-    // The plain JavaScript grammar already parses JSX syntax; tree-sitter-wasms ships no separate
-    // "jsx" binary, only distinct typescript/tsx binaries.
+    // The plain JavaScript grammar already parses JSX syntax; there is no separate "jsx" binary,
+    // only distinct typescript/tsx binaries.
     wasmFile: 'tree-sitter-javascript.wasm',
     vendoredWasmPath: 'grammars/tree-sitter-javascript.wasm',
     definitions: JAVASCRIPT_DEFINITIONS,
@@ -375,6 +376,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'python',
     extensions: ['.py', '.pyi'],
     wasmFile: 'tree-sitter-python.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-python.wasm',
     definitions: [
       { nodeType: 'function_definition', kind: 'function', nameField: 'name' },
       { nodeType: 'class_definition', kind: 'class', nameField: 'name' },
@@ -392,6 +394,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'go',
     extensions: ['.go'],
     wasmFile: 'tree-sitter-go.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-go.wasm',
     definitions: [
       { nodeType: 'function_declaration', kind: 'function', nameField: 'name' },
       { nodeType: 'method_declaration', kind: 'method', nameField: 'name' },
@@ -411,7 +414,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
       // name — has no child bound to the `name` field at all, so `matchDefinition`'s name-arity check
       // already excludes it without a dedicated rule; verified against a real parse, not guessed.
       { nodeType: 'field_declaration', kind: 'field', nameField: 'name' },
-      { nodeType: 'method_spec', kind: 'method', nameField: 'name' },
+      { nodeType: 'method_elem', kind: 'method', nameField: 'name' },
     ],
     callTypes: ['call_expression'],
     callFunctionField: 'function',
@@ -424,6 +427,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'java',
     extensions: ['.java'],
     wasmFile: 'tree-sitter-java.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-java.wasm',
     definitions: [
       { nodeType: 'class_declaration', kind: 'class', nameField: 'name' },
       // A record has no dedicated seam kind — `class` is the closest existing fit for a concrete type
@@ -464,6 +468,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'c',
     extensions: ['.c', '.h'],
     wasmFile: 'tree-sitter-c.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-c.wasm',
     definitions: [
       // No dedicated `union` seam kind exists; `struct` is the closest existing fit for a
       // concrete-layout aggregate type, matching Java's record→`class` precedent.
@@ -497,6 +502,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'cpp',
     extensions: ['.cpp', '.cc', '.cxx', '.hpp', '.hh', '.hxx'],
     wasmFile: 'tree-sitter-cpp.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-cpp.wasm',
     definitions: [
       { nodeType: 'class_specifier', kind: 'class', nameField: 'name' },
       { nodeType: 'struct_specifier', kind: 'struct', nameField: 'name' },
@@ -528,6 +534,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'csharp',
     extensions: ['.cs'],
     wasmFile: 'tree-sitter-c_sharp.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-c_sharp.wasm',
     definitions: [
       { nodeType: 'class_declaration', kind: 'class', nameField: 'name' },
       { nodeType: 'struct_declaration', kind: 'struct', nameField: 'name' },
@@ -561,6 +568,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'php',
     extensions: ['.php'],
     wasmFile: 'tree-sitter-php.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-php.wasm',
     definitions: [
       { nodeType: 'function_definition', kind: 'function', nameField: 'name' },
       { nodeType: 'method_declaration', kind: 'method', nameField: 'name' },
@@ -592,7 +600,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
         nodeType: 'assignment_expression',
         kind: 'function',
         nameField: PHP_ELEMENT_NAME_FIELD,
-        value: { field: 'right', types: ['anonymous_function_creation_expression', 'arrow_function'] },
+        value: { field: 'right', types: ['anonymous_function', 'arrow_function'] },
       },
     ],
     callTypes: ['function_call_expression', 'member_call_expression', 'scoped_call_expression'],
@@ -604,12 +612,13 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     // A closure's block body (`function () { ... }`) can contain a statement, so it must flip scope like
     // JS's `function_expression`; an arrow function's body is always a single expression (like Python's
     // `lambda`, never a block), so it is omitted, matching that same precedent.
-    bareFunctionScopeTypes: ['anonymous_function_creation_expression'],
+    bareFunctionScopeTypes: ['anonymous_function'],
   },
   {
     language: 'rust',
     extensions: ['.rs'],
     wasmFile: 'tree-sitter-rust.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-rust.wasm',
     definitions: [
       { nodeType: 'struct_item', kind: 'struct', nameField: 'name' },
       // No dedicated `union` seam kind exists; `struct` is the closest existing fit, matching C/C++'s
@@ -664,6 +673,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'ruby',
     extensions: ['.rb'],
     wasmFile: 'tree-sitter-ruby.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-ruby.wasm',
     definitions: [
       // Every `def` — top-level, module-level, or inside a class body — defines a method (a top-level
       // `def` becomes a private instance method of `Object`), so this package uses kind `method`
@@ -722,6 +732,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'zig',
     extensions: ['.zig'],
     wasmFile: 'tree-sitter-zig.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-zig.wasm',
     definitions: [
       // A method is a `function_declaration` directly inside a struct/enum/union's own body — the same
       // node type a free function uses (Zig draws no separate node type the way most languages with a
@@ -781,6 +792,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'kotlin',
     extensions: ['.kt', '.kts'],
     wasmFile: 'tree-sitter-kotlin.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-kotlin.wasm',
     definitions: [
       // Kotlin's grammar gives `class`/`interface`/`enum class` the very same `class_declaration` node
       // type, distinguished only by a bare `interface`/`enum` keyword among its own children (`interface
@@ -826,6 +838,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'swift',
     extensions: ['.swift'],
     wasmFile: 'tree-sitter-swift.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-swift.wasm',
     definitions: [
       // `struct`/`class`/`enum` all share this one node type, distinguished by a `declaration_kind`
       // field whose value node's own type is directly `struct`/`class`/`enum` (an unusual but verified
@@ -885,6 +898,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'dart',
     extensions: ['.dart'],
     wasmFile: 'tree-sitter-dart.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-dart.wasm',
     definitions: [
       { nodeType: 'class_definition', kind: 'class', nameField: 'name' },
       // A method's `function_signature` sits directly inside a `method_signature` wrapper; an abstract
@@ -937,6 +951,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'scala',
     extensions: ['.scala', '.sc'],
     wasmFile: 'tree-sitter-scala.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-scala.wasm',
     definitions: [
       { nodeType: 'class_definition', kind: 'class', nameField: 'name' },
       // A singleton `object` has no dedicated seam kind of its own; `class` is the closest existing fit —
@@ -1035,6 +1050,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'solidity',
     extensions: ['.sol'],
     wasmFile: 'tree-sitter-solidity.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-solidity.wasm',
     definitions: [
       // Solidity has no separate class keyword: a contract is its class-like type, and an interface
       // is an interface. Mapping contracts to `class` and interfaces to `interface` keeps both in
@@ -1045,12 +1061,12 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
       { nodeType: 'interface_declaration', kind: 'interface', nameField: 'name' },
       { nodeType: 'library_declaration', kind: 'namespace', nameField: 'name' },
       { nodeType: 'struct_declaration', kind: 'struct', nameField: 'name' },
-      { nodeType: 'struct_member', kind: 'field', nameField: 'name', parentType: 'struct_declaration' },
+      { nodeType: 'struct_member', kind: 'field', nameField: 'name', parentType: 'struct_body' },
       { nodeType: 'enum_declaration', kind: 'enum', nameField: 'name' },
       // An `enum_value` has no children or fields at all: its own text is the member name, so
       // SELF_NAME_FIELD records it directly. Only the plain `Red` form is supported by this grammar;
       // an explicit value (`Red = 2`) leaves an ERROR node in the recovered tree and is skipped.
-      { nodeType: 'enum_value', kind: 'enum_member', nameField: SELF_NAME_FIELD, parentType: 'enum_declaration' },
+      { nodeType: 'enum_value', kind: 'enum_member', nameField: SELF_NAME_FIELD, parentType: 'enum_body' },
       { nodeType: 'event_definition', kind: 'event', nameField: 'name' },
       { nodeType: 'error_declaration', kind: 'error', nameField: 'name' },
       { nodeType: 'modifier_definition', kind: 'modifier', nameField: 'name', parentType: 'contract_body' },
@@ -1123,9 +1139,9 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
   {
     language: 'vue',
     extensions: ['.vue'],
-    // Vue is a container: there is no tree-sitter-vue.wasm in tree-sitter-wasms@0.1.13. The SFC
-    // scanner in vue.ts finds its script blocks and parses each with the ordinary ECMAScript/TypeScript
-    // grammar named here, then maps every position back to the .vue file. Template and style blocks
+    // Vue is a container: the vendored grammar set has no standalone Vue grammar. The SFC scanner in
+    // vue.ts finds its script blocks and parses each with the ordinary ECMAScript/TypeScript grammar
+    // named here, then maps every position back to the .vue file. Template and style blocks
     // are deliberately not indexed; they contain no declarations this package's core operations use.
     scriptLanguages: {
       '': 'javascript',
@@ -1145,12 +1161,11 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
   {
     language: 'rescript',
     extensions: ['.res', '.resi'],
-    // The bundled tree-sitter-wasms@0.1.13 build is ABI 14 and parses valid ReScript repeatedly
-    // across a cached Language. The grammar has a newline-sensitive top-level error shape: a final
-    // declaration without a trailing newline can carry an ERROR node (`parseError` true); the file is
-    // indexed as-is rather than rewriting its text. Upstream grammar: rescript-lang/tree-sitter-rescript
-    // commit 6376fa028f31aa4e26ca2c8f007e322cd2a5eb4a (MIT); see grammars/tree-sitter-rescript.LICENSE.md.
+    // Vendored from tree-sitter-wasm@2.0.5 (ABI 15; see grammars/tree-sitter-wasm.PROVENANCE.md).
+    // The newer grammar parses the probed top-level `let x = 1` shape with or without a trailing
+    // newline; source text is still passed through unchanged and parse errors use the normal path.
     wasmFile: 'tree-sitter-rescript.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-rescript.wasm',
     definitions: [
       // `module Foo = {...}` and `module type S = {...}` both wrap their declared module_identifier in
       // `name`. `scopeRestricted` keeps a local module declared inside a function body out of the

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 use tree_sitter::{Node, Tree};
 
-use crate::languages::{is_supported, LanguageSpec};
+use crate::languages::{is_ecmascript, LanguageSpec};
 use crate::rules::{self, SourceText};
 
 /// One declaration this file introduces, before cross-file resolution.
@@ -39,6 +39,8 @@ pub struct RawDefinition {
     pub docstring: Option<String>,
     pub type_parameters: Vec<String>,
     pub decorators: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_count: Option<usize>,
 }
 
 /// One call site this file contains, before callee resolution.
@@ -50,6 +52,10 @@ pub struct RawCall {
     pub line: usize,
     pub column: usize,
     pub is_member_call: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_count: Option<usize>,
 }
 
 /// One import binding this file introduces.
@@ -123,11 +129,6 @@ enum ScopeKind {
     Module,
     Class,
     Other,
-}
-
-/// The four ECMAScript language labels the addon supports.
-fn is_ecmascript(language: &str) -> bool {
-    matches!(language, "typescript" | "tsx" | "javascript" | "jsx")
 }
 
 /// Whether two syntax nodes cover the exact same source span.
@@ -320,24 +321,209 @@ fn ecmascript_docstring(source: &SourceText, node: &Node, language: &str) -> Opt
     clean_doc_comment(text)
 }
 
-/// Explicit visibility keyword on an ECMAScript declaration, or `None`.
+/// Explicit visibility keyword on a declaration, per language's own modifier shape.
 fn declaration_visibility(source: &SourceText, node: &Node, language: &str) -> Option<String> {
-    if !is_ecmascript(language) {
-        return None;
+    if is_ecmascript(language) {
+        return rules::named_children(node)
+            .into_iter()
+            .find(|child| child.kind() == "accessibility_modifier")
+            .map(|child| source.node_text(&child).to_string());
     }
-    rules::named_children(node)
-        .into_iter()
-        .find(|child| child.kind() == "accessibility_modifier")
-        .map(|child| source.node_text(&child).to_string())
+    if language == "java" {
+        for keyword in ["private", "protected", "public"] {
+            if rules::java_has_modifier(source, node, keyword) {
+                return Some(keyword.to_string());
+            }
+        }
+    }
+    None
 }
 
-/// Whether an ECMAScript declaration carries an explicit `abstract` marker.
-fn declaration_is_abstract(source: &SourceText, node: &Node) -> bool {
+/// Whether a declaration carries an explicit `abstract` marker in its language's
+/// modifier shape. Java nests the keyword in its `modifiers` child.
+fn declaration_is_abstract(source: &SourceText, node: &Node, language: &str) -> bool {
     node.kind().starts_with("abstract_")
         || rules::has_keyword_child(source, node, "abstract")
         || rules::named_children(node)
             .iter()
             .any(|child| source.node_text(child) == "abstract")
+        || (language == "java" && rules::java_has_modifier(source, node, "abstract"))
+}
+
+/// Whether a declaration carries `static`: Java wraps it in `modifiers`, while
+/// ECMAScript puts the keyword directly on the declaration.
+fn declaration_is_static(source: &SourceText, node: &Node, language: &str) -> bool {
+    if language == "java" {
+        return rules::java_has_modifier(source, node, "static");
+    }
+    rules::has_keyword_child(source, node, "static")
+}
+
+/// Argument count for ECMAScript/Java calls, used to disambiguate overloads by arity.
+fn call_argument_count(node: &Node, language: &str) -> Option<usize> {
+    if !is_ecmascript(language) && language != "java" {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    Some(rules::named_children(&args).len())
+}
+
+/// Declared parameter count for ECMAScript/Java callable definitions.
+fn declaration_parameter_count(node: &Node, language: &str) -> Option<usize> {
+    if language == "java" {
+        if node.kind() != "method_declaration" && node.kind() != "constructor_declaration" {
+            return None;
+        }
+        let params = node.child_by_field_name("parameters")?;
+        return Some(rules::named_children(&params).len());
+    }
+    if !is_ecmascript(language) {
+        return None;
+    }
+    if matches!(
+        node.kind(),
+        "function_declaration"
+            | "function_expression"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "arrow_function"
+    ) {
+        let params = node.child_by_field_name("parameters")?;
+        return Some(rules::named_children(&params).len());
+    }
+    if node.kind() == "variable_declarator" {
+        if let Some(value) = node.child_by_field_name("value") {
+            if matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+                let params = value.child_by_field_name("parameters")?;
+                return Some(rules::named_children(&params).len());
+            }
+        }
+    }
+    None
+}
+
+/// Declaration header text for a Java class/interface/enum/record/method/constructor: everything
+/// from the declaration start up to its `body` (or the header without the trailing `;` for an
+/// abstract/interface method). Field variable declarators have no header signature.
+fn java_signature(source: &SourceText, node: &Node) -> Option<String> {
+    if !matches!(
+        node.kind(),
+        "class_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "method_declaration"
+            | "constructor_declaration"
+    ) {
+        return None;
+    }
+    let body = node.child_by_field_name("body");
+    let end = body.map(|body| body.start_byte()).unwrap_or_else(|| node.end_byte());
+    let raw = source.text_between(node.start_byte(), end).trim();
+    let text = if body.is_none() { raw.trim_end_matches(';').trim_end() } else { raw };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Cleaned Javadoc block immediately preceding a Java type, method, constructor, or field.
+fn java_docstring(source: &SourceText, node: &Node) -> Option<String> {
+    let anchor = if node.kind() == "variable_declarator" {
+        node.parent()?
+    } else {
+        *node
+    };
+    let comment = anchor.prev_named_sibling()?;
+    if comment.kind() != "block_comment" {
+        return None;
+    }
+    let text = source.node_text(&comment);
+    if !text.starts_with("/**") {
+        return None;
+    }
+    clean_doc_comment(text)
+}
+
+/// Java annotation names applied to a declaration, in source order.
+fn java_decorators(source: &SourceText, node: &Node) -> Vec<String> {
+    let Some(modifiers) = rules::java_modifiers_node(node) else {
+        return Vec::new();
+    };
+    rules::named_children(&modifiers)
+        .into_iter()
+        .filter(|child| matches!(child.kind(), "marker_annotation" | "annotation"))
+        .filter_map(|child| {
+            child
+                .child_by_field_name("name")
+                .map(|name| source.node_text(&name).to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The receiver's simple name for a call whose receiver is statically nameable:
+/// `this`, `super`, or a bare identifier. Java puts it in
+/// `method_invocation.object`; ECMAScript wraps the callee in a `member_expression`
+/// whose `object` is the receiver. Other shapes return `None`.
+fn call_receiver_name(
+    source: &SourceText,
+    node: &Node,
+    callee: &Node,
+    language: &str,
+) -> Option<String> {
+    let receiver = if language == "java" {
+        node.child_by_field_name("object")?
+    } else if is_ecmascript(language) && callee.kind() == "member_expression" {
+        callee.child_by_field_name("object")?
+    } else {
+        return None;
+    };
+    if matches!(receiver.kind(), "this" | "super" | "identifier") {
+        Some(source.node_text(&receiver).to_string())
+    } else {
+        None
+    }
+}
+
+/// The simple type name inside a Java object-creation `type` field: a bare
+/// `type_identifier`, the base of a `generic_type` (never its type arguments), or the
+/// final segment of a `scoped_type_identifier`.
+fn java_type_name_node<'t>(node: &Node<'t>) -> Option<Node<'t>> {
+    match node.kind() {
+        "type_identifier" => Some(*node),
+        "generic_type" => rules::named_children(node)
+            .into_iter()
+            .find(|child| child.kind() != "type_arguments")
+            .and_then(|base| java_type_name_node(&base)),
+        "scoped_type_identifier" => rules::named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "type_identifier")
+            .last(),
+        _ => None,
+    }
+}
+
+/// Whether a Java `type_identifier` is part of the class being instantiated by an enclosing
+/// `object_creation_expression` (its `type` field, outside any `type_arguments`).
+fn is_java_instantiation_type_name(node: &Node) -> bool {
+    let mut current = *node;
+    let mut parent = node.parent();
+    while let Some(candidate) = parent {
+        if candidate.kind() == "type_arguments" {
+            return false;
+        }
+        if candidate.kind() == "object_creation_expression" {
+            return candidate
+                .child_by_field_name("type")
+                .map(|type_node| same_span(Some(&type_node), &current))
+                .unwrap_or(false);
+        }
+        current = candidate;
+        parent = candidate.parent();
+    }
+    false
 }
 
 struct Walker<'a> {
@@ -420,6 +606,24 @@ impl<'a> Walker<'a> {
             }
         }
 
+        if spec.language == "java" {
+            if node.kind() == "object_creation_expression" {
+                if let Some(type_node) = node.child_by_field_name("type") {
+                    if let Some(name_node) = java_type_name_node(&type_node) {
+                        let start = node.start_position();
+                        self.instantiations.push(RawInstantiation {
+                            source_key: self.container_keys.last().cloned().flatten(),
+                            callee_name: self.source.node_text(&name_node).to_string(),
+                            line: start.row + 1,
+                            column: self.source.utf16_column(start.row, start.column),
+                        });
+                    }
+                }
+            } else if node.kind() == "type_identifier" {
+                self.record_java_type_reference(node);
+            }
+        }
+
         if spec.call_types.iter().any(|kind| kind == node.kind()) {
             let field = spec
                 .call_function_field_by_type
@@ -444,17 +648,23 @@ impl<'a> Walker<'a> {
                         line: start.row + 1,
                         column: self.source.utf16_column(start.row, start.column),
                         is_member_call,
+                        receiver_name: call_receiver_name(self.source, node, &callee, &spec.language),
+                        argument_count: call_argument_count(node, &spec.language),
                     });
                 }
             }
         }
 
         if spec.import_types.iter().any(|kind| kind == node.kind()) {
-            let imports = rules::ecmascript_imports(self.source, node);
+            let imports = if spec.language == "java" {
+                rules::java_imports(self.source, node)
+            } else {
+                rules::ecmascript_imports(self.source, node)
+            };
             self.imports.extend(imports);
         }
 
-        if node.kind() == "call_expression" && is_supported(&spec.language) {
+        if node.kind() == "call_expression" && is_ecmascript(&spec.language) {
             if let Some(require_import) = rules::common_js_require_import(self.source, node) {
                 self.imports.push(require_import);
             }
@@ -503,10 +713,18 @@ impl<'a> Walker<'a> {
         let parent_key = self.container_keys.last().cloned().flatten();
         let name = self.source.node_text(name_node).to_string();
         let kind = rule.kind.clone();
-        let is_abstract = declaration_is_abstract(self.source, node);
+        let is_abstract = declaration_is_abstract(self.source, node, &spec.language);
         let visibility = declaration_visibility(self.source, node, &spec.language);
-        let signature = ecmascript_signature(self.source, node, &spec.language);
-        let docstring = ecmascript_docstring(self.source, node, &spec.language);
+        let signature = if spec.language == "java" {
+            java_signature(self.source, node)
+        } else {
+            ecmascript_signature(self.source, node, &spec.language)
+        };
+        let docstring = if spec.language == "java" {
+            java_docstring(self.source, node)
+        } else {
+            ecmascript_docstring(self.source, node, &spec.language)
+        };
         let type_parameters = ecmascript_type_parameters(self.source, node, &spec.language);
         let captured_type_params = ecmascript_type_parameter_names(self.source, node, &spec.language);
 
@@ -528,18 +746,25 @@ impl<'a> Walker<'a> {
                 &self.common_js_exports,
             ),
             is_async: rules::has_keyword_child(self.source, node, "async"),
-            is_static: rules::has_keyword_child(self.source, node, "static"),
+            is_static: declaration_is_static(self.source, node, &spec.language),
             is_abstract,
             visibility,
             signature,
             docstring,
             type_parameters,
-            decorators: Vec::new(),
+            decorators: if spec.language == "java" {
+                java_decorators(self.source, node)
+            } else {
+                Vec::new()
+            },
+            parameter_count: declaration_parameter_count(node, &spec.language),
         });
 
-        // Only `class`/`interface` are produced by the four supported specs' class-shaped
-        // rules; every other kind (enum/struct/trait/…) reports no heritage for them.
+        // Java routes class/record/interface heritage through its own helpers; the
+        // ECMAScript-family grammars keep their existing class/interface extraction.
         let heritage = match kind.as_str() {
+            "class" if spec.language == "java" => rules::java_class_heritage(self.source, node, &key),
+            "interface" if spec.language == "java" => rules::java_interface_heritage(self.source, node, &key),
             "class" => rules::ecmascript_class_heritage(self.source, node, &key),
             "interface" => rules::ts_interface_heritage(self.source, node, &key),
             _ => Vec::new(),
@@ -561,6 +786,52 @@ impl<'a> Walker<'a> {
         self.scope_kinds.pop();
         self.container_keys.pop();
         self.container_names.pop();
+    }
+
+    /// Record one Java `type_identifier` as a type reference unless it is a heritage clause
+    /// (already an edge), a type-parameter declaration name, an instantiated class name, or a
+    /// non-final segment of a scoped type name.
+    fn record_java_type_reference(&mut self, node: &Node) {
+        if is_java_instantiation_type_name(node) {
+            return;
+        }
+        let Some(parent) = node.parent() else {
+            return;
+        };
+        if parent.kind() == "type_parameter" {
+            if let Some(first) = rules::named_children(&parent).into_iter().next() {
+                if same_span(Some(&first), node) {
+                    return;
+                }
+            }
+        }
+        let mut outermost = *node;
+        while outermost.parent().map(|candidate| candidate.kind()) == Some("scoped_type_identifier") {
+            outermost = outermost.parent().unwrap_or(outermost);
+        }
+        if !same_span(Some(&outermost), node) {
+            let Some(last) = rules::named_children(&outermost).into_iter().last() else {
+                return;
+            };
+            if !same_span(Some(&last), node) {
+                return;
+            }
+        }
+        let mut ancestor = Some(parent);
+        while let Some(current) = ancestor {
+            if matches!(current.kind(), "superclass" | "super_interfaces" | "extends_interfaces") {
+                return;
+            }
+            ancestor = current.parent();
+        }
+        let start = node.start_position();
+        self.type_references.push(RawTypeReference {
+            source_key: self.container_keys.last().cloned().flatten(),
+            target_name: self.source.node_text(node).to_string(),
+            line: start.row + 1,
+            column: self.source.utf16_column(start.row, start.column),
+            relation: "references".to_string(),
+        });
     }
 
     /// Record one ECMAScript `type_identifier` as a type reference unless it is a name being
@@ -640,7 +911,7 @@ impl<'a> Walker<'a> {
 pub fn extract_file(tree: &Tree, text: &str, spec: &LanguageSpec) -> FileExtraction {
     let source = SourceText::new(text);
     let root = tree.root_node();
-    let common_js_exports = if is_supported(&spec.language) {
+    let common_js_exports = if is_ecmascript(&spec.language) {
         rules::common_js_exported_names(&source, &root)
     } else {
         HashSet::new()

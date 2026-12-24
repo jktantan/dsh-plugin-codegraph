@@ -1,6 +1,6 @@
 /**
- * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and its bundled
- * `tree-sitter-wasms` grammars (plus vendored grammar overrides) and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
+ * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and the
+ * grammars vendored under `grammars/` and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
  * or `.codegraph/codegraph.db` when the workspace already has the legacy `.codegraph/` directory —
  * the same format `@jktantan/dsh-plugin-structgraph-sqlite` reads and the external `codegraph` CLI writes, so
  * a workspace this package indexes becomes queryable through the existing store with no second
@@ -53,6 +53,7 @@ import type { EngineMode } from './walk.ts'
 import { writeParseCache } from './cache.ts'
 import type { ParseCacheFileSystem } from './cache.ts'
 import { resolveWorkspace } from './resolve.ts'
+import { loadPathAliases } from './tsconfig-paths.ts'
 import { writeGraph, writeJsonAtomically } from './schema.ts'
 import { createWatcher } from './watcher.ts'
 import type { WatchFileSystem, Watcher } from './watcher.ts'
@@ -880,7 +881,7 @@ async function runIndex(
   signal?.throwIfAborted()
 
   const indexedAt = Date.now()
-  const graph = resolveWorkspace(files, indexedAt)
+  const graph = resolveWorkspace(files, indexedAt, { pathAliases: loadPathAliases(projectRoot) })
   signal?.throwIfAborted()
 
   const paths = graphPaths(projectRoot)

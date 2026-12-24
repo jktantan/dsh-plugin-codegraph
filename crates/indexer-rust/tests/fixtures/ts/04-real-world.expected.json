@@ -210,7 +210,8 @@
       "signature": "constructor(private readonly http: HttpClient)",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "17:2",
@@ -232,7 +233,8 @@
       "signature": "async fetchUser(id: UserId): Promise<User>",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "25:2",
@@ -254,7 +256,8 @@
       "signature": "static create(http: HttpClient): UserService",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "30:7",
@@ -274,7 +277,8 @@
       "signature": "export function makeService(http: HttpClient): UserService",
       "docstring": null,
       "typeParameters": [],
-      "decorators": []
+      "decorators": [],
+      "parameterCount": 1
     },
     {
       "key": "34:15",
@@ -303,28 +307,33 @@
       "calleeName": "Injectable",
       "line": 10,
       "column": 1,
-      "isMemberCall": false
+      "isMemberCall": false,
+      "argumentCount": 1
     },
     {
       "callerKey": "17:2",
       "calleeName": "get",
       "line": 19,
       "column": 19,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "argumentCount": 1
     },
     {
       "callerKey": "17:2",
       "calleeName": "set",
       "line": 22,
       "column": 4,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "argumentCount": 2
     },
     {
       "callerKey": "30:7",
       "calleeName": "create",
       "line": 32,
       "column": 9,
-      "isMemberCall": true
+      "isMemberCall": true,
+      "receiverName": "UserService",
+      "argumentCount": 1
     }
   ],
   "imports": [
