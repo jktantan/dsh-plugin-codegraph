@@ -193,6 +193,27 @@ describe('walkAndExtract', () => {
     const { filesMinified } = await walkAndExtract(root, BASE, fs)
     expect(filesMinified).toBe(0)
   })
+
+  it('completes a js walk when ECMAScript and C++ files contain nested new-expression calls', async () => {
+    const source = 'new Foo()()\n'
+    const root = await writeProject({
+      'a.js': source,
+      'a.jsx': source,
+      'a.ts': source,
+      'a.tsx': source,
+      'a.cpp': 'void make() { new Foo()(); }\n',
+      'App.vue': '<script>\nnew Foo()()\n</script>\n<script setup lang="ts">\nnew Foo()()\n</script>\n',
+    })
+    const result = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
+    expect(result.files.map(file => file.path).sort()).toEqual(['App.vue', 'a.cpp', 'a.js', 'a.jsx', 'a.ts', 'a.tsx'])
+    expect(result.filesSkipped).toBe(0)
+    for (const file of result.files) {
+      expect(file.parseError, file.path).not.toBe(true)
+      expect(file.extraction.calls, file.path).toEqual([])
+    }
+    const vue = result.files.find(file => file.path === 'App.vue')
+    expect(vue?.extraction.instantiations.map(instantiation => instantiation.calleeName)).toEqual(['Foo', 'Foo'])
+  })
 })
 
 describe('walkAndExtract engine modes', () => {

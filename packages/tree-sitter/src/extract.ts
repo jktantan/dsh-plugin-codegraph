@@ -1131,14 +1131,21 @@ function calleeName(callee: SyntaxNode): string | undefined {
   // separate call type): its `name` field is a `type_name` wrapping a `user_defined_type` →
   // `identifier`. Take the last identifier so a qualified type resolves to its simple name, and yield
   // no name for `new uint[](2)` (no identifier at all) rather than recording a type expression.
+  // Other grammars use `new_expression` too: JavaScript binds `constructor` and C++ binds `type`
+  // instead of Solidity's `name`. An outer call on the result (`new Foo()()`) must remain unnamed
+  // instead of dereferencing an absent `name` field.
   if (callee.type === 'new_expression') {
-    const type = callee.childForFieldName('name') as SyntaxNode
+    const type = callee.childForFieldName('name')
+    if (type === null) return undefined
     return descendantsOfType(type, ['identifier']).at(-1)?.text
   }
   // Solidity call options (`this.g{value: 1}(2)`, `other.call{gas: 1}(data)`) wrap the real callee
   // (a member expression) in a `struct_expression`'s `type` field; unwrap and name it normally.
   if (callee.type === 'struct_expression') {
-    const type = callee.childForFieldName('type') as SyntaxNode
+    const type = callee.childForFieldName('type')
+    // Solidity's grammar always binds this field; the guard only satisfies the nullable return type.
+    /* v8 ignore next */
+    if (type === null) return undefined
     return calleeName(type)
   }
   // Lua's bracket index (`t["f"]()`/`t[1]()`) binds its key as a `field`, but that key can be a
@@ -1146,9 +1153,12 @@ function calleeName(callee: SyntaxNode): string | undefined {
   if (callee.type === 'bracket_index_expression') return undefined
   // Lua's method index (`obj:m()`) binds the method name as `method`, which the generic property
   // fallback below does not inspect. A `method_index_expression` always binds this field to an
-  // identifier, so the cast only satisfies `childForFieldName`'s nullable return type.
+  // identifier; guard the nullable return type without dereferencing an absent field.
   if (callee.type === 'method_index_expression') {
-    return (callee.childForFieldName('method') as SyntaxNode).text
+    const method = callee.childForFieldName('method')
+    /* v8 ignore next */
+    if (method === null) return undefined
+    return method.text
   }
   if (callee.type === 'identifier') return callee.text
   // Kotlin's bare-name node type — `kotlinCallee` already resolves a call's callee (bare or member) down
@@ -1161,13 +1171,24 @@ function calleeName(callee: SyntaxNode): string | undefined {
   if (callee.type === 'name') return callee.text
   // Bash's command name is a `command_name` wrapper around its first word; read just that word so
   // `foo arg1 arg2` reports `foo`, not the entire command text. A command_name always wraps at
-  // least one word; the cast only satisfies `[0]`'s nullable type. Verified against a real parse.
-  if (callee.type === 'command_name') return (namedChildren(callee)[0] as SyntaxNode).text
+  // least one word; guard the nullable element type without dereferencing an absent word.
+  if (callee.type === 'command_name') {
+    const word = namedChildren(callee)[0]
+    /* v8 ignore next */
+    if (word === undefined) return undefined
+    return word.text
+  }
   // ReScript's bare function value is a `value_identifier`, not an `identifier`; a module-qualified
   // function value (`Foo.greet`) is a fieldless `value_identifier_path` whose last named child is
   // the value name. Verified against a real parse, not guessed.
   if (callee.type === 'value_identifier') return callee.text
-  if (callee.type === 'value_identifier_path') return (namedChildren(callee).at(-1) as SyntaxNode).text
+  if (callee.type === 'value_identifier_path') {
+    const value = namedChildren(callee).at(-1)
+    // The grammar always supplies the final value child; guard the nullable array element type.
+    /* v8 ignore next */
+    if (value === undefined) return undefined
+    return value.text
+  }
   // PHP's namespaced free-function call (`Foo\bar()`) — `qualified_name` binds neither its namespace
   // prefix nor its final segment to a field of its own (unlike C++'s `qualified_identifier`, below); the
   // final segment is always its last named child. Verified against a real parse, not guessed.

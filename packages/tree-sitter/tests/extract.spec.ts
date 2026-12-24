@@ -305,6 +305,16 @@ describe('JavaScript and JSX extraction', () => {
   })
 })
 
+describe('ECMAScript nested new-expression callees', () => {
+  it.each(['.ts', '.tsx', '.js', '.jsx'])('does not name the outer call in new Foo()() for %s', async (extension) => {
+    const { extraction } = await extract(extension, 'new Foo()()\n')
+    expect(extraction.calls).toEqual([])
+    expect(extraction.instantiations).toEqual([
+      { sourceKey: null, calleeName: 'Foo', line: 1, column: 0 },
+    ])
+  })
+})
+
 describe('Python extraction', () => {
   const SOURCE = `
 def foo(a):
@@ -873,6 +883,11 @@ int freeFunc(int a) { return a; }
   it('does not name an operator-overload declarator after its operator_name shape', async () => {
     const { extraction } = await extract('.cpp', 'class C {\n  bool operator==(const C& other) const;\n};\n')
     expect(extraction.definitions).toEqual([expect.objectContaining({ name: 'C', kind: 'class' })])
+  })
+
+  it('does not throw or record a call for the outer call in new Foo()()', async () => {
+    const { extraction } = await extract('.cpp', 'void make() { new Foo()(); }\n')
+    expect(extraction.calls).toEqual([])
   })
 })
 
@@ -2339,6 +2354,13 @@ describe('Solidity extraction', () => {
       .toEqual(['helper', 'Updated', 'D', 'g', 'call', 'transfer', 'foo', 'double', 'ping'])
     expect(extraction.calls.filter(call => call.callerKey === helper?.key).map(call => call.calleeName))
       .toEqual(['double'])
+  })
+
+  it('keeps naming a bare constructor call from new D()', async () => {
+    const { extraction } = await extract('.sol', 'contract C { function make() public { new D(1); } }\n')
+    expect(extraction.calls).toEqual([
+      expect.objectContaining({ calleeName: 'D', isMemberCall: false }),
+    ])
   })
 
   it('does not record modifier-invocation headers as call sites', async () => {

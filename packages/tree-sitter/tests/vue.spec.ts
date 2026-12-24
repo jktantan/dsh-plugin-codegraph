@@ -261,4 +261,14 @@ describe('Vue SFC extraction', () => {
       expect(extraction.definitions[0], lang).toMatchObject({ kind, name })
     }
   })
+
+  it('does not throw for new Foo()() in any supported script language', async () => {
+    for (const lang of Object.keys(SCRIPT_LANGUAGES)) {
+      const attr = lang === '' ? '' : ` lang="${lang}"`
+      const { extraction, parseError } = await extractVueFile(`<script${attr}>\nnew Foo()()\n</script>`, SCRIPT_LANGUAGES)
+      expect(parseError, lang).toBe(false)
+      expect(extraction.calls, lang).toEqual([])
+      expect(extraction.instantiations.map(instantiation => instantiation.calleeName), lang).toEqual(['Foo'])
+    }
+  })
 })
