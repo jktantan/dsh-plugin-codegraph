@@ -107,16 +107,16 @@ and counting `char::len_utf16` only on lines that actually hold non-ASCII text.
 
 ## Grammar versions
 
-The JS side loads `tree-sitter-wasms@0.1.13`, whose grammars are `tree-sitter-typescript
-^0.20.5` / `tree-sitter-javascript ^0.20.3`. This crate uses the current crates
-(`tree-sitter-typescript 0.23`, `tree-sitter-javascript 0.25`) against `tree-sitter 0.27`.
-Node types and field bindings the extraction table relies on are identical across those
-versions — on well-formed input the two engines produce byte-identical extractions. What
-does differ is **error recovery**, plus two reserved-word cases (`in` used as an import
-binding, `await` used as an identifier) that only appear in already-malformed input. Those
-are exactly the files the addon omits (see the contract above): the JS grammar sometimes
-recovers into an error-free tree where 0.25 produces `ERROR` nodes, and letting each side
-own its own recovery is what keeps the two results equal.
+The JS side now ships the official prebuilt WASM builds from `tree-sitter-typescript@0.23.2`
+(TS/TSX) and `tree-sitter-javascript@0.25.0` (JS/JSX), the same grammar versions as the crates
+compiled against `tree-sitter 0.27.1`. The npm tarballs' generated grammar sources (`parser.c`, and `scanner.c` where present) match
+the crate sources byte-for-byte; checksums and provenance are in `packages/tree-sitter/grammars/`. This
+removed the old error-recovery drift (for example the 0.20 TypeScript grammar falsely marked the
+regex in `packages/tree-sitter/src/vue.ts` as a root parse error, while 0.23.2 does not).
+
+Matching grammars do not make the compiled and WASM runtimes identical: the addon still omits
+any file whose root tree has a parse error, and the walk extracts that file with JS. The native
+parity suite (including `STRUCTGRAPH_PARITY_WORKSPACE`) remains the end-to-end equality gate.
 
 ## Historical measured parity against `/Users/admin/www/adx-admin-backend` (Apple-silicon development host)
 

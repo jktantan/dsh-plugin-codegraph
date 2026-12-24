@@ -166,9 +166,11 @@ const PARITY_WORKSPACE = process.env['STRUCTGRAPH_PARITY_WORKSPACE']
 /**
  * Real files from this repository, one per package that ships TypeScript plus the one hand-written
  * JavaScript file in the tree. Actual source is where the two implementations meet shapes no fixture
- * would think to include.
+ * would think to include; `vue.ts` additionally pins the regex-with-`<!--` shape whose old-WASM
+ * parse error exposed the TypeScript grammar drift against the Rust addon.
  */
 const REAL_FILES = [
+  'packages/tree-sitter/src/vue.ts',
   'packages/tree-sitter/src/extract.ts',
   'packages/tree-sitter/src/walk.ts',
   'packages/tree-sitter/src/rust-engine.ts',

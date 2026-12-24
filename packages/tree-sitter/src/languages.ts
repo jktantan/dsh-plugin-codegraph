@@ -223,11 +223,12 @@ export interface LanguageSpec {
   /** The `tree-sitter-wasms` package-relative wasm file this grammar loads from, unless {@link vendoredWasmPath} overrides it. Absent for a container language (Vue) whose embedded scripts are parsed with other grammars. */
   readonly wasmFile?: string
   /**
-   * Present only when this grammar ships its own wasm in this package instead of loading the one
-   * above from `tree-sitter-wasms` — a package-root-relative path resolved from this module's URL
-   * (`src/` at test time, `lib/` after build, both one level below the package root). Lua and Bash
-   * need it; see `grammars/tree-sitter-lua.PROVENANCE.md` and
-   * `grammars/tree-sitter-bash.PROVENANCE.md` for the measured reasons.
+   * Present when this grammar ships its own wasm in this package instead of loading the one above
+   * from `tree-sitter-wasms` — a package-root-relative path resolved from this module's URL (`src/`
+   * at test time, `lib/` after build, both one level below the package root). Lua and Bash avoid
+   * broken upstream binaries; TypeScript, TSX, JavaScript and JSX must match the grammar versions
+   * compiled into the Rust addon so both engines parse and recover identically. See the
+   * `grammars/*.PROVENANCE.md` files for the measured reasons and checksums.
    */
   readonly vendoredWasmPath?: string
   /**
@@ -328,6 +329,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'typescript',
     extensions: ['.ts', '.mts', '.cts'],
     wasmFile: 'tree-sitter-typescript.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-typescript.wasm',
     definitions: TYPESCRIPT_DEFINITIONS,
     callTypes: ECMASCRIPT_CALL_TYPES,
     callFunctionField: 'function',
@@ -338,6 +340,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'tsx',
     extensions: ['.tsx'],
     wasmFile: 'tree-sitter-tsx.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-tsx.wasm',
     definitions: TYPESCRIPT_DEFINITIONS,
     callTypes: ECMASCRIPT_CALL_TYPES,
     callFunctionField: 'function',
@@ -348,6 +351,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     language: 'javascript',
     extensions: ['.js', '.mjs', '.cjs'],
     wasmFile: 'tree-sitter-javascript.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-javascript.wasm',
     definitions: JAVASCRIPT_DEFINITIONS,
     callTypes: ECMASCRIPT_CALL_TYPES,
     callFunctionField: 'function',
@@ -360,6 +364,7 @@ export const LANGUAGE_TABLE: readonly LanguageSpec[] = [
     // The plain JavaScript grammar already parses JSX syntax; tree-sitter-wasms ships no separate
     // "jsx" binary, only distinct typescript/tsx binaries.
     wasmFile: 'tree-sitter-javascript.wasm',
+    vendoredWasmPath: 'grammars/tree-sitter-javascript.wasm',
     definitions: JAVASCRIPT_DEFINITIONS,
     callTypes: ECMASCRIPT_CALL_TYPES,
     callFunctionField: 'function',

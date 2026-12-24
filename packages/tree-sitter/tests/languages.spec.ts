@@ -19,6 +19,23 @@ describe('languageFor', () => {
     expect(languageFor('.ts')?.wasmFile).toBe('tree-sitter-typescript.wasm')
   })
 
+  it('loads all four ECMAScript grammars from the versions the Rust addon compiles', () => {
+    expect(languageFor('.ts')).toMatchObject({
+      language: 'typescript',
+      vendoredWasmPath: 'grammars/tree-sitter-typescript.wasm',
+    })
+    expect(languageFor('.tsx')).toMatchObject({
+      language: 'tsx',
+      vendoredWasmPath: 'grammars/tree-sitter-tsx.wasm',
+    })
+    for (const extension of ['.js', '.mjs', '.cjs', '.jsx']) {
+      expect(languageFor(extension)).toMatchObject({
+        wasmFile: 'tree-sitter-javascript.wasm',
+        vendoredWasmPath: 'grammars/tree-sitter-javascript.wasm',
+      })
+    }
+  })
+
   it('routes .lua to the Lua entry and its vendored grammar asset', () => {
     expect(languageFor('.lua')).toMatchObject({
       language: 'lua',

@@ -1,6 +1,6 @@
 /**
- * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and
- * `tree-sitter-wasms` and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
+ * Self-built code-graph indexer for `ctx.structgraph`. Parses a workspace with `web-tree-sitter` and its bundled
+ * `tree-sitter-wasms` grammars (plus vendored grammar overrides) and writes schema version 4 to `<projectRoot>/.structgraph/structgraph.db` —
  * or `.codegraph/codegraph.db` when the workspace already has the legacy `.codegraph/` directory —
  * the same format `@jktantan/dsh-plugin-structgraph-sqlite` reads and the external `codegraph` CLI writes, so
  * a workspace this package indexes becomes queryable through the existing store with no second

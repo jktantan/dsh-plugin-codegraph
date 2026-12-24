@@ -8,7 +8,7 @@ import type { ParseCacheFileSystem } from '../src/cache.ts'
 import { DEFAULT_EXCLUDE } from '../src/index.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import type { WalkResult } from '../src/walk.ts'
-import { installRustEngineForTests, loadRustEngine } from '../src/rust-engine.ts'
+import { installRustEngineForTests } from '../src/rust-engine.ts'
 import { writeDirectoryLink, writeProject } from './fixture.ts'
 
 /**
@@ -35,9 +35,6 @@ const BASE = {
   reuseParsedCache: false,
   cacheVerify: 'stat' as const,
 }
-
-/** The real artifact, absent on a checkout without a built addon; only the unavailable test depends on it. */
-const REAL_NATIVE_ADDON = loadRustEngine()
 
 /** A well-formed empty extraction, as the addon's wire contract returns it. */
 const EMPTY_EXTRACTION = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
@@ -341,9 +338,12 @@ describe('walkAndExtract engine modes', () => {
     }
   })
 
-  it.skipIf(REAL_NATIVE_ADDON !== undefined)('attributes a supported miss to unavailable when no addon is installed', async () => {
+  it('attributes a supported miss to unavailable when no addon is installed', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // Simulate a checkout without the optional native artifact even when this machine has built
+    // one; clearing the seam afterwards restores the real artifact for the rest of the file.
+    installRustEngineForTests(null)
     try {
       const { files, engine } = await walkAndExtract(root, { ...BASE }, fs)
       expect(engine).toStrictEqual({
@@ -352,6 +352,7 @@ describe('walkAndExtract engine modes', () => {
       })
       expect(files[0]?.extraction.definitions.map(definition => definition.name)).toEqual(['a'])
     } finally {
+      installRustEngineForTests(undefined)
       error.mockRestore()
     }
   })

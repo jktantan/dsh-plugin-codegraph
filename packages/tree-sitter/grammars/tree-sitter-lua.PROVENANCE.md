@@ -18,8 +18,8 @@ valid inputs such as `local x = 1` produce a tree with `ERROR` nodes from the se
 on. Loading a fresh `Language` per parse works but retains one WebAssembly instance per
 file and is not acceptable. The official v0.5.0 binary (ABI 15, exported by the grammar
 maintainers) parses correctly across repeated calls and reuses the existing lazy language
-cache. The other language entries continue to load from `tree-sitter-wasms`; only Lua
-names `vendoredWasmPath` in `LANGUAGE_TABLE`.
+cache. Most other language entries load from `tree-sitter-wasms`; any entry that needs its own build names
+`vendoredWasmPath` in `LANGUAGE_TABLE` (see the ECMAScript, Lua and Bash provenance files).
 
 No npm dependency was added for this asset. `packages/tree-sitter/package.json` ships the
 `grammars/**` directory in the published tarball, and `grammar.ts` resolves the file

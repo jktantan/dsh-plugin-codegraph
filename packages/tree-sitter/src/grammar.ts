@@ -1,7 +1,7 @@
 /**
  * Lazy, process-cached grammar loading. `Parser.init()` boots one Emscripten runtime shared by every
- * grammar; each `Language` loads from its `tree-sitter-wasms` binary only the first time a matching
- * file is seen.
+ * grammar; each `Language` loads its `tree-sitter-wasms` binary, or a vendored override named
+ * by `vendoredWasmPath`, only the first time a matching file is seen.
  *
  * Loading is lazy and per-language for a concrete reason: the reference implementation this package
  * targets loads its full grammar set eagerly and must run its bundled Node with `--liftoff-only` to

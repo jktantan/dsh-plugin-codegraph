@@ -199,6 +199,9 @@ const failed = new Set<string>()
 /** Whether this process has already said why the addon is unusable — see {@link reportUnavailable}. */
 let reportedFailure = false
 
+/** Test-only switch: makes loading report no addon without probing the real filesystem. */
+let forcedUnavailableForTests = false
+
 
 /**
  * Say once, per process, why the addon could not be used. Never once per file and never once per
@@ -236,6 +239,7 @@ function isRustEngine(value: unknown): value is RustEngine {
  * @returns the loaded addon, or `undefined` when this deployment has no usable one.
  */
 export function loadRustEngine(options?: LoadRustEngineOptions): RustEngine | undefined {
+  if (forcedUnavailableForTests) return undefined
   const candidates = options?.modulePath === undefined ? candidateModulePaths() : [options.modulePath]
   // Local, not module-level: a second call whose candidates are all already cached as failed must not
   // resurrect the previous call's reason and try to report it again.
@@ -351,12 +355,16 @@ export async function extractWithRust(
  * reasons — a workspace with a syntactically broken file, at the time of writing. A test that needs
  * that answer deterministically installs one here instead of depending on the artifact's current
  * behaviour. Not exported from the package entry point; production code has no reason to call it.
- * @param engine - the double to install, or `undefined` to let the next call load the real artifact.
+ * @param engine - the double to install; `undefined` restores the real artifact and `null` forces
+ *   the load to report no addon regardless of whether an artifact is installed. The latter lets the
+ *   unavailable-fallback branch run in both environments (with and without a built artifact).
  */
-export function installRustEngineForTests(engine: RustEngine | undefined): void {
+export function installRustEngineForTests(engine: RustEngine | null | undefined): void {
+  forcedUnavailableForTests = engine === null
+  const replacement = engine ?? undefined
   // Every candidate, so a stand-in covers whichever layout this checkout resolves to.
   for (const modulePath of candidateModulePaths()) {
-    if (engine === undefined) loaded.delete(modulePath)
-    else loaded.set(modulePath, engine)
+    if (replacement === undefined) loaded.delete(modulePath)
+    else loaded.set(modulePath, replacement)
   }
 }
