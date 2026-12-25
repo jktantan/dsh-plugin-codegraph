@@ -90,6 +90,8 @@ export interface GraphEdge {
   readonly line?: number
   readonly col?: number
   readonly provenance: string
+  /** Optional structured attributes, e.g. certainty/source on MyBatis data edges. */
+  readonly metadata?: Readonly<Record<string, string>>
 }
 
 /** One call site whose callee could not be resolved to exactly one declaration. */

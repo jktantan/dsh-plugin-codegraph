@@ -25,6 +25,7 @@ import { languageFor } from './languages.ts'
 import type { LanguageSpec } from './languages.ts'
 import { isMinifiedName, looksMinified, measureText } from './minified.ts'
 import type { ExtractedFile } from './resolve.ts'
+import type { MyBatisSource } from './mybatis.ts'
 import type { StructgraphFileIssue, IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
 import { extractWithRust, loadRustEngine, RUST_LANGUAGES } from './rust-engine.ts'
 import type { RustExtractInput, RustExtractionDiagnostics } from './rust-engine.ts'
@@ -143,6 +144,8 @@ export interface WalkResult {
    * are ordered by path and reason so status/files answers are deterministic.
    */
   readonly issues: StructgraphFileIssue[]
+  /** Raw Java, MyBatis XML and SQL sources fed to the data-layer extractor. */
+  readonly auxiliarySources: MyBatisSource[]
 }
 
 /** One candidate file the directory scan found, not yet parsed. */
@@ -217,6 +220,47 @@ async function discover(
 
   await scan('')
   return { candidates, overflow, issues }
+}
+
+/** Read raw Java, MyBatis-XML and SQL sources; .sql is not a parser language, so it never enters candidates. */
+async function scanAuxiliarySources(
+  projectRoot: string,
+  config: WalkConfig,
+  signal?: AbortSignal,
+): Promise<MyBatisSource[]> {
+  const excluded = new Set(config.exclude)
+  const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
+  const out: MyBatisSource[] = []
+  async function scan(relativeDir: string): Promise<void> {
+    signal?.throwIfAborted()
+    let entries
+    try { entries = await readdir(posix.join(projectRoot, relativeDir), { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+      if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) continue
+      if (entry.isDirectory()) { await scan(relativePath); continue }
+      if (!entry.isFile()) continue
+      const ext = posix.extname(entry.name).toLowerCase()
+      if (ext !== '.java' && ext !== '.xml' && ext !== '.sql') continue
+      const language = ext === '.java' ? 'java' : ext === '.xml' ? 'xml' : 'sql'
+      // SQL and MyBatis XML mappers are data-layer inputs, not grammar-selected code files: XML is
+      // not part of LANGUAGE_TABLE, so gating it on config.languages would drop every mapper under
+      // the default configuration. Java entities remain governed by the language selection.
+      if (language === 'java' && config.languages !== undefined && !config.languages.includes(language)) continue
+      if (config.skipMinified && isMinifiedName(relativePath)) continue
+      const absolute = posix.join(projectRoot, relativePath)
+      try {
+        const stats = await stat(absolute)
+        if (stats.size > config.maxFileBytes) continue
+        const text = await readFile(absolute, 'utf8')
+        if (language === 'xml' && !/<mapper\b/.test(text)) continue
+        if (config.skipMinified && looksMinified(relativePath, measureText(text))) continue
+        out.push({ path: relativePath, language, text })
+      } catch { /* unreadable auxiliary file is simply absent */ }
+    }
+  }
+  await scan('')
+  return out.sort((a, b) => a.path.localeCompare(b.path))
 }
 
 /**
@@ -647,6 +691,7 @@ export async function walkAndExtract(
   signal?: AbortSignal,
 ): Promise<WalkResult> {
   const { candidates, overflow, issues } = await discover(projectRoot, config, signal)
+  const auxiliarySources = await scanAuxiliarySources(projectRoot, config, signal)
   const cache = config.reuseParsedCache ? await readParseCache(fs, projectRoot) : new Map<string, CachedFile>()
   const prepared = await mapWithConcurrency(candidates, config.concurrency, async (candidate): Promise<CandidateOutcome> => {
     try {
@@ -712,5 +757,5 @@ export async function walkAndExtract(
     && filesReused === files.length
     && cache.size === files.length
     && !cacheMetadataChanged
-  return { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues }
+  return { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues, auxiliarySources }
 }

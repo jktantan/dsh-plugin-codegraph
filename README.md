@@ -29,7 +29,7 @@ A symbol graph answers all of it from one cheap lookup. This plugin ships both h
 
 Two tools, deliberately separate.
 
-### `structgraph` — eighteen read-only operations
+### `structgraph` — nineteen read-only operations
 
 | Operation | Answers | Required |
 |---|---|---|
@@ -39,6 +39,7 @@ Two tools, deliberately separate.
 | `callers` | What calls this? | `symbol` |
 | `callees` | What does this call? | `symbol` |
 | `impact` | What can a change to this reach? | `symbol` |
+| `mapping` | SQL table ↔ entity mapping: entities and fields per column, read-only mismatch issues and extraction gaps | — |
 | `changed` | Which symbols and tests does the workspace change touch? | — |
 | `tests` | Which indexed tests depend on this symbol? | `symbol` |
 | `trace` | How does one symbol reach another? | `from`, `to` |
@@ -51,6 +52,8 @@ Two tools, deliberately separate.
 | `context` | Everything relevant to a task, with budgeted source | `task` |
 | `overview` | Directory modules, cross-module edge families, hubs and test clues | — |
 | `review` | Hunk-matched uncommitted diff: intersecting declarations, compact direct callers, reachable indexed tests and risk | — |
+
+`mapping` is a read-only view of the MyBatis/MyBatis-Plus data layer compiled into the graph. Indexing extracts standalone `.sql` migrations, Java SQL annotations, XML mappers (`namespace`, statements, `resultMap`, `sql`/`include`), MyBatis-Plus `@TableName`/`@TableId`/`@TableField` entity mappings and same-method Wrapper calls; MySQL 8 is the only SQL dialect covered. Tables and columns become nodes (`table`, `column`) joined to entity classes and fields by `maps` edges, while XML, annotation, migration and Wrapper statements carry `reads`/`writes` edges. `mapping` joins that data into tables with their entities, columns, mapped fields, issues (`sql_column_without_entity`, `entity_column_without_ddl`) and explicit `gaps`; optionally pass `symbol` to focus on a table, column or entity and `limit` to cap the number of tables. `impact` and `trace` traverse `reads`/`writes` edges, so a column reaches the statements, mapper methods and callers that use it. Dynamic or unresolved fragments are recorded as gaps rather than guessed edges; JPA, Spring configuration bridges, generic XML/YAML, views/routines/triggers and non-MySQL dialects are out of scope. SQL and XML mapper sources are scanned regardless of the configured code `languages`; `.java` files still obey it.
 
 `overview` is a source-free map for orientation before drilling in: it groups files into directory modules (`packages/<name>`, `apps/<name>` and similar top-level groups), counts cross-module edges separately as calls, imports, references, type_of and other, and ranks symbols as hubs by incoming edges. When the graph records test metadata, production code is the default scope and test-presence clues are reported separately; they are graph edges, not coverage. A graph without that metadata reports `scope: "all"`, `tests: null`, and says so. Modules and hubs have independent truncation flags and totals, so a capped list never reads as complete. The operation reads no source and is safe to call before choosing a symbol or change to inspect.
 

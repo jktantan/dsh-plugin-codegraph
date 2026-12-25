@@ -956,6 +956,59 @@ function renderBody(value: StructgraphToolValue): string {
       lines.push('Counts cover resolved graph edges only. Drill into one change or symbol with changed, impact, callers, callees or tests; an empty or surprising answer is not proof that code is absent.')
       return lines.join('\n')
     }
+    case 'mapping': {
+      const scope = value.symbol === undefined ? '' : ` matching ${value.symbol}`
+      const lines: string[] = []
+      if (value.tables.length === 0) {
+        lines.push(`No indexed SQL tables${scope} in ${value.project_path}.`)
+      } else {
+        lines.push(`SQL table ↔ entity mapping for ${value.project_path}${scope}${counted(value.tables.length, value.total_tables, value.truncated)}:`)
+        for (const table of value.tables) {
+          lines.push(`table ${table.table}`)
+          if (table.entities.length === 0) {
+            lines.push('  entities: (none mapped)')
+          } else {
+            lines.push('  entities:')
+            for (const entity of table.entities) {
+              lines.push(`    ${entity.path}:${entity.line}  ${entity.name}  [${entity.source}]`)
+            }
+          }
+          if (table.columns.length === 0) {
+            lines.push('  columns: (none known)')
+          } else {
+            lines.push('  columns:')
+            for (const column of table.columns) {
+              lines.push(`    ${column.column}${column.has_ddl ? '' : '  (no DDL definition)'}`)
+              if (column.fields.length === 0) {
+                lines.push('      (no mapped entity field)')
+              } else {
+                for (const field of column.fields) {
+                  lines.push(`      ← ${field.path}:${field.line}  ${field.qualified_name}  [${field.source}]`)
+                }
+              }
+            }
+          }
+        }
+        if (value.truncated) {
+          lines.push(`  (${value.total_tables - value.tables.length} more tables not shown; raise limit for more, or pass symbol to narrow.)`)
+        }
+      }
+      if (value.issues.length > 0) {
+        lines.push(`Mapping issues (${value.issues.length}):`)
+        for (const issue of value.issues) {
+          const where = issue.path === undefined ? '' : ` ${issue.path}${issue.line === undefined ? '' : `:${issue.line}`}`
+          lines.push(`  [${issue.kind}]${where}${issue.symbol === undefined ? '' : ` ${issue.symbol}`}  ${issue.detail}`)
+        }
+      }
+      if (value.gaps.length > 0) {
+        lines.push(`Data extraction gaps (${value.gaps.length}):`)
+        for (const gap of value.gaps) {
+          const where = gap.path === undefined ? '' : ` ${gap.path}${gap.line === undefined ? '' : `:${gap.line}`}`
+          lines.push(`  [${gap.kind}]${where}${gap.symbol === undefined ? '' : ` ${gap.symbol}`}  ${gap.detail}`)
+        }
+      }
+      return lines.join('\n')
+    }
     case 'status': {
       const failure = value.last_failure === undefined ? undefined : failureLine(value.last_failure)
       const watch = value.watch === undefined ? undefined : watchLine(value.watch)

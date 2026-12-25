@@ -1,7 +1,7 @@
 /**
  * Model-facing `structgraph` tool family over `ctx.structgraph` and `ctx.fs`. The `structgraph` tool is
- * read-only, with eighteen operations: the sixteen the seam answers directly (including `explain`
- * for a one-call symbol briefing, `overview` for a module/hub map, `review` for hunk-matched change context, `changed` and `tests` for
+ * read-only, with nineteen operations: those the seam answers directly (including `mapping`
+ * for the MyBatis table/entity data layer, `explain` for a one-call symbol briefing, `overview` for a module/hub map, `review` for hunk-matched change context, `changed` and `tests` for
  * change/test-aware impact and `unresolved` for missing edges), plus `explore` and `context`,
  * which compose graph queries with source reads because a graph store returns positions
  * and cannot reach a workspace's bytes. A second tool, `structgraph_index`, builds or refreshes the graph on
@@ -1370,6 +1370,58 @@ async function dispatch(
           production_targets: result.tests.productionTargets,
           edges: result.tests.edges,
         },
+      }
+    }
+    case 'mapping': {
+      const result = await ctx.structgraph.query({
+        operation: 'mapping',
+        projectRoot: root,
+        ...args.symbol === undefined ? {} : { symbol: args.symbol },
+        limit,
+      }, signal)
+      return {
+        operation: 'mapping',
+        project_path: root,
+        ...result.symbol === undefined ? {} : { symbol: result.symbol },
+        tables: result.tables.map(table => ({
+          table: table.table,
+          entities: table.entities.map(entity => ({
+            name: entity.entityName,
+            qualified_name: entity.qualifiedName,
+            path: entity.filePath,
+            line: entity.line,
+            source: entity.source,
+          })),
+          columns: table.columns.map(column => ({
+            column: column.column,
+            has_ddl: column.hasDdl,
+            fields: column.fields.map(field => ({
+              name: field.fieldName,
+              qualified_name: field.qualifiedName,
+              path: field.filePath,
+              line: field.line,
+              source: field.source,
+            })),
+          })),
+        })),
+        total_tables: result.totalTables,
+        truncated: result.truncated,
+        issues: result.issues.map(issue => ({
+          kind: issue.kind,
+          ...issue.table === undefined ? {} : { table: issue.table },
+          ...issue.column === undefined ? {} : { column: issue.column },
+          ...issue.filePath === undefined ? {} : { path: issue.filePath },
+          ...issue.line === undefined ? {} : { line: issue.line },
+          ...issue.symbol === undefined ? {} : { symbol: issue.symbol },
+          detail: issue.detail,
+        })),
+        gaps: result.gaps.map(gap => ({
+          kind: gap.kind,
+          ...gap.filePath === undefined ? {} : { path: gap.filePath },
+          ...gap.line === undefined ? {} : { line: gap.line },
+          ...gap.symbol === undefined ? {} : { symbol: gap.symbol },
+          detail: gap.detail,
+        })),
       }
     }
     case 'review': {

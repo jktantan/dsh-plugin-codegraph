@@ -1,0 +1,5 @@
+# Spec: MyBatis data graph v1
+
+Scope: Mapper method ↔ XML/annotation SQL ↔ table/column ↔ Entity field, MySQL 8.
+Includes XML mapper (namespace/statements/resultMap/sql/include; dynamic branches possible, unconditional certain), Java SQL annotations, MyBatis-Plus annotations/Wrapper (same-method only), standalone .sql DDL/DML migration merge, annotation/resultMap/snake_case mappings, read-only mapping mismatch report, explicit gaps instead of guessed edges. Out of scope: JPA, Spring config bridge, generic XML/YAML, views/routines/triggers, non-MySQL dialects, concatenated dynamic SQL.
+Acceptance: column impact reaches XML/annotation/Wrapper statements and Mapper methods/callers; bidirectional field↔column mapping; mapping lists SQL columns lacking entity mapping and entity columns missing from DDL; unknown fragments recorded as gaps; existing extraction and Rust parity unchanged; build and tests green.

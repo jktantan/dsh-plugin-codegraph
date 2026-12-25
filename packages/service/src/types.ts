@@ -87,6 +87,8 @@ export interface StructgraphEdge {
   readonly column?: number
   /** How the indexer derived the edge, e.g. `tree-sitter`, `heuristic`. */
   readonly provenance?: string
+  /** Optional structured attributes, e.g. MyBatis certainty/source/mapping provenance. */
+  readonly metadata?: Readonly<Record<string, string>>
 }
 
 /**
@@ -193,6 +195,7 @@ export type StructgraphOperation =
   | 'overview'
   | 'review'
   | 'explain'
+  | 'mapping'
 
 /**
  * Fields every request carries. `projectRoot` selects which indexed project the query runs against
@@ -393,6 +396,18 @@ export interface StructgraphExplainRequest extends StructgraphRequestBase, Struc
 }
 
 /**
+ * Read-only MyBatis data mapping report: tables and their SQL columns joined to mapped entity
+ * fields, plus diagnostic issues and recorded extraction gaps. It never modifies a source file.
+ */
+export interface StructgraphMappingRequest extends StructgraphRequestBase {
+  readonly operation: 'mapping'
+  /** Optional table, column, or entity name to narrow the report; omitted reports every table. */
+  readonly symbol?: string
+  /** Largest number of tables returned. */
+  readonly limit: number
+}
+
+/**
  * Read-only architecture overview aggregated from the resolved graph. Module figures are directory
  * groupings, not architectural boundaries; every dependency count is a count of resolved edges and
  * a missing edge is never evidence that no dependency exists.
@@ -428,6 +443,7 @@ export type StructgraphRequest =
   | StructgraphOverviewRequest
   | StructgraphReviewRequest
   | StructgraphExplainRequest
+  | StructgraphMappingRequest
 
 /** Matching declarations, ordered by the store's relevance ranking. */
 export interface StructgraphSearchResult {
@@ -662,6 +678,75 @@ export interface StructgraphExplainResult {
   readonly testsTruncated: boolean | null
   /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
   readonly risk?: StructgraphRisk
+}
+
+/** One entity field mapped to a SQL column. */
+export interface StructgraphColumnFieldMapping {
+  readonly fieldId: StructgraphNodeId
+  readonly fieldName: string
+  readonly qualifiedName: string
+  readonly filePath: string
+  readonly line: number
+  /** How the mapping was derived: annotation, convention, or resultMap. */
+  readonly source: string
+}
+
+/** One SQL column and every mapped entity field. */
+export interface StructgraphColumnMapping {
+  readonly column: string
+  readonly columnId: StructgraphNodeId
+  /** Whether standalone SQL DDL or migration declared the column. */
+  readonly hasDdl: boolean
+  readonly fields: readonly StructgraphColumnFieldMapping[]
+}
+
+/** One entity class mapped to a SQL table. */
+export interface StructgraphTableEntityMapping {
+  readonly entityId: StructgraphNodeId
+  readonly entityName: string
+  readonly qualifiedName: string
+  readonly filePath: string
+  readonly line: number
+  /** How the mapping was derived: annotation or convention. */
+  readonly source: string
+}
+
+/** One SQL table with its mapped entities and columns. */
+export interface StructgraphTableMapping {
+  readonly tableId: StructgraphNodeId
+  readonly table: string
+  readonly entities: readonly StructgraphTableEntityMapping[]
+  readonly columns: readonly StructgraphColumnMapping[]
+}
+
+/** One mapping diagnostic or recorded MyBatis extraction gap. */
+export interface StructgraphMappingGap {
+  readonly kind: string
+  /** Related SQL table, when known. */
+  readonly table?: string
+  /** Related SQL column, when known. */
+  readonly column?: string
+  /** Project-relative source file, when the gap belongs to one. */
+  readonly filePath?: string
+  readonly line?: number
+  /** Related source symbol (method, entity, fragment), when known. */
+  readonly symbol?: string
+  readonly detail: string
+}
+
+/** The mapping report; read-only and bounded in table count. */
+export interface StructgraphMappingResult {
+  readonly kind: 'mapping'
+  /** Normalized symbol filter, or omitted when reporting every table. */
+  readonly symbol?: string
+  readonly tables: readonly StructgraphTableMapping[]
+  /** Matching tables before applying the limit. */
+  readonly totalTables: number
+  readonly truncated: boolean
+  /** Mapping diagnostics: SQL columns lacking an entity field, entity columns lacking DDL. */
+  readonly issues: readonly StructgraphMappingGap[]
+  /** Extraction gaps recorded by the MyBatis indexer (dynamic tables, constants, unknown fragments). */
+  readonly gaps: readonly StructgraphMappingGap[]
 }
 
 /** Directed paths between two symbols; an empty `paths` means no static path was found. */
@@ -930,6 +1015,7 @@ export type StructgraphResult =
   | StructgraphOverviewResult
   | StructgraphReviewResult
   | StructgraphExplainResult
+  | StructgraphMappingResult
 
 /** The result member a given request produces, so `query()` narrows without a caller-side cast. */
 export type StructgraphResultFor<R extends StructgraphRequest> =
@@ -947,6 +1033,7 @@ export type StructgraphResultFor<R extends StructgraphRequest> =
                         : R extends StructgraphOverviewRequest ? StructgraphOverviewResult
                           : R extends StructgraphReviewRequest ? StructgraphReviewResult
                             : R extends StructgraphExplainRequest ? StructgraphExplainResult
+                              : R extends StructgraphMappingRequest ? StructgraphMappingResult
                               : StructgraphStatusResult
 
 /**

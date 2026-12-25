@@ -33,6 +33,7 @@ const QUERY_OPERATIONS = [
   'explore',
   'context',
   'overview',
+  'mapping',
   'review',
   'explain',
 ] as const
@@ -236,6 +237,72 @@ const EXPLORED_FILE = {
     code_start_line: { type: 'integer' },
     truncated: { type: 'boolean', required: true },
     source_omitted: { type: 'string', enum: ['test', 'generated', 'budget', 'output_budget'] },
+  },
+} as const
+
+/** One entity field mapped onto a SQL table or column. */
+const MAPPING_FIELD = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string', required: true },
+    qualified_name: { type: 'string', required: true },
+    path: { type: 'string', required: true },
+    line: { type: 'integer', required: true },
+    source: { type: 'string', required: true },
+  },
+} as const
+
+/** One entity class mapped onto a SQL table. */
+const MAPPING_ENTITY = MAPPING_FIELD
+
+/** One SQL column with the entity fields mapped onto it and whether DDL defines it. */
+const MAPPING_COLUMN = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    column: { type: 'string', required: true },
+    has_ddl: { type: 'boolean', required: true },
+    fields: { type: 'array', required: true, items: MAPPING_FIELD },
+  },
+} as const
+
+/** One SQL table with its entities and columns. */
+const MAPPING_TABLE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    table: { type: 'string', required: true },
+    entities: { type: 'array', required: true, items: MAPPING_ENTITY },
+    columns: { type: 'array', required: true, items: MAPPING_COLUMN },
+  },
+} as const
+
+/** A mapping consistency issue. */
+const MAPPING_ISSUE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    table: { type: 'string' },
+    column: { type: 'string' },
+    path: { type: 'string' },
+    line: { type: 'integer' },
+    symbol: { type: 'string' },
+    detail: { type: 'string', required: true },
+  },
+} as const
+
+/** A data-layer extraction gap. */
+const MAPPING_GAP = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true },
+    path: { type: 'string' },
+    line: { type: 'integer' },
+    symbol: { type: 'string' },
+    detail: { type: 'string', required: true },
   },
 } as const
 
@@ -662,6 +729,15 @@ const QUERY_OUTPUT_MEMBERS = [
       ...BUDGET,
       freshness: FRESHNESS,
     }),
+    member('mapping', {
+      symbol: { type: 'string' },
+      tables: { type: 'array', required: true, items: MAPPING_TABLE },
+      total_tables: { type: 'integer', required: true },
+      truncated: { type: 'boolean', required: true },
+      issues: { type: 'array', required: true, items: MAPPING_ISSUE },
+      gaps: { type: 'array', required: true, items: MAPPING_GAP },
+      freshness: FRESHNESS,
+    }),
     member('review', {
       mode: { type: 'string', required: true, enum: ['hunks', 'changed'] },
       fallback_reason: { type: 'string', enum: ['git_unavailable', 'empty_diff', 'no_hunks'] },
@@ -740,7 +816,7 @@ export const STRUCTGRAPH_PARAMETERS = {
   },
   symbol: {
     type: 'string',
-    description: 'Symbol name for node/callers/callees/impact/tests/explain.',
+    description: 'Symbol, table/column or entity name for node/callers/callees/impact/tests/explain/mapping.',
   },
   query: {
     type: 'string',
@@ -764,7 +840,7 @@ export const STRUCTGRAPH_PARAMETERS = {
   pattern: { type: 'string', description: 'Path glob filter (files), e.g. src/pages/*.tsx.' },
   kind: { type: 'string', description: 'Declaration kind filter (search).' },
   language: { type: 'string', description: 'Language filter (search).' },
-  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; review caps callers and tests independently; explain defaults to 5 per list.' },
+  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list.' },
   depth: { type: 'number', description: 'Traversal hops (impact/changed/review/tests/trace/explain).' },
   include_code: { type: 'boolean', description: 'Include source for node (explore/context read source by default).' },
   include_docstrings: {

@@ -405,7 +405,7 @@ describe('traversal guards', () => {
   it('skips a neighbour whose route cannot be traced back to the origin', () => {
     const fake = {
       prepare: () => ({
-        all: () => [{ source: 'fn:orphan', target: 'fn:elsewhere', kind: 'calls' }],
+        all: () => [{ edge_source: 'fn:orphan', edge_target: 'fn:elsewhere', edge_kind: 'calls' }],
       }),
     } as unknown as DatabaseSync
     const result = walkImpact(fake, StructgraphNodeId('fn:origin'), 1, 10)

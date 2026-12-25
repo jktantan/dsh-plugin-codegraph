@@ -154,6 +154,21 @@ export function toEdge(row: NodeRow): StructgraphEdge {
   const line = optionalInteger(row, 'edge_line', what)
   const column = optionalInteger(row, 'edge_col', what)
   const provenance = optionalText(row, 'edge_provenance', what)
+  const rawMetadata = optionalText(row, 'edge_metadata', what)
+  let metadata: Readonly<Record<string, string>> | undefined
+  if (rawMetadata !== undefined) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawMetadata)
+    } catch {
+      throw new StructgraphError('a graph edge has an unparseable "edge_metadata"', 'STRUCTGRAPH_MALFORMED_INDEX')
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+      || Object.values(parsed as Record<string, unknown>).some(value => typeof value !== 'string')) {
+      throw new StructgraphError('a graph edge has a non-string-map "edge_metadata"', 'STRUCTGRAPH_MALFORMED_INDEX')
+    }
+    metadata = parsed as Record<string, string>
+  }
   return {
     source: StructgraphNodeId(text(row, 'edge_source', what)),
     target: StructgraphNodeId(text(row, 'edge_target', what)),
@@ -161,6 +176,7 @@ export function toEdge(row: NodeRow): StructgraphEdge {
     ...line === undefined ? {} : { line },
     ...column === undefined ? {} : { column },
     ...provenance === undefined ? {} : { provenance },
+    ...metadata === undefined ? {} : { metadata },
   }
 }
 

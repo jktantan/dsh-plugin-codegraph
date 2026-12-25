@@ -10,6 +10,7 @@
 
 import type { DatabaseSync } from 'node:sqlite'
 import type { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
+import { toEdge } from './rows.ts'
 
 /**
  * The relationships that carry dependency for `impact`. `contains` is deliberately absent: a
@@ -27,6 +28,8 @@ const IMPACT_EDGE_KINDS = [
   'type_of',
   'returns',
   'decorates',
+  'reads',
+  'writes',
 ] as const
 
 /**
@@ -39,6 +42,8 @@ const TRACE_EDGE_KINDS = [
   'contains',
   'references',
   'instantiates',
+  'reads',
+  'writes',
 ] as const
 
 /** One traversal step: the node reached and the edge that reached it. */
@@ -52,6 +57,8 @@ export interface Step {
     readonly kind: string
     readonly line?: number
     readonly column?: number
+    readonly provenance?: string
+    readonly metadata?: Readonly<Record<string, string>>
   }
 }
 
@@ -128,25 +135,23 @@ function neighbours(
   reverse: boolean,
 ): Step[] {
   const from = reverse ? 'target' : 'source'
-  const to = reverse ? 'source' : 'target'
   const rows = db.prepare(
-    `SELECT e.source, e.target, e.kind, e.line, e.col FROM edges e
+    `SELECT e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind, e.line AS edge_line,
+              e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata
+       FROM edges e
       WHERE e.${from} IN (${placeholders(ids.length)})
         AND e.kind IN (${placeholders(kinds.length)})
       -- Edge id is the stable discovery order: optional lookup indexes must not change
       -- which first arrival wins an impact route or how tied shortest paths are ordered.
       ORDER BY e.id`,
   ).all(...ids, ...kinds) as Record<string, unknown>[]
-  return rows.map(row => ({
-    node: row[to] as StructgraphNodeId,
-    edge: {
-      source: row['source'] as StructgraphNodeId,
-      target: row['target'] as StructgraphNodeId,
-      kind: row['kind'] as string,
-      ...typeof row['line'] === 'number' ? { line: row['line'] } : {},
-      ...typeof row['col'] === 'number' ? { column: row['col'] } : {},
-    },
-  }))
+  return rows.map((row) => {
+    const edge = toEdge(row)
+    return {
+      node: reverse ? edge.source : edge.target,
+      edge,
+    }
+  })
 }
 
 /**

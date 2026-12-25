@@ -12,6 +12,8 @@ import type { IndexEngineUsage, StructgraphFileIssue } from '@jktantan/dsh-plugi
 import { resolveWorkspace } from './resolve.ts'
 import type { ExtractedFile } from './resolve.ts'
 import { writeGraph } from './schema.ts'
+import { extractMyBatisData } from './mybatis.ts'
+import type { MyBatisSource } from './mybatis.ts'
 import { loadPathAliases } from './tsconfig-paths.ts'
 
 /** Everything needed to resolve and write one graph, independent of the main thread's state. */
@@ -23,6 +25,8 @@ export interface GraphBuildJob {
   readonly filesMinified: number
   readonly engine: IndexEngineUsage
   readonly issues: readonly StructgraphFileIssue[]
+  /** Raw Java, MyBatis XML and SQL sources for the optional data layer. */
+  readonly auxiliarySources?: readonly MyBatisSource[]
 }
 
 /** The counts the index report needs from a completed graph build. */
@@ -77,19 +81,26 @@ interface PendingGraphJob {
  */
 export async function buildGraphJob(job: GraphBuildJob): Promise<GraphBuildCounts> {
   const graph = resolveWorkspace(job.files, job.indexedAt, { pathAliases: loadPathAliases(job.projectRoot) })
+  const data = job.auxiliarySources === undefined || job.auxiliarySources.length === 0
+    ? { nodes: [], edges: [], gaps: [] }
+    : extractMyBatisData(job.auxiliarySources, graph.nodes, job.indexedAt)
+  const knownNodeIds = new Set(graph.nodes.map(n => n.id))
+  const nodes = [...graph.nodes, ...data.nodes.filter(n => !knownNodeIds.has(n.id))]
+  const edges = [...graph.edges, ...data.edges]
   await writeGraph(job.databasePath, {
     files: job.files,
-    nodes: graph.nodes,
-    edges: graph.edges,
+    nodes,
+    edges,
     unresolved: graph.unresolved,
     filesMinified: job.filesMinified,
     indexedAt: job.indexedAt,
     engine: job.engine,
     issues: job.issues,
+    dataGaps: data.gaps,
   })
   return {
-    nodeCount: graph.nodes.length,
-    edgeCount: graph.edges.length,
+    nodeCount: nodes.length,
+    edgeCount: edges.length,
     unresolvedCount: graph.unresolved.length,
     unresolvedLikelyInternalCount: graph.unresolved.filter(ref => !ref.likelyExternal).length,
   }

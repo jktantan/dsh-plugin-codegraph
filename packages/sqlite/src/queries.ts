@@ -249,7 +249,7 @@ function relationsOf(
     // MIN(e.line) both picks the earliest site and, per SQLite's bare-column rule for a query with a
     // single MIN aggregate, makes every other `e.` column come from that same earliest row.
     `SELECT ${nodeColumns(db)}, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
-            MIN(e.line) AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance,
+            MIN(e.line) AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata,
             count(*) AS site_count
        FROM edges e
        JOIN nodes n ON n.id = e.${far}

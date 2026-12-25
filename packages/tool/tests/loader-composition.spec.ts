@@ -300,7 +300,8 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
     '  config:',
     '    watch: false', // this test exercises Loader composition, not live watching
     // The test drives `structgraph_index` by hand; a session-start build racing it for the same index
-    // files is not what this composition is being asked about.
+    // files is not what this composition is being asked about, so automatic indexing is disabled.
+    '    autoIndexOnSession: false',
     "- name: '@jktantan/dsh-plugin-structgraph-tool'",
     '',
   ].join('\n'))

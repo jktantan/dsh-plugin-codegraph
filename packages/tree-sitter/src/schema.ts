@@ -18,6 +18,7 @@ import { randomUUID } from 'node:crypto'
 import { INDEX_STATUS_FILENAME } from '@jktantan/dsh-plugin-structgraph-service'
 import type { StructgraphFileIssue, IndexEngineUsage, IndexStatusFile } from '@jktantan/dsh-plugin-structgraph-service'
 import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from './resolve.ts'
+import type { MyBatisGap } from './mybatis.ts'
 
 /** The schema version this package writes, matching the format `dsh-structgraph-sqlite` reads. */
 export const SCHEMA_VERSION = 4
@@ -55,6 +56,9 @@ CREATE TABLE test_files (path TEXT PRIMARY KEY);
 CREATE TABLE file_issues (
   path TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, indexed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (path, reason));
+CREATE TABLE data_gaps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, file_path TEXT NOT NULL, detail TEXT NOT NULL,
+  line INTEGER, symbol TEXT);
 `
 
 /**
@@ -95,6 +99,8 @@ export interface WriteInput {
   readonly engine?: IndexEngineUsage
   /** Files this run skipped or excluded, with the reason and whether a graph entry exists. */
   readonly issues?: readonly StructgraphFileIssue[]
+  /** MyBatis data-layer gaps: unresolved mappings, dynamic SQL fragments, unparsed statements. */
+  readonly dataGaps?: readonly MyBatisGap[]
 }
 
 /** Remove a database file and its WAL/SHM sidecars, tolerating any of the three being absent. */
@@ -258,9 +264,9 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
         if (node.isTest === true) markTestNode.run(node.id)
       }
 
-      const insertEdge = db.prepare('INSERT INTO edges (source, target, kind, line, col, provenance) VALUES (?, ?, ?, ?, ?, ?)')
+      const insertEdge = db.prepare('INSERT INTO edges (source, target, kind, line, col, provenance, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)')
       for (const edge of input.edges) {
-        insertEdge.run(edge.source, edge.target, edge.kind, edge.line ?? null, edge.col ?? null, edge.provenance)
+        insertEdge.run(edge.source, edge.target, edge.kind, edge.line ?? null, edge.col ?? null, edge.provenance ?? null, edge.metadata === undefined ? null : JSON.stringify(edge.metadata))
       }
 
       const insertFile = db.prepare(`INSERT INTO files
@@ -284,6 +290,11 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
       const insertIssue = db.prepare('INSERT OR REPLACE INTO file_issues (path, reason, detail, indexed) VALUES (?, ?, ?, ?)')
       for (const issue of input.issues ?? []) {
         insertIssue.run(issue.path, issue.reason, issue.detail ?? null, issue.indexed ? 1 : 0)
+      }
+
+      const insertDataGap = db.prepare('INSERT INTO data_gaps (kind, file_path, detail, line, symbol) VALUES (?, ?, ?, ?, ?)')
+      for (const gap of input.dataGaps ?? []) {
+        insertDataGap.run(gap.kind, gap.filePath, gap.detail, gap.line ?? null, gap.symbol ?? null)
       }
 
       const insertUnresolved = db.prepare('INSERT INTO unresolved_refs (source, file_path, callee_name, line, col, likely_external) VALUES (?, ?, ?, ?, ?, ?)')

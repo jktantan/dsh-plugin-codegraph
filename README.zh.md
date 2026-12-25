@@ -29,7 +29,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 
 两个工具，刻意分开。
 
-### `structgraph` —— 十八个只读操作
+### `structgraph` —— 十九个只读操作
 
 | 操作 | 回答 | 必填 |
 |---|---|---|
@@ -39,6 +39,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `callers` | 谁调用了它？ | `symbol` |
 | `callees` | 它调用了谁？ | `symbol` |
 | `impact` | 改动它可能到达什么？ | `symbol` |
+| `mapping` | SQL 表 ↔ 实体映射：每列的实体与字段、只读不匹配报告和提取缺口 | — |
 | `changed` | 工作区改动触及哪些符号和测试？ | — |
 | `tests` | 哪些索引测试依赖这个符号？ | `symbol` |
 | `trace` | 一个符号如何到达另一个？ | `from`、`to` |
@@ -51,6 +52,8 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `context` | 与任务相关的一切，附带受预算约束的源码 | `task` |
 | `overview` | 目录模块、跨模块边族、枢纽符号和测试线索 | — |
 | `review` | 按 hunk 匹配的未提交 diff：相交声明、紧凑直接调用者、可达索引测试和风险 | — |
+
+`mapping` 是图中 MyBatis/MyBatis-Plus 数据层的只读视图。索引会提取独立的 `.sql` 迁移、Java SQL 注解、XML mapper（`namespace`、statement、`resultMap`、`sql`/`include`）、MyBatis-Plus `@TableName`/`@TableId`/`@TableField` 实体映射，以及同方法内的 Wrapper 调用；SQL 方言只覆盖 MySQL 8。表与列成为节点（`table`、`column`），通过 `maps` 边连接实体类与字段；XML、注解、迁移和 Wrapper statement 带有 `reads`/`writes` 边。`mapping` 把这些数据汇总为表、实体、列、映射字段、问题（`sql_column_without_entity`、`entity_column_without_ddl`）和显式 `gaps`；可用 `symbol` 只查看某张表、某列或某个实体，用 `limit` 限制返回的表数。`impact` 与 `trace` 会沿 `reads`/`writes` 边遍历，因此一列可以到达使用它的 statement、mapper 方法及调用者。动态或无法解析的片段会记为缺口，而不是猜出边；JPA、Spring 配置桥、通用 XML/YAML、视图/存储过程/触发器以及非 MySQL 方言不在 v1 范围内。SQL 与 XML mapper 不受代码 `languages` 配置限制，`.java` 文件仍遵守该配置。
 
 `overview` 是一张不读源码的导览图，适合先看清全局再下钻：它把文件按目录归类为模块（`packages/<name>`、`apps/<name>` 及类似顶层分组），把跨模块边分别计为 calls、imports、references、type_of 与 other，并按入边数量把符号排成枢纽。当图里记录了测试元数据时，默认范围是生产代码，测试存在线索单独汇报；这些是图边，不是覆盖率。缺少该元数据的图会返回 `scope: "all"`、`tests: null`，并在结果里明确说明。模块和枢纽各有独立的截断标志与总数，被截断的列表不会被误读为完整。这个操作不读源码，在挑选符号或改动之前调用是安全的。
 

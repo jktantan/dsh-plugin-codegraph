@@ -895,7 +895,7 @@ async function runIndex(
   graphWorker: GraphWorkerClient,
   signal?: AbortSignal,
 ): Promise<StructgraphIndexReport> {
-  const { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues } = await walkAndExtract(projectRoot, {
+  const { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues, auxiliarySources } = await walkAndExtract(projectRoot, {
     exclude: config.exclude,
     respectGitignore: config.respectGitignore,
     skipMinified: config.skipMinified,
@@ -912,7 +912,7 @@ async function runIndex(
   const indexedAt = Date.now()
   const paths = graphPaths(projectRoot)
   const job: GraphBuildJob = {
-    projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues,
+    projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues, auxiliarySources,
   }
   let counts: GraphBuildCounts
   if (files.length >= GRAPH_WORKER_MIN_FILES) {

@@ -1602,13 +1602,13 @@ describe('the tool plugin', () => {
     type Member = { properties?: Record<string, { const?: string }> }
     const queryMembers = (querySchema as unknown as { oneOf: Member[] }).oneOf
     const indexMembers = (indexSchema as unknown as { oneOf: Member[] }).oneOf
-    expect(queryMembers).toHaveLength(18)
+    expect(queryMembers).toHaveLength(19)
     expect(queryMembers.every(member => member.properties?.operation?.const !== 'index')).toBe(true)
     expect(indexMembers).toHaveLength(2)
     expect(indexMembers.every(member => member.properties?.operation?.const === 'index')).toBe(true)
-    expect(ToolStructgraph.STRUCTGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(18)
+    expect(ToolStructgraph.STRUCTGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(19)
     expect(ToolStructgraph.STRUCTGRAPH_INDEX_OUTPUT_SCHEMA.oneOf).toHaveLength(2)
-    expect(ToolStructgraph.STRUCTGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(20)
+    expect(ToolStructgraph.STRUCTGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(21)
     const queryValue = { operation: 'status', project_path: root, indexed: false }
     const indexValue = {
       operation: 'index', project_path: root, files_indexed: 1, files_skipped: 0, files_minified: 0,
@@ -4274,6 +4274,82 @@ describe('the tool plugin', () => {
     expect(contextFullValue.truncated_by).toBeUndefined()
     expect(contextFullValue.entry_points).toHaveLength(8)
     expect(contextFullValue.files).toHaveLength(3)
+  })
+
+  it('projects and renders a MyBatis mapping report with issues and extraction gaps', async () => {
+    const root = await workspace()
+    const mappingAnswer = {
+      kind: 'mapping', symbol: 'order_status', totalTables: 1, truncated: false,
+      tables: [{
+        tableId: 'table:t_order', table: 't_order',
+        entities: [{ entityId: 'class:Order', entityName: 'Order', qualifiedName: 'com.shop.Order', filePath: 'src/main/java/Order.java', line: 1, source: 'annotation' }],
+        columns: [
+          { column: 'order_status', columnId: 'column:t_order.order_status', hasDdl: true, fields: [{ fieldId: 'field:Order.status', fieldName: 'status', qualifiedName: 'com.shop.Order.status', filePath: 'src/main/java/Order.java', line: 7, source: 'annotation' }] },
+          { column: 'missing_ddl', columnId: 'column:t_order.missing_ddl', hasDdl: false, fields: [{ fieldId: 'field:Order.note', fieldName: 'note', qualifiedName: 'com.shop.Order.note', filePath: 'src/main/java/Order.java', line: 10, source: 'annotation' }] },
+          { column: 'remark', columnId: 'column:t_order.remark', hasDdl: true, fields: [] },
+        ],
+      }],
+      issues: [{ kind: 'entity_column_without_ddl', table: 't_order', column: 'missing_ddl', filePath: 'src/main/java/Order.java', line: 10, symbol: 'com.shop.Order.note', detail: 'Entity field com.shop.Order.note maps to t_order.missing_ddl, which has no DDL definition' }],
+      gaps: [{ kind: 'dynamic_table_name', filePath: 'src/mapper/OrderMapper.xml', line: 18, symbol: 'byTable', detail: 'table name is dynamic: {tableName}' }],
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', symbol: 'order_status' }, 'mapping-report')
+    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'order_status', limit: 20 })
+    const value = valueOf(result)
+    expect(value).toMatchObject({
+      operation: 'mapping', project_path: root, symbol: 'order_status', total_tables: 1, truncated: false,
+      tables: [
+        {
+          table: 't_order',
+          entities: [{ name: 'Order', qualified_name: 'com.shop.Order', path: 'src/main/java/Order.java', line: 1, source: 'annotation' }],
+          columns: [
+            { column: 'order_status', has_ddl: true, fields: [{ name: 'status', qualified_name: 'com.shop.Order.status', path: 'src/main/java/Order.java', line: 7, source: 'annotation' }] },
+            { column: 'missing_ddl', has_ddl: false, fields: [{ name: 'note', qualified_name: 'com.shop.Order.note', path: 'src/main/java/Order.java', line: 10, source: 'annotation' }] },
+            { column: 'remark', has_ddl: true, fields: [] },
+          ],
+        },
+      ],
+      issues: [{ kind: 'entity_column_without_ddl', table: 't_order', column: 'missing_ddl', path: 'src/main/java/Order.java', line: 10, symbol: 'com.shop.Order.note', detail: 'Entity field com.shop.Order.note maps to t_order.missing_ddl, which has no DDL definition' }],
+      gaps: [{ kind: 'dynamic_table_name', path: 'src/mapper/OrderMapper.xml', line: 18, symbol: 'byTable', detail: 'table name is dynamic: {tableName}' }],
+    })
+    // Graph-internal ids are not part of the model-facing projection.
+    expect(JSON.stringify(value)).not.toContain('table:t_order')
+    const text = resultText(result)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching order_status (1):`)
+    expect(text).toContain('table t_order')
+    expect(text).toContain('    src/main/java/Order.java:1  Order  [annotation]')
+    expect(text).toContain('      ← src/main/java/Order.java:7  com.shop.Order.status  [annotation]')
+    expect(text).toContain('    missing_ddl  (no DDL definition)')
+    expect(text).toContain('      ← src/main/java/Order.java:10  com.shop.Order.note  [annotation]')
+    expect(text).toContain('    remark\n      (no mapped entity field)')
+    expect(text).toContain(`Mapping issues (1):\n  [entity_column_without_ddl] src/main/java/Order.java:10 com.shop.Order.note  Entity field com.shop.Order.note maps to t_order.missing_ddl, which has no DDL definition`)
+    expect(text).toContain(`Data extraction gaps (1):\n  [dynamic_table_name] src/mapper/OrderMapper.xml:18 byTable  table name is dynamic: {tableName}`)
+  })
+
+  it('renders mapping truncation and an empty report honestly', async () => {
+    const root = await workspace()
+    const truncated = {
+      kind: 'mapping', tables: [{ table: 't_order', entities: [], columns: [] }],
+      totalTables: 3, truncated: true, issues: [], gaps: [],
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: truncated, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', limit: 1 }, 'mapping-truncated')
+    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, limit: 1 })
+    const value = valueOf(result)
+    expect(value).toMatchObject({ operation: 'mapping', total_tables: 3, truncated: true })
+    expect(value.symbol).toBeUndefined()
+    const text = resultText(result)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${root} (1 of 3 shown):`)
+    expect(text).toContain('  entities: (none mapped)')
+    expect(text).toContain('  columns: (none known)')
+    expect(text).toContain('  (2 more tables not shown; raise limit for more, or pass symbol to narrow.)')
+    expect(text).not.toContain('Mapping issues')
+    expect(text).not.toContain('Data extraction gaps')
+
+    const empty = { kind: 'mapping', symbol: 't_missing', tables: [], totalTables: 0, truncated: false, issues: [], gaps: [] }
+    const emptyCtx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
+    const emptyResult = await call(emptyCtx, agent(emptyCtx, root), { operation: 'mapping', symbol: 't_missing' }, 'mapping-empty')
+    expect(resultText(emptyResult)).toContain(`No indexed SQL tables matching t_missing in ${root}.`)
   })
 
   it('leaves small queries untrimmed under the default output budgets', async () => {

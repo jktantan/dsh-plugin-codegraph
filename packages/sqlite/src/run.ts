@@ -12,6 +12,7 @@ import type { GraphPool } from './database.ts'
 import { changedAsync, explain, files, finishStatus, impact, node, outline, overview, prepareStatus, relations, review, search, symbolAt, tests, trace, unresolved } from './queries.ts'
 import type { StatusSnapshot } from './queries.ts'
 import { walkImpact, walkTrace } from './traverse.ts'
+import { mapping } from './mapping.ts'
 
 /** Bounds the dispatcher needs; the store's full config is structurally compatible. */
 export interface StoreQueryConfig {
@@ -80,6 +81,8 @@ export async function runStoreQuery<R extends StructgraphRequest>(
         return files(db, request) as StructgraphResultFor<R>
       case 'overview':
         return overview(db, request) as StructgraphResultFor<R>
+      case 'mapping':
+        return mapping(db, request) as StructgraphResultFor<R>
       /* v8 ignore next -- exhaustive over the seam's closed operation union; unreachable. */
       default:
         return assertNever(request, 'structgraph-sqlite request')
