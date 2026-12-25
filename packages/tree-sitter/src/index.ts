@@ -40,6 +40,7 @@ import {
   GRAPH_DIRECTORY,
   LEGACY_GRAPH_DIRECTORY,
   graphPaths,
+  rootGate,
 } from '@jktantan/dsh-plugin-structgraph-service'
 import type {
   StructgraphIndexer,
@@ -52,12 +53,13 @@ import { isExcluded, walkAndExtract } from './walk.ts'
 import type { EngineMode } from './walk.ts'
 import { writeParseCache } from './cache.ts'
 import type { ParseCacheFileSystem } from './cache.ts'
-import { resolveWorkspace } from './resolve.ts'
-import { loadPathAliases } from './tsconfig-paths.ts'
-import { writeGraph, writeJsonAtomically } from './schema.ts'
+import { writeJsonAtomically } from './schema.ts'
 import { createWatcher } from './watcher.ts'
 import type { WatchFileSystem, Watcher } from './watcher.ts'
 import { decideWatch, readProcVersion } from './watch-policy.ts'
+import { RootRunCoordinator } from './root-runs.ts'
+import { GraphWorkerClient, GraphWorkerUnavailableError, buildGraphJob } from './graph-worker.ts'
+import type { GraphBuildCounts, GraphBuildJob } from './graph-worker.ts'
 
 export { LANGUAGE_TABLE, languageFor } from './languages.ts'
 export type { DefinitionRule, ImportRule, LanguageSpec } from './languages.ts'
@@ -78,6 +80,13 @@ export type { EngineMode, WalkConfig, WalkResult } from './walk.ts'
 // deployment that wants to know *why* the faster path is not running can call `loadRustEngine()`
 // itself and read the answer, instead of inferring it from timings.
 export { extractWithRust, loadRustEngine, RUST_BATCH_SIZE, RUST_LANGUAGES } from './rust-engine.ts'
+
+/**
+ * Smallest file count whose resolve+write is moved to the graph worker. Below this the worker's
+ * startup and structured-clone cost outweighs the few milliseconds of synchronous work; above it the
+ * write can block the event loop for hundreds of milliseconds or more.
+ */
+export const GRAPH_WORKER_MIN_FILES = 200
 export type { LoadRustEngineOptions, RustEngine, RustExtractInput } from './rust-engine.ts'
 export { createWatcher } from './watcher.ts'
 export type {
@@ -378,6 +387,22 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxWatchedEntries', resolved.maxWatchedEntries)
   assertPositiveInteger('autoIndexTimeoutMs', resolved.autoIndexTimeoutMs)
 
+  // A caller-supplied exclude list replaces the schema default wholesale. The plugin's own graph
+  // directories must stay excluded regardless: otherwise the indexer's writes trigger the watcher,
+  // which starts another full rebuild, which writes again. Keep the user's entries and add the two
+  // owned directories for every run, watcher and auto-index size check.
+  const runConfig: ResolvedConfig = {
+    ...resolved,
+    exclude: [...new Set([...resolved.exclude, GRAPH_DIRECTORY, LEGACY_GRAPH_DIRECTORY])],
+  }
+
+  // One queue per root: automatic session indexing, watcher refreshes and the panel's reindex all
+  // enter through the indexer, so they share this coordinator instead of racing the same temp DB.
+  const rootRuns = new RootRunCoordinator()
+  // Resolve+write happens off the main thread for large workspaces; the client falls back inline
+  // when the worker cannot start, preserving the optional-worker contract.
+  const graphWorker = new GraphWorkerClient()
+
   // Watching and the parse cache both go through the host's filesystem seam rather than `node:fs`, so
   // they follow the same execution world the rest of the harness reads: a remote or confined backend
   // watches and caches on its own side, and the cache's read/write pass through the same policy the
@@ -468,12 +493,12 @@ export function apply(ctx: Context, config: Config): void {
     if (!decision.enabled) return
     const watcher = createWatcher({
       root: projectRoot,
-      exclude: resolved.exclude,
-      respectGitignore: resolved.respectGitignore,
-      debounceMs: resolved.watchDebounceMs,
-      maxWatchedDirectories: resolved.maxWatchedDirectories,
-      maxWatchedEntries: resolved.maxWatchedEntries,
-      sync: () => runSync(projectRoot, resolved, fileSystem),
+      exclude: runConfig.exclude,
+      respectGitignore: runConfig.respectGitignore,
+      debounceMs: runConfig.watchDebounceMs,
+      maxWatchedDirectories: runConfig.maxWatchedDirectories,
+      maxWatchedEntries: runConfig.maxWatchedEntries,
+      sync: () => runSync(projectRoot, runConfig, fileSystem, graphWorker, rootRuns),
       // No diagnostics service is wired into this package's dependencies; this is the floor for
       // "degradation must be visible" until one is, per NOTES.local.md. The sidecar below is the
       // part a user actually sees: without it a workspace whose auto-rebuild never worked looks
@@ -509,7 +534,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     async index(projectRoot, signal) {
       try {
-        const report = await runIndex(projectRoot, resolved, fileSystem, signal)
+        const report = await rootRuns.run(projectRoot, () => runIndex(projectRoot, runConfig, fileSystem, graphWorker, signal))
         // Watching starts only after a successful index establishes the baseline it refreshes — never
         // from a canIndex() probe or a failed run.
         ensureWatching(projectRoot)
@@ -536,12 +561,13 @@ export function apply(ctx: Context, config: Config): void {
       autoIndexControllers.clear()
       for (const watcher of watchers.values()) watcher.stop()
       watchers.clear()
+      graphWorker.close()
     }
     if (resolved.autoIndexOnSession) {
       // Registered inside this effect so the listener follows the plugin's lifetime: unloading the
       // plugin must stop new sessions from scheduling work this instance can no longer run.
       yield agentEvents.on('agent/created', payload => autoIndexOnSession(
-        ctx, resolved, lastAutoRun, autoIndexInFlight, autoIndexControllers, payload, ensureWatching,
+        ctx, runConfig, lastAutoRun, autoIndexInFlight, autoIndexControllers, payload, ensureWatching,
       ))
     }
     yield ctx.structgraph.registerIndexer(indexer)
@@ -839,10 +865,12 @@ async function runSync(
   projectRoot: string,
   config: ResolvedConfig,
   fs: ParseCacheFileSystem,
+  graphWorker: GraphWorkerClient,
+  rootRuns: RootRunCoordinator,
 ): Promise<{ filesChanged: number; durationMs: number }> {
   const startedAt = Date.now()
   try {
-    const report = await runIndex(projectRoot, config, fs)
+    const report = await rootRuns.run(projectRoot, () => runIndex(projectRoot, config, fs, graphWorker))
     return { filesChanged: report.filesIndexed, durationMs: Date.now() - startedAt }
   } catch (error) {
     // A watch rebuild has no caller to fail: the debounce already returned, so the only trace of a
@@ -864,6 +892,7 @@ async function runIndex(
   projectRoot: string,
   config: ResolvedConfig,
   fs: ParseCacheFileSystem,
+  graphWorker: GraphWorkerClient,
   signal?: AbortSignal,
 ): Promise<StructgraphIndexReport> {
   const { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues } = await walkAndExtract(projectRoot, {
@@ -881,13 +910,25 @@ async function runIndex(
   signal?.throwIfAborted()
 
   const indexedAt = Date.now()
-  const graph = resolveWorkspace(files, indexedAt, { pathAliases: loadPathAliases(projectRoot) })
-  signal?.throwIfAborted()
-
   const paths = graphPaths(projectRoot)
-  await writeGraph(paths.database, {
-    files, nodes: graph.nodes, edges: graph.edges, unresolved: graph.unresolved, filesMinified, indexedAt, engine, issues,
-  })
+  const job: GraphBuildJob = {
+    projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues,
+  }
+  let counts: GraphBuildCounts
+  if (files.length >= GRAPH_WORKER_MIN_FILES) {
+    try {
+      counts = await graphWorker.run(job)
+    } catch (error) {
+      // A worker that cannot start or dies is optional infrastructure: build inline so the index
+      // still succeeds. A job-level error (for example a lock timeout) is a real failure and must
+      // propagate rather than being retried synchronously.
+      if (!(error instanceof GraphWorkerUnavailableError)) throw error
+      counts = await rootGate.write(projectRoot, () => buildGraphJob(job))
+    }
+  } else {
+    counts = await rootGate.write(projectRoot, () => buildGraphJob(job))
+  }
+  signal?.throwIfAborted()
 
   // The graph is back, so the recorded reason for its absence is no longer true. Cleared here rather
   // than in `index()` because the watch path reaches this function without going through it; the
@@ -914,10 +955,10 @@ async function runIndex(
     filesSkipped,
     filesMinified,
     filesReused,
-    nodeCount: graph.nodes.length,
-    edgeCount: graph.edges.length,
-    unresolvedCount: graph.unresolved.length,
-    unresolvedLikelyInternalCount: graph.unresolved.filter(ref => !ref.likelyExternal).length,
+    nodeCount: counts.nodeCount,
+    edgeCount: counts.edgeCount,
+    unresolvedCount: counts.unresolvedCount,
+    unresolvedLikelyInternalCount: counts.unresolvedLikelyInternalCount,
     languages,
     engine,
   }

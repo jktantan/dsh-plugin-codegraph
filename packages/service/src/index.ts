@@ -33,6 +33,7 @@ import type {
 } from './types.ts'
 
 export { assertNever } from './assert.ts'
+export { RootGate, rootGate } from './root-gate.ts'
 export {
   DATABASE_FILENAME,
   DATABASE_RELATIVE_PATH,

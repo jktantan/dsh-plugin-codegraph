@@ -14,6 +14,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import Structgraph, { StructgraphError, INDEX_FAILURE_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from '@jktantan/dsh-plugin-structgraph-service'
 import type { IndexFailureFile } from '@jktantan/dsh-plugin-structgraph-service'
 import * as StructgraphTreeSitter from '../src/index.ts'
+import { installGraphWorkerConstructorForTests } from '../src/graph-worker.ts'
 import {
   DATABASE_RELATIVE_PATH,
   DEFAULT_INDEXER_ID,
@@ -1721,5 +1722,104 @@ describe('structgraph-tree-sitter plugin', () => {
         errorSpy.mockRestore()
       }
     })
+  })
+})
+
+describe('the graph worker path in the indexer', () => {
+  class FakeGraphWorker {
+    static instances: FakeGraphWorker[] = []
+    static mode: 'success' | 'unavailable' | 'error' = 'success'
+    readonly listeners = new Map<string, ((...args: unknown[]) => void)[]>()
+    readonly posted: unknown[] = []
+
+    constructor(_code: string, _options: unknown) {
+      FakeGraphWorker.instances.push(this)
+    }
+
+    on(event: string, listener: (...args: unknown[]) => void): unknown {
+      const list = this.listeners.get(event) ?? []
+      list.push(listener)
+      this.listeners.set(event, list)
+      return this
+    }
+
+    postMessage(message: unknown): void {
+      this.posted.push(message)
+      const { id } = message as { id: number }
+      if (FakeGraphWorker.mode === 'success') {
+        queueMicrotask(() => this.emit('message', {
+          id, ok: true, result: { nodeCount: 11, edgeCount: 22, unresolvedCount: 3, unresolvedLikelyInternalCount: 1 },
+        }))
+      } else if (FakeGraphWorker.mode === 'unavailable') {
+        queueMicrotask(() => this.emit('error', new Error('worker crashed')))
+      } else {
+        queueMicrotask(() => this.emit('message', { id, ok: false, error: { message: 'bad job', code: 'E_BAD' } }))
+      }
+    }
+
+    terminate(): Promise<number> {
+      return Promise.resolve(0)
+    }
+
+    emit(event: string, ...args: unknown[]): void {
+      for (const listener of this.listeners.get(event) ?? []) listener(...args)
+    }
+  }
+
+  async function manyFiles(): Promise<string> {
+    const files: Record<string, string> = {}
+    for (let index = 0; index < 200; index += 1) files[`src/file${String(index)}.ts`] = `export const value${String(index)} = ${String(index)}\n`
+    return writeProject(files)
+  }
+
+  it('uses the worker for large graphs and reports its counts', async () => {
+    const root = await manyFiles()
+    FakeGraphWorker.instances = []
+    FakeGraphWorker.mode = 'success'
+    installGraphWorkerConstructorForTests(FakeGraphWorker)
+    const ctx = await seam()
+    try {
+      const report = await ctx.structgraph.index(root)
+      expect(FakeGraphWorker.instances).toHaveLength(1)
+      expect(report).toMatchObject({ filesIndexed: 200, nodeCount: 11, edgeCount: 22, unresolvedCount: 3, unresolvedLikelyInternalCount: 1 })
+    } finally {
+      await ctx.fiber.dispose()
+      installGraphWorkerConstructorForTests(undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('falls back inline when the graph worker is unavailable', async () => {
+    const root = await manyFiles()
+    FakeGraphWorker.instances = []
+    FakeGraphWorker.mode = 'unavailable'
+    installGraphWorkerConstructorForTests(FakeGraphWorker)
+    const ctx = await seam()
+    try {
+      const report = await ctx.structgraph.index(root)
+      expect(FakeGraphWorker.instances).toHaveLength(1)
+      expect(report.filesIndexed).toBe(200)
+      expect(report.nodeCount).toBeGreaterThan(200)
+    } finally {
+      await ctx.fiber.dispose()
+      installGraphWorkerConstructorForTests(undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('propagates a job-level graph worker error instead of retrying inline', async () => {
+    const root = await manyFiles()
+    FakeGraphWorker.instances = []
+    FakeGraphWorker.mode = 'error'
+    installGraphWorkerConstructorForTests(FakeGraphWorker)
+    const ctx = await seam()
+    try {
+      await expect(ctx.structgraph.index(root)).rejects.toMatchObject({ message: 'bad job', code: 'E_BAD' })
+      expect(FakeGraphWorker.instances).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+      installGraphWorkerConstructorForTests(undefined)
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

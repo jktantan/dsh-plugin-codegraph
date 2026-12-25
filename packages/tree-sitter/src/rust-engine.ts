@@ -289,6 +289,50 @@ function rustRulesJson(): string {
 }
 
 /**
+ * How many addon calls may run at once across every workspace in this process. The addon's rayon
+ * pool already spreads one batch across the CPU, and each pending napi AsyncTask occupies one libuv
+ * thread-pool worker; letting four large workspaces start at once starved `fs.stat` and other async
+ * filesystem work behind them. Two leaves half of Node's default four-thread pool for the host.
+ */
+const MAX_CONCURRENT_RUST_EXTRACTS = 2
+
+let rustExtractLimit = MAX_CONCURRENT_RUST_EXTRACTS
+let activeRustExtracts = 0
+const rustExtractWaiters: (() => void)[] = []
+
+/** Acquire one addon slot, waiting in FIFO order when every slot is busy. */
+async function acquireRustExtractSlot(): Promise<void> {
+  if (activeRustExtracts < rustExtractLimit) {
+    activeRustExtracts += 1
+    return
+  }
+  // The releasing call hands its slot straight to this waiter, so `activeRustExtracts` stays put.
+  await new Promise<void>(resolve => rustExtractWaiters.push(resolve))
+}
+
+/** Release a slot to the oldest waiter, or return it to the pool when nobody is waiting. */
+function releaseRustExtractSlot(): void {
+  const next = rustExtractWaiters.shift()
+  if (next !== undefined) next()
+  else activeRustExtracts -= 1
+}
+
+/** Run one addon call while holding a slot, releasing it even when the call throws. */
+async function withRustExtractSlot<T>(task: () => Promise<T>): Promise<T> {
+  await acquireRustExtractSlot()
+  try {
+    return await task()
+  } finally {
+    releaseRustExtractSlot()
+  }
+}
+
+/** Test seam: override the process-wide addon concurrency, or restore the default with `undefined`. */
+export function installRustExtractConcurrencyForTests(limit: number | undefined): void {
+  rustExtractLimit = limit ?? MAX_CONCURRENT_RUST_EXTRACTS
+}
+
+/**
  * Extract a batch of files with the addon, in at most {@link RUST_BATCH_SIZE} files per call.
  *
  * A file the addon did not answer for is simply absent from the returned map: an unsupported
@@ -314,12 +358,12 @@ export async function extractWithRust(
   const extractions = new Map<string, FileExtraction>()
   for (let start = 0; start < supported.length; start += RUST_BATCH_SIZE) {
     const batch = supported.slice(start, start + RUST_BATCH_SIZE)
-    // Awaited one batch at a time: the addon already parses a batch across every core, so
-    // overlapping batches would only compete for the same threads while multiplying the text held
-    // in flight.
+    // Awaited one batch at a time per call, and at most two calls across the whole process: the
+    // addon already parses a batch across every core, so more overlap would only compete for the
+    // same threads and libuv's four-thread pool while multiplying the text held in flight.
     let raw: string
     try {
-      raw = await engine.extractWorkspace(batch, rustRulesJson())
+      raw = await withRustExtractSlot(() => engine.extractWorkspace(batch, rustRulesJson()))
     } catch (error) {
       if (diagnostics !== undefined) diagnostics.failure = 'call-failed'
       reportUnavailable(`extractWorkspace failed: ${String(error)}`)

@@ -202,15 +202,22 @@ export function search(db: DatabaseSync, request: StructgraphSearchRequest): Str
     ) m ON m.rid = n.rowid
     WHERE (? IS NULL OR n.kind = ?) AND (? IS NULL OR n.language = ?)${scopeClause}`
   const filters = [like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
-  const total = scalar(db, `SELECT count(*) AS total ${candidates}`, ...filters)
+  // Fetch the page first. When it is short, every match fit in the page, so its length is the
+  // total and the second (full-candidate) count statement is unnecessary. Broad queries still
+  // need the count, but a window count over all candidates was measurably slower than this
+  // conditional second pass for them; exact-symbol searches now pay for one statement only.
   const matches = rows(
     db,
     `SELECT ${nodeColumns(db)} ${candidates} ORDER BY ${SEARCH_ORDER} LIMIT ?`,
     ...filters,
     request.query, request.query, request.query, request.query,
     request.limit,
-  ).map(toNode)
-  return { kind: 'search', nodes: matches, total, truncated: total > matches.length }
+  )
+  const total = matches.length < request.limit
+    ? matches.length
+    : scalar(db, `SELECT count(*) AS total ${candidates}`, ...filters)
+  const nodes = matches.map(toNode)
+  return { kind: 'search', nodes, total, truncated: total > nodes.length }
 }
 
 /** Read every edge on one side of a node, with the node at the far end. */
@@ -637,6 +644,19 @@ function isStale(projectRoot: string, relativePath: string, indexedModifiedAt: n
   }
 }
 
+/** Validate one `files` row's path and timestamp for a freshness check. */
+function stalenessCandidate(row: Record<string, unknown>): StalenessCandidate {
+  const path = row['path']
+  const modifiedAt = row['modified_at']
+  if (typeof path !== 'string') {
+    throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
+  }
+  if (typeof modifiedAt !== 'number') {
+    throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
+  }
+  return { path, modifiedAt }
+}
+
 /** Maximum filesystem stats in flight for the async `status` freshness phase. */
 const STALENESS_STAT_CONCURRENCY = 16
 
@@ -680,18 +700,7 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
   const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path LIMIT ?', maxChecks + 1)
   const truncated = candidates.length > maxChecks
   const checked = truncated ? candidates.slice(0, maxChecks) : candidates
-  const validated: StalenessCandidate[] = []
-  for (const row of checked) {
-    const path = row['path']
-    const modifiedAt = row['modified_at']
-    if (typeof path !== 'string') {
-      throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
-    }
-    if (typeof modifiedAt !== 'number') {
-      throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
-    }
-    validated.push({ path, modifiedAt })
-  }
+  const validated = checked.map(stalenessCandidate)
   let result: StatusSnapshot['result'] = {
     kind: 'status',
     projectRoot,
@@ -1104,15 +1113,25 @@ function changedFileOf(db: DatabaseSync, path: string): StructgraphChangedFile {
 function staleChangedPaths(db: DatabaseSync, projectRoot: string): string[] {
   const changed: string[] = []
   for (const row of rows(db, 'SELECT path, modified_at FROM files ORDER BY path')) {
-    const path = row['path']
-    const modifiedAt = row['modified_at']
-    if (typeof path !== 'string') {
-      throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
+    const candidate = stalenessCandidate(row)
+    if (isStale(projectRoot, candidate.path, candidate.modifiedAt)) changed.push(candidate.path)
+  }
+  return changed
+}
+
+/**
+ * Async version of the no-git fallback: the same ordered rows, but mtime checks run in bounded
+ * batches off the main thread so a large workspace's changed query does not freeze the host.
+ */
+async function staleChangedPathsAsync(db: DatabaseSync, projectRoot: string): Promise<string[]> {
+  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path').map(stalenessCandidate)
+  const changed: string[] = []
+  for (let offset = 0; offset < candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    const batch = candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
+    const stale = await Promise.all(batch.map(candidate => isStaleAsync(projectRoot, candidate)))
+    for (let index = 0; index < batch.length; index += 1) {
+      if (stale[index]) changed.push(batch[index]!.path)
     }
-    if (typeof modifiedAt !== 'number') {
-      throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
-    }
-    if (isStale(projectRoot, path, modifiedAt)) changed.push(path)
   }
   return changed
 }
@@ -1210,22 +1229,54 @@ export function changed(
   request: StructgraphChangedRequest,
   walk: ImpactWalk,
 ): StructgraphChangedResult {
-  let paths: string[]
-  let source: StructgraphChangedResult['source']
   if (request.files !== undefined) {
-    paths = []
-    const seen = new Set<string>()
-    for (const raw of request.files) {
-      const normalized = normalizeScope(raw)
-      if (normalized === undefined || seen.has(normalized)) continue
-      seen.add(normalized)
-      paths.push(normalized)
-    }
-    source = request.source ?? 'files'
-  } else {
-    paths = staleChangedPaths(db, request.projectRoot)
-    source = 'staleness'
+    const explicit = explicitChangedPaths(request)
+    return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
   }
+  return changedFromPaths(db, request, walk, staleChangedPaths(db, request.projectRoot), 'staleness')
+}
+
+/**
+ * Async counterpart used by the store: explicit paths take the same synchronous mapping, while the
+ * no-git fallback stats files in bounded async batches instead of blocking on every statSync.
+ */
+export async function changedAsync(
+  db: DatabaseSync,
+  request: StructgraphChangedRequest,
+  walk: ImpactWalk,
+): Promise<StructgraphChangedResult> {
+  if (request.files !== undefined) {
+    const explicit = explicitChangedPaths(request)
+    return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
+  }
+  const paths = await staleChangedPathsAsync(db, request.projectRoot)
+  return changedFromPaths(db, request, walk, paths, 'staleness')
+}
+
+/** Normalize and deduplicate caller-supplied changed paths. */
+function explicitChangedPaths(request: StructgraphChangedRequest): {
+  readonly paths: string[]
+  readonly source: StructgraphChangedResult['source']
+} {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  for (const raw of request.files as readonly string[]) {
+    const normalized = normalizeScope(raw)
+    if (normalized === undefined || seen.has(normalized)) continue
+    seen.add(normalized)
+    paths.push(normalized)
+  }
+  return { paths, source: request.source ?? 'files' }
+}
+
+/** Map already-resolved changed paths to declarations and their reverse-reachability surface. */
+function changedFromPaths(
+  db: DatabaseSync,
+  request: StructgraphChangedRequest,
+  walk: ImpactWalk,
+  paths: string[],
+  source: StructgraphChangedResult['source'],
+): StructgraphChangedResult {
   const changedFiles = paths.map(path => changedFileOf(db, path))
   const metadata = hasTestMetadata(db)
   const changedSymbols = changedFiles.flatMap(file => file.symbols)
@@ -1383,6 +1434,24 @@ function overviewModuleSql(column: string): string {
   return `CASE WHEN ${firstSlash} = 0 THEN '.' WHEN lower(${first}) IN ('packages', 'apps', 'libs', 'crates', 'plugins', 'services', 'modules', 'examples') AND instr(${rest}, '/') > 0 THEN ${first} || '/' || substr(${rest}, 1, instr(${rest}, '/') - 1) ELSE ${first} END`
 }
 
+/**
+ * The same module grouping as {@link overviewModuleSql}, evaluated in JavaScript for the
+ * cross-module edge pass. Reading the edges once and folding them here avoids SQLite computing the
+ * path expression for both endpoints of every edge and joining a materialized node CTE twice; on a
+ * 4,500-file graph that join was the largest single cost of the overview.
+ */
+function overviewModuleOf(filePath: string): string {
+  const normalized = filePath.replaceAll('\\', '/')
+  const firstSlash = normalized.indexOf('/')
+  if (firstSlash < 0) return '.'
+  const first = normalized.slice(0, firstSlash)
+  const rest = normalized.slice(firstSlash + 1)
+  if (['packages', 'apps', 'libs', 'crates', 'plugins', 'services', 'modules', 'examples'].includes(first.toLowerCase()) && rest.includes('/')) {
+    return `${first}/${rest.slice(0, rest.indexOf('/'))}`
+  }
+  return first
+}
+
 type OverviewEdgeKey = 'outCalls' | 'outImports' | 'outReferences' | 'outTypeOf' | 'outOther'
   | 'inCalls' | 'inImports' | 'inReferences' | 'inTypeOf' | 'inOther'
 
@@ -1475,25 +1544,38 @@ export function overview(db: DatabaseSync, request: StructgraphOverviewRequest):
     module.exported = Number(row['exported'])
   }
 
-  for (const row of rows(
-    db,
-    `WITH scoped_nodes AS (
-       SELECT n.id AS id, ${nodeModuleSql} AS module
-         FROM nodes n WHERE ${nodeScope}
-     ), cross_edges AS (
-       SELECT sm.module AS source_module, tm.module AS target_module, e.kind AS kind
-         FROM edges e
-         JOIN scoped_nodes sm ON sm.id = e.source
-         JOIN scoped_nodes tm ON tm.id = e.target
-        WHERE e.kind <> 'contains' AND sm.module <> tm.module
-     )
-     SELECT 'out' AS direction, source_module AS module, kind, count(*) AS c FROM cross_edges GROUP BY source_module, kind
-     UNION ALL
-     SELECT 'in' AS direction, target_module AS module, kind, count(*) AS c FROM cross_edges GROUP BY target_module, kind`,
-  )) {
-    const direction = row['direction'] === 'in' ? 'in' : 'out'
-    const key = `${direction}${overviewEdgeFamily(String(row['kind']))}` as OverviewEdgeKey
-    moduleOf(String(row['module']))[key] = Number(row['c'])
+  // Cross-module edge counts: read each side once and fold in JavaScript. The SQL form joined a
+  // materialized node CTE to both endpoints of every edge and evaluated the module path expression
+  // for each node; this keeps the same scoped nodes and edge filter with far less SQLite work.
+  const nodeModules = new Map<string, string>()
+  for (const row of rows(db, `SELECT n.id AS id, n.file_path AS file_path FROM nodes n WHERE ${nodeScope}`)) {
+    nodeModules.set(String(row['id']), overviewModuleOf(String(row['file_path'])))
+  }
+  const crossOut = new Map<string, Map<string, number>>()
+  const crossIn = new Map<string, Map<string, number>>()
+  const addCross = (target: Map<string, Map<string, number>>, module: string, kind: string): void => {
+    let byKind = target.get(module)
+    if (byKind === undefined) {
+      byKind = new Map()
+      target.set(module, byKind)
+    }
+    byKind.set(kind, (byKind.get(kind) ?? 0) + 1)
+  }
+  for (const row of rows(db, "SELECT e.source AS source, e.target AS target, e.kind AS kind FROM edges e WHERE e.kind <> 'contains'")) {
+    const sourceModule = nodeModules.get(String(row['source']))
+    const targetModule = nodeModules.get(String(row['target']))
+    if (sourceModule === undefined || targetModule === undefined || sourceModule === targetModule) continue
+    const kind = String(row['kind'])
+    addCross(crossOut, sourceModule, kind)
+    addCross(crossIn, targetModule, kind)
+  }
+  for (const [direction, byModule] of [['out', crossOut], ['in', crossIn]] as const) {
+    for (const [module, byKind] of byModule) {
+      for (const [kind, count] of byKind) {
+        const key = `${direction}${overviewEdgeFamily(kind)}` as OverviewEdgeKey
+        moduleOf(module)[key] = count
+      }
+    }
   }
 
   const sortedModules = [...modules.values()].sort((left, right) =>
@@ -1509,17 +1591,22 @@ export function overview(db: DatabaseSync, request: StructgraphOverviewRequest):
     `WITH scoped_nodes AS (
        SELECT n.id AS id, ${isTestExpression} AS is_test
          FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}
+     ), incoming AS (
+       SELECT e.target AS id, count(*) AS incoming,
+              COALESCE(SUM(CASE WHEN e.kind = 'calls' THEN 1 ELSE 0 END), 0) AS incoming_calls
+         FROM edges e JOIN scoped_nodes src ON src.id = e.source
+        WHERE e.kind <> 'contains'
+        GROUP BY e.target
      )
      SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
             n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
             sn.is_test AS is_test,
-            (SELECT count(*) FROM edges e JOIN scoped_nodes src ON src.id = e.source
-              WHERE e.target = n.id AND e.kind <> 'contains') AS incoming,
-            (SELECT count(*) FROM edges e JOIN scoped_nodes src ON src.id = e.source
-              WHERE e.target = n.id AND e.kind = 'calls') AS incoming_calls,
+            COALESCE(i.incoming, 0) AS incoming,
+            COALESCE(i.incoming_calls, 0) AS incoming_calls,
             (SELECT count(*) FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
               WHERE e.source = n.id AND e.kind <> 'contains') AS outgoing
        FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
+       LEFT JOIN incoming i ON i.id = n.id
       ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
       LIMIT ?`,
     request.limit,
@@ -1549,12 +1636,15 @@ export function overview(db: DatabaseSync, request: StructgraphOverviewRequest):
         WHERE e.kind <> 'contains' AND t.kind <> 'file'
           AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
           AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
-    tests = {
-      files: testFiles,
-      symbols: testSymbols,
-      productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`),
-      edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`),
-    }
+    // No test symbols means no edge can satisfy the test-source predicate; skip both edge scans.
+    tests = testSymbols === 0
+      ? { files: testFiles, symbols: 0, productionTargets: 0, edges: 0 }
+      : {
+          files: testFiles,
+          symbols: testSymbols,
+          productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`),
+          edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`),
+        }
   }
 
   const unresolved = unresolvedCounts(db)

@@ -22,7 +22,7 @@ import { createParser } from '../src/grammar.ts'
 import { extractFile } from '../src/extract.ts'
 import type { FileExtraction } from '../src/extract.ts'
 import { languageFor } from '../src/languages.ts'
-import { candidateModulePaths, extractWithRust, modulePathsFor, installRustEngineForTests, loadRustEngine, nativeArtifactName, nativePackageModulePath, nativePackageName, RUST_BATCH_SIZE } from '../src/rust-engine.ts'
+import { candidateModulePaths, extractWithRust, modulePathsFor, installRustEngineForTests, installRustExtractConcurrencyForTests, loadRustEngine, nativeArtifactName, nativePackageModulePath, nativePackageName, RUST_BATCH_SIZE } from '../src/rust-engine.ts'
 import type { RustEngine, RustExtractInput, RustExtractionDiagnostics } from '../src/rust-engine.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import type { WalkConfig } from '../src/walk.ts'
@@ -365,6 +365,71 @@ describe('rust-engine fallback', () => {
     const rusted = await extractWithRust(rustInputs(files), engine)
     expect(sizes).toEqual([RUST_BATCH_SIZE, 1])
     expect(rusted?.size).toBe(RUST_BATCH_SIZE + 1)
+  })
+
+  it('caps concurrent addon calls at two across workspaces and hands slots to waiters in order', async () => {
+    const gates = new Map<string, () => void>()
+    const started: string[] = []
+    let active = 0
+    let peak = 0
+    const engine = fakeEngine(inputs => new Promise<string>(resolve => {
+      const path = inputs[0]!.path
+      started.push(path)
+      active += 1
+      peak = Math.max(peak, active)
+      gates.set(path, () => {
+        gates.delete(path)
+        active -= 1
+        resolve(JSON.stringify({ results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })), supported: [] }))
+      })
+    }))
+    const run = (path: string) => extractWithRust(rustInputs({ [path]: 'export const x = 1\n' }), engine)
+    const first = run('a.ts')
+    const second = run('b.ts')
+    const third = run('c.ts')
+    try {
+      await vi.waitFor(() => expect(started).toEqual(['a.ts', 'b.ts']))
+      expect(peak).toBe(2)
+      gates.get('b.ts')?.()
+      await vi.waitFor(() => expect(started).toEqual(['a.ts', 'b.ts', 'c.ts']))
+      expect(peak).toBe(2)
+      gates.get('a.ts')?.()
+      gates.get('c.ts')?.()
+      const results = await Promise.all([first, second, third])
+      expect(results.map(result => [...(result?.keys() ?? [])])).toEqual([['a.ts'], ['b.ts'], ['c.ts']])
+    } finally {
+      for (const release of [...gates.values()]) release()
+      await Promise.allSettled([first, second, third])
+    }
+  })
+
+  it('honours a test concurrency override and returns a failed call\'s slot to the next waiter', async () => {
+    installRustExtractConcurrencyForTests(1)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const started: string[] = []
+    let failFirst: (() => void) | undefined
+    const engine = fakeEngine(inputs => {
+      const path = inputs[0]!.path
+      started.push(path)
+      if (path === 'a.ts') {
+        return new Promise<string>((_resolve, reject) => {
+          failFirst = () => reject(new Error('boom'))
+        })
+      }
+      return Promise.resolve(JSON.stringify({ results: inputs.map(input => ({ path: input.path, extraction: EMPTY_EXTRACTION })), supported: [] }))
+    })
+    const first = extractWithRust(rustInputs({ 'a.ts': 'export const x = 1\n' }), engine)
+    const second = extractWithRust(rustInputs({ 'b.ts': 'export const x = 1\n' }), engine)
+    try {
+      await vi.waitFor(() => expect(started).toEqual(['a.ts']))
+      failFirst?.()
+      expect(await first).toBeUndefined()
+      expect([...(await second)?.keys() ?? []]).toEqual(['b.ts'])
+      expect(started).toEqual(['a.ts', 'b.ts'])
+    } finally {
+      installRustExtractConcurrencyForTests(undefined)
+      await Promise.allSettled([first, second])
+    }
   })
 })
 

@@ -15,10 +15,11 @@
  * @module @jktantan/dsh-plugin-structgraph-sqlite
  */
 
+import { statSync } from 'node:fs'
 import { access } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { assertNever, StructgraphStoreId } from '@jktantan/dsh-plugin-structgraph-service'
+import { rootGate, StructgraphStoreId } from '@jktantan/dsh-plugin-structgraph-service'
 import type {
   StructgraphRequest,
   StructgraphResultFor,
@@ -26,9 +27,8 @@ import type {
 } from '@jktantan/dsh-plugin-structgraph-service'
 import type {} from '@jktantan/dsh-plugin-structgraph-service'
 import { GraphPool, databasePath } from './database.ts'
-import { changed, explain, files, finishStatus, impact, node, outline, overview, prepareStatus, relations, review, search, symbolAt, tests, trace, unresolved } from './queries.ts'
-import type { StatusSnapshot } from './queries.ts'
-import { walkImpact, walkTrace } from './traverse.ts'
+import { runStoreQuery } from './run.ts'
+import { QueryWorkerPool, QueryWorkerUnavailableError, shouldOffloadQuery } from './worker.ts'
 
 export {
   DATABASE_RELATIVE_PATH,
@@ -106,6 +106,7 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxStalenessChecks', resolved.maxStalenessChecks)
 
   const pool = new GraphPool(resolved.maxOpenDatabases)
+  const workerPool = new QueryWorkerPool(resolved)
   const store: StructgraphStoreProvider = {
     id: StructgraphStoreId(resolved.storeId),
     async indexes(projectRoot) {
@@ -120,7 +121,23 @@ export function apply(ctx: Context, config: Config): void {
       }
     },
     async query<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
-      return run(pool, resolved, request)
+      let databaseSize = 0
+      try {
+        databaseSize = statSync(databasePath(request.projectRoot)).size
+      } catch {
+        // A missing or unreadable database stays on the inline path, which reports the store's own
+        // structured error rather than turning a stat failure into a worker failure.
+      }
+      if (shouldOffloadQuery(request, databaseSize)) {
+        try {
+          return await workerPool.query(request)
+        } catch (error) {
+          // A worker that cannot start or dies mid-request must not make the graph unavailable: the
+          // same request is retried inline, preserving the store's previous behaviour.
+          if (!(error instanceof QueryWorkerUnavailableError)) throw error
+        }
+      }
+      return rootGate.read(request.projectRoot, () => runStoreQuery(pool, resolved, request))
     },
   }
 
@@ -128,98 +145,11 @@ export function apply(ctx: Context, config: Config): void {
     // Registered first, so it disposes LAST: the store unregisters before its connections close,
     // and no query can be routed to a pool that is already shut.
     yield () => {
+      workerPool.close()
       pool.close()
     }
     yield ctx.structgraph.registerStore(store)
   }, 'structgraph-sqlite')
-}
-
-/**
- * Answer one request from the pooled connection for its project root. `status` reads its SQLite
- * snapshot synchronously, releases the connection, then runs the freshness stat phase async so a
- * long stat sweep never holds the database open (Windows index rewrites need it closed).
- * @param pool - the store's connection pool.
- * @param config - the resolved plugin configuration.
- * @param request - the normalized seam request.
- * @returns the result member matching `request.operation`.
- */
-async function run<R extends StructgraphRequest>(
-  pool: GraphPool,
-  config: ResolvedConfig,
-  request: R,
-): Promise<StructgraphResultFor<R>> {
-  if (request.operation === 'status') {
-    const snapshot = readStatusSnapshot(pool, config, request.projectRoot)
-    return await finishStatus(request.projectRoot, snapshot) as StructgraphResultFor<R>
-  }
-  const db = pool.acquire(request.projectRoot)
-  try {
-    switch (request.operation) {
-      case 'search':
-        return search(db, request) as StructgraphResultFor<R>
-      case 'node':
-        return node(db, request) as StructgraphResultFor<R>
-      case 'callers':
-      case 'callees':
-        return relations(db, request) as StructgraphResultFor<R>
-      case 'impact':
-        return impact(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'changed':
-        return changed(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'review':
-        return review(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'tests':
-        return tests(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'explain':
-        return explain(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'trace':
-        return trace(db, request, (from, to, maxDepth, maxPaths) =>
-          walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as StructgraphResultFor<R>
-      case 'outline':
-        return outline(db, request) as StructgraphResultFor<R>
-      case 'symbol_at':
-        return symbolAt(db, request) as StructgraphResultFor<R>
-      case 'unresolved':
-        return unresolved(db, request) as StructgraphResultFor<R>
-      case 'files':
-        return files(db, request) as StructgraphResultFor<R>
-      case 'overview':
-        return overview(db, request) as StructgraphResultFor<R>
-      /* v8 ignore next -- exhaustive over the seam's closed operation union; unreachable. */
-      default:
-        return assertNever(request, 'structgraph-sqlite request')
-    }
-  } finally {
-    // Every non-status operation above is synchronous, so the connection goes back the moment the
-    // answer exists. That is what fixes the Windows EPERM: the writer may only replace the file
-    // when nobody has it open. `status` uses the same release before its async stat phase.
-    releaseConnection(pool, request.projectRoot, db)
-  }
-}
-
-/** Read status's SQLite-derived snapshot and close its connection before any await. */
-function readStatusSnapshot(pool: GraphPool, config: ResolvedConfig, projectRoot: string): StatusSnapshot {
-  const db = pool.acquire(projectRoot)
-  try {
-    return prepareStatus(db, projectRoot, config.maxStalenessChecks)
-  } finally {
-    releaseConnection(pool, projectRoot, db)
-  }
-}
-
-/** Close one pooled connection and forget it, so a writer can replace the database file. */
-function releaseConnection(pool: GraphPool, projectRoot: string, db: ReturnType<GraphPool['acquire']>): void {
-  try {
-    db.close()
-  } catch {
-    // already closed
-  }
-  pool.forget(projectRoot)
 }
 
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
