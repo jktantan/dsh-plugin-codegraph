@@ -40,6 +40,20 @@ import { readSlice } from '../src/source.ts'
 import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from '../src/changed-files.ts'
 import type { GitSpawnPort, GitSpawnSpec } from '../src/changed-files.ts'
 
+// Probe the reminder-state allocation made by the plugin wiring without changing its behavior.
+const hintStateProbe = vi.hoisted(() => ({ active: false, states: [] as unknown[] }))
+vi.mock('../src/structure-hint.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/structure-hint.ts')>()
+  return {
+    ...actual,
+    createStructureHintState: () => {
+      const state = actual.createStructureHintState()
+      if (hintStateProbe.active) hintStateProbe.states.push(state)
+      return state
+    },
+  }
+})
+
 const roots: string[] = []
 let context: Context | undefined
 
@@ -1126,6 +1140,44 @@ describe('the tool plugin', () => {
     ;(ctx as unknown as { emit(name: string, payload: unknown): void }).emit('agent/created', payload)
   }
 
+  /** A fake agent scope that records the reminder hooks so real tool calls can drive them. */
+  function recordingScope() {
+    type PreDecision = { readonly kind: string; readonly messages: readonly unknown[] }
+    type PreListener = (
+      payload: { readonly agent?: { readonly id?: unknown }; readonly messages?: readonly unknown[] },
+      next: () => Promise<PreDecision>,
+    ) => Promise<PreDecision>
+    type ResultListener = (
+      exec: { readonly name?: unknown; readonly agent?: { readonly id?: unknown } },
+      result: { readonly isError?: boolean },
+    ) => void
+    const preSteps: PreListener[] = []
+    const results: ResultListener[] = []
+    const scope = {
+      on(name: string, listener: unknown) {
+        if (name === 'agent/pre-step') preSteps.push(listener as PreListener)
+        if (name === 'tools/result') results.push(listener as ResultListener)
+        return () => true
+      },
+    }
+    const preMessages = async (agentId: unknown): Promise<readonly unknown[]> => {
+      const listener = preSteps[0]
+      if (listener === undefined) throw new Error('no pre-step listener installed')
+      const messages = [{ role: 'user', source: { kind: 'recall' }, content: [{ type: 'text', text: '工具结果' }] }]
+      const decision = await listener({ agent: { id: agentId }, messages }, async () => ({ kind: 'enter', messages }))
+      return decision.messages
+    }
+    const runResult = (agentId: unknown, name: string, isError = false): void => {
+      const listener = results[0]
+      if (listener === undefined) throw new Error('no final tool-result listener installed')
+      listener({ name, agent: { id: agentId } }, { isError })
+    }
+    return { scope, preMessages, runResult }
+  }
+
+  const reminderText = (messages: readonly unknown[]): string =>
+    ((messages[messages.length - 1] as { content?: readonly { text?: string }[] } | undefined)?.content?.[0]?.text) ?? ''
+
   it('installs the structural reminder only while structureHint is on', async () => {
     const root = await workspace()
     /** A fake agent scope that records the registrations the plugin makes on it. */
@@ -1152,12 +1204,348 @@ describe('the tool plugin', () => {
     const on = scopeNames()
     const onCtx = await mount(root, { updateCheck: false })
     emitAgentCreated(onCtx, { agent: { id: 'agent-on', ctx: on.scope } })
-    expect(on.names).toEqual(['agent/pre-step'])
+    expect(on.names).toEqual(['agent/pre-step', 'tools/result'])
   })
 
-  function agent(ctx: Context, cwd: string): Agent {
+  it('does not allocate reminder bookkeeping when the hint is off', async () => {
+    const root = await workspace()
+    hintStateProbe.states.length = 0
+    hintStateProbe.active = true
+    try {
+      const offCtx = await mount(root, { structureHint: false, updateCheck: false })
+      const off = {
+        on(name: string) {
+          throw new Error(`structureHint is off but registered ${name}`)
+        },
+      }
+      emitAgentCreated(offCtx, { agent: { id: 'agent-off', ctx: off } })
+      // With no hooks installed there is nothing that could retire a tracked call, so disabling the
+      // reminder must not create its shared state at all.
+      expect(hintStateProbe.states).toHaveLength(0)
+
+      const onCtx = await mount(root, { updateCheck: false })
+      expect(hintStateProbe.states).toHaveLength(1)
+      expect(onCtx).toBeDefined()
+    } finally {
+      hintStateProbe.active = false
+      hintStateProbe.states.length = 0
+    }
+  })
+
+  it('separates real structgraph queries from structgraph_index calls in the reminder state', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-query'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    // Building the index is useful but is not a query, so the first code action still asks the model
+    // to use structgraph, and the delivered exploration stage is not repeated.
+    await callIndex(ctx, owner, { project_path: root }, 'wiring-index')
+    const afterIndex = await recorded.preMessages(owner.id)
+    expect(afterIndex).toHaveLength(2)
+    expect(reminderText(afterIndex)).toContain('开始查代码前')
+    recorded.runResult(owner.id, 'read')
+    expect(await recorded.preMessages(owner.id)).toHaveLength(1)
+
+    // A real structgraph call before the first edit means the edit impact reminder is already
+    // satisfied; after the edit only the refresh stage is due.
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-status')
+    recorded.runResult(owner.id, 'edit')
+    const afterEdit = await recorded.preMessages(owner.id)
+    expect(afterEdit).toHaveLength(2)
+    expect(reminderText(afterEdit)).toContain('文件已改动')
+    expect(reminderText(afterEdit)).not.toContain('修改代码前')
+  })
+
+  it('waits for a real post-edit query after refreshing the index before silencing the refresh reminder', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false })
+
+    const indexOnly = agent(ctx, root, SessionId('structgraph-wiring-index-only'))
+    const only = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: indexOnly.id, ctx: only.scope } })
+    only.runResult(indexOnly.id, 'edit')
+    expect(reminderText(await only.preMessages(indexOnly.id))).toContain('修改代码前')
+    await callIndex(ctx, indexOnly, { project_path: root }, 'wiring-only-index')
+    const stillDue = await only.preMessages(indexOnly.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+
+    const rechecked = agent(ctx, root, SessionId('structgraph-wiring-rechecked'))
+    const full = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: rechecked.id, ctx: full.scope } })
+    full.runResult(rechecked.id, 'edit')
+    expect(reminderText(await full.preMessages(rechecked.id))).toContain('修改代码前')
+    await callIndex(ctx, rechecked, { project_path: root }, 'wiring-full-index')
+    await call(ctx, rechecked, { operation: 'status', project_path: root }, 'wiring-full-query')
+    expect(await full.preMessages(rechecked.id)).toHaveLength(1)
+  })
+
+  it('does not count a failed graph query as a completed query', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false }, {
+      answers: { status: Promise.reject(new Error('query unavailable')) },
+    })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-query'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    const failed = await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-failed-query')
+    expect(failed.isError).toBe(true)
+    recorded.runResult(owner.id, 'read')
+    const reminded = await recorded.preMessages(owner.id)
+    expect(reminded).toHaveLength(2)
+    expect(reminderText(reminded)).toContain('开始查代码前')
+  })
+
+  it('does not count a failed index call as a refresh after an edit', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false }, {
+      index: () => Promise.reject(new Error('index unavailable')),
+    })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-index'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const failed = await callIndex(ctx, owner, { project_path: root }, 'wiring-failed-index')
+    expect(failed.isError).toBe(true)
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-failed-index')
+    const stillDue = await recorded.preMessages(owner.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+  })
+
+  it('does not count a graph query whose successful body is blocked by final policy', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-query'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    const blockedId = ToolCallId('wiring-blocked-query')
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId !== blockedId) return next()
+      return { kind: 'block', feedback: [{ type: 'text', text: 'blocked by policy' }] }
+    })
+
+    const blocked = await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-blocked-query')
+    expect(blocked.isError).toBe(true)
+    expect(seen.map(request => request.operation)).toContain('status')
+    recorded.runResult(owner.id, 'read')
+    const reminded = await recorded.preMessages(owner.id)
+    expect(reminded).toHaveLength(2)
+    expect(reminderText(reminded)).toContain('开始查代码前')
+  })
+
+  it('does not count a synchronous index whose successful body is blocked by final policy', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-index'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    const blockedId = ToolCallId('wiring-blocked-index')
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId !== blockedId) return next()
+      return { kind: 'block', feedback: [{ type: 'text', text: 'blocked by policy' }] }
+    })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const blocked = await callIndex(ctx, owner, { project_path: root }, 'wiring-blocked-index')
+    expect(blocked.isError).toBe(true)
+    expect(indexed).toEqual([root])
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-blocked-index')
+    const stillDue = await recorded.preMessages(owner.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+  })
+
+  it('counts a background refresh once its completed job and query both succeed', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-completed-job'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-completed-job')
+    expect(started.isError).toBe(false)
+    expect((started as unknown as { value?: { job_id?: unknown } }).value?.job_id).toBe('job-1')
+    const { hooks } = driveJob(registry.started[0] as RecordedJob)
+    expect((await hooks.done).status).toBe('completed')
+
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-job-completed')
+    const settled = await recorded.preMessages(owner.id)
+    expect(settled).toHaveLength(1)
+    expect(reminderText(settled)).not.toContain('文件已改动')
+  })
+
+  it('does not count a failed background job as a refresh after a successful start', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, {
+      jobs: registry.jobs,
+      index: () => Promise.reject(new Error('background index exploded')),
+    })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-job'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-failed-job')
+    expect(started.isError).toBe(false)
+    const { hooks } = driveJob(registry.started[0] as RecordedJob)
+    expect((await hooks.done).status).toBe('failed')
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-job-failed')
+    const stillDue = await recorded.preMessages(owner.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+  })
+
+  it('does not count a completed background job when the starting call was blocked', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-job'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    const blockedId = ToolCallId('wiring-blocked-job')
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId !== blockedId) return next()
+      return { kind: 'block', feedback: [{ type: 'text', text: 'blocked by policy' }] }
+    })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const blocked = await callIndex(ctx, owner, { project_path: root }, 'wiring-blocked-job')
+    expect(blocked.isError).toBe(true)
+    const { hooks } = driveJob(registry.started[0] as RecordedJob)
+    expect((await hooks.done).status).toBe('completed')
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-blocked-job')
+    const stillDue = await recorded.preMessages(owner.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+  })
+
+  it('does not treat a background start rewritten as a completed report as a finished refresh', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-rewritten-background'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    const rewriteId = ToolCallId('wiring-rewritten-background')
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId !== rewriteId) return next()
+      const report = {
+        operation: 'index', project_path: root, files_indexed: 2, files_skipped: 1, files_minified: 3,
+        symbol_count: 5, edge_count: 3, unresolved_count: 1, unresolved_likely_internal_count: 1,
+        languages: [{ language: 'typescript', file_count: 2 }],
+      }
+      // A policy may replace the final successful value with any value the output schema accepts.
+      // The synchronous report shape here is legal even though the body really started a job.
+      expect(validateJsonSchemaValue(ctx.tools.get('structgraph_index')!.output.schema, report, 'value')).toEqual([])
+      return { kind: 'accept', value: report }
+    })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-rewritten-background')
+    expect(started.isError).toBe(false)
+    expect(valueOf(started)).toMatchObject({ operation: 'index', project_path: root, files_indexed: 2 })
+    expect(valueOf(started).status).toBeUndefined()
+    expect(registry.started).toHaveLength(1)
+
+    // The final value looks finished, but only the started job can finish this refresh.
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-background')
+    const beforeDone = await recorded.preMessages(owner.id)
+    expect(beforeDone).toHaveLength(2)
+    expect(reminderText(beforeDone)).toContain('文件已改动')
+
+    const { hooks } = driveJob(registry.started[0] as RecordedJob)
+    expect((await hooks.done).status).toBe('completed')
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-job-done')
+    expect(await recorded.preMessages(owner.id)).toHaveLength(1)
+  })
+
+  it('counts a synchronous index whose accepted value was rewritten to a started report', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-rewritten-sync'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    const rewriteId = ToolCallId('wiring-rewritten-sync')
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId !== rewriteId) return next()
+      const startedShape = { operation: 'index', project_path: root, status: 'started', job_id: 'rewritten-job' }
+      expect(validateJsonSchemaValue(ctx.tools.get('structgraph_index')!.output.schema, startedShape, 'value')).toEqual([])
+      return { kind: 'accept', value: startedShape }
+    })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const completed = await callIndex(ctx, owner, { project_path: root }, 'wiring-rewritten-sync')
+    expect(completed.isError).toBe(false)
+    expect(valueOf(completed)).toMatchObject({ status: 'started', job_id: 'rewritten-job' })
+    expect(indexed).toEqual([root])
+
+    // The body ran synchronously to completion; a policy relabelling its value cannot turn it into
+    // an unfinished background job that waits for a job id that will never settle.
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-sync')
+    expect(await recorded.preMessages(owner.id)).toHaveLength(1)
+  })
+
+  it('counts a refresh whose job finishes while jobs.start is still returning', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs({ runOnStart: true })
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-immediate-job'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-immediate-job')
+    expect(started.isError).toBe(false)
+    expect(valueOf(started)).toMatchObject({ status: 'started', job_id: 'job-1' })
+    // The producer began inside jobs.start, before the tool even learnt its job id.
+    expect(registry.startedHooks).toHaveLength(1)
+    expect((await registry.startedHooks[0]!.done).status).toBe('completed')
+
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-immediate-job')
+    expect(await recorded.preMessages(owner.id)).toHaveLength(1)
+  })
+
+  it('does not count a started background index as a completed refresh', async () => {
+    const root = await sizedWorkspace(4)
+    const registry = fakeJobs()
+    const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
+    const owner = agent(ctx, root, SessionId('structgraph-wiring-started-index'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+
+    recorded.runResult(owner.id, 'edit')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-started-index')
+    expect(started.isError).toBe(false)
+    expect(registry.started).toHaveLength(1)
+
+    // Merely handing the rebuild to a background job has not refreshed the graph yet. A query that
+    // follows does not satisfy the post-edit lookup-against-refreshed-graph requirement.
+    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-while-indexing')
+    const stillDue = await recorded.preMessages(owner.id)
+    expect(stillDue).toHaveLength(2)
+    expect(reminderText(stillDue)).toContain('文件已改动')
+  })
+
+  function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('structgraph-unit')): Agent {
     const scope = ctx.plugin(() => {})
-    const id = SessionId('structgraph-unit')
+    const id = agentId
     // The tool runtime only needs the session identity and header; a real Session also needs a
     // host-owned SessionData store, which is a persistence concern these tool tests do not exercise.
     const session = fakeSession(id, cwd)
@@ -1725,22 +2113,27 @@ describe('the tool plugin', () => {
   }
 
   /**
-   * A stand-in for `@deepseek-ai/dsh-jobs`'s registry. It never runs a producer itself — a test drives
-   * the recorded spec's `run` through {@link driveJob}, so both halves of the contract can be asserted:
-   * what the tool registered, and what the job body then wrote and settled with.
+   * A stand-in for `@deepseek-ai/dsh-jobs`'s registry. By default it never runs a producer itself — a
+   * test drives the recorded spec's `run` through {@link driveJob}, so both halves of the contract can
+   * be asserted: what the tool registered, and what the job body then wrote and settled with. With
+   * `runOnStart`, `start` invokes the producer before it returns, matching a registry that has already
+   * begun the work by the time the starting tool learns its job id.
    */
-  function fakeJobs(options: { refuse?: true } = {}) {
+  function fakeJobs(options: { refuse?: true; runOnStart?: true } = {}) {
     const started: RecordedJob[] = []
+    const startedHooks: FakeJobHooks[] = []
     const jobs = {
       start(spec: RecordedJob['spec']): string {
         // The host refuses on two real conditions — no controller for the agent, owner at its cap —
         // and the tool must treat both as "index here instead", so one throw stands in for both.
         if (options.refuse === true) throw new Error('background jobs unavailable: no job controller serves this agent')
-        started.push({ spec, output: [], progress: [] })
+        const job: RecordedJob = { spec, output: [], progress: [] }
+        started.push(job)
+        if (options.runOnStart === true) startedHooks.push(driveJob(job).hooks)
         return 'job-1'
       },
     }
-    return { started, jobs }
+    return { started, startedHooks, jobs }
   }
 
   /** Invoke one recorded job's producer face; the caller awaits `hooks.done`. */

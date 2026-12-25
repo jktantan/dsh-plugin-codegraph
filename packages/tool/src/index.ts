@@ -47,7 +47,8 @@ import type { StructgraphIndexToolArgs, StructgraphIndexValue, StructgraphQueryV
 import { readSlice } from './source.ts'
 import type { SourceLimits } from './source.ts'
 import { agentIdOf, indexStatusHint, readIndexFailureFile, readIndexStatus, readWatchState, sessionIdOf, workspaceOf } from './status-hint.ts'
-import { createStructureHintState, noteStructureToolUse, registerStructureHint } from './structure-hint.ts'
+import { createStructureHintState, noteStructureIndexJobSettled, noteStructureIndexJobStarted, registerStructureHint } from './structure-hint.ts'
+import type { StructureHintState } from './structure-hint.ts'
 import { commandRunHint } from './command-log.ts'
 import { createUpdateChecker, defaultStateFile, DEFAULT_UPDATE_CHECK_INTERVAL_MS, readOwnVersion } from './version-check.ts'
 import type { UpdateChecker } from './version-check.ts'
@@ -222,10 +223,14 @@ export interface Config {
    */
   updateCheckIntervalMs?: number
   /**
-   * Append one reminder to the model request whose user input reads as a structural code question,
-   * when that conversation has not queried the graph yet (default true). The system prompt already
-   * says the graph is more precise than text search; this is the moment-of-use nudge for a model that
-   * would otherwise grep a repository. Once per conversation, never after the tool itself ran.
+   * Nudge the model toward the graph once a task uses a coding or graph tool (default true). Three
+   * stages at most once per task, reset by a new genuine user prompt: explore on the first read/search
+   * (a successful structgraph_index also arms this stage, but does not count as a query), edit on the
+   * first edit if the graph has not been queried, and refresh after an edit until the graph is both
+   * re-indexed and re-queried. Only finally successful calls count; a background index also has to
+   * finish its job successfully. The system prompt already says the graph is more precise than text
+   * search; these are the moment-of-use reminders. They advise rather than block, and cannot fire on
+   * a step without a successful code or graph tool action.
    */
   structureHint?: boolean
 }
@@ -367,10 +372,9 @@ export function apply(ctx: Context, config: Config): void {
       })
     : undefined
 
-  // Shared between the tools and the pre-step hook: a conversation that already queried the graph
-  // must not be told the graph exists. Kept even when the hint is off, so turning the reminder back
-  // on mid-process cannot re-nag a conversation that has been using the tool all along.
-  const structureHintState = createStructureHintState()
+  // Shared between the tools and the observer hooks when the hint is enabled. With the hint off no
+  // observer is installed to retire tracked background calls, so the state must not be allocated.
+  const structureHintState = resolved.structureHint ? createStructureHintState() : undefined
 
   // A function, not a string: the host re-evaluates it on every assembly, which is what lets the model
   // learn the workspace's index size and freshness for free instead of spending a `status` round-trip.
@@ -399,7 +403,7 @@ export function apply(ctx: Context, config: Config): void {
     timeoutMs: resolved.timeoutMs,
     async execute(args, exec) {
       updateChecker?.noteToolUse(agentIdOf(exec))
-      noteStructureToolUse(structureHintState, exec)
+      // Reminder progress is recorded by the final-outcome observer, not when the body returns.
       return run(ctx, resolved, args, exec)
     },
     presentCall: args => ({
@@ -422,8 +426,7 @@ export function apply(ctx: Context, config: Config): void {
     timeoutMs: resolved.indexTimeoutMs,
     async execute(args, exec) {
       updateChecker?.noteToolUse(agentIdOf(exec))
-      noteStructureToolUse(structureHintState, exec)
-      return runIndex(ctx, resolved, args, exec)
+      return runIndex(ctx, resolved, args, exec, structureHintState)
     },
     presentCall: args => ({
       card: 'generic' as const,
@@ -445,10 +448,12 @@ export function apply(ctx: Context, config: Config): void {
   // the listener tied to this plugin instance's lifetime.
   if (updateChecker !== undefined) registerUpdateNotice(ctx, updateChecker)
 
-  // The structural reminder rides the same waterfall: `agent/pre-step` is the one surface between the
-  // user's input and the next model request, which is where "this is a question about where code lives,
-  // and a grep cannot tell a declaration from a comment" belongs.
-  if (resolved.structureHint) registerStructureHint(ctx, structureHintState)
+  // The staged reminders ride the same waterfall: `agent/pre-step` resets on a new genuine user prompt
+  // (including non-RPC surfaces and attachment-only input) and delivers one due stage before the next
+  // model request, while the read-only `tools/result` event
+  // reports which code tools and graph tools finally succeeded. A background index also waits for its
+  // job to complete; neither a started job nor a body that a later policy blocks counts as progress.
+  if (structureHintState !== undefined) registerStructureHint(ctx, structureHintState)
 }
 
 /**
@@ -553,6 +558,8 @@ export function callTitle(args: StructgraphToolArgs): string {
  * @param config - the resolved plugin configuration.
  * @param args - the index tool's validated arguments.
  * @param exec - the tool-execution context.
+ * @param hintState - reminder bookkeeping that follows a started background job to settlement,
+ * or `undefined` when the staged reminder is disabled.
  * @returns the index operation's canonical value: a started job, or the finished run's report.
  */
 async function runIndex(
@@ -560,9 +567,10 @@ async function runIndex(
   config: ResolvedConfig,
   args: StructgraphIndexToolArgs,
   exec: ToolExecution,
+  hintState: StructureHintState | undefined,
 ): Promise<StructgraphIndexValue> {
   const root = resolvedProjectRoot(args.project_path, exec)
-  const jobId = startBackgroundIndex(ctx, config, root, exec)
+  const jobId = startBackgroundIndex(ctx, config, root, exec, hintState)
   if (jobId !== undefined) {
     return { operation: 'index', project_path: root, status: 'started', job_id: jobId }
   }
@@ -586,6 +594,8 @@ async function runIndex(
  * @param config - the resolved plugin configuration.
  * @param root - the project root to index.
  * @param exec - the tool-execution context; its agent owns the job.
+ * @param hintState - reminder bookkeeping that follows the job to settlement, or `undefined` when
+ * the staged reminder is disabled.
  * @returns the started job's id, or `undefined` when this call must index synchronously.
  */
 function startBackgroundIndex(
@@ -593,6 +603,7 @@ function startBackgroundIndex(
   config: ResolvedConfig,
   root: string,
   exec: ToolExecution,
+  hintState: StructureHintState | undefined,
 ): string | undefined {
   const owner = exec.agent
   if (owner === undefined) return undefined
@@ -603,20 +614,36 @@ function startBackgroundIndex(
   if (jobs === undefined) return undefined
   // Asked last, so a composition without a registry never pays for the status read below.
   if (!backgroundRunWanted(config, root)) return undefined
+  let jobId: string | undefined
   try {
-    return jobs.start({
+    jobId = jobs.start({
       // The registry keys a job by its owning *session id*, not the agent object: it resolves the live
       // agent from that id and hangs the job's teardown (and therefore its cancellation) off it.
       owner: owner.id,
       kind: 'structgraph-index',
       label: `structgraph index ${root}`,
-      run: handle => runIndexJob(ctx, root, handle),
+      run: handle => {
+        const hooks = runIndexJob(ctx, root, handle)
+        // The registry calls run synchronously while starting, so read the id only when the job
+        // settles. A failed or cancelled job is not a refresh; a successful one still waits for the
+        // starting tool call itself to be finally accepted by the host.
+        if (hintState !== undefined) {
+          const trackedState = hintState
+          void hooks.done.then(
+            outcome => noteStructureIndexJobSettled(trackedState, exec, jobId ?? '', outcome.status === 'completed'),
+            () => noteStructureIndexJobSettled(trackedState, exec, jobId ?? '', false),
+          )
+        }
+        return hooks
+      },
     })
   } catch {
     // No controller serves this agent, or the owner already holds its maximum number of jobs: both
     // mean "do the work here instead", never "fail the model's call".
     return undefined
   }
+  if (hintState !== undefined) noteStructureIndexJobStarted(hintState, exec, jobId)
+  return jobId
 }
 
 /**

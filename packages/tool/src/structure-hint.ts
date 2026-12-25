@@ -1,23 +1,28 @@
 /**
- * The "this is a structural code question, use the graph first" reminder.
+ * The staged "use the code graph" reminders for a coding task.
  *
- * Same reasoning as the session index's history reminder, applied to code: the system prompt already
- * says the graph is more precise than text search, but a repository-wide `grep` is the reflex, and a
- * grep result conflates declarations with the comments, strings and same-named symbols around them.
- * This module nudges at the one moment it matters — right before a model request whose user input
- * asks where something is declared, who calls it, what a change would reach, or asks for a code
- * edit/refactor.
+ * The system prompt already says the graph is more precise than text search. This module nudges at
+ * the moments where that matters without blocking any tool:
  *
- * Three rules keep it from becoming noise:
+ * - **First code tool action, not user wording.** Grepping, reading, or editing is the concrete
+ *   signal that a coding task is underway; injected context and keyword tables are not needed.
+ * - **Separate query and index state.** Calling structgraph_index builds or refreshes the graph; it
+ *   is not a structgraph query and must not silence the reminder to look at the graph.
+ * - **One reminder per stage, at most one per model request.** The exploration stage points at
+ *   search/explain, the edit stage at callers/impact, and the refresh stage at re-indexing and then
+ *   re-querying affected symbols. A new genuine user prompt resets the stages, including prompts from
+ *   non-RPC surfaces and attachment-only inputs. Injected context, malformed entries, and the
+ *   installed timeline's two generated task notices (which share role 'user' and source.kind 'user')
+ *   do not.
+ * - **It advises, never blocks.** The read-only `tools/result` observer watches final successful
+ *   outcomes of code tools and both graph tools, and `agent/pre-step` appends a notice to the next
+ *   admitted step. A started background index counts only after the job completes and its starting
+ *   call is finally accepted; a blocked, failed, cancelled, or abandoned run changes no stage.
  *
- * - **Only a genuine user input can trigger it.** Injected context, tool results and notices from
- *   other plugins carry the user role too; matching their text would let the reminder trigger itself.
- *   Only a message whose `source.kind` is `user` is read.
- * - **Once per conversation, and never after the tool was used.** A conversation that already called
- *   `structgraph` has demonstrated it knows the tool.
- * - **It rides the admission waterfall, never blocks it.** The listener answers only after `next()`
- *   resolved, appends to a batch that is already being sent, and returns a rejected decision
- *   untouched.
+ * The tool runtime cannot attach a message to a pre-execute allow decision. A reminder produced by
+ * the first edit therefore reaches the next model request, after that edit completed; if the model
+ * explored first, the exploration reminder is already there before the edit. The edit reminder says
+ * so explicitly and asks the model to check impact before further edits and refresh afterwards.
  * @module @jktantan/dsh-plugin-structgraph-tool/structure-hint
  */
 
@@ -25,86 +30,107 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { agentIdOf } from './status-hint.ts'
 
-/** `source.kind` of the reminder message, so a later step can tell it apart from real user input. */
+/** Source kind on every reminder, so later steps and tests can tell them from typed user input. */
 export const STRUCTURE_HINT_SOURCE_KIND = 'structgraph-hint'
 
-/**
- * Words that make a question about where code lives, what reaches it, or a request to edit code.
- * Matched as substrings against the user's own text.
- *
- * Deliberately broad for the same reason the session index's list is: a false positive costs one
- * short sentence once per conversation, while a miss sends the model to grep a repository for a name
- * that also appears in comments and strings.
- */
-export const STRUCTURE_QUESTION_TERMS: readonly string[] = [
-  '在哪定义',
-  '定义在',
-  '声明在',
-  '谁调用',
-  '调用谁',
-  '调用链',
-  '调用方',
-  '被谁引用',
-  '被引用',
-  '引用了哪些',
-  '影响面',
-  '会影响',
-  '改这个会',
-  '哪些地方用',
-  '哪里用到',
-  '哪个文件',
-  '修改',
-  '重构',
-  '实现',
-  '修复',
-  '编辑',
-  '改动',
-  '改代码',
-  '改一下',
-  '重写',
-  '改掉',
-  '补全',
-  '新增',
-  '添加',
-  '删除',
-  '移除',
-  '优化',
-  '替换',
-  '重命名',
-  '改名',
-  '拆分',
-  '调整',
-  '迁移',
-  '升级',
-  '去掉',
-  '补上',
-  'where is',
-  'who calls',
-  'callers of',
-  'callees of',
-  'refactor',
-  'implement',
-  'modify',
-  'rewrite',
-  'rename',
-  'edit ',
-  'fix ',
-  'update ',
-  'change ',
-  'add ',
-  'remove ',
-  'delete ',
-  'replace ',
-  'migrate ',
-  'upgrade ',
-]
+/** The three nudges a task can receive, in the order they become relevant. */
+export type StructureHintStage = 'explore' | 'edit' | 'refresh'
+
+/** Code-tool families the hook watches; the two graph tools are observed by their exact names. */
+export type CodeToolKind = 'explore' | 'edit'
+
+const EXPLORE_TOOLS = new Set([
+  'read',
+  'read_file',
+  'diff',
+  'read_files',
+  'read_many_files',
+  'read_multiple_files',
+  'view',
+  'view_file',
+  'cat',
+  'glob',
+  'grep',
+  'search',
+  'search_files',
+  'grep_search',
+  'find',
+  'find_files',
+  'rg',
+  'ripgrep',
+  'ls',
+  'list_dir',
+  'list_files',
+  'file_search',
+  'codebase_search',
+  'semantic_search',
+  'code_search',
+  'ops_grep',
+  'ops_glob',
+  'ops_inspect_local_file',
+  'ops_read',
+  'ops_read_file',
+])
+
+const EDIT_TOOLS = new Set([
+  'edit',
+  'edit_file',
+  'multi_edit',
+  'multi_edit_file',
+  'str_replace',
+  'str_replace_editor',
+  'replace',
+  'replace_in_file',
+  'write',
+  'write_file',
+  'write_files',
+  'create_file',
+  'delete_file',
+  'remove_file',
+  'move_file',
+  'rename_file',
+  'apply_patch',
+  'patch',
+  'patch_file',
+  'notebook_edit',
+  'ops_edit_file',
+  'ops_write_file',
+  'ops_remove',
+  'ops_move',
+  'ops_copy',
+  'copy',
+  'move',
+])
 
 /**
- * A message-shaped reminder, structurally identical to what `dsh-llm`'s `createUserMessage` builds.
+ * Classify a model-facing tool name as a read/search or edit action.
  *
- * Built as a plain object rather than through `@deepseek-ai/dsh-llm`: that package moves exports
- * between minor releases, and a static import of a symbol that later moves takes the whole plugin out
- * of the host. Four lines of local typing do not.
+ * Both the full name and the last namespace segment are checked, so a plugin-prefixed name such as
+ * mcp__fs__read_file behaves like read_file. Graph tools and generic tools (shell, jobs, todos,
+ * questions) deliberately return undefined: the former have explicit callbacks, the latter are not
+ * reliable signals that code is being inspected or changed.
+ * @param name - the tool name reported by the host.
+ * @returns the code tool family, or undefined when the tool is not watched.
+ */
+export function classifyCodeTool(name: unknown): CodeToolKind | undefined {
+  if (typeof name !== 'string') return undefined
+  const normalized = name.trim().toLowerCase()
+  if (normalized === '') return undefined
+  if (EDIT_TOOLS.has(normalized)) return 'edit'
+  if (EXPLORE_TOOLS.has(normalized)) return 'explore'
+  const parts = normalized.split(/__|[./:]/)
+  const tail = parts[parts.length - 1] ?? normalized
+  if (EDIT_TOOLS.has(tail)) return 'edit'
+  if (EXPLORE_TOOLS.has(tail)) return 'explore'
+  return undefined
+}
+
+/**
+ * A message-shaped reminder, structurally identical to what dsh-llm's createUserMessage builds.
+ *
+ * Built as a plain object rather than through @deepseek-ai/dsh-llm: that package moves exports
+ * between minor releases, and a static import of a symbol that later moves takes the whole plugin
+ * out of the host.
  */
 export interface StructureHintMessage {
   readonly id: string
@@ -117,65 +143,306 @@ export interface StructureHintMessage {
   }
 }
 
-/** The reminder text. One short paragraph: it is read by a model that already has the system prompt. */
+/** Stage 1: which graph operations answer an exploration question, and the text-search fallback. */
 export const STRUCTURE_HINT_TEXT =
-  '[代码图谱提醒] 这是结构性或改码任务。动手前先用 structgraph 查索引而不是直接 grep：'
-  + 'search/node 找声明与调用方、outline/symbol_at 定位文件某处、impact 看调用点与路径、trace 看调用链；'
-  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。工作区还没建索引时先调 structgraph_index。'
-  + '改完文件后先调 structgraph_index 刷新索引，再重新查询；若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
+  '[代码图谱提醒] 开始查代码前，先用 structgraph 查已有索引，而不是只靠 grep/read：'
+  + 'search/node 找声明与调用方，outline/symbol_at 定位文件某处，explain 看紧凑符号说明，trace 看调用链；'
+  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
+  + '工作区还没建索引时先调 structgraph_index；建索引不等于查询，之后仍要用 structgraph 查询。'
   + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
 
+/** Stage 2: what to check before changing code, including what to do if the edit already happened. */
+export const STRUCTURE_EDIT_HINT_TEXT =
+  '[代码图谱提醒] 修改代码前先用 structgraph 看清调用方和影响面：'
+  + 'impact 看改动会到达哪些调用点与路径，callers/callees 看直接上下游，tests 看可达测试；'
+  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
+  + '如果刚才已经改过文件而此前还没查过图谱，先补查影响面再继续修改；'
+  + '改完后先调 structgraph_index 刷新索引并重新查询受影响符号。'
+  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
+
+/** Stage 3: refresh the graph after an edit, then re-query; an index alone is not a query. */
+export const STRUCTURE_REFRESH_HINT_TEXT =
+  '[代码图谱提醒] 文件已改动。查询前先调 structgraph_index 刷新索引，再重新查询受影响符号的调用方、影响面和测试；'
+  + '建索引不等于查询，刷新后仍要重新调用 structgraph。'
+  + '若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
+  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
+
+const HINT_COPY: Record<StructureHintStage, { readonly text: string; readonly summary: string }> = {
+  explore: { text: STRUCTURE_HINT_TEXT, summary: 'structgraph: 查代码前先查询代码图谱' },
+  edit: { text: STRUCTURE_EDIT_HINT_TEXT, summary: 'structgraph: 修改前先查调用方和影响面' },
+  refresh: { text: STRUCTURE_REFRESH_HINT_TEXT, summary: 'structgraph: 修改后刷新索引并重新查询' },
+}
+
+/** What one agent has done in its current user task. */
+export interface StructureHintAgentState {
+  /** A structgraph query ran; structgraph_index does not set this. */
+  hasQueried: boolean
+  /** An exploration/edit/index action ran; the initial reminder waits for this signal. */
+  sawCodeTool: boolean
+  /** At least one edit tool completed successfully in this task. */
+  hasEdited: boolean
+  /** Whether a graph query had already happened when the first edit completed. */
+  hadQueryBeforeFirstEdit: boolean
+  /** structgraph_index ran after the current edit. */
+  hasIndexedSinceEdit: boolean
+  /** A structgraph query ran after the index refreshed the current edit. */
+  hasQueriedSinceIndex: boolean
+  /** Stages already delivered in this task; each is delivered at most once. */
+  readonly hinted: Set<StructureHintStage>
+}
+
 /**
- * The per-conversation bookkeeping a {@link registerStructureHint} listener keeps.
- *
- * Shared between the pre-step hook and the tools on purpose: the tool reports that a conversation has
- * already reached the graph, which is what turns the reminder off for the rest of it.
+ * One background index call, keyed by the host's tool-execution object identity. `callId` is only a
+ * correlation token (providers and batches may reuse it across agents and concurrent calls), so it
+ * cannot own this record. A post-execute policy may also rewrite the final value's report shape.
  */
+export interface TrackedStructureIndexCall {
+  readonly agentKey: string
+  readonly jobId: string
+  /** The starting tool call reached its final successful outcome. */
+  accepted: boolean
+  /** Its background job reached the completed outcome. */
+  completed: boolean
+  /** Its background job settled without completing. */
+  failed: boolean
+  /** A new user task superseded this call; a late final is swallowed but never credited. */
+  abandoned: boolean
+}
+
+/** Per-registration bookkeeping shared by the hook and the graph tools. */
 export interface StructureHintState {
-  /** Agents that already called the `structgraph` tool. */
-  readonly usedBy: Set<string>
-  /** Agents that already received the reminder. */
-  readonly hintedTo: Set<string>
+  readonly agents: Map<string, StructureHintAgentState>
+  /**
+   * Background index calls whose final outcome and job settlement have not both been observed.
+   * The key is the execution object passed by the host to both the tool body and tools/result.
+   * Records live only while an outcome can still arrive, plus reset tombstones until their final
+   * result is swallowed; disposal and plugin cleanup release them.
+   */
+  readonly trackedIndexCalls: Map<object, TrackedStructureIndexCall>
 }
 
 /** A fresh state object; one per plugin registration. */
 export function createStructureHintState(): StructureHintState {
-  return { usedBy: new Set(), hintedTo: new Set() }
+  return { agents: new Map(), trackedIndexCalls: new Map() }
 }
 
-/**
- * Record that a conversation already reached the graph, which disables the reminder for it.
- * @param state - the per-registration bookkeeping.
- * @param context - the tool execution (or any record carrying `agent.id`).
- */
-export function noteStructureToolUse(state: StructureHintState, context: unknown): void {
-  const agentId = agentIdOf(context)
-  if (agentId !== undefined) state.usedBy.add(agentId)
-}
-
-/**
- * Whether one piece of user text reads as a structural code question.
- * @param text - the user's own words (never injected context).
- * @returns true when any {@link STRUCTURE_QUESTION_TERMS} appears in it.
- */
-export function looksLikeStructureQuestion(text: string): boolean {
-  const haystack = text.toLowerCase()
-  return STRUCTURE_QUESTION_TERMS.some(term => haystack.includes(term.toLowerCase()))
-}
-
-/** Minimal structural read of a message the host put in the admission batch. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+function agentKey(context: unknown): string {
+  return agentIdOf(context) ?? 'unknown-agent'
+}
+
+/** Forget an agent completely after disposal: its unregistered listeners can observe nothing more. */
+function forgetStructureHintAgent(state: StructureHintState, key: string): void {
+  state.agents.delete(key)
+  for (const [execution, tracked] of state.trackedIndexCalls) {
+    if (tracked.agentKey === key) state.trackedIndexCalls.delete(execution)
+  }
+}
+
+function agentStateFor(state: StructureHintState, key: string): StructureHintAgentState {
+  let agent = state.agents.get(key)
+  if (agent === undefined) {
+    agent = {
+      hasQueried: false,
+      sawCodeTool: false,
+      hasEdited: false,
+      hadQueryBeforeFirstEdit: false,
+      hasIndexedSinceEdit: false,
+      hasQueriedSinceIndex: false,
+      hinted: new Set(),
+    }
+    state.agents.set(key, agent)
+  }
+  return agent
+}
+
 /**
- * The text of the last message the user actually typed in this batch.
+ * Record a completed, successful read/search/edit tool call observed by the hook.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the tool execution carrying a name and agent id.
+ */
+export function noteStructureToolCompleted(state: StructureHintState, context: unknown): void {
+  const name = isRecord(context) ? context.name : undefined
+  const kind = classifyCodeTool(name)
+  if (kind === undefined) return
+  const agent = agentStateFor(state, agentKey(context))
+  agent.sawCodeTool = true
+  if (kind === 'explore') return
+  // The edit reminder is about checking impact before changing code. A later query cannot make
+  // that check have happened earlier, so only the state at the first edit decides whether to skip it.
+  if (!agent.hasEdited) agent.hadQueryBeforeFirstEdit = agent.hasQueried
+  agent.hasEdited = true
+  agent.hasIndexedSinceEdit = false
+  agent.hasQueriedSinceIndex = false
+}
+
+/**
+ * Record a structgraph query. This is the only function that turns hasQueried on; a successful
+ * query after an edit and its re-index also completes the post-edit refresh.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the tool execution carrying the agent id.
+ */
+export function noteStructureQueryUse(state: StructureHintState, context: unknown): void {
+  const agent = agentStateFor(state, agentKey(context))
+  agent.hasQueried = true
+  if (agent.hasEdited && agent.hasIndexedSinceEdit) agent.hasQueriedSinceIndex = true
+}
+
+/**
+ * Record a structgraph_index run. It builds state but never sets hasQueried; after an edit it starts
+ * a new refresh cycle that requires a subsequent structgraph query to complete.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the tool execution carrying the agent id.
+ */
+export function noteStructureIndexUse(state: StructureHintState, context: unknown): void {
+  const agent = agentStateFor(state, agentKey(context))
+  agent.sawCodeTool = true
+  if (agent.hasEdited) {
+    agent.hasIndexedSinceEdit = true
+    agent.hasQueriedSinceIndex = false
+  }
+}
+
+/**
+ * Remember a background index call as soon as the registry has accepted its job. Neither the
+ * agent's final tool outcome nor the job's completion is known yet, so this alone changes no stage.
+ * The execution object is the same host-owned reference that later settles the job and publishes
+ * tools/result; call ids are deliberately not used as keys because they need not be unique.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the host's tool-execution object that started the job.
+ * @param jobId - the id returned by the background-job registry.
+ */
+export function noteStructureIndexJobStarted(state: StructureHintState, context: unknown, jobId: string): void {
+  if (!isRecord(context) || state.trackedIndexCalls.has(context)) return
+  state.trackedIndexCalls.set(context, {
+    agentKey: agentKey(context),
+    jobId,
+    accepted: false,
+    completed: false,
+    failed: false,
+    abandoned: false,
+  })
+}
+
+/**
+ * Record how a started background job settled. Only a completed job whose starting call also ends
+ * as a successful, accepted tool result counts as a refresh; failed jobs, cancellation, a blocked
+ * start, or a task reset/discarded agent all leave the refresh stage due.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the host's tool-execution object that started the job.
+ * @param jobId - the id returned by the background-job registry.
+ * @param completed - whether the job reached its completed outcome.
+ */
+export function noteStructureIndexJobSettled(
+  state: StructureHintState,
+  context: unknown,
+  jobId: string,
+  completed: boolean,
+): void {
+  if (!isRecord(context)) return
+  const tracked = state.trackedIndexCalls.get(context)
+  if (tracked === undefined || tracked.jobId !== jobId) return
+  if (tracked.completed || tracked.failed) return
+  if (!completed) {
+    tracked.failed = true
+    // If the final success was already consumed, no event can ever complete this credit.
+    // Otherwise retain the record as a tombstone so a late final success is still recognized
+    // as this background call rather than mistaken for a synchronous index.
+    if (tracked.accepted) state.trackedIndexCalls.delete(context)
+    return
+  }
+  tracked.completed = true
+  if (tracked.abandoned || !tracked.accepted) return
+  state.trackedIndexCalls.delete(context)
+  noteStructureIndexUse(state, { agent: { id: tracked.agentKey } })
+}
+
+/**
+ * Advance the reminder state from the host's final tool outcome. The graph tools are observed here
+ * rather than when their body returns: a later policy may still block, abort, or fail the call.
+ * Only a final success counts, and a started background index additionally waits for its job.
+ * @param state - the per-registration bookkeeping.
+ * @param context - the host's tool-execution object (the same reference the tools received).
+ * @param result - the final outcome published by the host.
+ */
+export function observeStructureToolResult(state: StructureHintState, context: unknown, result: unknown): void {
+  if (!isRecord(context) || !isRecord(result)) return
+  const succeeded = result.isError === false
+  if (context.name === 'structgraph') {
+    if (succeeded) noteStructureQueryUse(state, context)
+    return
+  }
+  if (context.name === 'structgraph_index') {
+    const tracked = state.trackedIndexCalls.get(context)
+    if (!succeeded) {
+      if (tracked !== undefined) state.trackedIndexCalls.delete(context)
+      return
+    }
+    // Our own start record, not the final value (which a post-execute policy may replace) or a
+    // reusable call id, decides whether this execution is a background index.
+    if (tracked === undefined) {
+      // Synchronous work only needs its successful final outcome; it has no job to await.
+      noteStructureIndexUse(state, context)
+      return
+    }
+    if (tracked.abandoned || tracked.failed) {
+      state.trackedIndexCalls.delete(context)
+      return
+    }
+    tracked.accepted = true
+    if (!tracked.completed) return
+    state.trackedIndexCalls.delete(context)
+    noteStructureIndexUse(state, { agent: { id: tracked.agentKey } })
+    return
+  }
+  if (succeeded) noteStructureToolCompleted(state, context)
+}
+
+/**
+ * Clear every stage for an agent when a new user prompt starts a task. Background calls owned by
+ * the previous task can never credit the new one. A call whose final success was already seen can
+ * be released now; any other call keeps an abandoned tombstone until its late final arrives, so
+ * that late result is swallowed instead of looking like a fresh synchronous index.
+ * @param state - the per-registration bookkeeping.
+ * @param context - anything carrying the agent id.
+ */
+export function resetStructureHintTask(state: StructureHintState, context: unknown): void {
+  const key = agentKey(context)
+  state.agents.delete(key)
+  for (const [execution, tracked] of state.trackedIndexCalls) {
+    if (tracked.agentKey !== key) continue
+    if (tracked.accepted) state.trackedIndexCalls.delete(execution)
+    else tracked.abandoned = true
+  }
+}
+
+// Installed DSH timeline storage.ts builds exactly these task notices through createUserMessage
+// with source { kind: 'user' } (no rpcId or form), then delivers them via agent.followup. These
+// two are the known non-user-originated generated notices with that bare shape. Human /plan and
+// /goal messages in that shape originate from user actions, and imported history is not live
+// steering input. Keep the notices' generated framing anchored so ordinary bare prompts from
+// ACP, SDK and headless still count.
+const TIMELINE_CONTINUATION_NOTICE = /^Continue task tree "(?:[^"\\]|\\.)*" \([^\n]+\) from its saved progress\. Tasks active at the checkpoint: [^\n]*\. Preserve other user pauses and recheck blockers\.$/
+const TIMELINE_REMOVAL_NOTICE = /^User removed task tree "(?:[^"\\]|\\.)*" \([^\n]+\) from this session\. Leave it removed unless the user requests it again\.$/
+
+function isGeneratedTimelineNotice(text: string): boolean {
+  return TIMELINE_CONTINUATION_NOTICE.test(text) || TIMELINE_REMOVAL_NOTICE.test(text)
+}
+
+/**
+ * The text of the last genuine user message in this batch.
  *
- * Only `role: 'user'` with `source.kind: 'user'` counts. Everything else that can carry the user role
- * — recall blocks, job notices, time context, this module's own reminder — is excluded, because
- * matching against injected text is how a reminder ends up triggering itself.
+ * Role 'user' with source.kind 'user' is the host's broad user-input identity, not proof of a typed
+ * Web prompt: ACP, SDK and headless prompts are genuine and have no rpcId, while the installed
+ * timeline's continuation and task-removal notices also use that bare shape. A text-only message
+ * without rpcId that exactly matches either generated notice is therefore excluded. Any genuine
+ * shape with a non-text attachment counts even when its text is empty or whitespace. Injected
+ * context, tool results, this module's own notice and other producer kinds are excluded as before.
  * @param messages - the batch the host is about to send.
- * @returns the typed text, or undefined when this batch has none.
+ * @returns the trimmed text (empty for an attachment-only prompt), or undefined when none is present.
  */
 export function lastStructureUserText(messages: readonly unknown[] | undefined): string | undefined {
   if (!Array.isArray(messages)) return undefined
@@ -186,93 +453,181 @@ export function lastStructureUserText(messages: readonly unknown[] | undefined):
     if (!isRecord(source) || source.kind !== 'user') continue
     const content = message.content
     if (!Array.isArray(content)) continue
-    const text = content
-      .filter((part): part is { type: string; text: string } =>
-        isRecord(part) && part.type === 'text' && typeof part.text === 'string')
-      .map(part => part.text)
-      .join('\n')
-      .trim()
-    if (text !== '') return text
+    const texts: string[] = []
+    let hasAttachment = false
+    for (const part of content) {
+      if (!isRecord(part)) continue
+      if (part.type === 'text' && typeof part.text === 'string') texts.push(part.text)
+      else if (typeof part.type === 'string') hasAttachment = true
+    }
+    const text = texts.join('\n').trim()
+    if (!hasAttachment && text === '') continue
+    const hasRpcId = typeof source.rpcId === 'string' && source.rpcId.trim() !== ''
+    if (!hasAttachment && !hasRpcId && isGeneratedTimelineNotice(text)) continue
+    return text
   }
   return undefined
 }
 
 /**
- * Build the reminder message.
- * @returns a message-shaped reminder with its own id.
+ * Build a reminder for one stage.
+ * @param stage - which moment the reminder belongs to (default explore).
+ * @returns a message-shaped notice with its own id and stage summary.
  */
-export function buildStructureHint(): StructureHintMessage {
+export function buildStructureHint(stage: StructureHintStage = 'explore'): StructureHintMessage {
+  const copy = HINT_COPY[stage]
   return {
     id: randomUUID(),
     role: 'user',
-    content: [{ type: 'text', text: STRUCTURE_HINT_TEXT }],
+    content: [{ type: 'text', text: copy.text }],
     source: {
       kind: STRUCTURE_HINT_SOURCE_KIND,
       form: 'notice',
-      summary: 'structgraph: 结构性问题先查代码图谱',
+      summary: copy.summary,
     },
   }
 }
 
-/** The agent lifecycle surface this module listens to; declared locally rather than imported. */
-interface AgentLifecycleContext {
-  on(name: 'agent/created', listener: (payload: AgentCreatedPayload) => void): () => boolean
+/** Pick and consume the next due stage, so a step never carries two reminders at once. */
+function takeStructureHint(state: StructureHintState, key: string): StructureHintMessage | undefined {
+  const agent = state.agents.get(key)
+  if (agent === undefined) return undefined
+  let stage: StructureHintStage | undefined
+  if (agent.hasEdited && !agent.hadQueryBeforeFirstEdit && !agent.hinted.has('edit')) {
+    // An edit without an earlier query is more specific than the general exploration nudge; it
+    // supersedes that stage instead of arriving after it. A query after the edit does not undo it.
+    stage = 'edit'
+  } else if (agent.sawCodeTool && !agent.hasEdited && !agent.hasQueried && !agent.hinted.has('explore')) {
+    stage = 'explore'
+  } else if (
+    agent.hasEdited
+    && !agent.hinted.has('refresh')
+    && !(agent.hasIndexedSinceEdit && agent.hasQueriedSinceIndex)
+  ) {
+    stage = 'refresh'
+  }
+  if (stage === undefined) return undefined
+  agent.hinted.add(stage)
+  return buildStructureHint(stage)
 }
 
-/** The `agent/created` payload: the agent and the scoped context its own hooks live on. */
-interface AgentCreatedPayload {
+/** The agent lifecycle surface this module listens to; declared locally rather than imported. */
+interface AgentLifecycleContext {
+  on(name: 'agent/created', listener: (payload: AgentLifecyclePayload) => void): () => boolean
+  on(name: 'agent/disposed', listener: (payload: AgentLifecyclePayload) => void): () => boolean
+}
+
+/** The agent lifecycle payloads: the agent and the scoped context its own hooks live on. */
+interface AgentLifecyclePayload {
   readonly agent?: {
     readonly id?: unknown
     readonly ctx?: AgentScopedContext
   }
 }
 
-/** The per-agent context, whose `agent/pre-step` waterfall runs before every model request. */
-interface AgentScopedContext {
-  on(
-    name: 'agent/pre-step',
-    listener: (payload: AgentPreStepPayload, next: () => Promise<AgentPreStepDecision>) => Promise<AgentPreStepDecision>,
-  ): () => boolean
-}
-
-/** What the host passes into the waterfall; the batch is read, the agent identifies the memory. */
 interface AgentPreStepPayload {
   readonly agent?: { readonly id?: unknown }
   readonly messages?: readonly unknown[]
   readonly signal?: AbortSignal
 }
 
-/**
- * The admitted-step decision. `reject` carries no messages and must be passed through untouched;
- * `enter` carries the batch that will be sent, which this module appends to.
- */
 interface AgentPreStepDecision {
   readonly kind: string
   readonly messages: readonly unknown[]
 }
 
+interface ToolExecutionLike {
+  readonly callId?: unknown
+  readonly name?: unknown
+  readonly agent?: { readonly id?: unknown }
+}
+
+interface ToolExecutionResultLike {
+  readonly isError?: boolean
+  readonly value?: unknown
+}
+
+type PreStepListener = (
+  payload: AgentPreStepPayload,
+  next: () => Promise<AgentPreStepDecision>,
+) => Promise<AgentPreStepDecision>
+
+type ResultListener = (exec: ToolExecutionLike, result: ToolExecutionResultLike) => void
+
+/** The per-agent context carrying the admission waterfall and final-result observer this module joins. */
+interface AgentScopedContext {
+  on(name: 'agent/pre-step', listener: PreStepListener): () => boolean
+  on(name: 'tools/result', listener: ResultListener): () => boolean
+}
+
 /**
- * Append the structural-question reminder to the next admitted step, once per conversation.
+ * Install the staged reminders on every agent the host creates.
+ *
+ * The pre-step hook resets on genuine user input and delivers at most one due stage after next()
+ * admits the step. The host's `tools/result` event reports the final, already-decided outcome;
+ * observing only successes there cannot change or block a tool decision. Neither hook denies a call.
  * @param ctx - the plugin context.
- * @param state - the per-registration bookkeeping shared with the tools.
+ * @param state - the per-registration bookkeeping shared with the graph tools.
  */
 export function registerStructureHint(ctx: Context, state: StructureHintState): void {
   const events = ctx as unknown as AgentLifecycleContext
-  // Inside an effect so the subscription follows the plugin's own lifetime.
-  ctx.effect(() => events.on('agent/created', payload => {
-    const agentCtx = payload.agent?.ctx
-    if (agentCtx === undefined) return
-    const agentId = agentIdOf(payload)
-    agentCtx.on('agent/pre-step', async (stepPayload, next) => {
-      const decision = await next()
-      // A rejected step sends nothing, so there is no batch to put a reminder into.
-      if (decision.kind !== 'enter') return decision
-      const text = lastStructureUserText(stepPayload.messages)
-      if (text === undefined || !looksLikeStructureQuestion(text)) return decision
-      const key = agentId ?? 'unknown-agent'
-      if (state.usedBy.has(key) || state.hintedTo.has(key)) return decision
-      state.hintedTo.add(key)
-      return { ...decision, messages: [...decision.messages, buildStructureHint()] }
+  ctx.effect(() => {
+    interface InstalledHooks {
+      readonly key: string
+      readonly scope: AgentScopedContext
+      readonly unregister: (() => boolean)[]
+    }
+    const installed: InstalledHooks[] = []
+    const remove = (entry: InstalledHooks): void => {
+      const index = installed.indexOf(entry)
+      if (index < 0) return
+      installed.splice(index, 1)
+      for (const unregister of entry.unregister) unregister()
+      // Agents without ids share a fallback identity; only forget their state with the last one.
+      if (!installed.some(other => other.key === entry.key)) forgetStructureHintAgent(state, entry.key)
+    }
+
+    const offCreated = events.on('agent/created', payload => {
+      const agentCtx = payload.agent?.ctx
+      if (agentCtx === undefined) return
+      const key = agentIdOf(payload) ?? 'unknown-agent'
+      const unregister: (() => boolean)[] = []
+      unregister.push(agentCtx.on('agent/pre-step', async (stepPayload, next) => {
+        // A rejected request still means the user started a new task; stale stages must not survive.
+        if (lastStructureUserText(stepPayload.messages) !== undefined) {
+          resetStructureHintTask(state, { agent: { id: key } })
+        }
+        const decision = await next()
+        // A rejected step sends nothing, so keep the reminder due for a later admitted request.
+        if (decision.kind !== 'enter') return decision
+        const hint = takeStructureHint(state, key)
+        if (hint === undefined) return decision
+        return { ...decision, messages: [...decision.messages, hint] }
+      }))
+      unregister.push(agentCtx.on('tools/result', (exec, result) => {
+        // This is the final outcome after post-execute policies. A denied, blocked, or failed action
+        // never advances the stages, and an observer cannot alter a decision. Pass the host's own
+        // execution object: background index starts and settlements are keyed by this identity.
+        observeStructureToolResult(state, exec, result)
+      }))
+      installed.push({ key, scope: agentCtx, unregister })
     })
-  }))
+    const offDisposed = events.on('agent/disposed', payload => {
+      const agentCtx = payload.agent?.ctx
+      if (agentCtx === undefined) return
+      for (const entry of installed.filter(candidate => candidate.scope === agentCtx)) remove(entry)
+    })
+
+    // Agent scopes normally unwind their own listeners; this also covers unloading the plugin while
+    // an agent stays alive. The plugin owns these registrations, so it must release them itself.
+    return () => {
+      offCreated()
+      offDisposed()
+      for (const entry of installed.splice(0)) {
+        for (const unregister of entry.unregister) unregister()
+      }
+      state.agents.clear()
+      state.trackedIndexCalls.clear()
+    }
+  })
 }
