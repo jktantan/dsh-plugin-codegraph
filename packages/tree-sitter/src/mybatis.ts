@@ -61,6 +61,16 @@ interface EntityInfo {
   readonly groups: Set<string>
 }
 
+interface EntityReference {
+  readonly typeName: string
+  /** Java file where the type name is written, for import/package disambiguation; absent for XML. */
+  readonly info: JavaFileInfo | undefined
+  /** Database group of the source that contains the reference, used for disambiguation. */
+  readonly database: string
+  /** Whether an unannotated scanned class may be treated as a convention entity. */
+  readonly allowForce: boolean
+}
+
 interface PendingStatement {
   readonly id: string
   readonly name: string
@@ -330,10 +340,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
   const classByName = new Map<string, { info: JavaFileInfo; cls: JavaClass }>()
   const classByFqn = new Map<string, { info: JavaFileInfo; cls: JavaClass }>()
+  const classesBySimple = new Map<string, { info: JavaFileInfo; cls: JavaClass }[]>()
   for (const info of javaInfos) {
     for (const cls of info.classes) {
       if (!classByName.has(cls.name)) classByName.set(cls.name, { info, cls })
       if (!classByFqn.has(cls.fqn)) classByFqn.set(cls.fqn, { info, cls })
+      const sameSimple = classesBySimple.get(cls.name) ?? []
+      sameSimple.push({ info, cls })
+      classesBySimple.set(cls.name, sameSimple)
     }
   }
   const entityByClass = new Map<JavaClass, EntityInfo>()
@@ -442,38 +456,102 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     }
   }
 
-  function findEntityByType(typeName: string, preferredDatabase?: string): EntityInfo | null {
+  function simpleImportFqn(info: JavaFileInfo | undefined, simple: string): string | null {
+    if (info === undefined) return null
+    for (const imported of info.imports) {
+      if (imported.endsWith('.*')) continue
+      if ((imported.split('.').pop() ?? imported) === simple) return imported
+    }
+    return null
+  }
+
+  function wildcardImportPackages(info: JavaFileInfo | undefined): string[] {
+    if (info === undefined) return []
+    return info.imports.filter(imported => imported.endsWith('.*')).map(imported => imported.slice(0, -2))
+  }
+
+  function chooseTypeCandidate<T extends { readonly info: JavaFileInfo; readonly cls: JavaClass }>(
+    candidates: readonly T[],
+    typeName: string,
+    preferredDatabase: string | undefined,
+    fromInfo: JavaFileInfo | undefined,
+    groupsOf?: (candidate: T) => ReadonlySet<string>,
+  ): T | null {
+    if (candidates.length === 0) return null
     const simple = typeName.split('.').pop() ?? typeName
-    let entity = entitiesByFqn.get(typeName)
-    if (entity === undefined) {
-      const matches = entitiesBySimple.get(simple)
-      if (matches !== undefined && matches.length > 0) {
-        entity = preferredDatabase !== undefined
-          ? (matches.find(candidate => candidate.groups.has(preferredDatabase)) ?? matches[0])
-          : matches[0]
+    let pool = candidates.slice()
+    if (fromInfo !== undefined) {
+      const explicit = simpleImportFqn(fromInfo, simple)
+      if (explicit !== null) {
+        const matched = pool.filter(candidate => candidate.cls.fqn === explicit)
+        if (matched.length === 0) return null
+        pool = matched
       }
     }
-    if (entity === undefined) {
-      const found = classByFqn.get(typeName) ?? classByName.get(simple)
-      if (found !== undefined) entity = resolveEntityDescriptor(found.info, found.cls, true) ?? undefined
+    const wildcards = wildcardImportPackages(fromInfo)
+    const samePackageFqn = fromInfo === undefined ? null : (fromInfo.packageName === '' ? simple : fromInfo.packageName + '.' + simple)
+    let bestScore = -1
+    const winners: T[] = []
+    for (const candidate of pool) {
+      let score = 0
+      if (fromInfo !== undefined) {
+        if (candidate.cls.fqn === samePackageFqn) score = Math.max(score, 4)
+        else if (wildcards.some(pkg => pkg + '.' + simple === candidate.cls.fqn)) score = Math.max(score, 3)
+      }
+      if (preferredDatabase !== undefined && resolveSource(candidate.info.path).database === preferredDatabase) score = Math.max(score, 2)
+      if (preferredDatabase !== undefined && groupsOf !== undefined && groupsOf(candidate).has(preferredDatabase)) score = Math.max(score, 1)
+      if (score > bestScore) { bestScore = score; winners.length = 0; winners.push(candidate) }
+      else if (score === bestScore) winners.push(candidate)
     }
-    return entity ?? null
+    if (bestScore <= 0) return pool.length === 1 ? pool[0]! : null
+    return winners.length === 1 ? winners[0]! : null
+  }
+
+  function resolveClassReference(typeName: string, preferredDatabase: string | undefined, fromInfo?: JavaFileInfo): { info: JavaFileInfo; cls: JavaClass } | null {
+    const normalized = typeName.replace(/<[\s\S]*>$/, '').trim()
+    if (normalized === '') return null
+    if (normalized.includes('.')) return classByFqn.get(normalized) ?? null
+    return chooseTypeCandidate(classesBySimple.get(normalized) ?? [], normalized, preferredDatabase, fromInfo)
+  }
+
+  /**
+   * Resolve an entity descriptor for a type reference without materializing ownership. A qualified
+   * name must match exactly; a simple name is disambiguated by the referencing file's imports/package
+   * first, then by whether the candidate's own Java path belongs to the reference's database group.
+   */
+  function findEntityByType(typeName: string, preferredDatabase?: string, fromInfo?: JavaFileInfo, allowForce = true): EntityInfo | null {
+    const normalized = typeName.replace(/<[\s\S]*>$/, '').trim()
+    if (normalized === '') return null
+    if (normalized.includes('.')) {
+      const exact = entitiesByFqn.get(normalized)
+      if (exact !== undefined) return exact
+      if (!allowForce) return null
+      const found = classByFqn.get(normalized)
+      return found === undefined ? null : resolveEntityDescriptor(found.info, found.cls, true)
+    }
+    const simple = normalized
+    const entityMatches = entitiesBySimple.get(simple) ?? []
+    if (entityMatches.length > 0) {
+      const candidates = entityMatches.map(entity => ({ info: entity.info, cls: entity.cls, entity }))
+      const chosen = chooseTypeCandidate(candidates, simple, preferredDatabase, fromInfo, candidate => candidate.entity.groups)
+      return chosen?.entity ?? null
+    }
+    if (!allowForce) return null
+    const chosenClass = chooseTypeCandidate(classesBySimple.get(simple) ?? [], simple, preferredDatabase, fromInfo)
+    return chosenClass === null ? null : resolveEntityDescriptor(chosenClass.info, chosenClass.cls, true)
   }
 
   /** A mapper reference makes the entity belong to the referencing source's database group. */
-  function referenceEntityForMapper(typeName: string, database: string): EntityInfo | null {
-    const entity = findEntityByType(typeName, database)
+  function referenceEntityForMapper(reference: EntityReference, database: string): EntityInfo | null {
+    const entity = findEntityByType(reference.typeName, reference.database, reference.info, reference.allowForce)
     if (entity === null) return null
     materializeEntity(entity, database, true)
     return entity
   }
 
-  /** A Wrapper uses the entity model in the database group of the Java file that declares it. */
-  function referenceEntityForUsage(typeName: string, database: string): EntityInfo | null {
-    const entity = findEntityByType(typeName, database)
-    if (entity === null) return null
-    materializeEntity(entity, database, false)
-    return entity
+  /** Look up a Wrapper's entity descriptor without materializing ownership maps in any group. */
+  function referenceEntityForUsage(reference: EntityReference): EntityInfo | null {
+    return findEntityByType(reference.typeName, reference.database, reference.info, reference.allowForce)
   }
 
   function materializeFallbacks(): void {
@@ -502,29 +580,145 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     for (const map of xml.resultMaps) resultMapOwners.push({ xml, map })
   }
 
+  // ----- Entity type references from mapper sources -------------------------
+  function typeNamesIn(type: string | null | undefined): string[] {
+    if (type === null || type === undefined) return []
+    const names: string[] = []
+    const re = /[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*/g
+    let match: RegExpExecArray | null
+    while ((match = re.exec(type)) !== null) {
+      const name = match[0].replace(/\s+/g, '')
+      if (['void', 'boolean', 'byte', 'short', 'int', 'long', 'float', 'double', 'char', 'var', 'extends', 'super', 'final'].includes(name)) continue
+      if (!names.includes(name)) names.push(name)
+    }
+    return names
+  }
+
+  function javaTypeReferences(info: JavaFileInfo, types: readonly (string | null | undefined)[], allowForce: boolean): EntityReference[] {
+    const database = resolveSource(info.path).database
+    const refs: EntityReference[] = []
+    for (const type of types) {
+      for (const typeName of typeNamesIn(type)) refs.push({ typeName, info, database, allowForce })
+    }
+    return refs
+  }
+
+  function xmlResultMapEntityReferences(xml: ParsedMapperXml): EntityReference[] {
+    const database = resolveSource(xml.path).database
+    return xml.resultMaps.filter(map => map.type !== undefined && map.type !== '').map(map => ({ typeName: map.type, info: undefined, database, allowForce: true }))
+  }
+
+  function xmlStatementEntityReferences(xml: ParsedMapperXml): EntityReference[] {
+    const database = resolveSource(xml.path).database
+    const refs: EntityReference[] = []
+    for (const statement of xml.statements) {
+      for (const typeName of [...typeNamesIn(statement.resultType), ...typeNamesIn(statement.parameterType)]) {
+        refs.push({ typeName, info: undefined, database, allowForce: false })
+      }
+    }
+    return refs
+  }
+
+  function dedupeEntityReferences(refs: readonly EntityReference[]): EntityReference[] {
+    const out: EntityReference[] = []
+    const seen = new Set<string>()
+    for (const ref of refs) {
+      const key = [ref.typeName, ref.info?.path ?? '', ref.database, ref.allowForce ? '1' : '0'].join('|')
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(ref)
+    }
+    return out
+  }
+
+  function annotationEntityReferences(info: JavaFileInfo, cls: JavaClass): EntityReference[] {
+    const types: (string | null | undefined)[] = []
+    for (const method of cls.methods) {
+      if (!method.annotations.some(annotation => SQL_ANNOTATIONS.has(annotation.name))) continue
+      types.push(method.returnType)
+      types.push(...method.parameterTypes)
+    }
+    return types.length === 0 ? [] : javaTypeReferences(info, types, false)
+  }
+
+  function mapperEntityReferences(info: JavaFileInfo, cls: JavaClass): EntityReference[] {
+    const refs: EntityReference[] = []
+    if (cls.baseMapperEntity !== null) {
+      refs.push({ typeName: cls.baseMapperEntity, info, database: resolveSource(info.path).database, allowForce: true })
+    }
+    refs.push(...annotationEntityReferences(info, cls))
+    for (const xml of xmlMappers) {
+      if (xml.namespace !== null && xml.namespace === cls.fqn) refs.push(...xmlResultMapEntityReferences(xml), ...xmlStatementEntityReferences(xml))
+    }
+    return dedupeEntityReferences(refs)
+  }
+
+  function xmlMapperEntityReferencesForType(typeName: string, preferredDatabase: string, fromInfo: JavaFileInfo | undefined): EntityReference[] {
+    const normalized = typeName.replace(/<[\s\S]*>$/, '').trim()
+    if (normalized === '') return []
+    const simple = normalized.split('.').pop() ?? normalized
+    const exactNames: string[] = []
+    if (normalized.includes('.')) exactNames.push(normalized)
+    else {
+      const imported = simpleImportFqn(fromInfo, normalized)
+      if (imported !== null) exactNames.push(imported)
+      else if (fromInfo !== undefined && fromInfo.packageName !== '') exactNames.push(fromInfo.packageName + '.' + normalized)
+    }
+    for (const exactName of exactNames) {
+      const matched = xmlMappers.filter(xml => xml.namespace === exactName)
+      if (matched.length > 0) return dedupeEntityReferences(matched.flatMap(xml => [...xmlResultMapEntityReferences(xml), ...xmlStatementEntityReferences(xml)]))
+    }
+    if (normalized.includes('.') || simpleImportFqn(fromInfo, normalized) !== null) return []
+    const candidates = xmlMappers.filter(xml => xml.namespace !== null && (xml.namespace.split('.').pop() ?? xml.namespace) === simple)
+    if (candidates.length === 0) return []
+    const namespaces = new Set(candidates.map(xml => xml.namespace ?? ''))
+    let chosen = candidates
+    if (namespaces.size > 1) {
+      const preferred = candidates.filter(xml => resolveSource(xml.path).database === preferredDatabase)
+      const preferredNamespaces = new Set(preferred.map(xml => xml.namespace ?? ''))
+      if (preferredNamespaces.size !== 1) return []
+      const only = [...preferredNamespaces][0]
+      chosen = preferred.filter(xml => (xml.namespace ?? '') === only)
+    }
+    return dedupeEntityReferences(chosen.flatMap(xml => [...xmlResultMapEntityReferences(xml), ...xmlStatementEntityReferences(xml)]))
+  }
+
+  function mapperReferencesForFieldType(typeName: string, preferredDatabase: string, fromInfo: JavaFileInfo): EntityReference[] {
+    const normalized = typeName.replace(/<[\s\S]*>$/, '').trim()
+    if (normalized === '') return []
+    const mapper = resolveClassReference(normalized, preferredDatabase, fromInfo)
+    if (mapper !== null) return mapperEntityReferences(mapper.info, mapper.cls)
+    return xmlMapperEntityReferencesForType(normalized, preferredDatabase, fromInfo)
+  }
+
   // Mapper references decide which database groups an entity belongs to. The entity Java file's
   // own path is only a fallback when no mapper source references it.
   for (const info of javaInfos) {
     const database = resolveSource(info.path).database
     for (const cls of info.classes) {
-      if (cls.baseMapperEntity !== null) referenceEntityForMapper(cls.baseMapperEntity, database)
+      if (cls.baseMapperEntity !== null) {
+        referenceEntityForMapper({ typeName: cls.baseMapperEntity, info, database, allowForce: true }, database)
+      }
+      if (cls.kind === 'interface') {
+        for (const ref of annotationEntityReferences(info, cls)) referenceEntityForMapper(ref, database)
+      }
       for (const field of cls.fields) {
         if (field.typeName === null) continue
-        const typeName = field.typeName.replace(/<[\s\S]*>$/, '').trim()
-        const mapper = classByFqn.get(typeName) ?? classByName.get(typeName)
-        if (mapper === undefined) continue
-        if (mapper.info === info && mapper.cls === cls) continue
-        if (mapper.cls.baseMapperEntity !== null) referenceEntityForMapper(mapper.cls.baseMapperEntity, database)
+        for (const ref of mapperReferencesForFieldType(field.typeName, database, info)) {
+          referenceEntityForMapper(ref, database)
+        }
       }
     }
   }
   for (const xml of xmlMappers) {
-    if (xml.namespace === null) continue
-    const simple = xml.namespace.split('.').pop() ?? xml.namespace
-    const mapper = classByFqn.get(xml.namespace) ?? classByName.get(simple)
-    if (mapper?.cls.baseMapperEntity != null) {
-      referenceEntityForMapper(mapper.cls.baseMapperEntity, resolveSource(xml.path).database)
+    const xmlDatabase = resolveSource(xml.path).database
+    if (xml.namespace !== null) {
+      const mapper = resolveClassReference(xml.namespace, xmlDatabase)
+      if (mapper?.cls.baseMapperEntity != null) {
+        referenceEntityForMapper({ typeName: mapper.cls.baseMapperEntity, info: mapper.info, database: resolveSource(mapper.info.path).database, allowForce: true }, xmlDatabase)
+      }
     }
+    for (const ref of xmlStatementEntityReferences(xml)) referenceEntityForMapper(ref, xmlDatabase)
   }
 
   function mappingChain(xml: ParsedMapperXml, map: XmlResultMap, seen: Set<string>): { column: string; property: string; line: number; owner: string }[] {
@@ -551,7 +745,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       gaps.push({ kind: 'result_map_missing_type', detail: 'resultMap ' + map.id + ' has no type', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
     }
-    const entity = referenceEntityForMapper(map.type, database)
+    const entity = referenceEntityForMapper({ typeName: map.type, info: undefined, database, allowForce: true }, database)
     if (entity === null) {
       gaps.push({ kind: 'result_map_unknown_type', detail: 'resultMap type ' + map.type + ' has no scanned Java class', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
@@ -691,7 +885,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   for (const item of pendingStatements) recordStatementSql(item)
 
   // ----- Phase 6: Wrapper statements ----------------------------------------
-  function mapperEntityForWrapper(cls: JavaClass, tokens: readonly JToken[], bodyStart: number, bodyEnd: number, varName: string): string | null {
+  function mapperEntityForWrapper(cls: JavaClass, info: JavaFileInfo, tokens: readonly JToken[], bodyStart: number, bodyEnd: number, varName: string, database: string): EntityReference | null {
     for (let i = bodyStart; i < bodyEnd; i++) {
       if (tokens[i]?.kind !== 'word') continue
       if (tokens[i + 1]?.value !== '.') continue
@@ -705,8 +899,9 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       const mapperName = tokens[i]!.value
       const field = cls.fields.find(f => f.name === mapperName)
       if (field !== undefined && field.typeName !== null) {
-        const mapperClass = classByName.get(field.typeName)
-        if (mapperClass?.cls.baseMapperEntity != null) return mapperClass.cls.baseMapperEntity
+        for (const ref of mapperReferencesForFieldType(field.typeName, database, info)) {
+          if (referenceEntityForUsage(ref) !== null) return ref
+        }
       }
     }
     return null
@@ -715,7 +910,13 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   function wrapperColumnFromArg(arg: readonly JToken[]): { property: string; typeName: string | null } | { column: string } | null {
     for (let i = 0; i + 2 < arg.length; i++) {
       if (arg[i]!.kind === 'word' && arg[i + 1]!.value === '::' && arg[i + 2]!.kind === 'word') {
-        return { typeName: arg[i]!.value, property: propertyFromLambdaGetter(arg[i + 2]!.value) }
+        let typeName = arg[i]!.value
+        let start = i
+        while (start >= 2 && arg[start - 1]?.value === '.' && arg[start - 2]?.kind === 'word') {
+          typeName = arg[start - 2]!.value + '.' + typeName
+          start -= 2
+        }
+        return { typeName, property: propertyFromLambdaGetter(arg[i + 2]!.value) }
       }
     }
     if (arg.length === 1 && arg[0]!.kind === 'string') return { column: canonicalSqlName(arg[0]!.value) }
@@ -743,7 +944,13 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               const v = tokens[k]!.value
               if (v === '<') depth++
               else if (v === '>') { depth--; if (depth === 0) break }
-              else if (depth === 1 && tokens[k]!.kind === 'word' && entityType === null) entityType = tokens[k]!.value
+              else if (depth === 1 && tokens[k]!.kind === 'word' && entityType === null) {
+                entityType = tokens[k]!.value
+                while (k + 2 < bodyEnd && tokens[k + 1]?.value === '.' && tokens[k + 2]?.kind === 'word') {
+                  entityType += '.' + tokens[k + 2]!.value
+                  k += 2
+                }
+              }
             }
             j = k + 1
           }
@@ -758,8 +965,16 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         for (const decl of decls) {
           ordinal++
           let entityType = decl.entityType
-          if (entityType === null) entityType = mapperEntityForWrapper(cls, tokens, bodyStart, bodyEnd, decl.varName)
-          let entity = entityType !== null ? referenceEntityForUsage(entityType, database) : null
+          let entity: EntityInfo | null = entityType !== null
+            ? referenceEntityForUsage({ typeName: entityType, info, database, allowForce: true })
+            : null
+          if (entityType === null) {
+            const inferred = mapperEntityForWrapper(cls, info, tokens, bodyStart, bodyEnd, decl.varName, database)
+            if (inferred !== null) {
+              entityType = inferred.typeName
+              entity = referenceEntityForUsage(inferred)
+            }
+          }
           const calls: WrapperCall[] = []
           for (let i = bodyStart; i < bodyEnd; i++) {
             if (tokens[i]?.kind !== 'word' || tokens[i]!.value !== decl.varName) continue
@@ -782,7 +997,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               }
               if (entityType !== null) break
             }
-            if (entityType !== null) entity = referenceEntityForUsage(entityType, database)
+            if (entityType !== null) entity = referenceEntityForUsage({ typeName: entityType, info, database, allowForce: true })
           }
           const ename = method.name + (ordinal === 1 ? '#wrapper' : '#wrapper:' + ordinal)
           const id = 'statement:' + info.path + '#wrapper:' + cls.name + '.' + method.name + ':' + ordinal
@@ -818,7 +1033,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               else {
                 let targetEntity = entity
                 if (extracted.typeName !== null && extracted.typeName !== entity.cls.name) {
-                  const other = referenceEntityForUsage(extracted.typeName, database)
+                  const other = referenceEntityForUsage({ typeName: extracted.typeName, info, database, allowForce: true })
                   if (other !== null && !other.unresolvedTable) targetEntity = other
                 }
                 const field = targetEntity.fields.get(extracted.property)
@@ -839,6 +1054,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
           }
           if (entity !== null && !entity.unresolvedTable) {
             const table = entity.table
+            ensureTable(database, table, origin)
             const isUpdateWrapper = decl.wrapperType.includes('Update') || hasWrites
             const access = isUpdateWrapper ? 'writes' : 'reads'
             addEdge({ source: statementNode.id, target: tableId(database, table), kind: access, line: decl.line, provenance: 'mybatis-wrapper', metadata: { certainty: 'certain', database, dialect } })

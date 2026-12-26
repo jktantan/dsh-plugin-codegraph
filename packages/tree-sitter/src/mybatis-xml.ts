@@ -17,6 +17,9 @@ export interface XmlStatement {
   readonly sql: string
   readonly possibleLines: ReadonlySet<number>
   readonly dynamic: boolean
+  /** Declared resultType / parameterType attributes, when present and non-empty. */
+  readonly resultType?: string
+  readonly parameterType?: string
 }
 
 export interface XmlResultMapping {
@@ -278,7 +281,13 @@ export function parseMapperXml(path: string, source: string): ParsedMapperXml {
       const builder: Builder = { text: '', ranges: [] }
       flattenChildren(child.children, builder, false, { fragments, gaps, stack: [] }, id)
       const possibleLines = conditionalLines(builder.text, builder.ranges)
-      statements.push({ id, tag, line: child.line, sql: builder.text, possibleLines, dynamic: builder.ranges.length > 0 })
+      const resultType = child.attrs.resultType?.trim()
+      const parameterType = child.attrs.parameterType?.trim()
+      statements.push({
+        id, tag, line: child.line, sql: builder.text, possibleLines, dynamic: builder.ranges.length > 0,
+        ...resultType !== undefined && resultType !== '' ? { resultType } : {},
+        ...parameterType !== undefined && parameterType !== '' ? { parameterType } : {},
+      })
     } else if (tag === 'cache' || tag === 'cache-ref') {
       // not SQL
     } else {

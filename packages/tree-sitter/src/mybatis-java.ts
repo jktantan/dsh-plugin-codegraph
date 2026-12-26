@@ -30,6 +30,10 @@ export interface JavaMethod {
   readonly annotations: readonly JavaAnnotation[]
   readonly bodyStart: number | null
   readonly bodyEnd: number | null
+  /** Declared return type as written (qualified and generic types preserved), or null for constructors. */
+  readonly returnType: string | null
+  /** Declared parameter types as written, with annotations/modifiers/parameter names stripped. */
+  readonly parameterTypes: readonly string[]
 }
 
 export interface JavaClass {
@@ -48,6 +52,8 @@ export interface JavaFileInfo {
   readonly path: string
   readonly packageName: string
   readonly lineCount: number
+  /** Non-static imports; wildcard imports keep their trailing ".*". */
+  readonly imports: readonly string[]
   readonly classes: readonly JavaClass[]
   readonly tokens: readonly JToken[]
 }
@@ -247,6 +253,81 @@ function fieldType(tokens: readonly JToken[], start: number, nameIndex: number):
   return typeName
 }
 
+function formatTypeTokens(tokens: readonly JToken[], start: number, end: number): string | null {
+  let raw = ''
+  for (let k = start; k < end; k++) {
+    const t = tokens[k]!
+    if (t.kind === 'word') {
+      if (raw !== '' && !/[.<,?\[]$/.test(raw)) raw += ' '
+      raw += t.value
+    } else if (['<', '>', ',', '?', '[', ']'].includes(t.value)) {
+      raw += t.value
+    } else if (t.value === '.') {
+      raw += '.'
+    }
+  }
+  const trimmed = raw.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+function skipAnnotationTokens(tokens: readonly JToken[], start: number, end: number): number {
+  let p = start + 1
+  while (p < end && (tokens[p]!.kind === 'word' || tokens[p]!.value === '.')) p++
+  if (tokens[p]?.value === '(') {
+    let depth = 0
+    for (; p < end; p++) {
+      const v = tokens[p]!.value
+      if (v === '(') depth++
+      else if (v === ')') { depth--; if (depth === 0) { p++; break } }
+    }
+  }
+  return p
+}
+
+function parseParameterType(tokens: readonly JToken[], start: number, end: number): string | null {
+  let p = start
+  while (p < end) {
+    if (tokens[p]?.value === '@') { p = skipAnnotationTokens(tokens, p, end); continue }
+    if (tokens[p]?.kind === 'word' && (tokens[p]!.value === 'final' || MODIFIERS.has(tokens[p]!.value))) { p++; continue }
+    break
+  }
+  let last = end - 1
+  while (last >= p && tokens[last]!.kind !== 'word') last--
+  if (last <= p) return null
+  return formatTypeTokens(tokens, p, last)
+}
+
+function methodSignature(tokens: readonly JToken[], memberStart: number, nameIndex: number, openParen: number, closeParen: number): { returnType: string | null; parameterTypes: string[] } {
+  let returnStart = memberStart
+  if (tokens[returnStart]?.value === '<') {
+    let depth = 0
+    for (let k = returnStart; k < nameIndex; k++) {
+      const v = tokens[k]!.value
+      if (v === '<') depth++
+      else if (v === '>') { depth--; if (depth === 0) { returnStart = k + 1; break } }
+    }
+  }
+  const returnType = nameIndex > returnStart ? formatTypeTokens(tokens, returnStart, nameIndex) : null
+  const parameterTypes: string[] = []
+  let depth = 0
+  let start = openParen + 1
+  for (let k = openParen + 1; k < closeParen; k++) {
+    const v = tokens[k]!.value
+    if (v === '(' || v === '<' || v === '[') depth++
+    else if (v === ')' || v === '>' || v === ']') depth = Math.max(0, depth - 1)
+    if (depth === 0 && v === ',') {
+      const type = parseParameterType(tokens, start, k)
+      if (type !== null) parameterTypes.push(type)
+      start = k + 1
+    }
+  }
+  if (closeParen > openParen + 1) {
+    const type = parseParameterType(tokens, start, closeParen)
+    if (type !== null) parameterTypes.push(type)
+  }
+  return { returnType, parameterTypes }
+}
+
 function scanClassBody(tokens: readonly JToken[], open: number, close: number): { fields: JavaField[]; methods: JavaMethod[] } {
   const fields: JavaField[] = []
   const methods: JavaMethod[] = []
@@ -316,19 +397,25 @@ function scanClassBody(tokens: readonly JToken[], open: number, close: number): 
         if (v === ';') { semi = k; break }
         k++
       }
+      const signature = methodSignature(tokens, memberStart, j - 1, j, closeParen)
       if (bodyOpen >= 0) {
         const bodyClose = matchToken(tokens, bodyOpen, '{', '}')
         const end = bodyClose < 0 ? close - 1 : bodyClose
         methods.push({
           name: nameTok.value, line: nameTok.line, endLine: tokens[end]?.line ?? nameTok.line,
           annotations, bodyStart: bodyOpen + 1, bodyEnd: bodyClose < 0 ? close : bodyClose,
+          returnType: signature.returnType, parameterTypes: signature.parameterTypes,
         })
         annotations = []
         ignoredField = false
         i = bodyClose < 0 ? close : bodyClose + 1
       } else {
         const end = semi < 0 ? close - 1 : semi
-        methods.push({ name: nameTok.value, line: nameTok.line, endLine: tokens[end]?.line ?? nameTok.line, annotations, bodyStart: null, bodyEnd: null })
+        methods.push({
+          name: nameTok.value, line: nameTok.line, endLine: tokens[end]?.line ?? nameTok.line,
+          annotations, bodyStart: null, bodyEnd: null,
+          returnType: signature.returnType, parameterTypes: signature.parameterTypes,
+        })
         annotations = []
         ignoredField = false
         i = semi < 0 ? close : semi + 1
@@ -380,6 +467,30 @@ function scanClassBody(tokens: readonly JToken[], open: number, close: number): 
   return { fields, methods }
 }
 
+function scanImports(tokens: readonly JToken[]): string[] {
+  const imports: string[] = []
+  let depth = 0
+  let i = 0
+  while (i < tokens.length) {
+    const t = tokens[i]!
+    if (t.value === '{') depth++
+    else if (t.value === '}') depth = Math.max(0, depth - 1)
+    if (depth === 0 && t.kind === 'word' && t.value === 'import') {
+      let j = i + 1
+      let raw = ''
+      while (j < tokens.length && tokens[j]!.value !== ';') {
+        raw += tokens[j]!.value
+        j++
+      }
+      i = j + 1
+      if (raw !== '' && !raw.startsWith('static')) imports.push(raw)
+      continue
+    }
+    i++
+  }
+  return imports
+}
+
 export function scanJavaFile(path: string, text: string): JavaFileInfo {
   const tokens = tokenizeJava(text)
   let packageName = ''
@@ -426,8 +537,11 @@ export function scanJavaFile(path: string, text: string): JavaFileInfo {
           for (let k = j + 1; k < open; k++) {
             const v = tokens[k]!.value
             if (v === '<') depth++
-            else if (v === '>') depth--
-            else if (depth === 1 && tokens[k]!.kind === 'word') { baseMapperEntity = tokens[k]!.value; break }
+            else if (v === '>') { depth--; if (depth === 0) break }
+            else if (depth === 1 && tokens[k]!.kind === 'word') {
+              if (baseMapperEntity === null) baseMapperEntity = tokens[k]!.value
+              else if (tokens[k - 1]?.value === '.') baseMapperEntity += '.' + tokens[k]!.value
+            }
           }
           break
         }
@@ -448,5 +562,5 @@ export function scanJavaFile(path: string, text: string): JavaFileInfo {
     pending = []
     i++
   }
-  return { path, packageName, lineCount: text.split('\n').length, classes, tokens }
+  return { path, packageName, lineCount: text.split('\n').length, imports: scanImports(tokens), classes, tokens }
 }

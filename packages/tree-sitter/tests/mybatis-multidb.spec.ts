@@ -480,3 +480,277 @@ describe('MyBatis multi-database entity and mapper ownership', () => {
     expect(statusTargets).toEqual(expect.arrayContaining(['column:shop:orders.status', 'column:report:orders.status']))
   })
 })
+
+describe('MyBatis multi-database review regressions', () => {
+  it('keeps entity maps out of a Wrapper-only group while keeping wrapper statement table and column nodes', () => {
+    const orderPath = 'shop/entity/Order.java'
+    const orderEntity: MyBatisSource = {
+      path: orderPath, language: 'java', text: [
+        'package shop.entity;',
+        '@TableName("orders")',
+        'public class Order {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String status;',
+        '}',
+      ].join('\n'),
+    }
+    const shopMapper: MyBatisSource = {
+      path: 'shop/ShopOrderMapper.java', language: 'java', text: [
+        'package shop;',
+        'public interface ShopOrderMapper extends BaseMapper<Order> {',
+        '}',
+      ].join('\n'),
+    }
+    const servicePath = 'report/ReportOrderService.java'
+    const reportService: MyBatisSource = {
+      path: servicePath, language: 'java', text: [
+        'package report;',
+        'public class ReportOrderService {',
+        '  public int listActive() {',
+        '    LambdaQueryWrapper<Order> q = new LambdaQueryWrapper<>();',
+        '    q.eq(Order::getStatus, "PAID");',
+        '    return 1;',
+        '  }',
+        '  public int listAll() {',
+        '    LambdaQueryWrapper<Order> q = new LambdaQueryWrapper<>();',
+        '    return 1;',
+        '  }',
+        '}',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(orderPath, 'class', 'Order', 3),
+      codeNode(orderPath, 'field', 'id', 5),
+      codeNode(orderPath, 'field', 'status', 6),
+      codeNode(servicePath, 'class', 'ReportOrderService', 2),
+      codeNode(servicePath, 'method', 'listActive', 3),
+      codeNode(servicePath, 'method', 'listAll', 8),
+    ]
+    const data = extractMyBatisData([orderEntity, shopMapper, reportService], existing, 41, MULTI_CONFIG)
+    const activeId = `statement:${servicePath}#wrapper:ReportOrderService.listActive:1`
+    const allId = `statement:${servicePath}#wrapper:ReportOrderService.listAll:1`
+    expect(data.nodes.find(node => node.id === activeId)).toBeDefined()
+    expect(data.nodes.find(node => node.id === allId)).toBeDefined()
+    expect(data.edges.find(edge => edge.source === activeId && edge.target === 'column:report:orders.status' && edge.kind === 'reads')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(data.edges.find(edge => edge.source === activeId && edge.target === 'table:report:orders' && edge.kind === 'reads')).toBeDefined()
+    expect(data.edges.some(edge => edge.source === activeId && edge.target.includes(':shop:'))).toBe(false)
+    // A Wrapper with no column arguments still carries a table read to an existing table node.
+    expect(data.edges.find(edge => edge.source === allId && edge.target === 'table:report:orders' && edge.kind === 'reads')).toBeDefined()
+    expect(data.nodes.some(node => node.id === 'table:report:orders')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:report:orders.status')).toBe(true)
+    // The report group is not a mapper owner of Order: no entity maps edges or entity-only columns leak there.
+    expect(data.nodes.some(node => node.id === 'column:report:orders.id')).toBe(false)
+    expect(data.edges.filter(edge => edge.kind === 'maps' && edge.target.includes(':report:'))).toEqual([])
+    expect(data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${orderPath}:3:0`).map(edge => edge.target)).toEqual(['table:shop:orders'])
+    expect(data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${orderPath}:6:0`).map(edge => edge.target)).toEqual(['column:shop:orders.status'])
+  })
+
+  it('binds same-simple-name entities to their own database group without cross-group leakage', () => {
+    const shopEntityPath = 'shop/entity/User.java'
+    const shopEntity: MyBatisSource = {
+      path: shopEntityPath, language: 'java', text: [
+        'package shop.entity;',
+        '@TableName("users")',
+        'public class User {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String name;',
+        '}',
+      ].join('\n'),
+    }
+    const reportEntityPath = 'report/entity/User.java'
+    const reportEntity: MyBatisSource = {
+      path: reportEntityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("users")',
+        'public class User {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String email;',
+        '}',
+      ].join('\n'),
+    }
+    const shopMapper: MyBatisSource = {
+      path: 'shop/ShopUserMapper.java', language: 'java', text: [
+        'package shop;',
+        'public interface ShopUserMapper extends BaseMapper<User> {',
+        '  User findOne(Long id);',
+        '}',
+      ].join('\n'),
+    }
+    const reportMapper: MyBatisSource = {
+      path: 'report/mapper/ReportUserMapper.java', language: 'java', text: [
+        'package report.mapper;',
+        'import report.entity.User;',
+        'public interface ReportUserMapper extends BaseMapper<User> {',
+        '}',
+      ].join('\n'),
+    }
+    const shopXmlPath = 'shop/mapper/ShopUserMapper.xml'
+    const shopXml: MyBatisSource = {
+      path: shopXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="shop.ShopUserMapper">',
+        '  <resultMap id="ShopUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="name" property="name"/>',
+        '  </resultMap>',
+        '  <select id="findOne" resultMap="ShopUserMap">SELECT id, name FROM users WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const reportXmlPath = 'report/mapper/ReportUserMapper.xml'
+    const reportXml: MyBatisSource = {
+      path: reportXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="report.mapper.ReportUserMapper">',
+        '  <resultMap id="ReportUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="email" property="email"/>',
+        '  </resultMap>',
+        '  <select id="findAll" resultMap="ReportUserMap">SELECT id, email FROM users</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(shopEntityPath, 'class', 'User', 3),
+      codeNode(shopEntityPath, 'field', 'id', 5),
+      codeNode(shopEntityPath, 'field', 'name', 6),
+      codeNode(reportEntityPath, 'class', 'User', 3),
+      codeNode(reportEntityPath, 'field', 'id', 5),
+      codeNode(reportEntityPath, 'field', 'email', 6),
+    ]
+    const data = extractMyBatisData([shopEntity, reportEntity, shopMapper, reportMapper, shopXml, reportXml], existing, 43, MULTI_CONFIG)
+    const shopClassId = `${shopEntityPath}:3:0`
+    const reportClassId = `${reportEntityPath}:3:0`
+    const shopNameId = `${shopEntityPath}:6:0`
+    const reportEmailId = `${reportEntityPath}:6:0`
+    const mapsFrom = (source: string) => data.edges.filter(edge => edge.kind === 'maps' && edge.source === source)
+    expect(mapsFrom(shopClassId).map(edge => edge.target)).toEqual(['table:shop:users'])
+    expect(mapsFrom(reportClassId).map(edge => edge.target)).toEqual(['table:report:users'])
+    const shopNameTargets = mapsFrom(shopNameId).map(edge => edge.target)
+    const reportEmailTargets = mapsFrom(reportEmailId).map(edge => edge.target)
+    expect(shopNameTargets.length).toBeGreaterThan(0)
+    expect(shopNameTargets.every(target => target === 'column:shop:users.name')).toBe(true)
+    expect(reportEmailTargets.length).toBeGreaterThan(0)
+    expect(reportEmailTargets.every(target => target === 'column:report:users.email')).toBe(true)
+    expect(mapsFrom(shopClassId).every(edge => !edge.target.includes(':report:'))).toBe(true)
+    expect(mapsFrom(reportClassId).every(edge => !edge.target.includes(':shop:'))).toBe(true)
+    expect(mapsFrom(shopNameId).every(edge => !edge.target.includes(':report:'))).toBe(true)
+    expect(mapsFrom(reportEmailId).every(edge => !edge.target.includes(':shop:'))).toBe(true)
+    // resultMap field mappings resolve the qualified/simple type inside the XML's own group.
+    const resultMapEdges = data.edges.filter(edge => edge.kind === 'maps' && edge.metadata?.source === 'resultMap')
+    expect(resultMapEdges.some(edge => edge.source === shopNameId && edge.target === 'column:shop:users.name' && edge.metadata?.resultMap === 'ShopUserMap')).toBe(true)
+    expect(resultMapEdges.some(edge => edge.source === shopNameId && edge.target.includes(':report:'))).toBe(false)
+    expect(resultMapEdges.some(edge => edge.source === reportEmailId && edge.target === 'column:report:users.email' && edge.metadata?.resultMap === 'ReportUserMap')).toBe(true)
+    expect(resultMapEdges.some(edge => edge.source === reportEmailId && edge.target.includes(':shop:'))).toBe(false)
+    expect(data.nodes.some(node => node.id === 'column:report:users.name')).toBe(false)
+    expect(data.nodes.some(node => node.id === 'column:shop:users.email')).toBe(false)
+  })
+
+  it('attributes an entity to a mapper field typed to an XML-namespace-only mapper', () => {
+    const entityPath = 'report/entity/ReportOrder.java'
+    const entity: MyBatisSource = {
+      path: entityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("orders")',
+        'public class ReportOrder {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String status;',
+        '}',
+      ].join('\n'),
+    }
+    const mapperPath = 'shop/mapper/ReportOrderMapper.java'
+    const mapperInterface: MyBatisSource = {
+      path: mapperPath, language: 'java', text: [
+        'package shop.mapper;',
+        'public interface ReportOrderMapper {',
+        '}',
+      ].join('\n'),
+    }
+    const xmlPath = 'shop/mapper/ReportOrderMapper.xml'
+    const mapperXml: MyBatisSource = {
+      path: xmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="shop.mapper.ReportOrderMapper">',
+        '  <select id="findById" resultType="report.entity.ReportOrder">SELECT id, status FROM orders WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const servicePath = 'report/ReportOrderService.java'
+    const service: MyBatisSource = {
+      path: servicePath, language: 'java', text: [
+        'package report;',
+        'import shop.mapper.ReportOrderMapper;',
+        'public class ReportOrderService {',
+        '  private ReportOrderMapper reportOrderMapper;',
+        '}',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(entityPath, 'class', 'ReportOrder', 3),
+      codeNode(entityPath, 'field', 'id', 5),
+      codeNode(entityPath, 'field', 'status', 6),
+    ]
+    const data = extractMyBatisData([entity, mapperInterface, mapperXml, service], existing, 47, MULTI_CONFIG)
+    const classMaps = data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${entityPath}:3:0`).map(edge => edge.target).sort()
+    expect(classMaps).toEqual(['table:report:orders', 'table:shop:orders'])
+    const statusMaps = data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${entityPath}:6:0`).map(edge => edge.target).sort()
+    expect(statusMaps).toEqual(['column:report:orders.status', 'column:shop:orders.status'])
+    // The shop ownership comes from the XML mapper source; the report ownership comes from the field type in the service.
+    expect(data.edges.some(edge => edge.kind === 'maps' && edge.source === `${entityPath}:3:0` && edge.target === 'table:report:orders')).toBe(true)
+  })
+
+  it('attributes an entity through an annotation-only mapper field with a generic collection return', () => {
+    const entityPath = 'shop/entity/Order.java'
+    const entity: MyBatisSource = {
+      path: entityPath, language: 'java', text: [
+        'package shop.entity;',
+        '@TableName("orders")',
+        'public class Order {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String status;',
+        '}',
+      ].join('\n'),
+    }
+    const mapperPath = 'shop/OrderAnnotationMapper.java'
+    const mapper: MyBatisSource = {
+      path: mapperPath, language: 'java', text: [
+        'package shop;',
+        'import java.util.List;',
+        'import shop.entity.Order;',
+        'public interface OrderAnnotationMapper {',
+        '  @Select("SELECT id, status FROM orders")',
+        '  List<Order> findAll();',
+        '}',
+      ].join('\n'),
+    }
+    const servicePath = 'report/ReportOrderService.java'
+    const service: MyBatisSource = {
+      path: servicePath, language: 'java', text: [
+        'package report;',
+        'import shop.OrderAnnotationMapper;',
+        'public class ReportOrderService {',
+        '  private OrderAnnotationMapper orderAnnotationMapper;',
+        '  public int count() {',
+        '    return orderAnnotationMapper.findAll().size();',
+        '  }',
+        '}',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(entityPath, 'class', 'Order', 3),
+      codeNode(entityPath, 'field', 'id', 5),
+      codeNode(entityPath, 'field', 'status', 6),
+    ]
+    const data = extractMyBatisData([entity, mapper, service], existing, 53, MULTI_CONFIG)
+    const classMaps = data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${entityPath}:3:0`).map(edge => edge.target).sort()
+    expect(classMaps).toEqual(['table:report:orders', 'table:shop:orders'])
+    const statusMaps = data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${entityPath}:6:0`).map(edge => edge.target).sort()
+    expect(statusMaps).toEqual(['column:report:orders.status', 'column:shop:orders.status'])
+    expect(data.nodes.some(node => node.id === 'table:shop:list' || node.id === 'table:report:list')).toBe(false)
+  })
+})
