@@ -514,10 +514,15 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     return chooseTypeCandidate(classesBySimple.get(normalized) ?? [], normalized, preferredDatabase, fromInfo)
   }
 
+  const noDatabaseGroups: ReadonlySet<string> = new Set()
+
   /**
    * Resolve an entity descriptor for a type reference without materializing ownership. A qualified
    * name must match exactly; a simple name is disambiguated by the referencing file's imports/package
    * first, then by whether the candidate's own Java path belongs to the reference's database group.
+   * Unannotated classes that a forced convention lookup could build compete with registered entities so
+   * an entity in another database group cannot capture the reference just by being the only registered
+   * candidate for its simple name.
    */
   function findEntityByType(typeName: string, preferredDatabase?: string, fromInfo?: JavaFileInfo, allowForce = true): EntityInfo | null {
     const normalized = typeName.replace(/<[\s\S]*>$/, '').trim()
@@ -530,15 +535,20 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       return found === undefined ? null : resolveEntityDescriptor(found.info, found.cls, true)
     }
     const simple = normalized
-    const entityMatches = entitiesBySimple.get(simple) ?? []
-    if (entityMatches.length > 0) {
-      const candidates = entityMatches.map(entity => ({ info: entity.info, cls: entity.cls, entity }))
-      const chosen = chooseTypeCandidate(candidates, simple, preferredDatabase, fromInfo, candidate => candidate.entity.groups)
-      return chosen?.entity ?? null
+    const candidates: { info: JavaFileInfo; cls: JavaClass; entity?: EntityInfo }[] = (entitiesBySimple.get(simple) ?? [])
+      .map(entity => ({ info: entity.info, cls: entity.cls, entity }))
+    if (allowForce) {
+      for (const candidate of classesBySimple.get(simple) ?? []) {
+        if (entityByClass.has(candidate.cls)) continue
+        candidates.push(candidate)
+      }
     }
-    if (!allowForce) return null
-    const chosenClass = chooseTypeCandidate(classesBySimple.get(simple) ?? [], simple, preferredDatabase, fromInfo)
-    return chosenClass === null ? null : resolveEntityDescriptor(chosenClass.info, chosenClass.cls, true)
+    const chosen = chooseTypeCandidate(
+      candidates, simple, preferredDatabase, fromInfo,
+      candidate => candidate.entity?.groups ?? noDatabaseGroups,
+    )
+    if (chosen === null) return null
+    return chosen.entity ?? resolveEntityDescriptor(chosen.info, chosen.cls, true)
   }
 
   /** A mapper reference makes the entity belong to the referencing source's database group. */

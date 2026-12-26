@@ -753,4 +753,211 @@ describe('MyBatis multi-database review regressions', () => {
     expect(statusMaps).toEqual(['column:report:orders.status', 'column:shop:orders.status'])
     expect(data.nodes.some(node => node.id === 'table:shop:list' || node.id === 'table:report:list')).toBe(false)
   })
+  it('resolves a convention-only entity beside an annotated same-simple-name entity in the preferred group', () => {
+    const shopEntityPath = 'shop/entity/User.java'
+    const shopEntity: MyBatisSource = {
+      path: shopEntityPath, language: 'java', text: [
+        'package shop.entity;',
+        '',
+        'public class User {',
+        '  private Long id;',
+        '  private String name;',
+        '}',
+      ].join('\n'),
+    }
+    const reportEntityPath = 'report/entity/User.java'
+    const reportEntity: MyBatisSource = {
+      path: reportEntityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("users")',
+        'public class User {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String email;',
+        '}',
+      ].join('\n'),
+    }
+    const shopMapper: MyBatisSource = {
+      path: 'shop/ShopUserMapper.java', language: 'java', text: [
+        'package shop;',
+        'public interface ShopUserMapper extends BaseMapper<User> {',
+        '}',
+      ].join('\n'),
+    }
+    const reportMapper: MyBatisSource = {
+      path: 'report/ReportUserMapper.java', language: 'java', text: [
+        'package report;',
+        'public interface ReportUserMapper extends BaseMapper<User> {',
+        '}',
+      ].join('\n'),
+    }
+    const shopXmlPath = 'shop/mapper/ShopUserMapper.xml'
+    const shopXml: MyBatisSource = {
+      path: shopXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="shop.ShopUserMapper">',
+        '  <resultMap id="ShopUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="name" property="name"/>',
+        '  </resultMap>',
+        '  <select id="findOne" resultMap="ShopUserMap">SELECT id, name FROM user WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const reportXmlPath = 'report/mapper/ReportUserMapper.xml'
+    const reportXml: MyBatisSource = {
+      path: reportXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="report.ReportUserMapper">',
+        '  <resultMap id="ReportUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="email" property="email"/>',
+        '  </resultMap>',
+        '  <select id="findAll" resultMap="ReportUserMap">SELECT id, email FROM users</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(shopEntityPath, 'class', 'User', 3),
+      codeNode(shopEntityPath, 'field', 'id', 4),
+      codeNode(shopEntityPath, 'field', 'name', 5),
+      codeNode(reportEntityPath, 'class', 'User', 3),
+      codeNode(reportEntityPath, 'field', 'id', 5),
+      codeNode(reportEntityPath, 'field', 'email', 6),
+    ]
+    const data = extractMyBatisData([shopEntity, reportEntity, shopMapper, reportMapper, shopXml, reportXml], existing, 59, MULTI_CONFIG)
+    const mapsTargets = (source: string) =>
+      [...new Set(data.edges.filter(edge => edge.kind === 'maps' && edge.source === source).map(edge => edge.target))].sort()
+    expect(mapsTargets(`${shopEntityPath}:3:0`)).toEqual(['table:shop:user'])
+    expect(mapsTargets(`${reportEntityPath}:3:0`)).toEqual(['table:report:users'])
+    expect(mapsTargets(`${shopEntityPath}:4:0`)).toEqual(['column:shop:user.id'])
+    expect(mapsTargets(`${shopEntityPath}:5:0`)).toEqual(['column:shop:user.name'])
+    expect(mapsTargets(`${reportEntityPath}:5:0`)).toEqual(['column:report:users.id'])
+    expect(mapsTargets(`${reportEntityPath}:6:0`)).toEqual(['column:report:users.email'])
+    expect(data.nodes.some(node => node.id === 'table:shop:users')).toBe(false)
+    expect(data.nodes.some(node => node.id.startsWith('column:shop:users.'))).toBe(false)
+    expect(data.nodes.some(node => node.id === 'table:report:user')).toBe(false)
+    expect(data.nodes.some(node => node.id.startsWith('column:report:user.'))).toBe(false)
+    const resultMapEdges = data.edges.filter(edge => edge.kind === 'maps' && edge.metadata?.source === 'resultMap')
+    expect(resultMapEdges.some(edge => edge.source === `${shopEntityPath}:5:0` && edge.target === 'column:shop:user.name' && edge.metadata?.resultMap === 'ShopUserMap' && edge.metadata?.database === 'shop')).toBe(true)
+    expect(resultMapEdges.some(edge => edge.source === `${reportEntityPath}:6:0` && edge.target === 'column:report:users.email' && edge.metadata?.resultMap === 'ReportUserMap' && edge.metadata?.database === 'report')).toBe(true)
+    expect(resultMapEdges.every(edge => edge.target.startsWith('column:shop:user.') || edge.target.startsWith('column:report:users.'))).toBe(true)
+    const statementTargets = (path: string) => {
+      const statement = data.nodes.find(node => node.kind === 'statement' && node.filePath === path)
+      expect(statement).toBeDefined()
+      return data.edges.filter(edge => edge.source === statement!.id && (edge.kind === 'reads' || edge.kind === 'writes')).map(edge => edge.target)
+    }
+    const shopStatementTargets = statementTargets(shopXmlPath)
+    expect(shopStatementTargets).toContain('table:shop:user')
+    expect(shopStatementTargets).toContain('column:shop:user.name')
+    expect(shopStatementTargets.every(target => target.includes(':shop:'))).toBe(true)
+    const reportStatementTargets = statementTargets(reportXmlPath)
+    expect(reportStatementTargets).toContain('table:report:users')
+    expect(reportStatementTargets).toContain('column:report:users.email')
+    expect(reportStatementTargets.every(target => target.includes(':report:'))).toBe(true)
+  })
+
+  it('resolves a convention-only entity beside an annotated same-simple-name entity when the annotated one is in another group', () => {
+    const shopEntityPath = 'shop/entity/User.java'
+    const shopEntity: MyBatisSource = {
+      path: shopEntityPath, language: 'java', text: [
+        'package shop.entity;',
+        '@TableName("users")',
+        'public class User {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  private String name;',
+        '}',
+      ].join('\n'),
+    }
+    const reportEntityPath = 'report/entity/User.java'
+    const reportEntity: MyBatisSource = {
+      path: reportEntityPath, language: 'java', text: [
+        'package report.entity;',
+        '',
+        'public class User {',
+        '  private Long id;',
+        '  private String email;',
+        '}',
+      ].join('\n'),
+    }
+    const shopMapper: MyBatisSource = {
+      path: 'shop/ShopUserMapper.java', language: 'java', text: [
+        'package shop;',
+        'public interface ShopUserMapper extends BaseMapper<User> {',
+        '}',
+      ].join('\n'),
+    }
+    const reportMapper: MyBatisSource = {
+      path: 'report/ReportUserMapper.java', language: 'java', text: [
+        'package report;',
+        'public interface ReportUserMapper extends BaseMapper<User> {',
+        '}',
+      ].join('\n'),
+    }
+    const shopXmlPath = 'shop/mapper/ShopUserMapper.xml'
+    const shopXml: MyBatisSource = {
+      path: shopXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="shop.ShopUserMapper">',
+        '  <resultMap id="ShopUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="name" property="name"/>',
+        '  </resultMap>',
+        '  <select id="findOne" resultMap="ShopUserMap">SELECT id, name FROM users WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const reportXmlPath = 'report/mapper/ReportUserMapper.xml'
+    const reportXml: MyBatisSource = {
+      path: reportXmlPath, language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="report.ReportUserMapper">',
+        '  <resultMap id="ReportUserMap" type="User">',
+        '    <id column="id" property="id"/>',
+        '    <result column="email" property="email"/>',
+        '  </resultMap>',
+        '  <select id="findAll" resultMap="ReportUserMap">SELECT id, email FROM user WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const existing = [
+      codeNode(shopEntityPath, 'class', 'User', 3),
+      codeNode(shopEntityPath, 'field', 'id', 5),
+      codeNode(shopEntityPath, 'field', 'name', 6),
+      codeNode(reportEntityPath, 'class', 'User', 3),
+      codeNode(reportEntityPath, 'field', 'id', 4),
+      codeNode(reportEntityPath, 'field', 'email', 5),
+    ]
+    const data = extractMyBatisData([shopEntity, reportEntity, shopMapper, reportMapper, shopXml, reportXml], existing, 61, MULTI_CONFIG)
+    const mapsTargets = (source: string) =>
+      [...new Set(data.edges.filter(edge => edge.kind === 'maps' && edge.source === source).map(edge => edge.target))].sort()
+    expect(mapsTargets(`${shopEntityPath}:3:0`)).toEqual(['table:shop:users'])
+    expect(mapsTargets(`${reportEntityPath}:3:0`)).toEqual(['table:report:user'])
+    expect(mapsTargets(`${shopEntityPath}:5:0`)).toEqual(['column:shop:users.id'])
+    expect(mapsTargets(`${shopEntityPath}:6:0`)).toEqual(['column:shop:users.name'])
+    expect(mapsTargets(`${reportEntityPath}:4:0`)).toEqual(['column:report:user.id'])
+    expect(mapsTargets(`${reportEntityPath}:5:0`)).toEqual(['column:report:user.email'])
+    expect(data.nodes.some(node => node.id === 'table:report:users')).toBe(false)
+    expect(data.nodes.some(node => node.id.startsWith('column:report:users.'))).toBe(false)
+    expect(data.nodes.some(node => node.id === 'table:shop:user')).toBe(false)
+    expect(data.nodes.some(node => node.id.startsWith('column:shop:user.'))).toBe(false)
+    const resultMapEdges = data.edges.filter(edge => edge.kind === 'maps' && edge.metadata?.source === 'resultMap')
+    expect(resultMapEdges.some(edge => edge.source === `${shopEntityPath}:6:0` && edge.target === 'column:shop:users.name' && edge.metadata?.resultMap === 'ShopUserMap' && edge.metadata?.database === 'shop')).toBe(true)
+    expect(resultMapEdges.some(edge => edge.source === `${reportEntityPath}:5:0` && edge.target === 'column:report:user.email' && edge.metadata?.resultMap === 'ReportUserMap' && edge.metadata?.database === 'report')).toBe(true)
+    expect(resultMapEdges.every(edge => edge.target.startsWith('column:shop:users.') || edge.target.startsWith('column:report:user.'))).toBe(true)
+    const statementTargets = (path: string) => {
+      const statement = data.nodes.find(node => node.kind === 'statement' && node.filePath === path)
+      expect(statement).toBeDefined()
+      return data.edges.filter(edge => edge.source === statement!.id && (edge.kind === 'reads' || edge.kind === 'writes')).map(edge => edge.target)
+    }
+    const shopStatementTargets = statementTargets(shopXmlPath)
+    expect(shopStatementTargets).toContain('table:shop:users')
+    expect(shopStatementTargets).toContain('column:shop:users.name')
+    expect(shopStatementTargets.every(target => target.includes(':shop:'))).toBe(true)
+    const reportStatementTargets = statementTargets(reportXmlPath)
+    expect(reportStatementTargets).toContain('table:report:user')
+    expect(reportStatementTargets).toContain('column:report:user.email')
+    expect(reportStatementTargets.every(target => target.includes(':report:'))).toBe(true)
+  })
 })
