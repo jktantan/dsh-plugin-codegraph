@@ -67,6 +67,7 @@ import {
   SYMBOL_TIER_CASE,
   fileScopeParams,
   ftsPhrase,
+  trigramPhrase,
   likeAnywhere,
   normalizeScope,
 } from './sql.ts'
@@ -86,6 +87,14 @@ function scalar(db: DatabaseSync, sql: string, ...params: unknown[]): number {
 }
 
 /**
+ * The most trigram candidates worth materialising and rechecking for one search. Trigrams find
+ * selective names almost instantly, but a broad token can hit most of the graph, where a single
+ * sequential LIKE scan is cheaper than fetching every candidate and replaying the LIKE predicate.
+ * The probe is bounded to one row past this limit so a broad query rejects acceleration cheaply.
+ */
+const TRIGRAM_CANDIDATE_LIMIT = 2048
+
+/**
  * Whether a table exists in this graph. The test markers and file issues live in sidecar tables
  * that an older v4 writer never created, so each read is gated instead of failing a whole query.
  * @param db - the open graph connection.
@@ -94,6 +103,65 @@ function scalar(db: DatabaseSync, sql: string, ...params: unknown[]): number {
  */
 function hasTable(db: DatabaseSync, name: string): boolean {
   return scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = ?", name) > 0
+}
+
+interface GraphStats {
+  readonly nodes: number
+  readonly edges: number
+  readonly files: number
+  readonly indexedAt: number | null
+  readonly unresolvedTotal: number
+  readonly unresolvedLikelyInternal: number
+  readonly fileIssueTotal: number
+  readonly fileIssueCounts: Record<string, number>
+  readonly languages: Array<{ language: string; fileCount: number }>
+}
+
+/**
+ * Read the writer-maintained summary only when every field is well formed. A missing, older or
+ * malformed summary is unknown, never zero: the caller then uses its original aggregate queries.
+ */
+function readGraphStats(db: DatabaseSync): GraphStats | null {
+  if (!hasTable(db, 'sg_graph_stats')) return null
+  let row: Record<string, unknown> | undefined
+  try {
+    row = db.prepare('SELECT nodes, edges, files, indexed_at, unresolved_total, unresolved_likely_internal, file_issue_total, file_issue_counts, language_counts FROM sg_graph_stats WHERE id = 1').get() as Record<string, unknown> | undefined
+  } catch { return null }
+  if (row === undefined) return null
+  const counts = ['nodes', 'edges', 'files', 'unresolved_total', 'unresolved_likely_internal', 'file_issue_total'].map(key => row[key])
+  if (!counts.every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)) return null
+  const [nodes, edges, files, unresolvedTotal, unresolvedLikelyInternal, fileIssueTotal] = counts as number[]
+  const indexedAt = row['indexed_at']
+  if (indexedAt !== null && (typeof indexedAt !== 'number' || !Number.isFinite(indexedAt))) return null
+  let parsedIssues: unknown
+  let parsedLanguages: unknown
+  try {
+    parsedIssues = JSON.parse(String(row['file_issue_counts']))
+    parsedLanguages = JSON.parse(String(row['language_counts']))
+  } catch { return null }
+  if (parsedIssues === null || typeof parsedIssues !== 'object' || Array.isArray(parsedIssues)) return null
+  const fileIssueCounts: Record<string, number> = {}
+  let issueSum = 0
+  for (const [reason, count] of Object.entries(parsedIssues as Record<string, unknown>)) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+    fileIssueCounts[reason] = count
+    issueSum += count
+  }
+  if (issueSum !== fileIssueTotal) return null
+  if (!Array.isArray(parsedLanguages)) return null
+  const languages: Array<{ language: string; fileCount: number }> = []
+  let languageSum = 0
+  for (const entry of parsedLanguages) {
+    if (entry === null || typeof entry !== 'object' || typeof entry['language'] !== 'string' || typeof entry['fileCount'] !== 'number' || !Number.isSafeInteger(entry['fileCount']) || entry['fileCount'] < 0) return null
+    languages.push({ language: entry['language'], fileCount: entry['fileCount'] })
+    languageSum += entry['fileCount']
+  }
+  if (languageSum !== files || unresolvedLikelyInternal! > unresolvedTotal! || indexedAt === null && files! > 0) return null
+  return {
+    nodes: nodes!, edges: edges!, files: files!, indexedAt: indexedAt as number | null,
+    unresolvedTotal: unresolvedTotal!, unresolvedLikelyInternal: unresolvedLikelyInternal!,
+    fileIssueTotal: fileIssueTotal!, fileIssueCounts, languages,
+  }
 }
 
 /** Projection of the node columns plus the test marker when this graph records test nodes. */
@@ -193,15 +261,39 @@ export function search(db: DatabaseSync, request: StructgraphSearchRequest): Str
   const scope = normalizeScope(request.path)
   const scopeClause = scope === undefined ? '' : ` AND ${FILE_SCOPE_CLAUSE}`
   const scopeParams = scope === undefined ? [] : fileScopeParams(scope)
+  // The trigram accelerator is exact only for ASCII strings of at least three characters. The
+  // candidates are rechecked with the original LIKE expressions, so case-insensitive Unicode
+  // folding in the trigram tokenizer can never widen which names match. Only use it when a bounded
+  // probe shows the candidate set is selective; a broad query falls back to one sequential scan
+  // instead of materialising tens of thousands of rows just to recheck them. Short/non-ASCII
+  // queries and old graphs without the optional table keep the original scan too.
+  let accelerated = false
+  if (request.query.length >= 3 && /^[\x00-\x7f]+$/.test(request.query) && hasTable(db, 'nodes_trigram')) {
+    const probe = rows(
+      db,
+      'SELECT rowid AS rid FROM nodes_trigram WHERE nodes_trigram MATCH ? LIMIT ?',
+      trigramPhrase(request.query),
+      TRIGRAM_CANDIDATE_LIMIT + 1,
+    )
+    accelerated = probe.length <= TRIGRAM_CANDIDATE_LIMIT
+  }
+  const scan = accelerated
+    ? `SELECT rowid AS rid FROM nodes_trigram WHERE nodes_trigram MATCH ?
+         AND (lower(name) LIKE ? ESCAPE '\\' OR lower(qualified_name) LIKE ? ESCAPE '\\')
+       UNION
+       SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?`
+    : `SELECT rowid AS rid FROM nodes WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(qualified_name) LIKE ? ESCAPE '\\'
+       UNION
+       SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?`
   const candidates = `
     FROM nodes n
     JOIN (
-      SELECT rowid AS rid FROM nodes WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(qualified_name) LIKE ? ESCAPE '\\'
-      UNION
-      SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?
+      ${scan}
     ) m ON m.rid = n.rowid
     WHERE (? IS NULL OR n.kind = ?) AND (? IS NULL OR n.language = ?)${scopeClause}`
-  const filters = [like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
+  const filters = accelerated
+    ? [trigramPhrase(request.query), like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
+    : [like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
   // Fetch the page first. When it is short, every match fit in the page, so its length is the
   // total and the second (full-candidate) count statement is unnecessary. Broad queries still
   // need the count, but a window count over all candidates was measurably slower than this
@@ -682,7 +774,8 @@ export interface StatusSnapshot {
  * @returns the SQLite-derived result fields plus the validated stale-check candidates.
  */
 export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: number): StatusSnapshot {
-  const languages = rows(
+  const stats = readGraphStats(db)
+  const languages = stats?.languages ?? rows(
     db,
     'SELECT language, count(*) AS file_count FROM files GROUP BY language ORDER BY file_count DESC, language',
   ).map((row) => {
@@ -694,7 +787,7 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
     }
     return { language, fileCount: Number(row['file_count']) }
   })
-  const indexedAt = scalar(db, 'SELECT MAX(indexed_at) AS indexed_at FROM files')
+  const indexedAt = stats !== null ? stats.indexedAt : scalar(db, 'SELECT MAX(indexed_at) AS indexed_at FROM files')
   // One extra row beyond the cap distinguishes "exactly this many files" from "more than this many"
   // without a second count query, mirroring the same trick `node`'s alternatives use.
   const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path LIMIT ?', maxChecks + 1)
@@ -704,14 +797,16 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
   let result: StatusSnapshot['result'] = {
     kind: 'status',
     projectRoot,
-    fileCount: scalar(db, 'SELECT count(*) AS c FROM files'),
-    nodeCount: scalar(db, 'SELECT count(*) AS c FROM nodes'),
-    edgeCount: scalar(db, 'SELECT count(*) AS c FROM edges'),
+    fileCount: stats?.files ?? scalar(db, 'SELECT count(*) AS c FROM files'),
+    nodeCount: stats?.nodes ?? scalar(db, 'SELECT count(*) AS c FROM nodes'),
+    edgeCount: stats?.edges ?? scalar(db, 'SELECT count(*) AS c FROM edges'),
     languages,
     formatVersion: SUPPORTED_FORMAT_VERSION,
-    indexedAt: indexedAt === 0 ? null : indexedAt,
+    indexedAt: stats !== null ? indexedAt : (indexedAt === 0 ? null : indexedAt),
   }
-  if (hasTable(db, 'file_issues')) {
+  if (stats !== null) {
+    result = { ...result, fileIssueCount: stats.fileIssueTotal, fileIssueCounts: stats.fileIssueCounts }
+  } else if (hasTable(db, 'file_issues')) {
     const counts: Record<string, number> = {}
     let fileIssueCount = 0
     for (const row of rows(db, 'SELECT reason, count(*) AS c FROM file_issues GROUP BY reason ORDER BY reason')) {
@@ -727,7 +822,6 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
   }
   return { result, candidates: validated, truncated }
 }
-
 /** Check one candidate without blocking on a failing stat; missing files count as stale. */
 async function isStaleAsync(projectRoot: string, candidate: StalenessCandidate): Promise<boolean> {
   try {
@@ -785,25 +879,35 @@ export function unresolved(db: DatabaseSync, request: StructgraphUnresolvedReque
   if (hasTable === 0) {
     return { kind: 'unresolved', sites: [], total: 0, truncated: false, likelyInternalTotal: 0 }
   }
+  const stats = readGraphStats(db)
   const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
   const hasLikelyExternal = columns.some(column => column['name'] === 'likely_external')
   const externalFlag = hasLikelyExternal
     ? 'CASE WHEN COALESCE(u.likely_external, 0) <> 0 THEN 1 ELSE 0 END'
     : '0'
   const prefix = normalizeScope(request.path)
-  // Plain SQLite LIKE treats backslash literally and '_'/'%' as wildcards, so a directory filter uses a
-  // substring comparison instead: exact file, or the directory prefix followed by '/'.
+  // Plain SQLite LIKE treats backslash literally and '_'/'%' as wildcards, so a directory filter is a
+  // byte-range predicate: the exact file, or anything under `prefix + '/'`. With the binary
+  // collation an indexed range is equivalent to the former equality-or-prefix expression, except
+  // that LIKE folds ASCII case and the range does not. Keep LIKE for a scope containing uppercase
+  // ASCII so callers used to 'SRC/File.ts' matching 'src/file.ts' do not silently lose sites.
+  const scopeUsesLike = prefix !== undefined && /[A-Z]/.test(prefix)
   const scope = prefix === undefined
     ? ''
-    : "WHERE (u.file_path = ? OR substr(u.file_path, 1, length(?) + 1) = ? || '/')"
-  const scopeParams: string[] = prefix === undefined ? [] : [prefix, prefix, prefix]
-  const total = scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${scope}`, ...scopeParams)
+    : scopeUsesLike
+      ? `WHERE (u.file_path = ? OR u.file_path LIKE ? ESCAPE '\\')`
+      : 'WHERE (u.file_path = ? OR (u.file_path >= ? AND u.file_path < ?))'
+  const scopeParams: string[] = prefix === undefined ? [] : scopeUsesLike ? fileScopeParams(prefix) : [prefix, prefix + '/', prefix + '0']
+  const total = prefix === undefined && stats !== null ? stats.unresolvedTotal : scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${scope}`, ...scopeParams)
   const internalWhere = scope === '' ? 'WHERE' : scope + ' AND'
-  const likelyInternalTotal = scalar(
-    db,
-    `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`,
-    ...scopeParams,
-  )
+  const likelyInternalTotal = prefix === undefined && stats !== null
+    ? stats.unresolvedLikelyInternal
+    : scalar(
+      db,
+      `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`,
+      ...scopeParams,
+    )
+
   const found = db.prepare(
     `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, ${externalFlag} AS likely_external
       FROM unresolved_refs u ${scope}
@@ -865,6 +969,8 @@ function hasTestMetadata(db: DatabaseSync): boolean {
  */
 function unresolvedCounts(db: DatabaseSync): { total: number; likelyInternal: number } | null {
   if (!hasTable(db, 'unresolved_refs')) return null
+  const stats = readGraphStats(db)
+  if (stats !== null) return { total: stats.unresolvedTotal, likelyInternal: stats.unresolvedLikelyInternal }
   const total = scalar(db, 'SELECT count(*) AS c FROM unresolved_refs')
   const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
   const likelyInternal = columns.some(column => column['name'] === 'likely_external')
@@ -872,7 +978,6 @@ function unresolvedCounts(db: DatabaseSync): { total: number; likelyInternal: nu
     : total
   return { total, likelyInternal }
 }
-
 /** How many direct callers one risk query may test-walk, and the budget for each such walk. */
 const RISK_DIRECT_CALLER_LIMIT = 20
 const RISK_TEST_WALK_BUDGET = 1000

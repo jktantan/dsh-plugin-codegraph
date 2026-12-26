@@ -106,7 +106,7 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 列表型查询也受两个硬输出预算约束：`outputBudgetRenderChars`（默认 12,000，渲染文本）和 `outputBudgetJsonChars`（默认 24,000，PTC 程序收到的 JSON）。覆盖 `search`、`callers`、`callees`、`impact`、`changed`、`tests`、`files`、`outline`、`unresolved`、`explore`、`context` 和 `overview`。本来就装得下的答案原样返回；更大的答案按固定顺序裁剪——docstring 与签名、调用点源码和路径、每文件符号列表、多余文件，最后是源码尾部——同时保留所有总数与截断标志。答案带 `truncated_by: "budget"`、`budget_reason`（`render`、`json` 或 `both`）和列出被缩短内容的 `budget_omitted`；如果剩下的骨架仍超出预算，`budget_exceeded: true` 会明说，且不会隐藏总数。被省略的列表和源码会说明原本有多少条、如何取回：传 `full: true` 跳过通用裁剪（仍受 `limit`、`include_symbols`、`path` 与源码上限约束），在配置里提高 `outputBudgetRenderChars`/`outputBudgetJsonChars`，或用 `limit`、`path`、`max_source_files`、`max_source_chars` 收窄。`status`、`node`、`trace`、`symbol_at`、`review` 和 `explain` 不在通用预算内（`review` 与 `explain` 有自己的简报预算）。
 
-**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果写入 `.structgraph/cache/extractions.json`（已有旧工作区使用 `.codegraph/cache/extractions.json`）；下一次运行——再次调用 `structgraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；图数据库本身仍会重写。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
+**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果写入 `.structgraph/cache/extractions.json`（已有旧工作区使用 `.codegraph/cache/extractions.json`）；下一次运行——再次调用 `structgraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；数据库本身也会刷新：带有本版本完整加速结构的较大图走原地行级差异写入，而首次、较小、旧版或外部图仍先在临时文件中全量重建再重命名（见下文）。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此原地写入只是把完整重解后的行做差异落盘，绝不累积“每文件增量边补丁”。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
 
 **大工作区在后台建索引。** `structgraph_index` 根据上一次运行的摘要估算任务：文件数达到或超过 `backgroundIndexThreshold` 时，它把运行交给宿主的任务注册表并立刻返回 job id，而不是把一次工具调用挂起几分钟。用 `job_output <id>` 读报告，用 `job_kill <id>` 停止。小工作区继续走同步路径，常见情况不付任务往返开销。可用 `backgroundIndex: true` 或 `false` 覆盖估算。
 
@@ -133,7 +133,15 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 两种布局存的是同一份 schema-v4 图。外部 `codegraph` CLI 读写 `.codegraph/codegraph.db`，所以它已经索引过的工作区按旧布局规则直接可用；已有 `.codegraph/` 目录里的 CLI 索引两个工具都能读。新的 `.structgraph/` 工作区不会被那个 CLI 自动发现——这里的兼容是在格式层面保住已有工作区，而不是共用默认路径。
 
-**可选的查询索引。** schema-v4 的表和格式版本都不变。节点不少于 1,000 个或边不少于 5,000 条的图，会在写入方现有的事务里额外创建六个二级索引：`nodes(qualified_name)`、`nodes(name)`、`nodes(lower(name))`、`nodes(file_path, start_line, start_column)`、`edges(source, kind)` 和 `edges(target, kind)`。更小的图只保留主键索引；没有这些索引的旧图或外部 schema-v4 图仍可完整查询，结果与排序完全一致。索引随整图重建而重建，不做增量维护。在早前于开发机上的基准测试中（Node 24.23.0 / SQLite 3.54.1；本次未重测），129 文件图（1,819 个节点）的写入耗时 p50 为 226 → 279 ms，文件大小 3.73 → 4.98 MB；`callers` 冷查询 5.17 → 1.68 ms，`changed` 49.6 → 13.5 ms。1,000 个合成文件时写入 813 → 942 ms、文件 14.2 → 20.6 MB；10,000 个文件时 7.40 → 8.87 s、149 → 217 MB。搜索（`LIKE`/FTS 并集）和未解析引用计数仍靠扫描，暂无收益；它们的查询形态是下一步优化目标，不是换存储引擎。
+**可选的读加速与原地刷新。** schema 版本仍为 4，原有 v4 表和列的含义不变。节点不少于 1,000 个或边不少于 5,000 条的图，会在写入方的事务里额外得到原有的六个二级索引：`nodes(qualified_name)`、`nodes(name)`、`nodes(lower(name))`、`nodes(file_path, start_line, start_column)`、`edges(source, kind)` 和 `edges(target, kind)`；再加两个未解析引用表达式索引（`idx_unresolved_order`、`idx_unresolved_scope_order`），以及覆盖 `nodes(name, qualified_name)` 的 FTS5 trigram 表 `nodes_trigram`。外部内容表 `nodes_fts` 与 `nodes_trigram` 都由 INSERT/UPDATE/DELETE 触发器维护。每个新图还带一行 `sg_graph_stats` 汇总，供状态和未解析计数使用。更小的图只保留主键索引。
+
+这些对象都是增量添加的：没有它们的旧版或外部 schema-v4 图仍可完整查询，答案与排序不变。缺失或损坏的汇总会回退到原来的 `COUNT`/`GROUP BY`，而不是报告零。`search` 只在以下条件全满足时使用 trigram：`nodes_trigram` 存在、查询是至少三个字符的 ASCII、且有界探测最多命中 2,048 个候选；这些候选先由原有的 `lower(name)`/`lower(qualified_name) LIKE` 谓词复核，再与 `nodes_fts` 取并集。短查询、非 ASCII 查询、宽泛查询和旧图仍走原来的扫描，因此 trigram 分词器更宽的 Unicode 大小写折叠绝不会扩大结果集。无路径范围的 `unresolved` 与风险计数读取经过校验的汇总字段；限定范围的未解析查询使用表达式索引。
+
+更早的查询索引基准测试在 Apple silicon 开发机上测过一次（本次未重跑）：129 文件图（1,819 个节点）的写入耗时 p50 为 226 → 279 ms，文件大小 3.73 → 4.98 MB；`callers` 冷查询 5.17 → 1.68 ms，`changed` 49.6 → 13.5 ms。1,000 个合成文件时写入 813 → 942 ms、文件 14.2 → 20.6 MB；10,000 个文件时 7.40 → 8.87 s、149 → 217 MB。这些数字早于下文的读加速器。
+
+**大图刷新只写差异，但仍全局重解。** 对于达到上述规模门槛、由本版本写入并带有全部加速标记、`edges`/`unresolved_refs`/`data_gaps` 的 id 连续且节点 id 与文件路径唯一的图，`writeGraph` 会在一个 `BEGIN IMMEDIATE` 事务（busy timeout 5 秒）里打开现有数据库原地做行级差异：节点按 id 增删改（触发器维护两个 FTS 表），更新有变化的文件、问题与测试归属，并只替换按发现顺序连续的密集表中变化的后缀，保留原有 id 并同步 `sqlite_sequence`。和上文一样，边仍会在每次运行时经全图解析得到；存储层只是对解析结果做差异落盘。首次、小图、旧版或外部图，或缺少任一必需标记的图，仍走原来的临时文件重建再原子重命名。改动前遇到锁忙或校验失败会回退到该路径；校验后发生错误则回滚并向上抛出，旧图与 `status.json` 保持不变。只有原地提交成功后才写 `status.json`。
+
+本次在开发机（Windows；Node 24.23.0 / SQLite 3.54.1）上用存储层合成基准测试：10,000 文件、80,000 节点、150,000 边、100,000 条未解析引用、500 条文件问题，输入已预解析，不包含解析遍历。它用本修订版运行三次，与未修改代码的基准运行对照。第一次全量构建（含加速器）为 6.31–6.82 s，之前为 5.90–6.02 s；数据库大小为 110,170,112 字节，之前为 86,298,624 字节（+27.7%）。第一次原地刷新（一个节点的 docstring/updatedAt 加一条变化调用的边）耗时 5.82–6.87 s，这一轮没有明确收益；随后一次同等规模的差异刷新为 1.65–2.21 s，而旧代码的全量重建为 5.92–8.39 s。冷启动的选择性 `search` 从 63.63 ms 降到 7.17–7.64 ms，不带范围的 `unresolved` 从 36.17 ms 降到 2.19–2.48 ms，限定目录的 `unresolved` 从 50.89 ms 降到 11.71–12.04 ms，纯 SQL 的 `status` 从 14.62 ms 降到 5.19–5.74 ms。命中超过候选上限、回退原扫描的宽泛 `search` 为 174.21–175.94 ms，对照 167.30 ms（慢约 3–5%）；`node` 与 `callers` 的冷查询仍约在 3–4 ms。记录到的八个查询结果快照全部与基线相同。计时含打开图连接；这里只测存储层，不含解析或提取。仓库中更早的 Apple silicon 基准仅作历史记录。
 
 **`status` 的 stat 阶段不占数据库连接。** status 先从 SQLite 读出计数、语言汇总、索引时间与文件问题汇总，随即关闭连接，再做任何文件系统 mtime 检查。新鲜度检查异步分批进行，每批 16 个文件，检查数受 `maxStalenessChecks`（默认 2,000）限制。当图的已索引文件数超过该上限时，`staleFileCountTruncated: true` 表明 `staleFileCount` 只是下界。其他所有存储操作都是同步的，结果一产生就归还连接。在耗时工作前释放连接，也让 Windows 上的重建能替换数据库文件，而不会因为句柄被占用失败。
 
@@ -149,7 +157,7 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 - **不用再装第二样东西。** 调用 CLI 意味着宿主 `PATH` 上要有那个二进制，还得是插件真正测过的版本——多一个安装步骤，多一条两边版本漂移的途径。在这里 `npm install` 就是全部，索引器和存储在进程内运行。
 - **工具更少，不是更多。** 每个工具的 schema 每一轮都在系统提示词里，不管那一轮用不用。给每个 CLI 子命令配一个专用工具，每一轮的开销都会比这里暴露的两个工具更大——`structgraph` 的 `operation` 字段是分发，不是妥协。
-- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边则每次全图重建。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
+- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边仍在每次运行时全图解析（较大图可以把完整重解后的行原地做差异写入 SQLite，但绝不会只补进变化文件自己的边）。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
 
 ## 语言覆盖
 

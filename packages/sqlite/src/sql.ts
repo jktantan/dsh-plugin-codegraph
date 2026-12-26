@@ -121,6 +121,15 @@ export function ftsPhrase(query: string): string {
 }
 
 /**
+ * A literal phrase for the trigram FTS table. Unlike {@link ftsPhrase} it carries no prefix star:
+ * the trigram tokenizer already matches arbitrary substrings, and the reader rechecks the original
+ * LIKE expressions so Unicode case folding cannot widen a match.
+ */
+export function trigramPhrase(query: string): string {
+  return `"${query.replaceAll('"', '""')}"`
+}
+
+/**
  * Escape the `LIKE` wildcard characters in a raw string so it matches literally. The result is
  * meant for `LIKE ? ESCAPE '\'`; it does not add any `%` wildcards of its own.
  * @param text - the raw string to escape.

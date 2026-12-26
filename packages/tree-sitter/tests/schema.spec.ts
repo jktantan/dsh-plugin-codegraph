@@ -40,6 +40,9 @@ const UNRESOLVED: UnresolvedRef[] = [
   { source: 'file:a.ts', filePath: 'a.ts', calleeName: 'mystery', line: 5, col: 1 },
 ]
 
+// The six legacy secondary indexes plus the two unresolved-refs expression indexes shipped with
+// the optional graph accelerators. The full list is kept as a literal so an accidental DDL drift is
+// visible here rather than inferred from the writer's own constants.
 const SECONDARY_INDEXES = [
   'idx_edges_source_kind',
   'idx_edges_target_kind',
@@ -47,6 +50,8 @@ const SECONDARY_INDEXES = [
   'idx_nodes_name',
   'idx_nodes_name_nocase',
   'idx_nodes_qualified_name',
+  'idx_unresolved_order',
+  'idx_unresolved_scope_order',
 ]
 
 async function tempDatabasePath(): Promise<string> {
