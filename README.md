@@ -39,7 +39,7 @@ Two tools, deliberately separate.
 | `callers` | What calls this? | `symbol` |
 | `callees` | What does this call? | `symbol` |
 | `impact` | What can a change to this reach? | `symbol` |
-| `mapping` | SQL table ↔ entity mapping: entities and fields per column, read-only mismatch issues and extraction gaps | — |
+| `mapping` | SQL table ↔ entity mapping per database group: entities and fields per column, read-only mismatch issues and extraction gaps | — |
 | `changed` | Which symbols and tests does the workspace change touch? | — |
 | `tests` | Which indexed tests depend on this symbol? | `symbol` |
 | `trace` | How does one symbol reach another? | `from`, `to` |
@@ -53,7 +53,35 @@ Two tools, deliberately separate.
 | `overview` | Directory modules, cross-module edge families, hubs and test clues | — |
 | `review` | Hunk-matched uncommitted diff: intersecting declarations, compact direct callers, reachable indexed tests and risk | — |
 
-`mapping` is a read-only view of the MyBatis/MyBatis-Plus data layer compiled into the graph. Indexing extracts standalone `.sql` migrations, Java SQL annotations, XML mappers (`namespace`, statements, `resultMap`, `sql`/`include`), MyBatis-Plus `@TableName`/`@TableId`/`@TableField` entity mappings and same-method Wrapper calls; MySQL 8 is the only SQL dialect covered. Tables and columns become nodes (`table`, `column`) joined to entity classes and fields by `maps` edges, while XML, annotation, migration and Wrapper statements carry `reads`/`writes` edges. `mapping` joins that data into tables with their entities, columns, mapped fields, issues (`sql_column_without_entity`, `entity_column_without_ddl`) and explicit `gaps`; optionally pass `symbol` to focus on a table, column or entity and `limit` to cap the number of tables. `impact` and `trace` traverse `reads`/`writes` edges, so a column reaches the statements, mapper methods and callers that use it. Dynamic or unresolved fragments are recorded as gaps rather than guessed edges; JPA, Spring configuration bridges, generic XML/YAML, views/routines/triggers and non-MySQL dialects are out of scope. SQL and XML mapper sources are scanned regardless of the configured code `languages`; `.java` files still obey it.
+`mapping` is a read-only view of the MyBatis/MyBatis-Plus data layer compiled into the graph. Indexing extracts standalone `.sql` migrations, Java SQL annotations, XML mappers (`namespace`, statements, `resultMap`, `sql`/`include`), MyBatis-Plus `@TableName`/`@TableId`/`@TableField` entity mappings and same-method Wrapper calls. Each SQL source (a `.sql` file, an XML mapper, or a Java file whose annotations or Wrappers carry SQL) resolves to a logical **database group** and a **dialect** (`mysql`, `postgres` or `generic`). Tables and columns become nodes with database-namespaced ids — `table:<database>:<table>` and `column:<database>:<table>.<column>` — so two groups may both contain `users` without merging; `defines`, `reads`, `writes` and `maps` edges only connect nodes within one group, and `reads`/`writes` metadata records `database` and `dialect`. Entity classes and fields stay single code nodes; when mappers from several groups reference one entity, each group gets its own `maps` edges and table mapping. A table node's `name` and `qualifiedName` stay the bare table name; a column's `name` stays the bare column name and its `qualifiedName` keeps the v1 form `column:<table>.<column>` without the database segment — the group is carried by the node id and the query result fields, not by `qualifiedName`. `mapping` joins that data into tables with their `database`, entities, columns, mapped fields, issues (`sql_column_without_entity`, `entity_column_without_ddl`) and explicit `gaps` (which may carry `database` and `dialect`); pass `symbol` to focus on a table, column or entity, `database` to restrict tables, issues and gaps to one group, and `limit` to cap the number of tables. Without `database`, every group is returned sorted by database, table and id, and a same-named symbol in several groups lists each table. `impact` and `trace` traverse `reads`/`writes` edges, so a column reaches only statements, mapper methods and callers in its own group. Dynamic or unresolved fragments are recorded as gaps rather than guessed edges; JPA, Spring configuration bridges, generic XML/YAML and views/routines/triggers remain out of scope. SQL and XML mapper sources are scanned regardless of the configured code `languages`; `.java` files still obey it.
+
+**SQL dialects and database groups (`sqlDatabases`).** Configure these on the `structgraph-tree-sitter` plugin row (the `Config` in `packages/tree-sitter/src/index.ts`). `sqlDatabases` is an ordered array of `{ database, dialect, include }` rules; `defaultDatabase` names the fallback group (default `default`). Each `include` entry is a workspace-relative POSIX path glob (`*` and `?` stay within one segment, `**` crosses segments, and `**/` also matches zero directories) matched against the source's own path, independent of `.gitignore` and `exclude`. The first rule in array order with a matching pattern wins; a source matching no rule belongs to `defaultDatabase` and is parsed as `generic`.
+
+```yaml
+# structgraph-tree-sitter plugin config
+sqlDatabases:
+  - database: shop
+    dialect: mysql
+    include:
+      - 'db/shop/**'
+      - 'src/**/shop/**/*.xml'
+  - database: report
+    dialect: postgres
+    include:
+      - 'report/**/*.sql'
+      - 'report/**/*.xml'
+defaultDatabase: default
+```
+
+`database` and `defaultDatabase` must match `^[a-z0-9][a-z0-9_-]*$` (lowercase letters, digits, `_` and `-`, starting with a letter or digit, no colon). Each rule needs at least one non-empty include pattern; one `database` may appear in several rules only with the same dialect; a rule's `database` cannot equal `defaultDatabase`. Invalid routing is rejected with an error when the plugin loads.
+
+- `mysql` keeps the MySQL 8 parser of v1 (backtick identifiers, `#` comments, `ON DUPLICATE KEY UPDATE`, `REPLACE`, MySQL-style `ALTER`, and so on).
+- `generic` accepts only the unambiguous cross-dialect common subset; only statements it can attribute without guessing produce `reads`/`writes`. Dialect-specific or ambiguous constructs (double-quoted or backtick identifiers, `#` comments, `::`, `ILIKE`, `$$`, `ON CONFLICT`, and similar) record `dialect_ambiguous_syntax` and the statement gets no edges; other unsupported statements record `unsupported_sql_statement`.
+- `postgres` is accepted by the config and routes sources into a `postgres` group, but **the PostgreSQL adapter is Phase B and is not implemented on this branch yet**. A PostgreSQL source currently records an explicit `unsupported_sql_dialect` gap (`postgres adapter pending`) and produces no data-layer edges or tables.
+
+A statement-level `databaseId` on an XML `select`/`insert`/`update`/`delete` overrides only the dialect: `mysql` → `mysql`; `postgresql` or `postgres` → `postgres`; any other value → `generic` plus an `unsupported_database_id` gap that keeps the original value. The database group still comes from the XML path's rule. `databaseId` on `<sql>`/`<include>` does not select variants: it records `unsupported_sql_database_id`, and fragments are still flattened/included as before.
+
+**Upgrading from the MySQL-only v1.** With no `sqlDatabases` configured, SQL is now parsed as `generic` instead of MySQL 8. To keep v1 MySQL parsing, add a `mysql` rule covering those sources (for example `include: ['**']`, or narrower paths). Rebuild the index (`structgraph_index` or `/structgraph index`) after upgrading: v1 graphs contain unnamespaced `table:<table>` / `column:<table>.<column>` ids and gap rows without `database`/`dialect`. The reader stays tolerant — legacy table ids without a database segment are reported under `default`, and a `data_gaps` table without the new columns is still read with those fields omitted — but old nodes are not rewritten in place, so namespaced ids, per-group isolation, dialect metadata and new gap fields appear only after a reindex.
 
 `overview` is a source-free map for orientation before drilling in: it groups files into directory modules (`packages/<name>`, `apps/<name>` and similar top-level groups), counts cross-module edges separately as calls, imports, references, type_of and other, and ranks symbols as hubs by incoming edges. When the graph records test metadata, production code is the default scope and test-presence clues are reported separately; they are graph edges, not coverage. A graph without that metadata reports `scope: "all"`, `tests: null`, and says so. Modules and hubs have independent truncation flags and totals, so a capped list never reads as complete. The operation reads no source and is safe to call before choosing a symbol or change to inspect.
 

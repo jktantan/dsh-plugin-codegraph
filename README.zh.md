@@ -39,7 +39,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `callers` | 谁调用了它？ | `symbol` |
 | `callees` | 它调用了谁？ | `symbol` |
 | `impact` | 改动它可能到达什么？ | `symbol` |
-| `mapping` | SQL 表 ↔ 实体映射：每列的实体与字段、只读不匹配报告和提取缺口 | — |
+| `mapping` | SQL 表 ↔ 实体映射（按库组）：每列的实体与字段、只读不匹配报告和提取缺口 | — |
 | `changed` | 工作区改动触及哪些符号和测试？ | — |
 | `tests` | 哪些索引测试依赖这个符号？ | `symbol` |
 | `trace` | 一个符号如何到达另一个？ | `from`、`to` |
@@ -53,7 +53,35 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `overview` | 目录模块、跨模块边族、枢纽符号和测试线索 | — |
 | `review` | 按 hunk 匹配的未提交 diff：相交声明、紧凑直接调用者、可达索引测试和风险 | — |
 
-`mapping` 是图中 MyBatis/MyBatis-Plus 数据层的只读视图。索引会提取独立的 `.sql` 迁移、Java SQL 注解、XML mapper（`namespace`、statement、`resultMap`、`sql`/`include`）、MyBatis-Plus `@TableName`/`@TableId`/`@TableField` 实体映射，以及同方法内的 Wrapper 调用；SQL 方言只覆盖 MySQL 8。表与列成为节点（`table`、`column`），通过 `maps` 边连接实体类与字段；XML、注解、迁移和 Wrapper statement 带有 `reads`/`writes` 边。`mapping` 把这些数据汇总为表、实体、列、映射字段、问题（`sql_column_without_entity`、`entity_column_without_ddl`）和显式 `gaps`；可用 `symbol` 只查看某张表、某列或某个实体，用 `limit` 限制返回的表数。`impact` 与 `trace` 会沿 `reads`/`writes` 边遍历，因此一列可以到达使用它的 statement、mapper 方法及调用者。动态或无法解析的片段会记为缺口，而不是猜出边；JPA、Spring 配置桥、通用 XML/YAML、视图/存储过程/触发器以及非 MySQL 方言不在 v1 范围内。SQL 与 XML mapper 不受代码 `languages` 配置限制，`.java` 文件仍遵守该配置。
+`mapping` 是图中 MyBatis/MyBatis-Plus 数据层的只读视图。索引会提取独立的 `.sql` 迁移、Java SQL 注解、XML mapper（`namespace`、statement、`resultMap`、`sql`/`include`）、MyBatis-Plus `@TableName`/`@TableId`/`@TableField` 实体映射，以及同方法内的 Wrapper 调用。每个 SQL 来源（`.sql` 文件、XML mapper，或 SQL 注解/Wrapper 所在的 Java 文件）都解析出一个逻辑**库组**（`database`）和一种**方言**（`mysql`、`postgres` 或 `generic`）。表与列成为带库组命名空间的节点——`table:<database>:<table>` 与 `column:<database>:<table>.<column>`——因此两个库组可以同时拥有 `users` 而不会合并；`defines`、`reads`、`writes`、`maps` 边只连接同一库组内的节点，`reads`/`writes` 边 metadata 记录 `database` 与 `dialect`。实体类与字段仍是单个代码节点；多个库组的 mapper 引用同一实体时，每个库组各自建立到本库表/列的 `maps` 边与表映射。表节点的 `name` 与 `qualifiedName` 保持裸表名；列节点的 `name` 保持裸列名，`qualifiedName` 仍是 v1 形态 `column:<table>.<column>`（不含库组段）——库组只通过节点 id 与查询结果字段体现，不写进 `qualifiedName`。`mapping` 把这些数据汇总为带 `database` 的表、实体、列、映射字段、问题（`sql_column_without_entity`、`entity_column_without_ddl`）和显式 `gaps`（可带 `database` 与 `dialect`）；可用 `symbol` 只查看某张表、某列或某个实体，用 `database` 把表、问题与缺口限定到一个库组，用 `limit` 限制返回的表数。不传 `database` 时按库组、表名与 id 排序返回所有库组，同名 symbol 命中多个库组时逐表列出。`impact` 与 `trace` 沿 `reads`/`writes` 边遍历，因此一列只会到达本库组的 statement、mapper 方法及调用者。动态或无法解析的片段会记为缺口，而不是猜出边；JPA、Spring 配置桥、通用 XML/YAML、视图/存储过程/触发器仍不在范围内。SQL 与 XML mapper 不受代码 `languages` 配置限制，`.java` 文件仍遵守该配置。
+
+**SQL 方言与库组（`sqlDatabases`）。** 在 `structgraph-tree-sitter` 插件行的配置（`packages/tree-sitter/src/index.ts` 的 `Config`）中设置。`sqlDatabases` 是按顺序求值的 `{ database, dialect, include }` 规则数组；`defaultDatabase` 指定兜底库组（默认 `default`）。`include` 的每一项都是相对 workspace 的 POSIX 路径 glob（`*`、`?` 不跨 `/`，`**` 跨目录，`**/` 也可匹配零层目录），匹配来源自身的路径，不受 `.gitignore`、`exclude` 影响。数组中第一条有模式命中的规则生效；未命中任何规则的来源归入 `defaultDatabase`，并按 `generic` 解析。
+
+```yaml
+# structgraph-tree-sitter 插件配置
+sqlDatabases:
+  - database: shop
+    dialect: mysql
+    include:
+      - 'db/shop/**'
+      - 'src/**/shop/**/*.xml'
+  - database: report
+    dialect: postgres
+    include:
+      - 'report/**/*.sql'
+      - 'report/**/*.xml'
+defaultDatabase: default
+```
+
+`database` 与 `defaultDatabase` 必须匹配 `^[a-z0-9][a-z0-9_-]*$`（小写字母、数字、`_`、`-`，以字母或数字开头，不含冒号）。每条规则至少需要一个非空 include 模式；同一 `database` 出现在多条规则中时方言必须一致；规则的 `database` 不能与 `defaultDatabase` 同名。非法路由配置会在插件加载时报错拒绝。
+
+- `mysql`：沿用 v1 的 MySQL 8 解析器（反引号标识符、`#` 注释、`ON DUPLICATE KEY UPDATE`、`REPLACE`、MySQL 风格 `ALTER` 等）。
+- `generic`：只接受无歧义的跨方言公共子集；只有无需猜测就能确定归属的语句才会产生 `reads`/`writes`。方言相关或歧义构造（双引号/反引号标识符、`#` 注释、`::`、`ILIKE`、`$$`、`ON CONFLICT` 等）记 `dialect_ambiguous_syntax`，该语句不产生任何边；其余不支持的语句记 `unsupported_sql_statement`。
+- `postgres`：配置接受该值，并把来源路由到 `postgres` 库组，但 **PostgreSQL 适配器属于阶段 B，当前分支尚未实现**。当前 PostgreSQL 来源只记录显式的 `unsupported_sql_dialect` 缺口（`postgres adapter pending`），不产生数据层边或表。
+
+XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖方言：`mysql` → `mysql`；`postgresql` 或 `postgres` → `postgres`；任何其他值 → `generic`，并记保留原值的 `unsupported_database_id` 缺口。库组仍由 XML 路径对应的规则决定。`<sql>`/`<include>` 上的 `databaseId` 不参与变体选择：记 `unsupported_sql_database_id` 缺口，片段仍按原逻辑展开/包含。
+
+**从仅 MySQL 的 v1 升级。** 不配置 `sqlDatabases` 时，SQL 现在按 `generic` 而不是 MySQL 8 解析。要继续使用 v1 的 MySQL 解析，请为这些来源添加 `mysql` 规则（例如 `include: ['**']`，或用更窄的路径）。升级后请重建索引（`structgraph_index` 或 `/structgraph index`）：v1 图里是未带库组的 `table:<table>` / `column:<table>.<column>` id，gap 行也没有 `database`/`dialect`。读取端保持宽容——没有库组段的旧表 id 归入 `default` 展示，缺少新列的 `data_gaps` 表仍可读取、返回的 gap 省略这两个字段——但旧节点不会原地改写，只有重建索引后才会得到带库组的 id、按库组隔离、方言元数据与新的 gap 字段。
 
 `overview` 是一张不读源码的导览图，适合先看清全局再下钻：它把文件按目录归类为模块（`packages/<name>`、`apps/<name>` 及类似顶层分组），把跨模块边分别计为 calls、imports、references、type_of 与 other，并按入边数量把符号排成枢纽。当图里记录了测试元数据时，默认范围是生产代码，测试存在线索单独汇报；这些是图边，不是覆盖率。缺少该元数据的图会返回 `scope: "all"`、`tests: null`，并在结果里明确说明。模块和枢纽各有独立的截断标志与总数，被截断的列表不会被误读为完整。这个操作不读源码，在挑选符号或改动之前调用是安全的。
 

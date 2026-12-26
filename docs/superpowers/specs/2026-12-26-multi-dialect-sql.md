@@ -58,7 +58,7 @@ defaultDatabase?: string           // 默认 'default'，同样的命名规则
 - 列：`column:<database>:<table>.<column>`。
 - statement：id 继续由文件路径 + 语句序号/注解/方法/Wrapper 序号组成（路径已全局唯一）；其 `reads`/`writes` 边 metadata 增加 `database` 与 `dialect`。
 - 实体类、字段、mapper 方法等代码节点不按库复制：它们来自原有代码图谱，仍保持单节点。
-- 表/列节点的 `name` 保持裸表名/列名，`qualifiedName` 保持 v1 形态（table 为表名，column 为 `table.column`），库组通过 id 与查询结果字段体现。
+- 表/列节点的 `name` 保持裸表名/列名，`qualifiedName` 保持 v1 形态（table 为表名，column 为 `column:<table>.<column>`，即 v1 实际形态、不含库组），库组通过 id 与查询结果字段体现。
 - 既有 v1 图数据没有库组前缀；重建索引后自然采用新 id。读取端不得尝试解析旧的无前缀表/列 id（旧图需重建）。
 
 ### 5.2 边的隔离
