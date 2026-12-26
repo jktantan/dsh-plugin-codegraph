@@ -302,9 +302,17 @@ describe('parseSql generic dialect', () => {
     expect(columnSet(backtick)).toEqual(['users.id:reads'])
   })
 
-  it('returns the postgres placeholder without refs', () => {
+  it('routes postgres to the PostgreSQL adapter instead of the generic parser', () => {
     const pg = parseSql('SELECT id FROM users WHERE name ILIKE $1', { dialect: 'postgres' })
-    expect(pg).toEqual({ kind: 'other', tables: [], refs: [], issues: [{ kind: 'unsupported_sql_dialect', detail: 'postgres adapter pending', line: 1 }] })
+    expect(pg.kind).toBe('dml')
+    expect(pg.tables).toEqual(['users'])
+    expect(pg.issues).toEqual([])
+    expect(columnSet(pg)).toEqual(['users.id:reads', 'users.name:reads'])
+    // The same ILIKE syntax stays conservative ambiguity under generic.
+    const genericIlike = parseSql('SELECT id FROM users WHERE name ILIKE $1', generic)
+    expect(genericIlike.refs).toEqual([])
+    expect(genericIlike.tables).toEqual([])
+    expect(genericIlike.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax')).toBe(true)
   })
 })
 

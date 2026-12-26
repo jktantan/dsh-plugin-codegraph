@@ -4,10 +4,12 @@
  * The MySQL 8 implementation below keeps the v1 behaviour unchanged (unknown constructs produce
  * an explicit issue and no guessed edge). `parseSql`/`splitSqlStatements`/`tokenizeSql` dispatch
  * by dialect; `generic` lives in `./sql-dialects/generic.ts` and accepts only the conservative
- * common SQL subset. PostgreSQL is an explicit placeholder until its adapter lands.
+ * common SQL subset, while `postgres` lives in `./sql-dialects/postgres.ts` (its own lexer and
+ * splitter over the shared parser engine).
  */
 import type { SqlDialect } from './sql-config.ts'
 import { parseGenericSql, splitGenericStatements, tokenizeGenericSql } from './sql-dialects/generic.ts'
+import { parsePostgresSql, splitPostgresStatements, tokenizePostgresSql } from './sql-dialects/postgres.ts'
 
 export type SqlTokenKind = 'word' | 'quoted' | 'string' | 'number' | 'param' | 'dynamic' | 'symbol'
 
@@ -750,35 +752,36 @@ export interface ParseSqlOptions {
 
 /**
  * Split a SQL script into statements. The optional dialect defaults to `mysql` so existing v1
- * callers keep their exact behaviour; `generic` uses the conservative common-subset lexer.
- * PostgreSQL segmentation is a temporary placeholder until its adapter lands (parseSql already
- * refuses to produce refs for it).
+ * callers keep their exact behaviour; `generic` uses the conservative common-subset lexer and
+ * `postgres` uses the PostgreSQL lexer (dollar-quoted bodies, E-strings and nested comments
+ * stay within one statement).
  */
 export function splitSqlStatements(sql: string, dialect: SqlDialect = 'mysql'): readonly SqlSegment[] {
-  return dialect === 'generic' ? splitGenericStatements(sql) : splitMysqlStatements(sql)
+  if (dialect === 'generic') return splitGenericStatements(sql)
+  if (dialect === 'postgres') return splitPostgresStatements(sql)
+  return splitMysqlStatements(sql)
 }
 
 /**
  * Tokenize one SQL statement. The optional dialect defaults to `mysql` so existing v1 callers
  * keep their exact behaviour; `generic` recognises `?`, `:name`, `$n`, `#{...}` as parameters
- * and `${...}` as a dynamic fragment. PostgreSQL tokenization is a placeholder until Task 8.
+ * and `${...}` as a dynamic fragment. `postgres` recognises `$n` and MyBatis `#{...}`/`${...}`
+ * placeholders, quoted identifiers, dollar-quoted strings and PostgreSQL operators.
  */
 export function tokenizeSql(sql: string, dialect: SqlDialect = 'mysql'): readonly SqlToken[] {
-  return dialect === 'generic' ? tokenizeGenericSql(sql) : tokenizeMysqlSql(sql)
+  if (dialect === 'generic') return tokenizeGenericSql(sql)
+  if (dialect === 'postgres') return tokenizePostgresSql(sql)
+  return tokenizeMysqlSql(sql)
 }
 
 /**
  * Parse one SQL statement for the requested dialect. `mysql` is field-for-field identical to the
  * v1 parser; `generic` only accepts the unambiguous common subset and returns zero refs for any
- * statement that records an issue; `postgres` returns an explicit placeholder with no refs.
+ * statement that records an issue; `postgres` accepts the documented PostgreSQL subset and also
+ * returns zero refs for any statement that records an issue.
  */
 export function parseSql(sql: string, options: ParseSqlOptions): ParsedSql {
   if (options.dialect === 'mysql') return parseMysqlSql(sql, options.known ?? new Map())
   if (options.dialect === 'generic') return parseGenericSql(sql, options.known ?? new Map())
-  return {
-    kind: 'other',
-    tables: [],
-    refs: [],
-    issues: [{ kind: 'unsupported_sql_dialect', detail: 'postgres adapter pending', line: 1 }],
-  }
+  return parsePostgresSql(sql, options.known ?? new Map())
 }

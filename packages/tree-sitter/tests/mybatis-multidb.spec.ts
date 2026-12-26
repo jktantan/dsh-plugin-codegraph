@@ -7,7 +7,7 @@ import type { SqlDatabaseConfig } from '../src/sql-config.ts'
 const MULTI_CONFIG: SqlDatabaseConfig = {
   rules: [
     { database: 'shop', dialect: 'mysql', include: ['shop/**'] },
-    { database: 'report', dialect: 'generic', include: ['report/**'] },
+    { database: 'report', dialect: 'postgres', include: ['report/**'] },
   ],
   defaultDatabase: 'default',
 }
@@ -34,7 +34,7 @@ const REPORT_SCHEMA: MyBatisSource = {
   path: 'report/schema.sql', language: 'sql', text: [
     'CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(128));',
     'SELECT id, email FROM users;',
-    'UPDATE users SET email = ? WHERE id = ?;',
+    'UPDATE users SET email = $1 WHERE id = $2;',
   ].join('\n'),
 }
 
@@ -96,12 +96,85 @@ describe('MyBatis multi-database extraction', () => {
     expect(readTarget(shopReads, 'column:shop:users.name')?.metadata).toMatchObject({ certainty: 'certain', database: 'shop', dialect: 'mysql' })
     expect(readTarget(shopReads, 'table:shop:users')?.metadata).toMatchObject({ certainty: 'certain', database: 'shop', dialect: 'mysql' })
     const reportReads = data.edges.filter(edge => edge.source === reportSelect.id && edge.kind === 'reads')
-    expect(readTarget(reportReads, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
-    expect(readTarget(reportReads, 'table:report:users')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(readTarget(reportReads, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
+    expect(readTarget(reportReads, 'table:report:users')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
     const shopWrites = data.edges.filter(edge => edge.source === 'statement:shop/schema.sql#sql:2' && edge.kind === 'writes')
     expect(readTarget(shopWrites, 'column:shop:users.name')?.metadata).toMatchObject({ database: 'shop', dialect: 'mysql' })
     const reportWrites = data.edges.filter(edge => edge.source === 'statement:report/schema.sql#sql:2' && edge.kind === 'writes')
-    expect(readTarget(reportWrites, 'column:report:users.email')?.metadata).toMatchObject({ database: 'report', dialect: 'generic' })
+    expect(readTarget(reportWrites, 'column:report:users.email')?.metadata).toMatchObject({ database: 'report', dialect: 'postgres' })
+  })
+
+  it('parses real PostgreSQL SQL in the report group with PG-specific reads/writes and no cross-group leakage', () => {
+    const reportSchema: MyBatisSource = {
+      path: 'report/pg-schema.sql', language: 'sql', text: [
+        'CREATE TABLE "public"."customers" (id bigserial PRIMARY KEY, "email" varchar(128), tier smallint DEFAULT 1);',
+        'CREATE TABLE invoices (id bigserial PRIMARY KEY, customer_id bigint, amount numeric(12, 2), status varchar(16));',
+      ].join('\n'),
+    }
+    const reportMapper: MyBatisSource = {
+      path: 'report/mappers/InvoiceMapper.xml', language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="report.InvoiceMapper">',
+        '  <insert id="upsert">',
+        '    INSERT INTO invoices (id, customer_id, amount, status) VALUES ($1, $2, $3, $4)',
+        '    ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount, status = EXCLUDED.status RETURNING id, amount',
+        '  </insert>',
+        '  <select id="search">SELECT i.id, i.amount::text AS amount_text, c.email FROM invoices i JOIN "public"."customers" c ON c.id = i.customer_id WHERE c.email ILIKE $1 AND i.status = $2 FETCH FIRST 10 ROWS ONLY</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const shopSchema: MyBatisSource = {
+      path: 'shop/schema.sql', language: 'sql', text: 'CREATE TABLE invoices (id BIGINT PRIMARY KEY, total BIGINT);',
+    }
+    const data = extractMyBatisData([shopSchema, reportSchema, reportMapper], [], 100, MULTI_CONFIG)
+    expect(data.nodes.some(node => node.id === 'table:shop:invoices')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'table:report:invoices')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:report:invoices.amount')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:shop:invoices.total')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:shop:invoices.amount')).toBe(false)
+    expect(data.nodes.some(node => node.id === 'table:report:customers')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:report:customers.email')).toBe(true)
+
+    const upsert = data.nodes.find(node => node.kind === 'statement' && node.filePath === 'report/mappers/InvoiceMapper.xml' && node.name === 'upsert')!
+    const upsertEdges = data.edges.filter(edge => edge.source === upsert.id && (edge.kind === 'reads' || edge.kind === 'writes'))
+    const targets = (kind: 'reads' | 'writes') => upsertEdges.filter(edge => edge.kind === kind).map(edge => edge.target).sort()
+    expect(targets('writes')).toEqual([
+      'column:report:invoices.amount',
+      'column:report:invoices.customer_id',
+      'column:report:invoices.id',
+      'column:report:invoices.status',
+      'table:report:invoices',
+    ])
+    expect(targets('reads')).toEqual([
+      'column:report:invoices.amount',
+      'column:report:invoices.id',
+      'column:report:invoices.status',
+    ])
+    for (const edge of upsertEdges) expect(edge.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
+
+    const search = data.nodes.find(node => node.kind === 'statement' && node.filePath === 'report/mappers/InvoiceMapper.xml' && node.name === 'search')!
+    const searchEdges = data.edges.filter(edge => edge.source === search.id && (edge.kind === 'reads' || edge.kind === 'writes'))
+    expect(searchEdges.every(edge => edge.kind === 'reads')).toBe(true)
+    expect(searchEdges.map(edge => edge.target).sort()).toEqual([
+      'column:report:customers.email',
+      'column:report:customers.id',
+      'column:report:invoices.amount',
+      'column:report:invoices.customer_id',
+      'column:report:invoices.id',
+      'column:report:invoices.status',
+      'table:report:customers',
+      'table:report:invoices',
+    ])
+    for (const edge of searchEdges) expect(edge.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
+
+    // PG-specific tokens never become column nodes, and report edges never touch shop nodes.
+    const reportColumns = data.nodes.filter(node => node.kind === 'column' && node.id.startsWith('column:report:')).map(node => node.name)
+    for (const fake of ['excluded', 'do', 'conflict', 'returning', 'first', 'only', 'ilike', '$1', '$2', 'amount_text', 'text']) {
+      expect(reportColumns, fake).not.toContain(fake)
+    }
+    const reportStatementIds = new Set(data.nodes.filter(node => node.kind === 'statement' && node.filePath.startsWith('report/')).map(node => node.id))
+    expect(data.edges.filter(edge => reportStatementIds.has(edge.source) && ['reads', 'writes', 'defines'].includes(edge.kind)).every(edge => !edge.target.includes(':shop:'))).toBe(true)
+    expect(data.edges.filter(edge => edge.source === 'table:report:invoices' && edge.kind === 'defines').every(edge => edge.target.startsWith('column:report:'))).toBe(true)
   })
 
   it('keeps DDL add/drop/rename state independent for same-named tables across groups', () => {
@@ -183,11 +256,11 @@ describe('MyBatis multi-database extraction', () => {
     const edge = (statementId: string, target: string) => data.edges.find(e => e.source === statementId && e.target === target && e.kind === 'reads')
     expect(edge(shopStatement.id, 'column:shop:users.name')?.metadata).toMatchObject({ certainty: 'certain', database: 'shop', dialect: 'mysql' })
     expect(edge(shopStatement.id, 'column:report:users.email')).toBeUndefined()
-    expect(edge(reportStatement.id, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(edge(reportStatement.id, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
     expect(edge(reportStatement.id, 'column:shop:users.name')).toBeUndefined()
-    expect(edge(xmlStatement.id, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(edge(xmlStatement.id, 'column:report:users.email')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
     const dynamicGap = data.gaps.find(gap => gap.kind === 'dynamic_table_name' && gap.filePath === reportXmlPath)!
-    expect(dynamicGap).toMatchObject({ database: 'report', dialect: 'generic' })
+    expect(dynamicGap).toMatchObject({ database: 'report', dialect: 'postgres' })
   })
 
   it('attaches database and dialect to every gap producer from its owning source', () => {
@@ -232,9 +305,9 @@ describe('MyBatis multi-database extraction', () => {
     }
     const findGap = (kind: string, filePath: string) => data.gaps.find(gap => gap.kind === kind && gap.filePath === filePath)
     expect(findGap('unsupported_sql_statement', 'shop/gaps.sql')).toMatchObject({ database: 'shop', dialect: 'mysql' })
-    expect(findGap('sql_syntax_error', 'report/broken.sql') ?? findGap('sql_parse_error', 'report/broken.sql')).toMatchObject({ database: 'report', dialect: 'generic' })
-    expect(findGap('entity_table_constant', entityPath)).toMatchObject({ database: 'report', dialect: 'generic' })
-    expect(findGap('annotation_sql_constant', constMapperPath)).toMatchObject({ database: 'report', dialect: 'generic' })
+    expect(findGap('sql_syntax_error', 'report/broken.sql') ?? findGap('sql_parse_error', 'report/broken.sql')).toMatchObject({ database: 'report', dialect: 'postgres' })
+    expect(findGap('entity_table_constant', entityPath)).toMatchObject({ database: 'report', dialect: 'postgres' })
+    expect(findGap('annotation_sql_constant', constMapperPath)).toMatchObject({ database: 'report', dialect: 'postgres' })
     expect(findGap('wrapper_unknown_table', servicePath)).toMatchObject({ database: 'shop', dialect: 'mysql' })
     expect(findGap('missing_java_method', servicePath)).toMatchObject({ database: 'shop', dialect: 'mysql' })
   })
@@ -396,7 +469,7 @@ describe('MyBatis multi-database entity and mapper ownership', () => {
     expect(data.edges.some(edge => edge.kind === 'maps' && edge.source === emailFieldId && edge.target === 'column:shop:users.email')).toBe(true)
     expect(data.edges.some(edge => edge.kind === 'maps' && edge.source === emailFieldId && edge.target === 'column:report:users.email')).toBe(true)
     const statement = data.nodes.find(node => node.kind === 'statement' && node.filePath === 'report/mapper/UserMapper.xml')!
-    expect(data.edges.find(edge => edge.source === statement.id && edge.target === 'column:report:users.contact_email' && edge.kind === 'reads')?.metadata).toMatchObject({ database: 'report', dialect: 'generic' })
+    expect(data.edges.find(edge => edge.source === statement.id && edge.target === 'column:report:users.contact_email' && edge.kind === 'reads')?.metadata).toMatchObject({ database: 'report', dialect: 'postgres' })
     expect(data.edges.some(edge => edge.source === statement.id && edge.target.includes(':shop:'))).toBe(false)
   })
 
@@ -471,7 +544,7 @@ describe('MyBatis multi-database entity and mapper ownership', () => {
     expect(wrapper).toBeDefined()
     expect(wrapper?.name).toBe('listActive#wrapper')
     const reportColumn = data.edges.find(edge => edge.source === wrapperId && edge.target === 'column:report:orders.status' && edge.kind === 'reads')
-    expect(reportColumn?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(reportColumn?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
     expect(data.edges.find(edge => edge.source === wrapperId && edge.target === 'table:report:orders' && edge.kind === 'reads')).toBeDefined()
     expect(data.edges.some(edge => edge.source === wrapperId && edge.target.includes(':shop:'))).toBe(false)
     // The mapper field type references the shop mapper's entity in the declaring report group too.
@@ -532,7 +605,7 @@ describe('MyBatis multi-database review regressions', () => {
     const allId = `statement:${servicePath}#wrapper:ReportOrderService.listAll:1`
     expect(data.nodes.find(node => node.id === activeId)).toBeDefined()
     expect(data.nodes.find(node => node.id === allId)).toBeDefined()
-    expect(data.edges.find(edge => edge.source === activeId && edge.target === 'column:report:orders.status' && edge.kind === 'reads')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'generic' })
+    expect(data.edges.find(edge => edge.source === activeId && edge.target === 'column:report:orders.status' && edge.kind === 'reads')?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
     expect(data.edges.find(edge => edge.source === activeId && edge.target === 'table:report:orders' && edge.kind === 'reads')).toBeDefined()
     expect(data.edges.some(edge => edge.source === activeId && edge.target.includes(':shop:'))).toBe(false)
     // A Wrapper with no column arguments still carries a table read to an existing table node.

@@ -6,6 +6,22 @@
  */
 import type { ParsedSql, SqlDdlAction, SqlIssue, SqlReference, SqlSegment, SqlToken, SqlTokenKind } from '../mybatis-sql.ts'
 
+/**
+ * Behaviour profile that lets the shared parser engine serve a dialect adapter.
+ * `generic` keeps the conservative common-subset behaviour; the PostgreSQL adapter
+ * supplies its own keyword/type/operator sets and enables the PG branches.
+ */
+export interface SqlDialectProfile {
+  readonly name: string
+  readonly postgres: boolean
+  readonly quotedIdentifiers: boolean
+  readonly reservedWords: ReadonlySet<string>
+  readonly dialectAmbiguousWords: ReadonlySet<string>
+  readonly typeWords: ReadonlySet<string>
+  readonly dialectFunctions: ReadonlySet<string>
+  readonly allowedSymbols: ReadonlySet<string>
+}
+
 const DIALECT_AMBIGUOUS_WORDS = new Set([
   'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'NULLS', 'IGNORE',
   'AUTO_INCREMENT', 'UNSIGNED', 'ZEROFILL', 'STRAIGHT_JOIN',
@@ -71,15 +87,27 @@ const NILABLE_VALUE_WORDS = new Set([
 
 const PRECISION_NILABLE_WORDS = new Set(['CURRENT_TIMESTAMP', 'CURRENT_TIME', 'LOCALTIME', 'LOCALTIMESTAMP'])
 
-const CLAUSE_WORDS = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const WHERE_STOP_WORDS = new Set(['GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const GROUP_STOP_WORDS = new Set(['HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const HAVING_STOP_WORDS = new Set(['ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const ORDER_STOP_WORDS = new Set(['LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const LIMIT_STOP_WORDS = new Set(['OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
-const OFFSET_STOP_WORDS = new Set(['LIMIT', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const CLAUSE_WORDS = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const WHERE_STOP_WORDS = new Set(['GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const GROUP_STOP_WORDS = new Set(['HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const HAVING_STOP_WORDS = new Set(['ORDER', 'LIMIT', 'OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const ORDER_STOP_WORDS = new Set(['LIMIT', 'OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const LIMIT_STOP_WORDS = new Set(['OFFSET', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
+const OFFSET_STOP_WORDS = new Set(['LIMIT', 'FOR', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
 const UPDATE_STOP_WORDS = new Set(['WHERE', 'ORDER', 'LIMIT', 'RETURNING', 'FROM', 'JOIN', 'UNION', 'INTERSECT', 'EXCEPT', 'FOR'])
 const UPDATE_WHERE_STOP_WORDS = new Set(['ORDER', 'LIMIT', 'RETURNING', 'FROM', 'JOIN', 'UNION', 'INTERSECT', 'EXCEPT', 'FOR'])
+
+/** Base profile: the conservative common subset. Dialect adapters extend it. */
+export const GENERIC_PROFILE: SqlDialectProfile = {
+  name: 'generic',
+  postgres: false,
+  quotedIdentifiers: false,
+  reservedWords: RESERVED_WORDS,
+  dialectAmbiguousWords: DIALECT_AMBIGUOUS_WORDS,
+  typeWords: TYPE_WORDS,
+  dialectFunctions: DIALECT_FUNCTIONS,
+  allowedSymbols: ALLOWED_SYMBOLS,
+}
 
 const TABLE_CONSTRAINT_STARTS = new Set(['PRIMARY', 'KEY', 'INDEX', 'UNIQUE', 'CONSTRAINT', 'FOREIGN', 'CHECK', 'FULLTEXT', 'SPATIAL'])
 const ALTER_ADD_SKIP = new Set(['CONSTRAINT', 'INDEX', 'KEY', 'UNIQUE', 'PRIMARY', 'FOREIGN', 'FULLTEXT', 'SPATIAL', 'PARTITION', 'CHECK'])
@@ -379,11 +407,12 @@ export function splitGenericStatements(sql: string): readonly SqlSegment[] {
   return segments
 }
 
-interface TableRef { readonly table: string; readonly alias?: string }
+interface TableRef { readonly table: string; readonly alias?: string; readonly fromCte?: boolean; readonly virtual?: boolean }
 
 interface ExprContext {
   readonly tables: readonly TableRef[]
   readonly skip?: ReadonlySet<string>
+  readonly excludedTable?: string
 }
 
 interface ParseState {
@@ -391,6 +420,9 @@ interface ParseState {
   readonly refs: SqlReference[]
   readonly issues: SqlIssue[]
   readonly selectAliases: Set<string>
+  readonly profile: SqlDialectProfile
+  readonly cteTables: Map<string, readonly string[]>
+  readonly ctePhysicalTables: string[]
 }
 
 interface Cursor { readonly tokens: readonly SqlToken[]; pos: number }
@@ -410,14 +442,18 @@ function isSymbol(token: SqlToken | undefined, value: string): boolean {
   return token !== undefined && token.kind === 'symbol' && token.value === value
 }
 
-/** Any unquoted name that is not a grammar keyword: table names, aliases, DDL column names. */
-function isNameToken(token: SqlToken | undefined): boolean {
-  return token !== undefined && token.kind === 'word' && !RESERVED_WORDS.has(token.upper)
+/** Any unquoted name that is not a grammar keyword: table names, aliases, DDL column names. A quoted identifier is a name only for dialects that include quoted identifiers in their profile. */
+function isNameToken(token: SqlToken | undefined, profile: SqlDialectProfile): boolean {
+  if (token === undefined) return false
+  if (token.kind === 'quoted') return profile.quotedIdentifiers
+  return token.kind === 'word' && !profile.reservedWords.has(token.upper)
 }
 
 /** Identifier in a column chain: reserved words never act as columns; type words may appear after a dot. */
-function isChainPart(token: SqlToken | undefined): boolean {
-  return token !== undefined && token.kind === 'word' && !RESERVED_WORDS.has(token.upper)
+function isChainPart(token: SqlToken | undefined, profile: SqlDialectProfile): boolean {
+  if (token === undefined) return false
+  if (token.kind === 'quoted') return profile.quotedIdentifiers
+  return token.kind === 'word' && !profile.reservedWords.has(token.upper)
 }
 
 function peek(cur: Cursor): SqlToken | undefined {
@@ -437,13 +473,13 @@ function lineOf(cur: Cursor, fallback = 1): number {
   return token?.line ?? fallback
 }
 
-function findTopLevel(tokens: readonly SqlToken[], from: number, to: number, predicate: (token: SqlToken) => boolean): number {
+function findTopLevel(tokens: readonly SqlToken[], from: number, to: number, predicate: (token: SqlToken, index: number) => boolean): number {
   let depth = 0
   for (let i = from; i < to; i++) {
     const token = tokens[i]!
     if (token.kind === 'symbol' && token.value === '(') { depth++; continue }
     if (token.kind === 'symbol' && token.value === ')') { depth--; continue }
-    if (depth === 0 && predicate(token)) return i
+    if (depth === 0 && predicate(token, i)) return i
   }
   return -1
 }
@@ -480,17 +516,21 @@ function resolveColumn(state: ParseState, ctx: ExprContext, rawQualifier: string
   if (column === '' || column === '*') return
   if (rawQualifier === null && ctx.skip?.has(column) === true) return
   let candidates: string[]
+  const physicalTables = ctx.tables.filter(table => table.virtual !== true)
   if (rawQualifier !== null) {
     const qualifier = rawQualifier.toLowerCase()
     const found = ctx.tables.find(table => table.alias?.toLowerCase() === qualifier || table.table === qualifier)
     if (found === undefined) {
       fail(state, 'unknown_column_qualifier', 'qualifier ' + rawQualifier + ' does not match a table in this statement', line)
     }
+    if (found.virtual === true) {
+      fail(state, 'ambiguous_column', 'qualifier ' + rawQualifier + ' names a CTE that does not map to a single physical table', line)
+    }
     candidates = [found.table]
-  } else if (ctx.tables.length === 1) {
-    candidates = [ctx.tables[0]!.table]
-  } else if (ctx.tables.length > 1) {
-    candidates = [...new Set(ctx.tables.map(table => table.table).filter(table => state.known.get(table)?.has(column) === true))]
+  } else if (physicalTables.length === 1) {
+    candidates = [physicalTables[0]!.table]
+  } else if (physicalTables.length > 1) {
+    candidates = [...new Set(physicalTables.map(table => table.table).filter(table => state.known.get(table)?.has(column) === true))]
     if (candidates.length === 0) {
       fail(state, 'ambiguous_column', 'unqualified column ' + column + ' matches no known column of the joined tables', line)
     }
@@ -509,11 +549,11 @@ function parseExpressionSlice(tokens: readonly SqlToken[], state: ParseState, ct
   parseExpr(cur, state, ctx)
   if (!atEnd(cur)) {
     const token = peek(cur)!
-    if (token.kind === 'word' && DIALECT_AMBIGUOUS_WORDS.has(token.upper)) {
-      fail(state, 'dialect_ambiguous_syntax', 'keyword ' + token.upper + ' is dialect-specific and not in the generic SQL common subset', token.line)
+    if (token.kind === 'word' && state.profile.dialectAmbiguousWords.has(token.upper)) {
+      fail(state, 'dialect_ambiguous_syntax', 'keyword ' + token.upper + ' is dialect-specific and not supported in this SQL dialect subset', token.line)
     }
     if (token.kind === 'word' && (token.upper === 'UNION' || token.upper === 'INTERSECT' || token.upper === 'EXCEPT')) {
-      fail(state, 'unsupported_sql', 'set operations are not supported by the generic SQL subset', token.line)
+      fail(state, 'unsupported_sql', 'set operations are not supported by this SQL dialect subset', token.line)
     }
     fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in expression', token.line)
   }
@@ -543,7 +583,7 @@ function parseComparison(cur: Cursor, state: ParseState, ctx: ExprContext): void
   while (true) {
     const token = peek(cur)
     if (token === undefined) return
-    if (token.kind === 'symbol' && ['=', '<>', '!=', '<', '>', '<=', '>='].includes(token.value)) {
+    if (token.kind === 'symbol' && (['=', '<>', '!=', '<', '>', '<=', '>='].includes(token.value) || (state.profile.postgres && ['~', '~*', '!~', '!~*'].includes(token.value)))) {
       cur.pos++
       parseAdditive(cur, state, ctx)
       continue
@@ -552,7 +592,7 @@ function parseComparison(cur: Cursor, state: ParseState, ctx: ExprContext): void
     let op = token.upper
     if (op === 'NOT') {
       const after = peekAt(cur, 1)
-      if (after?.kind === 'word' && (after.upper === 'IN' || after.upper === 'BETWEEN' || after.upper === 'LIKE')) {
+      if (after?.kind === 'word' && (after.upper === 'IN' || after.upper === 'BETWEEN' || after.upper === 'LIKE' || (state.profile.postgres && (after.upper === 'ILIKE' || after.upper === 'SIMILAR')))) {
         cur.pos++
         op = after.upper
       } else return
@@ -561,6 +601,11 @@ function parseComparison(cur: Cursor, state: ParseState, ctx: ExprContext): void
       cur.pos++
       if (isWord(peek(cur), 'NOT')) cur.pos++
       const after = peek(cur)
+      if (state.profile.postgres && isWord(after, 'DISTINCT') && isWord(peekAt(cur, 1), 'FROM')) {
+        cur.pos += 2
+        parseAdditive(cur, state, ctx)
+        continue
+      }
       if (isWord(after, 'NULL') || isWord(after, 'TRUE') || isWord(after, 'FALSE') || isWord(after, 'UNKNOWN')) { cur.pos++; continue }
       fail(state, 'unsupported_sql', 'IS predicate form is not in the generic SQL common subset', token.line)
     }
@@ -586,7 +631,15 @@ function parseComparison(cur: Cursor, state: ParseState, ctx: ExprContext): void
       parseAdditive(cur, state, ctx)
       continue
     }
-    if (op === 'LIKE') {
+    if (op === 'LIKE' || op === 'ILIKE') {
+      cur.pos++
+      parseAdditive(cur, state, ctx)
+      if (isWord(peek(cur), 'ESCAPE')) { cur.pos++; parseAdditive(cur, state, ctx) }
+      continue
+    }
+    if (op === 'SIMILAR') {
+      cur.pos++
+      if (!isWord(peek(cur), 'TO')) fail(state, 'sql_syntax_error', 'SIMILAR requires TO', token.line)
       cur.pos++
       parseAdditive(cur, state, ctx)
       if (isWord(peek(cur), 'ESCAPE')) { cur.pos++; parseAdditive(cur, state, ctx) }
@@ -624,6 +677,57 @@ function parseUnary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
     return
   }
   parsePrimary(cur, state, ctx)
+  if (state.profile.postgres) parsePostgresCasts(cur, state)
+}
+
+/** PostgreSQL postfix type casts (`expr::type`): the type is not a column or table reference. */
+function parsePostgresCasts(cur: Cursor, state: ParseState): void {
+  while (isSymbol(peek(cur), '::')) {
+    const cast = peek(cur)!
+    cur.pos++
+    parsePostgresTypeName(cur, state, cast.line)
+  }
+}
+
+function parsePostgresTypeName(cur: Cursor, state: ParseState, line: number): void {
+  const first = peek(cur)
+  const typeStart = first !== undefined && (first.kind === 'word' || (first.kind === 'quoted' && state.profile.quotedIdentifiers))
+  if (!typeStart) fail(state, 'sql_syntax_error', 'expected a type name after ::', line)
+  cur.pos++
+  while (isSymbol(peek(cur), '.')) {
+    const part = peekAt(cur, 1)
+    if (part === undefined || (part.kind !== 'word' && !(part.kind === 'quoted' && state.profile.quotedIdentifiers))) {
+      fail(state, 'sql_syntax_error', 'expected a type name after .', line)
+    }
+    cur.pos += 2
+  }
+  while (true) {
+    const token = peek(cur)
+    if (token === undefined) break
+    if (isSymbol(token, '(')) {
+      let depth = 0
+      while (true) {
+        const inner = peek(cur)
+        if (inner === undefined) fail(state, 'sql_syntax_error', 'unclosed type modifier', line)
+        cur.pos++
+        if (isSymbol(inner, '(')) depth++
+        else if (isSymbol(inner, ')')) { depth--; if (depth === 0) break }
+      }
+      continue
+    }
+    if (isSymbol(token, '[')) {
+      while (isSymbol(peek(cur), '[')) {
+        cur.pos++
+        if (isSymbol(peek(cur), ']')) cur.pos++
+      }
+      continue
+    }
+    if (token.kind === 'word' && ['PRECISION', 'VARYING', 'WITH', 'WITHOUT', 'TIME', 'ZONE'].includes(token.upper)) {
+      cur.pos++
+      continue
+    }
+    break
+  }
 }
 
 function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
@@ -631,12 +735,12 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
   if (token === undefined) { fail(state, 'sql_syntax_error', 'unexpected end of expression', lineOf(cur)) }
   if (token.kind === 'param' || token.kind === 'string' || token.kind === 'number') { cur.pos++; return }
   if (token.kind === 'dynamic') { fail(state, 'dynamic_identifier', 'dynamic SQL expression {' + token.value + '} is not guessed as a column', token.line) }
-  if (token.kind === 'quoted') { fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line) }
+  if (token.kind === 'quoted' && !state.profile.quotedIdentifiers) { fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line) }
   if (token.kind === 'symbol') {
     if (token.value === '(') {
       const inner = peekAt(cur, 1)
       if (isWord(inner, 'SELECT') || isWord(inner, 'WITH')) {
-        fail(state, 'subquery_or_derived_table', 'subqueries are not resolved by the generic SQL subset', token.line)
+        fail(state, 'subquery_or_derived_table', 'subqueries are not resolved by this SQL dialect subset', token.line)
       }
       cur.pos++
       parseExpr(cur, state, ctx)
@@ -647,12 +751,23 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
     }
     fail(state, 'sql_syntax_error', 'unexpected operator ' + token.value + ' in expression', token.line)
   }
-  if (token.kind !== 'word') { fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in expression', token.line) }
-  const upper = token.upper
+  if (token.kind !== 'word' && !(token.kind === 'quoted' && state.profile.quotedIdentifiers)) {
+    fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in expression', token.line)
+  }
+  const isWordToken = token.kind === 'word'
+  const upper = isWordToken ? token.upper : ''
+  // ON CONFLICT DO UPDATE exposes the proposed row as EXCLUDED.<column>; it is a pseudo-table
+  // referring to the INSERT target's column, never a physical table or a fake column name.
+  if (state.profile.postgres && isWordToken && ctx.excludedTable !== undefined && upper === 'EXCLUDED' && isSymbol(peekAt(cur, 1), '.') && isChainPart(peekAt(cur, 2), state.profile)) {
+    const columnToken = peekAt(cur, 2)!
+    resolveColumn(state, ctx, ctx.excludedTable, columnToken.value, 'reads', columnToken.line)
+    cur.pos += 3
+    return
+  }
   // Standard niladics such as USER and CURRENT_SCHEMA are literal values when bare, but
   // they remain ordinary identifiers for qualified names like `u.user` or `user.id`.
-  const qualifiedName = !RESERVED_WORDS.has(upper) && isSymbol(peekAt(cur, 1), '.')
-  if (LITERAL_WORDS.has(upper) && !qualifiedName) {
+  const qualifiedName = isWordToken && !state.profile.reservedWords.has(upper) && isSymbol(peekAt(cur, 1), '.')
+  if (isWordToken && LITERAL_WORDS.has(upper) && !qualifiedName) {
     cur.pos++
     if (NILABLE_VALUE_WORDS.has(upper) && isSymbol(peek(cur), '(')) {
       const arg = peekAt(cur, 1)
@@ -662,34 +777,34 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
     }
     return
   }
-  if (upper === 'CASE') { parseCase(cur, state, ctx); return }
-  if (upper === 'CAST') { parseCast(cur, state, ctx); return }
-  if (upper === 'EXISTS') { fail(state, 'subquery_or_derived_table', 'EXISTS subqueries are not resolved by the generic SQL subset', token.line) }
-  if (upper === 'NOT') { cur.pos++; parseUnary(cur, state, ctx); return }
+  if (isWordToken && upper === 'CASE') { parseCase(cur, state, ctx); return }
+  if (isWordToken && upper === 'CAST') { parseCast(cur, state, ctx); return }
+  if (isWordToken && upper === 'EXISTS') { fail(state, 'subquery_or_derived_table', 'EXISTS subqueries are not resolved by this SQL dialect subset', token.line) }
+  if (isWordToken && upper === 'NOT') { cur.pos++; parseUnary(cur, state, ctx); return }
   const next = peekAt(cur, 1)
   if (isSymbol(next, '(')) {
-    if (DIALECT_FUNCTIONS.has(upper)) {
+    if (isWordToken && state.profile.dialectFunctions.has(upper)) {
       fail(state, 'dialect_ambiguous_syntax', 'function ' + upper + ' is dialect-specific or has dialect-dependent syntax', token.line)
     }
-    if (TYPE_WORDS.has(upper)) {
+    if (isWordToken && !state.profile.postgres && state.profile.typeWords.has(upper)) {
       fail(state, 'dialect_ambiguous_syntax', 'type-named function ' + upper + ' is dialect-specific', token.line)
     }
     cur.pos++
     parseFunctionArgs(cur, state, ctx, token.line)
     return
   }
-  if (TYPE_WORDS.has(upper)) {
+  if (isWordToken && state.profile.typeWords.has(upper)) {
     if (next?.kind === 'string') { cur.pos += 2; return }
-    fail(state, 'unsupported_sql', 'type keyword ' + upper + ' is not a column reference in the generic SQL subset', token.line)
+    if (!state.profile.postgres) fail(state, 'unsupported_sql', 'type keyword ' + upper + ' is not a column reference in the generic SQL subset', token.line)
   }
-  if (RESERVED_WORDS.has(upper)) {
-    fail(state, 'unsupported_sql', 'keyword ' + upper + ' is not supported in a generic SQL expression', token.line)
+  if (isWordToken && state.profile.reservedWords.has(upper)) {
+    fail(state, 'unsupported_sql', 'keyword ' + upper + ' is not supported in an expression of this SQL dialect subset', token.line)
   }
   cur.pos++
   const parts: string[] = [token.value]
   while (isSymbol(peek(cur), '.')) {
     const part = peekAt(cur, 1)
-    if (part === undefined || !isChainPart(part)) fail(state, 'sql_syntax_error', 'expected an identifier after .', token.line)
+    if (part === undefined || !isChainPart(part, state.profile)) fail(state, 'sql_syntax_error', 'expected an identifier after .', token.line)
     parts.push(part.value)
     cur.pos += 2
   }
@@ -754,7 +869,12 @@ function parseCast(cur: Cursor, state: ParseState, ctx: ExprContext): void {
     }
     if (token.kind === 'dynamic') { fail(state, 'dynamic_identifier', 'dynamic SQL expression {' + token.value + '} is not guessed as a column', token.line) }
     if (token.kind === 'param') fail(state, 'sql_syntax_error', 'parameters are not valid in a CAST type', token.line)
-    if (token.kind === 'quoted') fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
+    if (token.kind === 'quoted') {
+      if (!state.profile.quotedIdentifiers) fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
+      sawType = true
+      cur.pos++
+      continue
+    }
     if (token.kind === 'word') { sawType = true; cur.pos++; continue }
     if (token.kind === 'number' || isSymbol(token, ',')) { cur.pos++; continue }
     fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in CAST type', token.line)
@@ -768,6 +888,12 @@ interface FromCondition {
   readonly columns: readonly { readonly name: string; readonly line: number }[]
   readonly tables: readonly TableRef[]
   readonly line: number
+}
+
+function isDistinctFromKeyword(tokens: readonly SqlToken[], index: number): boolean {
+  if (!isWord(tokens[index], 'FROM')) return false
+  if (!isWord(tokens[index - 1], 'DISTINCT')) return false
+  return isWord(tokens[index - 2], 'IS') || (isWord(tokens[index - 2], 'NOT') && isWord(tokens[index - 3], 'IS'))
 }
 
 function isTopLevelJoinStart(tokens: readonly SqlToken[], index: number): boolean {
@@ -789,24 +915,32 @@ function parseTableFactor(cur: Cursor, state: ParseState): TableRef {
   if (token === undefined) fail(state, 'sql_syntax_error', 'expected a table name', lineOf(cur))
   if (token.kind === 'dynamic') fail(state, 'dynamic_table_name', 'table name is dynamic: {' + token.value + '}', token.line)
   if (isSymbol(token, '(')) fail(state, 'subquery_or_derived_table', 'derived tables/subqueries are not resolved to physical tables', token.line)
-  if (!isNameToken(token)) fail(state, 'sql_syntax_error', 'expected a table name, found ' + token.value, token.line)
-  let table = token.value.toLowerCase()
+  if (!isNameToken(token, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name, found ' + token.value, token.line)
+  const firstLower = token.value.toLowerCase()
+  let table = firstLower
+  let qualified = false
   cur.pos++
   while (isSymbol(peek(cur), '.')) {
     const part = peekAt(cur, 1)
-    if (part === undefined || !isNameToken(part)) fail(state, 'sql_syntax_error', 'expected a table name after .', token.line)
+    if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', token.line)
     table = part.value.toLowerCase()
+    qualified = true
     cur.pos += 2
   }
   let alias: string | undefined
   if (isWord(peek(cur), 'AS')) {
     const aliasToken = peekAt(cur, 1)
-    if (aliasToken === undefined || !isNameToken(aliasToken)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', token.line)
+    if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', token.line)
     alias = aliasToken.value
     cur.pos += 2
-  } else if (isNameToken(peek(cur))) {
+  } else if (isNameToken(peek(cur), state.profile)) {
     alias = peek(cur)!.value
     cur.pos++
+  }
+  if (!qualified && state.profile.postgres && state.cteTables.has(firstLower)) {
+    const physical = state.cteTables.get(firstLower)!
+    if (physical.length === 1) return { table: physical[0]!, alias: alias ?? firstLower, fromCte: true }
+    return { table: firstLower, alias: alias ?? firstLower, fromCte: true, virtual: true }
   }
   return makeTableRef(table, alias)
 }
@@ -873,7 +1007,7 @@ function parseFromClause(tokens: readonly SqlToken[], state: ParseState): { tabl
       const columns: { name: string; line: number }[] = []
       while (true) {
         const col = peek(cur)
-        if (col === undefined || !isNameToken(col)) fail(state, 'sql_syntax_error', 'expected a column name in USING', col?.line ?? usingToken.line)
+        if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in USING', col?.line ?? usingToken.line)
         columns.push({ name: col.value, line: col.line })
         cur.pos++
         if (isSymbol(peek(cur), ',')) { cur.pos++; continue }
@@ -911,16 +1045,43 @@ function resolveFromConditions(conditions: readonly FromCondition[], state: Pars
   }
 }
 
-function qualifiedStarQualifier(item: readonly SqlToken[]): string | null {
+function qualifiedStarQualifier(item: readonly SqlToken[], profile: SqlDialectProfile): string | null {
   if (item.length < 3 || item.length % 2 === 0) return null
   if (!isSymbol(item[item.length - 1], '*')) return null
   if (!isSymbol(item[item.length - 2], '.')) return null
   for (let i = 0; i < item.length - 1; i += 2) {
     const part = item[i]
-    if (!isNameToken(part)) return null
+    if (!isNameToken(part, profile)) return null
     if (i + 1 < item.length - 1 && !isSymbol(item[i + 1], '.')) return null
   }
   return item[item.length - 3]!.value
+}
+
+function parsePostgresLockingClause(tokens: readonly SqlToken[], idx: number, state: ParseState): number {
+  const forToken = tokens[idx]!
+  let k = idx + 1
+  if (isWord(tokens[k], 'NO') && isWord(tokens[k + 1], 'KEY')) k += 2
+  if (isWord(tokens[k], 'KEY') && isWord(tokens[k + 1], 'SHARE')) k += 2
+  else if (isWord(tokens[k], 'UPDATE') || isWord(tokens[k], 'SHARE')) k++
+  else fail(state, 'unsupported_sql', 'FOR locking clause form is not supported by the PostgreSQL adapter', forToken.line)
+  if (isWord(tokens[k], 'OF')) {
+    k++
+    while (true) {
+      let names = 0
+      while (tokens[k] !== undefined && isNameToken(tokens[k], state.profile)) {
+        names++
+        k++
+        if (isSymbol(tokens[k], '.')) { k++; continue }
+        break
+      }
+      if (names === 0) fail(state, 'sql_syntax_error', 'FOR ... OF requires a table name', forToken.line)
+      if (isSymbol(tokens[k], ',')) { k++; continue }
+      break
+    }
+  }
+  if (isWord(tokens[k], 'NOWAIT')) k++
+  else if (isWord(tokens[k], 'SKIP') && isWord(tokens[k + 1], 'LOCKED')) k += 2
+  return k
 }
 
 function parseProjectionItem(cur: Cursor, state: ParseState, ctx: ExprContext): string | undefined {
@@ -929,12 +1090,12 @@ function parseProjectionItem(cur: Cursor, state: ParseState, ctx: ExprContext): 
   if (isWord(peek(cur), 'AS')) {
     const asToken = peek(cur)!
     const aliasToken = peekAt(cur, 1)
-    if (aliasToken === undefined || !isNameToken(aliasToken)) fail(state, 'sql_syntax_error', 'expected an alias after AS', asToken.line)
+    if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected an alias after AS', asToken.line)
     alias = aliasToken.value
     cur.pos += 2
   } else if (!atEnd(cur)) {
     const aliasToken = peek(cur)!
-    if (!isNameToken(aliasToken)) fail(state, 'sql_syntax_error', 'unexpected token ' + aliasToken.value + ' in SELECT list item', aliasToken.line)
+    if (!isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'unexpected token ' + aliasToken.value + ' in SELECT list item', aliasToken.line)
     alias = aliasToken.value
     cur.pos++
   }
@@ -948,9 +1109,26 @@ function parseProjectionItem(cur: Cursor, state: ParseState, ctx: ExprContext): 
 function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
   const line = tokens[0]?.line ?? 1
   let p = 1
-  if (isWord(tokens[p], 'DISTINCT') || isWord(tokens[p], 'ALL')) p++
+  let distinctOn: readonly SqlToken[] | null = null
+  if (isWord(tokens[p], 'DISTINCT')) {
+    p++
+    if (state.profile.postgres && isWord(tokens[p], 'ON')) {
+      const onToken = tokens[p]!
+      p++
+      if (!isSymbol(tokens[p], '(')) fail(state, 'sql_syntax_error', 'DISTINCT ON requires a parenthesized expression list', onToken.line)
+      let depth = 0
+      let closeIdx = -1
+      for (let k = p; k < tokens.length; k++) {
+        if (isSymbol(tokens[k], '(')) depth++
+        else if (isSymbol(tokens[k], ')')) { depth--; if (depth === 0) { closeIdx = k; break } }
+      }
+      if (closeIdx < 0) fail(state, 'sql_syntax_error', 'unclosed DISTINCT ON expression list', onToken.line)
+      distinctOn = tokens.slice(p + 1, closeIdx)
+      p = closeIdx + 1
+    }
+  } else if (isWord(tokens[p], 'ALL')) p++
   const firstClause = findTopLevel(tokens, p, tokens.length, token => token.kind === 'word' && CLAUSE_WORDS.has(token.upper))
-  const fromIdx = findTopLevel(tokens, p, tokens.length, token => isWord(token, 'FROM'))
+  const fromIdx = findTopLevel(tokens, p, tokens.length, (token, index) => isWord(token, 'FROM') && !(state.profile.postgres && isDistinctFromKeyword(tokens, index)))
   const hasFrom = fromIdx >= 0 && (firstClause < 0 || fromIdx < firstClause)
   const listEnd = hasFrom ? fromIdx : firstClause < 0 ? tokens.length : firstClause
   let tables: TableRef[] = []
@@ -963,6 +1141,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
     tables = parsedFrom.tables
     const seenTables = new Set<string>()
     for (const table of tables) {
+      if (table.virtual === true || table.fromCte === true) continue
       if (seenTables.has(table.table)) continue
       seenTables.add(table.table)
       state.refs.push({ target: 'table', table: table.table, access: 'reads' })
@@ -972,20 +1151,28 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
   } else {
     clauseStart = firstClause < 0 ? tokens.length : firstClause
   }
+  const columnCtx: ExprContext = { tables }
+  if (distinctOn !== null) {
+    for (const part of splitTopLevelParts(distinctOn)) {
+      if (part.length === 0) fail(state, 'sql_syntax_error', 'DISTINCT ON requires a list of expressions', line)
+      parseExpressionSlice(part, state, columnCtx, line)
+    }
+  }
   const itemTokens = tokens.slice(p, listEnd)
   if (itemTokens.length === 0) fail(state, 'sql_syntax_error', 'SELECT requires a projection list', line)
   const expandAll = new Set<string>()
   for (const item of splitTopLevelParts(itemTokens)) {
     if (item.length === 0) fail(state, 'sql_syntax_error', 'empty item in SELECT projection list', itemTokens[0]!.line)
     if (item.length === 1 && isSymbol(item[0], '*')) {
-      for (const table of tables) expandAll.add(table.table)
+      for (const table of tables) if (table.virtual !== true) expandAll.add(table.table)
       continue
     }
-    const qualifier = qualifiedStarQualifier(item)
+    const qualifier = qualifiedStarQualifier(item, state.profile)
     if (qualifier !== null) {
       const q = qualifier.toLowerCase()
       const found = tables.find(table => table.alias?.toLowerCase() === q || table.table === q)
       if (found === undefined) fail(state, 'unknown_column_qualifier', 'star qualifier ' + qualifier + ' does not match a table in this statement', item[0]!.line)
+      if (found.virtual === true) fail(state, 'ambiguous_column', 'star qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', item[0]!.line)
       for (const column of state.known.get(found.table) ?? []) state.refs.push({ target: 'column', table: found.table, column, access: 'reads' })
       continue
     }
@@ -998,7 +1185,6 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
   }
   const seenClauses = new Set<string>()
   // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns.
-  const columnCtx: ExprContext = { tables }
   const orderCtx: ExprContext = { tables, skip: state.selectAliases }
   let idx = clauseStart
   while (idx < tokens.length) {
@@ -1047,6 +1233,11 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
         const cur: Cursor = { tokens: part, pos: 0 }
         parseExpr(cur, state, orderCtx)
         if (isWord(peek(cur), 'ASC') || isWord(peek(cur), 'DESC')) cur.pos++
+        if (state.profile.postgres && isWord(peek(cur), 'NULLS')) {
+          cur.pos++
+          if (!isWord(peek(cur), 'FIRST') && !isWord(peek(cur), 'LAST')) fail(state, 'sql_syntax_error', 'NULLS requires FIRST or LAST', lineOf(cur, token.line))
+          cur.pos++
+        }
         if (!atEnd(cur)) {
           const extra = peek(cur)!
           if (isWord(extra, 'NULLS')) fail(state, 'dialect_ambiguous_syntax', 'NULLS FIRST/LAST ordering is dialect-specific', extra.line)
@@ -1064,7 +1255,8 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const comma = slice.find(part => isSymbol(part, ','))
       if (comma !== undefined) fail(state, 'dialect_ambiguous_syntax', 'LIMIT offset, count is MySQL-specific', comma.line)
       const value = slice[0]
-      if (slice.length !== 1 || value === undefined || (value.kind !== 'number' && value.kind !== 'param')) {
+      const limitAll = state.profile.postgres && slice.length === 1 && isWord(value, 'ALL')
+      if (!limitAll && (slice.length !== 1 || value === undefined || (value.kind !== 'number' && value.kind !== 'param'))) {
         fail(state, 'sql_syntax_error', 'LIMIT requires a single numeric literal or parameter in the generic subset', token.line)
       }
       idx = next
@@ -1083,35 +1275,52 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       idx = next
       continue
     }
-    if (upper === 'FOR') fail(state, 'dialect_ambiguous_syntax', 'FOR UPDATE/SHARE locking clauses are dialect-specific', token.line)
+    if (upper === 'FETCH') {
+      if (!state.profile.postgres) fail(state, 'dialect_ambiguous_syntax', 'FETCH clause is dialect-specific', token.line)
+      let k = idx + 1
+      if (!isWord(tokens[k], 'FIRST') && !isWord(tokens[k], 'NEXT')) fail(state, 'sql_syntax_error', 'FETCH requires FIRST or NEXT', token.line)
+      k++
+      if (tokens[k] !== undefined && (tokens[k]!.kind === 'number' || tokens[k]!.kind === 'param')) k++
+      if (!isWord(tokens[k], 'ROW') && !isWord(tokens[k], 'ROWS')) fail(state, 'sql_syntax_error', 'FETCH requires ROW or ROWS', token.line)
+      k++
+      if (isWord(tokens[k], 'ONLY')) k++
+      else if (isWord(tokens[k], 'WITH') && isWord(tokens[k + 1], 'TIES')) k += 2
+      else fail(state, 'sql_syntax_error', 'FETCH requires ONLY', token.line)
+      idx = k
+      continue
+    }
+    if (upper === 'FOR') {
+      if (state.profile.postgres) { idx = parsePostgresLockingClause(tokens, idx, state); continue }
+      fail(state, 'dialect_ambiguous_syntax', 'FOR UPDATE/SHARE locking clauses are dialect-specific', token.line)
+    }
     if (upper === 'LOCK') fail(state, 'dialect_ambiguous_syntax', 'LOCK clauses are MySQL-specific', token.line)
     if (upper === 'INTO') fail(state, 'dialect_ambiguous_syntax', 'SELECT ... INTO is dialect-specific', token.line)
-    if (upper === 'UNION' || upper === 'INTERSECT' || upper === 'EXCEPT') fail(state, 'unsupported_sql', 'set operations are not supported by the generic SQL subset', token.line)
-    if (upper === 'WINDOW') fail(state, 'unsupported_sql', 'WINDOW clauses are not supported by the generic SQL subset', token.line)
+    if (upper === 'UNION' || upper === 'INTERSECT' || upper === 'EXCEPT') fail(state, 'unsupported_sql', 'set operations are not supported by this SQL dialect subset', token.line)
+    if (upper === 'WINDOW') fail(state, 'unsupported_sql', 'WINDOW clauses are not supported by this SQL dialect subset', token.line)
     if (upper === 'RETURNING') fail(state, 'dialect_ambiguous_syntax', 'RETURNING is dialect-specific', token.line)
     fail(state, 'sql_syntax_error', 'unexpected keyword ' + upper + ' after SELECT clauses', token.line)
   }
-  return [...new Set(tables.map(table => table.table))]
+  return [...new Set(tables.filter(table => table.virtual !== true).map(table => table.table))]
 }
 
 function parseDmlTarget(tokens: readonly SqlToken[], start: number, state: ParseState, clause: string): { table: string; alias: string | undefined; next: number } {
   const token = tokens[start]
-  if (token === undefined || !isNameToken(token)) fail(state, 'sql_syntax_error', clause + ' requires a table name', token?.line ?? tokens[0]?.line ?? 1)
+  if (token === undefined || !isNameToken(token, state.profile)) fail(state, 'sql_syntax_error', clause + ' requires a table name', token?.line ?? tokens[0]?.line ?? 1)
   let table = token.value.toLowerCase()
   let p = start + 1
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
-    if (part === undefined || !isNameToken(part)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
+    if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
     table = part.value.toLowerCase()
     p += 2
   }
   let alias: string | undefined
   if (isWord(tokens[p], 'AS')) {
     const aliasToken = tokens[p + 1]
-    if (aliasToken === undefined || !isNameToken(aliasToken)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', tokens[p]!.line)
+    if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', tokens[p]!.line)
     alias = aliasToken.value
     p += 2
-  } else if (isNameToken(tokens[p])) {
+  } else if (isNameToken(tokens[p], state.profile)) {
     alias = tokens[p]!.value
     p++
   }
@@ -1136,7 +1345,7 @@ function parseInsert(tokens: readonly SqlToken[], state: ParseState): string[] {
     p++
     while (true) {
       const col = tokens[p]
-      if (col === undefined || !isNameToken(col)) fail(state, 'sql_syntax_error', 'expected a column name in INSERT column list', col?.line ?? line)
+      if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in INSERT column list', col?.line ?? line)
       resolveColumn(state, { tables: [tableRef] }, null, col.value, 'writes', col.line)
       p++
       if (isSymbol(tokens[p], ',')) { p++; continue }
@@ -1218,7 +1427,7 @@ function parseUpdate(tokens: readonly SqlToken[], state: ParseState): string[] {
     for (let i = 0; i < lhs.length; i++) {
       const tok = lhs[i]!
       if (i % 2 === 0) {
-        if (!isNameToken(tok)) fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', tok.line)
+        if (!isNameToken(tok, state.profile)) fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', tok.line)
         names.push(tok)
       } else if (!isSymbol(tok, '.')) {
         fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', tok.line)
@@ -1254,7 +1463,7 @@ function parseDelete(tokens: readonly SqlToken[], state: ParseState): string[] {
   const line = tokens[0]?.line ?? 1
   if (!isWord(tokens[1], 'FROM')) {
     const at = tokens[1]
-    if (at !== undefined && isNameToken(at)) fail(state, 'dialect_ambiguous_syntax', 'multi-table DELETE is not in the generic SQL common subset', at.line)
+    if (at !== undefined && isNameToken(at, state.profile)) fail(state, 'dialect_ambiguous_syntax', 'multi-table DELETE is not in the generic SQL common subset', at.line)
     fail(state, 'sql_syntax_error', 'DELETE requires FROM', at?.line ?? line)
   }
   const target = parseDmlTarget(tokens, 2, state, 'DELETE')
@@ -1284,18 +1493,18 @@ function parseTruncate(tokens: readonly SqlToken[], state: ParseState): string[]
   let p = 1
   if (isWord(tokens[p], 'TABLE')) p++
   const token = tokens[p]
-  if (token === undefined || !isNameToken(token)) fail(state, 'sql_syntax_error', 'TRUNCATE requires a table name', token?.line ?? line)
+  if (token === undefined || !isNameToken(token, state.profile)) fail(state, 'sql_syntax_error', 'TRUNCATE requires a table name', token?.line ?? line)
   let table = token.value.toLowerCase()
   p++
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
-    if (part === undefined || !isNameToken(part)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
+    if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
     table = part.value.toLowerCase()
     p += 2
   }
   if (p < tokens.length) {
     const extra = tokens[p]!
-    if (extra.kind === 'word' && (DIALECT_AMBIGUOUS_WORDS.has(extra.upper) || ['RESTART', 'CONTINUE', 'IDENTITY', 'CASCADE', 'RESTRICT'].includes(extra.upper))) {
+    if (extra.kind === 'word' && (state.profile.dialectAmbiguousWords.has(extra.upper) || ['RESTART', 'CONTINUE', 'IDENTITY', 'CASCADE', 'RESTRICT'].includes(extra.upper))) {
       fail(state, 'dialect_ambiguous_syntax', 'TRUNCATE option ' + extra.upper + ' is dialect-specific', extra.line)
     }
     fail(state, 'sql_syntax_error', 'TRUNCATE accepts a single table in the generic subset', extra.line)
@@ -1308,17 +1517,21 @@ function validateDdlTokens(tokens: readonly SqlToken[], state: ParseState): void
   for (const token of tokens) {
     if (token.kind === 'dynamic') fail(state, 'dynamic_identifier', 'dynamic SQL expression {' + token.value + '} is not guessed as a column', token.line)
     if (token.kind === 'param') fail(state, 'sql_syntax_error', 'parameters are not valid in DDL definitions', token.line)
-    if (token.kind === 'quoted') fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
+    if (token.kind === 'quoted' && !state.profile.quotedIdentifiers) fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
   }
 }
 
 function validateDdlTail(tail: readonly SqlToken[], state: ParseState, context: 'CREATE' | 'ADD' | 'TYPE'): void {
   validateDdlTokens(tail, state)
+  // PostgreSQL column definitions (types, defaults, GENERATED ... AS IDENTITY, CHECK, REFERENCES,
+  // collations, ...) never contribute columns or references here; the parser only needs the column
+  // names and table constraints, so the tail is accepted as opaque DDL syntax.
+  if (state.profile.postgres) return
   for (let i = 0; i < tail.length; i++) {
     const token = tail[i]!
     if (token.kind !== 'word') continue
     const upper = token.upper
-    if (DIALECT_AMBIGUOUS_WORDS.has(upper)) fail(state, 'dialect_ambiguous_syntax', 'keyword ' + upper + ' is dialect-specific', token.line)
+    if (state.profile.dialectAmbiguousWords.has(upper)) fail(state, 'dialect_ambiguous_syntax', 'keyword ' + upper + ' is dialect-specific', token.line)
     if (upper === 'USING') fail(state, 'dialect_ambiguous_syntax', 'USING cast expressions are not in the generic SQL common subset', token.line)
     if (upper === 'IF') fail(state, 'dialect_ambiguous_syntax', 'IF [NOT] EXISTS in a column action is dialect-specific', token.line)
     if (upper === 'COMMENT') fail(state, 'dialect_ambiguous_syntax', 'inline COMMENT is MySQL-specific', token.line)
@@ -1338,19 +1551,21 @@ function validateDdlTail(tail: readonly SqlToken[], state: ParseState, context: 
 function parseCreateTable(tokens: readonly SqlToken[], state: ParseState): ParsedSql {
   const line = tokens[0]?.line ?? 1
   let p = 1
-  if (isWord(tokens[p], 'TEMPORARY')) p++
+  if (state.profile.postgres) {
+    while (isWord(tokens[p], 'TEMPORARY') || isWord(tokens[p], 'TEMP') || isWord(tokens[p], 'UNLOGGED')) p++
+  } else if (isWord(tokens[p], 'TEMPORARY')) p++
   p++
   if (isWord(tokens[p], 'IF')) {
     if (!isWord(tokens[p + 1], 'NOT') || !isWord(tokens[p + 2], 'EXISTS')) fail(state, 'sql_syntax_error', 'expected IF NOT EXISTS after CREATE TABLE', tokens[p]!.line)
     p += 3
   }
   const nameToken = tokens[p]
-  if (nameToken === undefined || !isNameToken(nameToken)) fail(state, 'sql_syntax_error', 'missing table name after CREATE TABLE', nameToken?.line ?? line)
+  if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'missing table name after CREATE TABLE', nameToken?.line ?? line)
   let table = nameToken.value.toLowerCase()
   p++
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
-    if (part === undefined || !isNameToken(part)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
+    if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
     table = part.value.toLowerCase()
     p += 2
   }
@@ -1384,7 +1599,8 @@ function parseCreateTable(tokens: readonly SqlToken[], state: ParseState): Parse
     validateDdlTokens(part, state)
     const first = part[0]!
     if (first.kind === 'word' && TABLE_CONSTRAINT_STARTS.has(first.upper)) continue
-    if (!isNameToken(first)) fail(state, 'sql_syntax_error', 'unrecognized column definition', first.line)
+    if (state.profile.postgres && first.kind === 'word' && (first.upper === 'EXCLUDE' || first.upper === 'LIKE')) continue
+    if (!isNameToken(first, state.profile)) fail(state, 'sql_syntax_error', 'unrecognized column definition', first.line)
     validateDdlTail(part.slice(1), state, 'CREATE')
     actions.push({ kind: 'add', column: first.value.toLowerCase() })
   }
@@ -1395,11 +1611,98 @@ function parseCreateTable(tokens: readonly SqlToken[], state: ParseState): Parse
 function parseCreate(tokens: readonly SqlToken[], state: ParseState): ParsedSql {
   const first = tokens[0]!
   if (isWord(tokens[1], 'TABLE') || (isWord(tokens[1], 'TEMPORARY') && isWord(tokens[2], 'TABLE'))) return parseCreateTable(tokens, state)
+  if (state.profile.postgres && (isWord(tokens[1], 'TEMP') || isWord(tokens[1], 'UNLOGGED')) && isWord(tokens[2], 'TABLE')) return parseCreateTable(tokens, state)
   if (isWord(tokens[1], 'TEMP')) fail(state, 'dialect_ambiguous_syntax', 'CREATE TEMP TABLE is dialect-specific', tokens[1]!.line)
-  return unsupportedStatement(state, first, 'CREATE statement is not supported by the generic SQL subset')
+  return unsupportedStatement(state, first, state.profile.postgres ? 'CREATE statement is not supported by the PostgreSQL adapter' : 'CREATE statement is not supported by the generic SQL subset')
+}
+
+function parsePostgresAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlAction | null {
+  const first = part[0]!
+  if (first.kind !== 'word') fail(state, 'sql_syntax_error', 'ALTER TABLE action must start with a keyword', first.line)
+  const keyword = first.upper
+  if (keyword === 'ADD') {
+    let j = 1
+    if (isWord(part[j], 'COLUMN')) j++
+    let next = part[j]
+    if (next === undefined) fail(state, 'sql_syntax_error', 'ADD requires a column name or constraint', first.line)
+    if (isWord(next, 'IF')) {
+      if (!isWord(part[j + 1], 'NOT') || !isWord(part[j + 2], 'EXISTS')) fail(state, 'sql_syntax_error', 'expected IF NOT EXISTS after ADD COLUMN', next.line)
+      j += 3
+      next = part[j]
+      if (next === undefined) fail(state, 'sql_syntax_error', 'ADD COLUMN IF NOT EXISTS requires a column name', first.line)
+    }
+    if (next.kind === 'word' && (ALTER_ADD_SKIP.has(next.upper) || next.upper === 'EXCLUDE')) return null
+    if (isSymbol(next, '(')) fail(state, 'unsupported_sql', 'ALTER TABLE ADD (...) with multiple columns is not supported by the PostgreSQL adapter', next.line)
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after ADD [COLUMN]', next.line)
+    validateDdlTail(part.slice(j + 1), state, 'ADD')
+    return { kind: 'add', column: next.value.toLowerCase() }
+  }
+  if (keyword === 'DROP') {
+    let j = 1
+    if (isWord(part[j], 'COLUMN')) j++
+    let next = part[j]
+    if (next === undefined) fail(state, 'sql_syntax_error', 'DROP requires a column name or constraint', first.line)
+    if (next.kind === 'word' && ALTER_DROP_SKIP.has(next.upper)) return null
+    if (isWord(next, 'IF')) {
+      if (!isWord(part[j + 1], 'EXISTS')) fail(state, 'sql_syntax_error', 'expected IF EXISTS after DROP COLUMN', next.line)
+      j += 2
+      next = part[j]
+      if (next === undefined) fail(state, 'sql_syntax_error', 'DROP COLUMN IF EXISTS requires a column name', first.line)
+    }
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after DROP [COLUMN]', next.line)
+    let k = j + 1
+    if (isWord(part[k], 'CASCADE') || isWord(part[k], 'RESTRICT')) k++
+    if (k < part.length) fail(state, 'sql_syntax_error', 'unexpected token ' + part[k]!.value + ' after DROP COLUMN', part[k]!.line)
+    return { kind: 'drop', column: next.value.toLowerCase() }
+  }
+  if (keyword === 'RENAME') {
+    let j = 1
+    if (isWord(part[j], 'COLUMN')) j++
+    if (isWord(part[1], 'TO') || isWord(part[1], 'CONSTRAINT')) fail(state, 'unsupported_sql', 'ALTER TABLE RENAME ' + (part[1]?.upper ?? '') + ' is not supported by the PostgreSQL adapter', first.line)
+    const oldToken = part[j]
+    const toToken = part[j + 1]
+    const newToken = part[j + 2]
+    if (oldToken === undefined || !isNameToken(oldToken, state.profile) || !isWord(toToken, 'TO') || newToken === undefined || !isNameToken(newToken, state.profile)) {
+      fail(state, 'sql_syntax_error', 'RENAME COLUMN requires old_name TO new_name', first.line)
+    }
+    if (part.length > j + 3) fail(state, 'sql_syntax_error', 'unexpected trailing tokens after RENAME COLUMN', part[j + 3]!.line)
+    return { kind: 'change', column: oldToken.value.toLowerCase(), newColumn: newToken.value.toLowerCase() }
+  }
+  if (keyword === 'ALTER') {
+    let j = 1
+    if (isWord(part[j], 'COLUMN')) j++
+    const next = part[j]
+    if (next === undefined) fail(state, 'sql_syntax_error', 'ALTER requires a column or constraint name', first.line)
+    if (isWord(next, 'CONSTRAINT') || isWord(next, 'INDEX')) return null
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after ALTER [COLUMN]', next.line)
+    const k = j + 1
+    if (isWord(part[k], 'SET') && isWord(part[k + 1], 'DATA') && isWord(part[k + 2], 'TYPE')) {
+      if (part[k + 3] === undefined) fail(state, 'sql_syntax_error', 'ALTER COLUMN SET DATA TYPE requires a type', first.line)
+      return { kind: 'modify', column: next.value.toLowerCase() }
+    }
+    if (isWord(part[k], 'TYPE') || isWord(part[k], 'SET') || isWord(part[k], 'DROP') || isWord(part[k], 'RESET') || isWord(part[k], 'ADD')) {
+      if (isWord(part[k], 'TYPE')) {
+        if (part[k + 1] === undefined) fail(state, 'sql_syntax_error', 'ALTER COLUMN TYPE requires a type', first.line)
+        return { kind: 'modify', column: next.value.toLowerCase() }
+      }
+      // SET/DROP DEFAULT, SET/DROP NOT NULL, SET STATISTICS/STORAGE, identity maintenance and
+      // RESET options change column attributes, never the set of columns or their type.
+      if (isWord(part[k], 'SET') && isWord(part[k + 1], 'DEFAULT')) {
+        if (part[k + 2] === undefined) fail(state, 'sql_syntax_error', 'ALTER COLUMN SET DEFAULT requires an expression', first.line)
+        return null
+      }
+      if (isWord(part[k], 'SET') && (isWord(part[k + 1], 'NOT') || isWord(part[k + 1], 'STATISTICS') || isWord(part[k + 1], 'STORAGE'))) return null
+      if (isWord(part[k], 'DROP') && (isWord(part[k + 1], 'DEFAULT') || isWord(part[k + 1], 'NOT') || isWord(part[k + 1], 'EXPRESSION') || isWord(part[k + 1], 'IDENTITY'))) return null
+      if (isWord(part[k], 'ADD') && isWord(part[k + 1], 'GENERATED')) return null
+      if (isWord(part[k], 'RESET')) return null
+    }
+    fail(state, 'unsupported_sql', 'ALTER COLUMN action is not supported by the PostgreSQL adapter', part[k]?.line ?? next.line)
+  }
+  fail(state, 'unsupported_sql', 'ALTER TABLE action ' + keyword + ' is not supported by the PostgreSQL adapter', first.line)
 }
 
 function parseAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlAction | null {
+  if (state.profile.postgres) return parsePostgresAlterAction(part, state)
   const first = part[0]!
   if (first.kind !== 'word') fail(state, 'sql_syntax_error', 'ALTER TABLE action must start with a keyword', first.line)
   const keyword = first.upper
@@ -1411,7 +1714,7 @@ function parseAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlA
     if (next.kind === 'word' && ALTER_ADD_SKIP.has(next.upper)) return null
     if (isSymbol(next, '(')) fail(state, 'dialect_ambiguous_syntax', 'ALTER TABLE ADD (...), a multiple-column list, is MySQL-specific', next.line)
     if (isWord(next, 'IF')) fail(state, 'dialect_ambiguous_syntax', 'ADD COLUMN IF NOT EXISTS is dialect-specific', next.line)
-    if (!isNameToken(next)) fail(state, 'sql_syntax_error', 'expected a column name after ADD [COLUMN]', next.line)
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after ADD [COLUMN]', next.line)
     validateDdlTail(part.slice(j + 1), state, 'ADD')
     return { kind: 'add', column: next.value.toLowerCase() }
   }
@@ -1422,7 +1725,7 @@ function parseAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlA
     if (next === undefined) fail(state, 'sql_syntax_error', 'DROP requires a column name or constraint', first.line)
     if (next.kind === 'word' && ALTER_DROP_SKIP.has(next.upper)) return null
     if (isWord(next, 'IF')) fail(state, 'dialect_ambiguous_syntax', 'DROP COLUMN IF EXISTS is dialect-specific', next.line)
-    if (!isNameToken(next)) fail(state, 'sql_syntax_error', 'expected a column name after DROP [COLUMN]', next.line)
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after DROP [COLUMN]', next.line)
     const rest = part.slice(j + 1)
     if (rest.length > 0) {
       const extra = rest[0]!
@@ -1438,7 +1741,7 @@ function parseAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlA
       const oldToken = part[2]
       const toToken = part[3]
       const newToken = part[4]
-      if (oldToken === undefined || !isNameToken(oldToken) || !isWord(toToken, 'TO') || newToken === undefined || !isNameToken(newToken)) fail(state, 'sql_syntax_error', 'RENAME COLUMN requires old_name TO new_name', first.line)
+      if (oldToken === undefined || !isNameToken(oldToken, state.profile) || !isWord(toToken, 'TO') || newToken === undefined || !isNameToken(newToken, state.profile)) fail(state, 'sql_syntax_error', 'RENAME COLUMN requires old_name TO new_name', first.line)
       if (part.length > 5) fail(state, 'sql_syntax_error', 'unexpected trailing tokens after RENAME COLUMN', part[5]!.line)
       return { kind: 'change', column: oldToken.value.toLowerCase(), newColumn: newToken.value.toLowerCase() }
     }
@@ -1451,7 +1754,7 @@ function parseAlterAction(part: readonly SqlToken[], state: ParseState): SqlDdlA
     const next = part[j]
     if (next === undefined) fail(state, 'sql_syntax_error', 'ALTER requires a column name', first.line)
     if (isWord(next, 'INDEX') || isWord(next, 'CONSTRAINT')) return null
-    if (!isNameToken(next)) fail(state, 'sql_syntax_error', 'expected a column name after ALTER [COLUMN]', next.line)
+    if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after ALTER [COLUMN]', next.line)
     let k = j + 1
     let isType = false
     if (isWord(part[k], 'TYPE')) { isType = true; k++ }
@@ -1476,12 +1779,12 @@ function parseAlterTable(tokens: readonly SqlToken[], state: ParseState): Parsed
   const line = tokens[0]?.line ?? 1
   let p = 2
   const nameToken = tokens[p]
-  if (nameToken === undefined || !isNameToken(nameToken)) fail(state, 'sql_syntax_error', 'ALTER TABLE requires a table name', nameToken?.line ?? line)
+  if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'ALTER TABLE requires a table name', nameToken?.line ?? line)
   let table = nameToken.value.toLowerCase()
   p++
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
-    if (part === undefined || !isNameToken(part)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
+    if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
     table = part.value.toLowerCase()
     p += 2
   }
@@ -1494,7 +1797,10 @@ function parseAlterTable(tokens: readonly SqlToken[], state: ParseState): Parsed
     const action = parseAlterAction(part, state)
     if (action !== null) actions.push(action)
   }
-  if (actions.length === 0) return unsupportedStatement(state, tokens[0]!, 'ALTER TABLE without supported column actions is not analysed by the generic SQL subset')
+  if (actions.length === 0) {
+    if (state.profile.postgres) return { kind: 'ddl', type: 'ALTER_TABLE', ddl: { table, actions }, tables: [table], refs: [], issues: [] }
+    return unsupportedStatement(state, tokens[0]!, 'ALTER TABLE without supported column actions is not analysed by the generic SQL subset')
+  }
   return { kind: 'ddl', type: 'ALTER_TABLE', ddl: { table, actions }, tables: [table], refs: [], issues: [] }
 }
 
@@ -1509,62 +1815,520 @@ function invalidResult(state: ParseState): ParsedSql {
 
 function preScan(tokens: readonly SqlToken[], state: ParseState): void {
   for (const token of tokens) {
-    if (token.kind === 'quoted') fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
-    if (token.kind === 'word' && DIALECT_AMBIGUOUS_WORDS.has(token.upper)) {
-      fail(state, 'dialect_ambiguous_syntax', 'keyword ' + token.upper + ' is dialect-specific and not in the generic SQL common subset', token.line)
+    if (token.kind === 'quoted' && !state.profile.quotedIdentifiers) fail(state, 'dialect_ambiguous_syntax', 'quoted identifiers are not in the generic SQL common subset', token.line)
+    if (token.kind === 'word' && state.profile.dialectAmbiguousWords.has(token.upper)) {
+      fail(state, 'dialect_ambiguous_syntax', 'keyword ' + token.upper + ' is dialect-specific and not supported in this SQL dialect subset', token.line)
     }
     if (token.kind === 'symbol') {
       if (token.value === ';') fail(state, 'sql_syntax_error', 'unexpected semicolon inside a single SQL statement', token.line)
-      if (!ALLOWED_SYMBOLS.has(token.value)) fail(state, 'dialect_ambiguous_syntax', 'operator ' + token.value + ' is not in the generic SQL common subset', token.line)
+      if (!state.profile.postgres && !state.profile.allowedSymbols.has(token.value)) fail(state, 'dialect_ambiguous_syntax', 'operator ' + token.value + ' is not in the generic SQL common subset', token.line)
     }
   }
 }
 
-function parseGenericTokens(tokens: readonly SqlToken[], known: ReadonlyMap<string, ReadonlySet<string>>): ParsedSql {
-  const state: ParseState = { known, refs: [], issues: [], selectAliases: new Set() }
+function parsePostgresReturning(tokens: readonly SqlToken[], state: ParseState, tables: readonly TableRef[], line: number): void {
+  if (tokens.length === 0) fail(state, 'sql_syntax_error', 'RETURNING requires a list of columns or expressions', line)
+  const ctx: ExprContext = { tables }
+  for (const item of splitTopLevelParts(tokens)) {
+    if (item.length === 0) fail(state, 'sql_syntax_error', 'empty item in RETURNING list', line)
+    if (item.length === 1 && isSymbol(item[0], '*')) {
+      for (const table of tables) {
+        if (table.virtual === true) continue
+        for (const column of state.known.get(table.table) ?? []) state.refs.push({ target: 'column', table: table.table, column, access: 'reads' })
+      }
+      continue
+    }
+    const qualifier = qualifiedStarQualifier(item, state.profile)
+    if (qualifier !== null) {
+      const q = qualifier.toLowerCase()
+      const found = tables.find(table => table.alias?.toLowerCase() === q || table.table === q)
+      if (found === undefined) fail(state, 'unknown_column_qualifier', 'star qualifier ' + qualifier + ' does not match a table in this statement', item[0]!.line)
+      if (found.virtual === true) fail(state, 'ambiguous_column', 'star qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', item[0]!.line)
+      for (const column of state.known.get(found.table) ?? []) state.refs.push({ target: 'column', table: found.table, column, access: 'reads' })
+      continue
+    }
+    const cur: Cursor = { tokens: item, pos: 0 }
+    parseExpr(cur, state, ctx)
+    if (isWord(peek(cur), 'AS')) {
+      const asToken = peek(cur)!
+      const aliasToken = peekAt(cur, 1)
+      if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected an alias after AS', asToken.line)
+      cur.pos += 2
+    } else if (isNameToken(peek(cur), state.profile)) {
+      cur.pos++
+    }
+    if (!atEnd(cur)) {
+      const extra = peek(cur)!
+      fail(state, 'sql_syntax_error', 'unexpected token ' + extra.value + ' in RETURNING list', extra.line)
+    }
+  }
+}
+
+function parsePostgresInsert(tokens: readonly SqlToken[], state: ParseState): string[] {
+  const line = tokens[0]?.line ?? 1
+  let p = 1
+  if (!isWord(tokens[p], 'INTO')) fail(state, 'sql_syntax_error', 'INSERT requires INTO', tokens[p]?.line ?? line)
+  const targets = parseDmlTarget(tokens, p + 1, state, 'INSERT')
+  const table = targets.table
+  const targetRef = makeTableRef(table, targets.alias)
+  state.refs.push({ target: 'table', table, access: 'writes' })
+  p = targets.next
+  let hasColumnList = false
+  if (isSymbol(tokens[p], '(')) {
+    const afterOpen = tokens[p + 1]
+    if (isWord(afterOpen, 'SELECT') || isWord(afterOpen, 'WITH')) fail(state, 'unsupported_sql', 'parenthesized INSERT ... SELECT is not supported by the PostgreSQL adapter', tokens[p]!.line)
+    hasColumnList = true
+    p++
+    while (true) {
+      const col = tokens[p]
+      if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in INSERT column list', col?.line ?? line)
+      resolveColumn(state, { tables: [targetRef] }, null, col.value, 'writes', col.line)
+      p++
+      if (isSymbol(tokens[p], ',')) { p++; continue }
+      break
+    }
+    if (!isSymbol(tokens[p], ')')) fail(state, 'sql_syntax_error', 'unclosed INSERT column list', tokens[p]?.line ?? line)
+    p++
+  }
+  const tailStart = findTopLevel(tokens, p, tokens.length, (token, index) => (isWord(token, 'ON') && isWord(tokens[index + 1], 'CONFLICT')) || isWord(token, 'RETURNING'))
+  const sourceEnd = tailStart < 0 ? tokens.length : tailStart
+  const sourceTokens = tokens.slice(p, sourceEnd)
+  if (sourceTokens.length === 0) fail(state, 'sql_syntax_error', 'INSERT requires VALUES or SELECT', tokens[p]?.line ?? line)
+  const tables = [table]
+  const sourceFirst = sourceTokens[0]!
+  if (isWord(sourceFirst, 'VALUES')) {
+    const cur: Cursor = { tokens: sourceTokens.slice(1), pos: 0 }
+    const ctx: ExprContext = { tables: [targetRef] }
+    if (!isSymbol(peek(cur), '(')) fail(state, 'sql_syntax_error', 'VALUES requires parenthesized row tuples', peek(cur)?.line ?? line)
+    while (true) {
+      if (!isSymbol(peek(cur), '(')) fail(state, 'sql_syntax_error', 'expected a VALUES row tuple', lineOf(cur, line))
+      cur.pos++
+      if (isSymbol(peek(cur), ')')) fail(state, 'sql_syntax_error', 'empty VALUES tuple', lineOf(cur, line))
+      parseExpr(cur, state, ctx)
+      while (isSymbol(peek(cur), ',')) { cur.pos++; parseExpr(cur, state, ctx) }
+      if (!isSymbol(peek(cur), ')')) fail(state, 'sql_syntax_error', 'unclosed VALUES tuple', lineOf(cur, line))
+      cur.pos++
+      if (isSymbol(peek(cur), ',')) { cur.pos++; continue }
+      break
+    }
+    if (!atEnd(cur)) {
+      const extra = peek(cur)!
+      fail(state, 'sql_syntax_error', 'unexpected token ' + extra.value + ' after VALUES', extra.line)
+    }
+    if (!hasColumnList) {
+      for (const column of state.known.get(table) ?? []) state.refs.push({ target: 'column', table, column, access: 'writes' })
+    }
+  } else if (isWord(sourceFirst, 'SELECT')) {
+    const sourceTables = parseSelect(sourceTokens, state)
+    for (const sourceTable of sourceTables) if (!tables.includes(sourceTable)) tables.push(sourceTable)
+  } else if (isWord(sourceFirst, 'DEFAULT') && isWord(sourceTokens[1], 'VALUES')) {
+    fail(state, 'unsupported_sql', 'INSERT ... DEFAULT VALUES is not analysed by the PostgreSQL adapter', sourceFirst.line)
+  } else if (isWord(sourceFirst, 'TABLE') || isWord(sourceFirst, 'WITH')) {
+    fail(state, 'unsupported_sql', 'INSERT ... ' + sourceFirst.upper + ' is not supported by the PostgreSQL adapter', sourceFirst.line)
+  } else {
+    fail(state, 'sql_syntax_error', 'INSERT requires VALUES or SELECT', sourceFirst.line)
+  }
+  let idx = tailStart < 0 ? tokens.length : tailStart
+  while (idx < tokens.length) {
+    const token = tokens[idx]!
+    if (isWord(token, 'ON') && isWord(tokens[idx + 1], 'CONFLICT')) {
+      idx += 2
+      if (isSymbol(tokens[idx], '(')) {
+        const open = idx
+        idx++
+        while (true) {
+          const col = tokens[idx]
+          if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a conflict target column', col?.line ?? token.line)
+          resolveColumn(state, { tables: [targetRef] }, null, col.value, 'reads', col.line)
+          idx++
+          if (isSymbol(tokens[idx], ',')) { idx++; continue }
+          break
+        }
+        if (!isSymbol(tokens[idx], ')')) fail(state, 'sql_syntax_error', 'unclosed ON CONFLICT target list', tokens[open]!.line)
+        idx++
+      } else if (isWord(tokens[idx], 'ON') && isWord(tokens[idx + 1], 'CONSTRAINT')) {
+        idx += 2
+        if (!isNameToken(tokens[idx], state.profile)) fail(state, 'sql_syntax_error', 'ON CONFLICT ON CONSTRAINT requires a constraint name', tokens[idx]?.line ?? token.line)
+        idx++
+      }
+      if (!isWord(tokens[idx], 'DO')) fail(state, 'unsupported_sql', 'ON CONFLICT requires DO NOTHING or DO UPDATE', tokens[idx]?.line ?? token.line)
+      idx++
+      if (isWord(tokens[idx], 'NOTHING')) { idx++; continue }
+      if (!isWord(tokens[idx], 'UPDATE')) fail(state, 'sql_syntax_error', 'ON CONFLICT DO requires NOTHING or UPDATE', tokens[idx]?.line ?? token.line)
+      idx++
+      if (!isWord(tokens[idx], 'SET')) fail(state, 'sql_syntax_error', 'ON CONFLICT DO UPDATE requires SET', tokens[idx]?.line ?? token.line)
+      idx++
+      const whereIdx = findTopLevel(tokens, idx, tokens.length, t => isWord(t, 'WHERE'))
+      const returningIdx = findTopLevel(tokens, idx, tokens.length, t => isWord(t, 'RETURNING'))
+      let assignEnd = tokens.length
+      if (whereIdx >= 0 && whereIdx < assignEnd) assignEnd = whereIdx
+      if (returningIdx >= 0 && returningIdx < assignEnd) assignEnd = returningIdx
+      if (assignEnd <= idx) fail(state, 'sql_syntax_error', 'ON CONFLICT DO UPDATE SET requires assignments', token.line)
+      for (const part of splitTopLevelParts(tokens.slice(idx, assignEnd))) {
+        if (part.length === 0) fail(state, 'sql_syntax_error', 'empty ON CONFLICT UPDATE assignment', token.line)
+        const eq = findTopLevel(part, 0, part.length, t => isSymbol(t, '='))
+        if (eq <= 0) fail(state, 'sql_syntax_error', 'malformed ON CONFLICT UPDATE assignment', part[0]!.line)
+        const lhs = part.slice(0, eq)
+        if (lhs.length !== 1 || !isNameToken(lhs[0], state.profile)) fail(state, 'sql_syntax_error', 'ON CONFLICT UPDATE target must be a column', lhs[0]?.line ?? token.line)
+        const col = lhs[0]!
+        resolveColumn(state, { tables: [targetRef] }, null, col.value, 'writes', col.line)
+        const rhs = part.slice(eq + 1)
+        if (rhs.length === 0) fail(state, 'sql_syntax_error', 'ON CONFLICT UPDATE assignment requires a value', col.line)
+        parseExpressionSlice(rhs, state, { tables: [targetRef], excludedTable: table }, col.line)
+      }
+      idx = assignEnd
+      if (idx < tokens.length && isWord(tokens[idx], 'WHERE')) {
+        const next = returningIdx >= 0 ? returningIdx : tokens.length
+        const slice = tokens.slice(idx + 1, next)
+        if (slice.length === 0) fail(state, 'sql_syntax_error', 'WHERE requires a condition', tokens[idx]!.line)
+        parseExpressionSlice(slice, state, { tables: [targetRef], excludedTable: table }, tokens[idx]!.line)
+        idx = next
+      }
+      continue
+    }
+    if (isWord(token, 'RETURNING')) {
+      parsePostgresReturning(tokens.slice(idx + 1), state, [targetRef], token.line)
+      idx = tokens.length
+      continue
+    }
+    fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' after INSERT', token.line)
+  }
+  return tables
+}
+
+function parsePostgresUpdate(tokens: readonly SqlToken[], state: ParseState): string[] {
+  const line = tokens[0]?.line ?? 1
+  const target = parseDmlTarget(tokens, 1, state, 'UPDATE')
+  const tableRef = makeTableRef(target.table, target.alias)
+  let p = target.next
+  if (!isWord(tokens[p], 'SET')) {
+    const at = tokens[p]
+    if (at !== undefined && (isWord(at, 'JOIN') || isWord(at, 'INNER') || isWord(at, 'LEFT') || isWord(at, 'RIGHT') || isWord(at, 'FULL') || isWord(at, 'CROSS') || isSymbol(at, ','))) {
+      fail(state, 'dialect_ambiguous_syntax', 'UPDATE ... JOIN is not PostgreSQL syntax; use UPDATE ... SET ... FROM', at.line)
+    }
+    fail(state, 'sql_syntax_error', 'UPDATE requires SET', at?.line ?? line)
+  }
+  p++
+  const whereIdx = findTopLevel(tokens, p, tokens.length, t => isWord(t, 'WHERE'))
+  const returningIdx = findTopLevel(tokens, p, tokens.length, t => isWord(t, 'RETURNING'))
+  const searchEnd = whereIdx >= 0 ? whereIdx : returningIdx >= 0 ? returningIdx : tokens.length
+  const fromIdx = findTopLevel(tokens, p, searchEnd, (t, index) => isWord(t, 'FROM') && !isDistinctFromKeyword(tokens, index))
+  const assignmentsEnd = fromIdx >= 0 ? fromIdx : whereIdx >= 0 ? whereIdx : returningIdx >= 0 ? returningIdx : tokens.length
+  if (assignmentsEnd <= p) fail(state, 'sql_syntax_error', 'UPDATE SET requires assignments', tokens[p]?.line ?? line)
+  state.refs.push({ target: 'table', table: target.table, access: 'writes' })
+  let fromTables: TableRef[] = []
+  if (fromIdx >= 0) {
+    const fromEnd = whereIdx >= 0 ? whereIdx : returningIdx >= 0 ? returningIdx : tokens.length
+    const fromTokens = tokens.slice(fromIdx + 1, fromEnd)
+    if (fromTokens.length === 0) fail(state, 'sql_syntax_error', 'UPDATE ... FROM requires a table', tokens[fromIdx]!.line)
+    const parsedFrom = parseFromClause(fromTokens, state)
+    fromTables = parsedFrom.tables
+    const seen = new Set<string>()
+    for (const table of fromTables) {
+      if (table.virtual === true || table.fromCte === true) continue
+      if (seen.has(table.table)) continue
+      seen.add(table.table)
+      state.refs.push({ target: 'table', table: table.table, access: 'reads' })
+    }
+    resolveFromConditions(parsedFrom.conditions, state)
+  }
+  const allTables: TableRef[] = [tableRef, ...fromTables]
+  for (const part of splitTopLevelParts(tokens.slice(p, assignmentsEnd))) {
+    if (part.length === 0) fail(state, 'sql_syntax_error', 'empty UPDATE assignment', line)
+    const eq = findTopLevel(part, 0, part.length, t => isSymbol(t, '='))
+    if (eq <= 0) fail(state, 'sql_syntax_error', 'malformed UPDATE assignment', part[0]!.line)
+    const lhs = part.slice(0, eq)
+    if (lhs.length === 0 || lhs.length % 2 === 0) fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', part[0]!.line)
+    const names: SqlToken[] = []
+    for (let i = 0; i < lhs.length; i++) {
+      const tok = lhs[i]!
+      if (i % 2 === 0) {
+        if (!isNameToken(tok, state.profile)) fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', tok.line)
+        names.push(tok)
+      } else if (!isSymbol(tok, '.')) {
+        fail(state, 'sql_syntax_error', 'UPDATE assignment target must be a column', tok.line)
+      }
+    }
+    const col = names[names.length - 1]!
+    const qualifier = names.length >= 2 ? names[names.length - 2]!.value : null
+    if (qualifier !== null) {
+      const q = qualifier.toLowerCase()
+      if (!(tableRef.alias?.toLowerCase() === q || tableRef.table === q)) fail(state, 'unknown_column_qualifier', 'UPDATE assignment qualifier ' + qualifier + ' does not name the target table', col.line)
+    }
+    resolveColumn(state, { tables: [tableRef] }, null, col.value, 'writes', col.line)
+    const rhs = part.slice(eq + 1)
+    if (rhs.length === 0) fail(state, 'sql_syntax_error', 'UPDATE assignment requires a value', col.line)
+    parseExpressionSlice(rhs, state, { tables: allTables }, col.line)
+  }
+  if (whereIdx >= 0) {
+    const next = returningIdx >= 0 ? returningIdx : tokens.length
+    const slice = tokens.slice(whereIdx + 1, next)
+    if (slice.length === 0) fail(state, 'sql_syntax_error', 'WHERE requires a condition', tokens[whereIdx]!.line)
+    parseExpressionSlice(slice, state, { tables: allTables }, tokens[whereIdx]!.line)
+  }
+  if (returningIdx >= 0) parsePostgresReturning(tokens.slice(returningIdx + 1), state, allTables, tokens[returningIdx]!.line)
+  const tables = [target.table]
+  for (const table of fromTables) if (table.virtual !== true && !tables.includes(table.table)) tables.push(table.table)
+  return tables
+}
+
+function parsePostgresDelete(tokens: readonly SqlToken[], state: ParseState): string[] {
+  const line = tokens[0]?.line ?? 1
+  if (!isWord(tokens[1], 'FROM')) fail(state, 'sql_syntax_error', 'DELETE requires FROM', tokens[1]?.line ?? line)
+  const target = parseDmlTarget(tokens, 2, state, 'DELETE')
+  const tableRef = makeTableRef(target.table, target.alias)
+  state.refs.push({ target: 'table', table: target.table, access: 'writes' })
+  state.refs.push({ target: 'table', table: target.table, access: 'reads' })
+  let p = target.next
+  const whereIdx = findTopLevel(tokens, p, tokens.length, t => isWord(t, 'WHERE'))
+  const returningIdx = findTopLevel(tokens, p, tokens.length, t => isWord(t, 'RETURNING'))
+  let usingTables: TableRef[] = []
+  if (isWord(tokens[p], 'USING')) {
+    const usingEnd = whereIdx >= 0 ? whereIdx : returningIdx >= 0 ? returningIdx : tokens.length
+    const usingTokens = tokens.slice(p + 1, usingEnd)
+    if (usingTokens.length === 0) fail(state, 'sql_syntax_error', 'DELETE ... USING requires a table', tokens[p]!.line)
+    const parsedFrom = parseFromClause(usingTokens, state)
+    usingTables = parsedFrom.tables
+    const seen = new Set<string>()
+    for (const table of usingTables) {
+      if (table.virtual === true || table.fromCte === true) continue
+      if (seen.has(table.table)) continue
+      seen.add(table.table)
+      state.refs.push({ target: 'table', table: table.table, access: 'reads' })
+    }
+    resolveFromConditions(parsedFrom.conditions, state)
+    p = usingEnd
+  }
+  if (p < tokens.length && !isWord(tokens[p], 'WHERE') && !isWord(tokens[p], 'RETURNING')) {
+    fail(state, 'unsupported_sql', 'DELETE ... ' + tokens[p]!.value + ' is not supported by the PostgreSQL adapter', tokens[p]!.line)
+  }
+  if (p < tokens.length && isWord(tokens[p], 'WHERE')) {
+    const next = returningIdx >= 0 ? returningIdx : tokens.length
+    const slice = tokens.slice(p + 1, next)
+    if (slice.length === 0) fail(state, 'sql_syntax_error', 'WHERE requires a condition', tokens[p]!.line)
+    parseExpressionSlice(slice, state, { tables: [tableRef, ...usingTables] }, tokens[p]!.line)
+  }
+  if (returningIdx >= 0) parsePostgresReturning(tokens.slice(returningIdx + 1), state, [tableRef, ...usingTables], tokens[returningIdx]!.line)
+  const tables = [target.table]
+  for (const table of usingTables) if (table.virtual !== true && !tables.includes(table.table)) tables.push(table.table)
+  return tables
+}
+
+function parsePostgresTruncate(tokens: readonly SqlToken[], state: ParseState): string[] {
+  const line = tokens[0]?.line ?? 1
+  let p = 1
+  if (isWord(tokens[p], 'TABLE')) p++
+  const tables: string[] = []
+  while (true) {
+    if (isWord(tokens[p], 'ONLY')) p++
+    const nameToken = tokens[p]
+    if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'TRUNCATE requires a table name', nameToken?.line ?? line)
+    let table = nameToken.value.toLowerCase()
+    p++
+    while (isSymbol(tokens[p], '.') && tokens[p + 1] !== undefined && isNameToken(tokens[p + 1], state.profile)) {
+      table = tokens[p + 1]!.value.toLowerCase()
+      p += 2
+    }
+    if (isSymbol(tokens[p], '*')) p++
+    if (!tables.includes(table)) tables.push(table)
+    state.refs.push({ target: 'table', table, access: 'writes' })
+    if (isSymbol(tokens[p], ',')) { p++; continue }
+    break
+  }
+  while (p < tokens.length) {
+    const token = tokens[p]!
+    if (isWord(token, 'RESTART') || isWord(token, 'CONTINUE')) {
+      p++
+      if (isWord(tokens[p], 'IDENTITY')) p++
+      continue
+    }
+    if (isWord(token, 'CASCADE') || isWord(token, 'RESTRICT')) { p++; continue }
+    fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in TRUNCATE', token.line)
+  }
+  return tables
+}
+
+/**
+ * A CTE only exposes its underlying physical table to the outer query when every output column is
+ * a direct column reference with the same name (or SELECT *): computed/renamed projections and
+ * explicit CTE column lists are kept virtual, so outer references become a gap, never a fake column.
+ */
+function isSimpleCteProjection(tokens: readonly SqlToken[], profile: SqlDialectProfile): boolean {
+  if (!isWord(tokens[0], 'SELECT')) return false
+  let p = 1
+  if (isWord(tokens[p], 'DISTINCT') || isWord(tokens[p], 'ALL')) p++
+  let depth = 0
+  let fromIdx = -1
+  for (let i = p; i < tokens.length; i++) {
+    const token = tokens[i]!
+    if (isSymbol(token, '(')) depth++
+    else if (isSymbol(token, ')')) depth--
+    else if (depth === 0 && isWord(token, 'FROM')) { fromIdx = i; break }
+  }
+  if (fromIdx < 0) return false
+  for (const item of splitTopLevelParts(tokens.slice(p, fromIdx))) {
+    if (item.length === 0) return false
+    if (item.length === 1 && isSymbol(item[0], '*')) continue
+    let expr: readonly SqlToken[] = item
+    depth = 0
+    let asIdx = -1
+    for (let i = 0; i < item.length; i++) {
+      const token = item[i]!
+      if (isSymbol(token, '(')) depth++
+      else if (isSymbol(token, ')')) depth--
+      else if (depth === 0 && isWord(token, 'AS')) { asIdx = i; break }
+    }
+    if (asIdx >= 0) {
+      const aliasToken = item[asIdx + 1]
+      if (asIdx !== item.length - 2 || aliasToken === undefined || !isNameToken(aliasToken, profile)) return false
+      expr = item.slice(0, asIdx)
+      const sourceColumn = expr[expr.length - 1]
+      if (sourceColumn === undefined || !isNameToken(sourceColumn, profile) || sourceColumn.value.toLowerCase() !== aliasToken.value.toLowerCase()) return false
+    }
+    if (expr.length === 0 || expr.length % 2 === 0) return false
+    for (let i = 0; i < expr.length; i++) {
+      if (i % 2 === 0) {
+        if (!isNameToken(expr[i], profile)) return false
+      } else if (!isSymbol(expr[i], '.')) return false
+    }
+  }
+  return true
+}
+
+function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): ParsedSql {
+  const line = tokens[0]?.line ?? 1
+  let p = 1
+  if (isWord(tokens[p], 'RECURSIVE')) p++
+  while (true) {
+    const nameToken = tokens[p]
+    if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'WITH requires a CTE name', nameToken?.line ?? line)
+    const name = nameToken.value.toLowerCase()
+    p++
+    let hasColumnAliases = false
+    if (isSymbol(tokens[p], '(')) {
+      hasColumnAliases = true
+      let depth = 0
+      let close = -1
+      for (let k = p; k < tokens.length; k++) {
+        if (isSymbol(tokens[k], '(')) depth++
+        else if (isSymbol(tokens[k], ')')) { depth--; if (depth === 0) { close = k; break } }
+      }
+      if (close < 0) fail(state, 'sql_syntax_error', 'unclosed CTE column list', tokens[p]!.line)
+      p = close + 1
+    }
+    if (!isWord(tokens[p], 'AS')) fail(state, 'sql_syntax_error', 'WITH CTE requires AS', tokens[p]?.line ?? nameToken.line)
+    p++
+    if (isWord(tokens[p], 'NOT')) p++
+    if (isWord(tokens[p], 'MATERIALIZED')) p++
+    if (!isSymbol(tokens[p], '(')) fail(state, 'sql_syntax_error', 'WITH CTE requires a parenthesized query', tokens[p]?.line ?? nameToken.line)
+    const open = p
+    let depth = 0
+    let close = -1
+    for (let k = open; k < tokens.length; k++) {
+      if (isSymbol(tokens[k], '(')) depth++
+      else if (isSymbol(tokens[k], ')')) { depth--; if (depth === 0) { close = k; break } }
+    }
+    if (close < 0) fail(state, 'sql_syntax_error', 'unclosed WITH CTE query', tokens[open]!.line)
+    const body = tokens.slice(open + 1, close)
+    if (body.length === 0) fail(state, 'sql_syntax_error', 'empty WITH CTE query', tokens[open]!.line)
+    // Register the CTE name before parsing its body so a recursive self-reference is never
+    // mistaken for a physical table.
+    state.cteTables.set(name, [])
+    const bodyFirst = body[0]!
+    let bodyTables: string[]
+    if (isWord(bodyFirst, 'SELECT')) {
+      bodyTables = parseSelect(body, state)
+    } else if (isWord(bodyFirst, 'WITH')) {
+      const nested = parsePostgresWith(body, state)
+      bodyTables = [...nested.tables]
+    } else {
+      fail(state, 'unsupported_sql', 'WITH CTE body must be a SELECT supported by the PostgreSQL adapter', bodyFirst.line)
+    }
+    const physical = [...new Set(bodyTables)]
+    const direct = physical.length === 1 && !hasColumnAliases && isSimpleCteProjection(body, state.profile)
+    state.cteTables.set(name, direct ? physical : [])
+    for (const table of physical) if (!state.ctePhysicalTables.includes(table)) state.ctePhysicalTables.push(table)
+    p = close + 1
+    if (isSymbol(tokens[p], ',')) { p++; continue }
+    break
+  }
+  const main = tokens.slice(p)
+  if (main.length === 0) fail(state, 'sql_syntax_error', 'WITH requires a following statement', line)
+  const parsed = parseStatementTokens(main, state)
+  const merged = [...new Set([...state.ctePhysicalTables, ...parsed.tables])]
+  return { ...parsed, tables: merged }
+}
+
+function parseStatementTokens(tokens: readonly SqlToken[], state: ParseState): ParsedSql {
+  const first = tokens[0]!
+  if (first.kind !== 'word') fail(state, 'sql_syntax_error', 'unsupported statement start ' + first.value, first.line)
+  const upper = first.upper
+  if (upper === 'WITH') {
+    if (state.profile.postgres) return parsePostgresWith(tokens, state)
+    return unsupportedStatement(state, first, 'WITH common table expressions are not supported by the generic SQL subset')
+  }
+  if (upper === 'SELECT') {
+    const tables = parseSelect(tokens, state)
+    return { kind: 'dml', type: 'SELECT', tables, refs: state.refs, issues: state.issues }
+  }
+  if (upper === 'INSERT') {
+    const tables = state.profile.postgres ? parsePostgresInsert(tokens, state) : parseInsert(tokens, state)
+    return { kind: 'dml', type: 'INSERT', tables, refs: state.refs, issues: state.issues }
+  }
+  if (upper === 'UPDATE') {
+    const tables = state.profile.postgres ? parsePostgresUpdate(tokens, state) : parseUpdate(tokens, state)
+    return { kind: 'dml', type: 'UPDATE', tables, refs: state.refs, issues: state.issues }
+  }
+  if (upper === 'DELETE') {
+    const tables = state.profile.postgres ? parsePostgresDelete(tokens, state) : parseDelete(tokens, state)
+    return { kind: 'dml', type: 'DELETE', tables, refs: state.refs, issues: state.issues }
+  }
+  if (upper === 'TRUNCATE') {
+    const tables = state.profile.postgres ? parsePostgresTruncate(tokens, state) : parseTruncate(tokens, state)
+    return { kind: 'dml', type: 'TRUNCATE', tables, refs: state.refs, issues: state.issues }
+  }
+  if (upper === 'CREATE') return parseCreate(tokens, state)
+  if (upper === 'ALTER') {
+    if (!isWord(tokens[1], 'TABLE')) return unsupportedStatement(state, first, state.profile.postgres ? 'ALTER statement is not supported by the PostgreSQL adapter' : 'ALTER statement is not supported by the generic SQL subset')
+    return parseAlterTable(tokens, state)
+  }
+  if (upper === 'REPLACE') {
+    if (state.profile.postgres) return unsupportedStatement(state, first, 'REPLACE is not supported by the PostgreSQL adapter')
+    fail(state, 'dialect_ambiguous_syntax', 'REPLACE INTO is MySQL-specific', first.line)
+  }
+  return unsupportedStatement(state, first, state.profile.postgres ? 'SQL statement shape ' + upper + ' is not supported by the PostgreSQL adapter' : 'SQL statement shape ' + upper + ' is not supported by the generic SQL subset')
+}
+
+function parseGenericTokens(tokens: readonly SqlToken[], known: ReadonlyMap<string, ReadonlySet<string>>, profile: SqlDialectProfile = GENERIC_PROFILE): ParsedSql {
+  const state: ParseState = { known, refs: [], issues: [], selectAliases: new Set(), profile, cteTables: new Map(), ctePhysicalTables: [] }
   if (tokens.length === 0) return { kind: 'other', tables: [], refs: [], issues: [] }
   try {
     preScan(tokens, state)
-    const first = tokens[0]!
-    if (first.kind !== 'word') fail(state, 'sql_syntax_error', 'unsupported statement start ' + first.value, first.line)
-    const upper = first.upper
-    if (upper === 'WITH') return unsupportedStatement(state, first, 'WITH common table expressions are not supported by the generic SQL subset')
-    if (upper === 'SELECT') {
-      const tables = parseSelect(tokens, state)
-      return { kind: 'dml', type: 'SELECT', tables, refs: state.refs, issues: state.issues }
-    }
-    if (upper === 'INSERT') {
-      const tables = parseInsert(tokens, state)
-      return { kind: 'dml', type: 'INSERT', tables, refs: state.refs, issues: state.issues }
-    }
-    if (upper === 'UPDATE') {
-      const tables = parseUpdate(tokens, state)
-      return { kind: 'dml', type: 'UPDATE', tables, refs: state.refs, issues: state.issues }
-    }
-    if (upper === 'DELETE') {
-      const tables = parseDelete(tokens, state)
-      return { kind: 'dml', type: 'DELETE', tables, refs: state.refs, issues: state.issues }
-    }
-    if (upper === 'TRUNCATE') {
-      const tables = parseTruncate(tokens, state)
-      return { kind: 'dml', type: 'TRUNCATE', tables, refs: state.refs, issues: state.issues }
-    }
-    if (upper === 'CREATE') return parseCreate(tokens, state)
-    if (upper === 'ALTER') {
-      if (!isWord(tokens[1], 'TABLE')) return unsupportedStatement(state, first, 'ALTER statement is not supported by the generic SQL subset')
-      return parseAlterTable(tokens, state)
-    }
-    if (upper === 'REPLACE') fail(state, 'dialect_ambiguous_syntax', 'REPLACE INTO is MySQL-specific', first.line)
-    return unsupportedStatement(state, first, 'SQL statement shape ' + upper + ' is not supported by the generic SQL subset')
+    return parseStatementTokens(tokens, state)
   } catch (error) {
     if (error instanceof ParseAbort) return invalidResult(state)
     throw error
   }
 }
 
-export function parseGenericSql(sql: string, known: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ParsedSql {
+export interface SqlLexResult {
+  readonly tokens: readonly SqlToken[]
+  readonly issues: readonly SqlIssue[]
+}
+
+/**
+ * Shared entry for dialect adapters: strip a trailing statement terminator, lex with the
+ * adapter's own lexer, then run the profile-aware parser. Lexer issues become an invalid
+ * result with zero refs/tables so no guessed edge can escape.
+ */
+export function parseSqlWithProfile(
+  sql: string,
+  known: ReadonlyMap<string, ReadonlySet<string>>,
+  profile: SqlDialectProfile,
+  lex: (text: string) => SqlLexResult,
+): ParsedSql {
   const text = sql.replace(/;\s*$/, '')
-  const lexed = lexGeneric(text)
+  const lexed = lex(text)
   if (lexed.issues.length > 0) {
     const seen = new Set<string>()
     const issues: SqlIssue[] = []
@@ -1580,6 +2344,9 @@ export function parseGenericSql(sql: string, known: ReadonlyMap<string, Readonly
   if (!balancedParens(lexed.tokens)) {
     return { kind: 'invalid', tables: [], refs: [], issues: [{ kind: 'sql_syntax_error', detail: 'unbalanced parentheses', line: lexed.tokens[0]!.line }] }
   }
-  return parseGenericTokens(lexed.tokens, known)
+  return parseGenericTokens(lexed.tokens, known, profile)
 }
 
+export function parseGenericSql(sql: string, known: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ParsedSql {
+  return parseSqlWithProfile(sql, known, GENERIC_PROFILE, lexGeneric)
+}

@@ -122,7 +122,7 @@ describe('MyBatis statement databaseId dialect override', () => {
     expect(data.nodes.every(node => !node.id.startsWith('table:shop:') && !node.id.startsWith('column:shop:'))).toBe(true)
   })
 
-  it('maps databaseId postgresql/postgres to the postgres placeholder without producing edges in Phase A', () => {
+  it('maps databaseId postgresql/postgres to the postgres adapter within the XML database group', () => {
     const path = 'shop/mapper/UserMapper.xml'
     const data = extractMyBatisData([SHOP_SCHEMA, xmlSource(path, [
       '<?xml version="1.0"?>',
@@ -143,16 +143,12 @@ describe('MyBatis statement databaseId dialect override', () => {
       ['findPgShort', statements[1]!],
     ]
     for (const [symbol, statement] of variants) {
-      expect(refEdges(data, statement.id)).toEqual([])
-      expect(data.edges.some(edge => edge.source === statement.id)).toBe(false)
-      const statementGaps = data.gaps.filter(gap => gap.filePath === path && gap.symbol === symbol)
-      expect(statementGaps).toContainEqual(expect.objectContaining({
-        kind: 'unsupported_sql_dialect', database: 'shop', dialect: 'postgres',
-      }))
-      for (const gap of statementGaps) {
-        expect(gap.database).toBe('shop')
-        expect(gap.dialect).toBe('postgres')
+      expect(allRefTargets(data, statement.id)).toEqual(['column:shop:users.id', 'column:shop:users.name', 'table:shop:users'])
+      for (const edge of refEdges(data, statement.id)) {
+        expect(edge.kind).toBe('reads')
+        expect(edge.metadata).toMatchObject({ certainty: 'certain', database: 'shop', dialect: 'postgres' })
       }
+      expect(data.gaps.filter(gap => gap.filePath === path && gap.symbol === symbol && ['unsupported_sql_dialect', 'unsupported_sql_statement', 'sql_syntax_error'].includes(gap.kind))).toEqual([])
       expect(data.gaps.some(gap => gap.kind === 'unsupported_database_id' && gap.symbol === symbol)).toBe(false)
     }
     // The control statement still resolves through its own effective dialect.
@@ -161,9 +157,10 @@ describe('MyBatis statement databaseId dialect override', () => {
     for (const edge of refEdges(data, mysqlStatement.id)) {
       expect(edge.metadata).toMatchObject({ database: 'shop', dialect: 'mysql' })
     }
-    // The placeholder dialect never leaks into a database group or an edge.
-    expect(data.nodes.every(node => !node.id.includes('postgres'))).toBe(true)
-    expect(data.edges.every(edge => !JSON.stringify(edge.metadata ?? {}).includes('postgres'))).toBe(true)
+    // The dialect override does not move nodes out of the XML path's database group.
+    expect(data.nodes.some(node => node.id === 'table:shop:users')).toBe(true)
+    expect(data.nodes.some(node => node.id === 'column:shop:users.name')).toBe(true)
+    expect(data.edges.filter(edge => edge.metadata?.dialect === 'postgres').every(edge => edge.metadata?.database === 'shop')).toBe(true)
   })
 
   it('falls back to generic for unknown databaseId values and records the original value', () => {
@@ -299,10 +296,9 @@ describe('MyBatis statement databaseId dialect override', () => {
     const [mysqlVariant, pgVariant, plainVariant, oracleVariant] = statements
     expect(allRefTargets(data, mysqlVariant!.id)).toEqual(['column:shop:users.id', 'column:shop:users.name', 'table:shop:users'])
     for (const edge of refEdges(data, mysqlVariant!.id)) expect(edge.metadata).toMatchObject({ database: 'shop', dialect: 'mysql' })
-    expect(refEdges(data, pgVariant!.id)).toEqual([])
-    expect(data.gaps).toContainEqual(expect.objectContaining({
-      kind: 'unsupported_sql_dialect', line: 4, symbol: 'findUser', database: 'shop', dialect: 'postgres',
-    }))
+    expect(allRefTargets(data, pgVariant!.id)).toEqual(['column:shop:users.id', 'column:shop:users.name', 'table:shop:users'])
+    for (const edge of refEdges(data, pgVariant!.id)) expect(edge.metadata).toMatchObject({ certainty: 'certain', database: 'shop', dialect: 'postgres' })
+    expect(data.gaps.some(gap => gap.kind === 'unsupported_sql_dialect')).toBe(false)
     expect(allRefTargets(data, plainVariant!.id)).toEqual(['column:shop:users.id', 'table:shop:users'])
     for (const edge of refEdges(data, plainVariant!.id)) expect(edge.metadata).toMatchObject({ database: 'shop', dialect: 'mysql' })
     expect(allRefTargets(data, oracleVariant!.id)).toEqual(['column:shop:users.id', 'table:shop:users'])
