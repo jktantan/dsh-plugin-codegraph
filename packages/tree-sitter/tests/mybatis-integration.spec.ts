@@ -114,7 +114,10 @@ async function indexedProject() {
   const ctx = new Context()
   await ctx.plugin(Structgraph)
   await ctx.plugin(LocalFileSystem, {})
-  await ctx.plugin(StructgraphTreeSitter, { watch: false })
+  await ctx.plugin(StructgraphTreeSitter, {
+    watch: false,
+    sqlDatabases: [{ database: 'mysql', dialect: 'mysql', include: ['**'] }],
+  })
   const report = await ctx.structgraph.index(root)
   const StructgraphSqlite = await import('../../sqlite/src/index.ts')
   await ctx.plugin(StructgraphSqlite)
@@ -132,6 +135,7 @@ describe('MyBatis data graph end-to-end', () => {
     expect(mapping.tables).toHaveLength(1)
     const table = mapping.tables[0]!
     expect(table.table).toBe('t_order')
+    expect(table.tableId).toBe('table:mysql:t_order')
     expect(table.entities).toEqual([
       expect.objectContaining({ entityName: 'Order', source: 'annotation', filePath: 'src/main/java/com/shop/order/Order.java' }),
     ])

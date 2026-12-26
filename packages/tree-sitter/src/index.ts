@@ -935,6 +935,7 @@ async function runIndex(
   const paths = graphPaths(projectRoot)
   const job: GraphBuildJob = {
     projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues, auxiliarySources,
+    sqlConfig: { rules: config.sqlDatabases, defaultDatabase: config.defaultDatabase },
   }
   let counts: GraphBuildCounts
   if (files.length >= GRAPH_WORKER_MIN_FILES) {

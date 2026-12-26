@@ -2,6 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type { GraphNode } from '../src/resolve.ts'
 import { extractMyBatisData } from '../src/mybatis.ts'
 import { splitSqlStatements, tokenizeSql } from '../src/mybatis-sql.ts'
+import type { SqlDatabaseConfig } from '../src/sql-config.ts'
+
+const MYSQL_TEST_CONFIG: SqlDatabaseConfig = {
+  rules: [{ database: 'mysql', dialect: 'mysql', include: ['**'] }],
+  defaultDatabase: 'default',
+}
 
 function codeNode(path: string, kind: string, name: string, line = 1, extra: Partial<GraphNode> = {}): GraphNode {
   return {
@@ -94,18 +100,18 @@ function existingNodes(): GraphNode[] {
 
 describe('MyBatis data layer', () => {
   it('merges DDL migrations into one logical table and extracts columns', () => {
-    const data = extractMyBatisData([schemaSql], [], 123)
+    const data = extractMyBatisData([schemaSql], [], 123, MYSQL_TEST_CONFIG)
     const tables = data.nodes.filter(node => node.kind === 'table')
     expect(tables).toHaveLength(1)
     expect(tables[0]?.qualifiedName).toBe('t_order')
     const columns = data.nodes.filter(node => node.kind === 'column').map(node => node.name).sort()
     expect(columns).toEqual(['amount', 'id', 'order_status', 'remark'])
-    expect(data.edges.filter(edge => edge.kind === 'defines').map(edge => edge.target).sort()).toEqual(['column:t_order.amount', 'column:t_order.id', 'column:t_order.order_status', 'column:t_order.remark'])
+    expect(data.edges.filter(edge => edge.kind === 'defines').map(edge => edge.target).sort()).toEqual(['column:mysql:t_order.amount', 'column:mysql:t_order.id', 'column:mysql:t_order.order_status', 'column:mysql:t_order.remark'])
     expect(data.nodes.every(node => node.updatedAt === 123)).toBe(true)
   })
 
   it('extracts XML statements, includes, dynamic certainty and resultMap/annotation/convention mappings', () => {
-    const data = extractMyBatisData([sampleJava, orderEntity, schemaSql, mapperXml], existingNodes(), 42)
+    const data = extractMyBatisData([sampleJava, orderEntity, schemaSql, mapperXml], existingNodes(), 42, MYSQL_TEST_CONFIG)
     const statements = data.nodes.filter(node => node.kind === 'statement')
     const qualified = statements.map(node => node.qualifiedName).sort()
     expect(qualified).toEqual([
@@ -118,20 +124,20 @@ describe('MyBatis data layer', () => {
     const xmlFind = statements.find(node => node.filePath === mapperXml.path && node.name === 'findById')!
     const methodFind = `${sampleJava.path}:4:0`
     expect(data.edges.some(edge => edge.source === methodFind && edge.target === xmlFind.id && edge.kind === 'calls')).toBe(true)
-    const xmlEdge = (col: string) => data.edges.find(edge => edge.source === xmlFind.id && edge.target === `column:t_order.${col}` && edge.kind === 'reads')
+    const xmlEdge = (col: string) => data.edges.find(edge => edge.source === xmlFind.id && edge.target === `column:mysql:t_order.${col}` && edge.kind === 'reads')
     expect(xmlEdge('id')?.metadata?.certainty).toBe('certain')
     expect(xmlEdge('order_status')?.metadata?.certainty).toBe('certain')
     expect(xmlEdge('amount')?.metadata?.certainty).toBe('certain')
     const dynamic = statements.find(node => node.name === 'searchByStatus')!
-    const statusEdge = data.edges.find(edge => edge.source === dynamic.id && edge.target === 'column:t_order.order_status')
+    const statusEdge = data.edges.find(edge => edge.source === dynamic.id && edge.target === 'column:mysql:t_order.order_status')
     expect(statusEdge?.kind).toBe('reads')
     expect(statusEdge?.metadata?.certainty).toBe('possible')
     const updateStmt = statements.find(node => node.filePath === mapperXml.path && node.name === 'updateStatus')!
-    expect(data.edges.some(edge => edge.source === updateStmt.id && edge.target === 'column:t_order.order_status' && edge.kind === 'writes')).toBe(true)
-    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:t_order.order_status' && edge.kind === 'maps')).toBe(true)
-    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:t_order.order_status' && edge.kind === 'maps' && edge.metadata?.source === 'resultMap')).toBe(true)
-    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:8:0` && edge.target === 'column:t_order.amount' && edge.kind === 'maps' && edge.metadata?.source === 'convention')).toBe(true)
-    expect(data.nodes.some(node => node.qualifiedName === 'column:t_order.ghost')).toBe(true)
+    expect(data.edges.some(edge => edge.source === updateStmt.id && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'writes')).toBe(true)
+    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'maps')).toBe(true)
+    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'maps' && edge.metadata?.source === 'resultMap')).toBe(true)
+    expect(data.edges.some(edge => edge.source === `${orderEntityPath}:8:0` && edge.target === 'column:mysql:t_order.amount' && edge.kind === 'maps' && edge.metadata?.source === 'convention')).toBe(true)
+    expect(data.nodes.some(node => node.qualifiedName === 'column:mysql:t_order.ghost')).toBe(true)
   })
 
   it('records gaps for constant annotation SQL, dynamic table names and broken SQL instead of guessing', () => {
@@ -148,14 +154,14 @@ describe('MyBatis data layer', () => {
       '</mapper>',
     ].join('\n') }
     const broken = { path: 'db/broken.sql', language: 'sql', text: 'CREATE TABLE broken ( id bigint' }
-    const data = extractMyBatisData([constant, dynamicMapper, broken], [codeNode('src/ConstMapper.java', 'method', 'countAll', 3, { qualifiedName: 'src/ConstMapper.java::ConstMapper.countAll' })], 1)
+    const data = extractMyBatisData([constant, dynamicMapper, broken], [codeNode('src/ConstMapper.java', 'method', 'countAll', 3, { qualifiedName: 'src/ConstMapper.java::ConstMapper.countAll' })], 1, MYSQL_TEST_CONFIG)
     expect(data.gaps.some(gap => gap.kind === 'annotation_sql_constant' && gap.filePath === 'src/ConstMapper.java')).toBe(true)
     expect(data.gaps.some(gap => gap.kind === 'dynamic_table_name' && gap.filePath === 'resources/DynMapper.xml')).toBe(true)
     expect(data.gaps.some(gap => gap.filePath === 'db/broken.sql' && (gap.kind === 'sql_syntax_error' || gap.kind === 'sql_parse_error'))).toBe(true)
     const byTable = data.nodes.find(node => node.kind === 'statement' && node.name === 'byTable')!
     expect(data.edges.filter(edge => edge.source === byTable.id && (edge.kind === 'reads' || edge.kind === 'writes') && edge.target.startsWith('table:'))).toEqual([])
     const byStatus = data.nodes.find(node => node.kind === 'statement' && node.name === 'byStatus')!
-    expect(data.edges.find(edge => edge.source === byStatus.id && edge.target === 'column:t_order.order_status')?.metadata?.certainty).toBe('possible')
+    expect(data.edges.find(edge => edge.source === byStatus.id && edge.target === 'column:mysql:t_order.order_status')?.metadata?.certainty).toBe('possible')
   })
 
   it('recognizes lambda Wrapper reads and writes inside a Java method', () => {
@@ -181,16 +187,16 @@ describe('MyBatis data layer', () => {
       codeNode(servicePath, 'method', 'listActive', 4, { qualifiedName: `${servicePath}::OrderService.listActive` }),
       codeNode(servicePath, 'method', 'finish', 9, { qualifiedName: `${servicePath}::OrderService.finish` }),
     ])
-    const data = extractMyBatisData([service, orderEntity, schemaSql, sampleJava], existing, 5)
+    const data = extractMyBatisData([service, orderEntity, schemaSql, sampleJava], existing, 5, MYSQL_TEST_CONFIG)
     const wrappers = data.nodes.filter(node => node.kind === 'statement' && node.name.includes('#wrapper'))
     expect(wrappers.length).toBe(2)
     const read = wrappers.find(node => node.qualifiedName.endsWith('listActive#wrapper'))!
     expect(read.qualifiedName).toBe('com.shop.order.OrderService.listActive#wrapper')
-    expect(data.edges.some(edge => edge.source === read.id && edge.target === 'column:t_order.order_status' && edge.kind === 'reads')).toBe(true)
+    expect(data.edges.some(edge => edge.source === read.id && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'reads')).toBe(true)
     expect(data.edges.some(edge => edge.source === `${servicePath}:4:0` && edge.target === read.id && edge.kind === 'calls')).toBe(true)
     const write = wrappers.find(node => node.qualifiedName.endsWith('finish#wrapper'))!
-    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:t_order.order_status' && edge.kind === 'writes')).toBe(true)
-    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:t_order.id' && edge.kind === 'reads')).toBe(true)
+    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'writes')).toBe(true)
+    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:mysql:t_order.id' && edge.kind === 'reads')).toBe(true)
   })
 
   it('keeps SQL columns after #{parameter} placeholders in annotations and standalone SQL files', () => {
@@ -203,9 +209,9 @@ describe('MyBatis data layer', () => {
       '  int updateRemark(Long id, String remark, String orderStatus);',
       '}',
     ].join('\n') }
-    const data = extractMyBatisData([paramMapper, schemaSql], [], 1)
+    const data = extractMyBatisData([paramMapper, schemaSql], [], 1, MYSQL_TEST_CONFIG)
     const statement = data.nodes.find(node => node.kind === 'statement')!
-    const target = (column: string) => data.edges.find(edge => edge.source === statement.id && edge.target === 'column:t_order.' + column)
+    const target = (column: string) => data.edges.find(edge => edge.source === statement.id && edge.target === 'column:mysql:t_order.' + column)
     expect(target('remark')?.kind).toBe('writes')
     expect(target('id')?.kind).toBe('reads')
     expect(target('order_status')?.kind).toBe('reads')
@@ -231,7 +237,7 @@ describe('MyBatis data layer', () => {
       codeNode(callerPath, 'method', 'viaGeneric', 5, { qualifiedName: `${callerPath}::ReportService.viaGeneric` }),
       codeNode(callerPath, 'method', 'viaDirect', 8, { qualifiedName: `${callerPath}::ReportService.viaDirect` }),
     ])
-    const data = extractMyBatisData([caller, sampleJava, orderEntity, schemaSql], existing, 1)
+    const data = extractMyBatisData([caller, sampleJava, orderEntity, schemaSql], existing, 1, MYSQL_TEST_CONFIG)
     const target = `${sampleJava.path}:6:0`
     const callFrom = (path: string) => data.edges.find(edge => edge.source === path && edge.target === target && edge.kind === 'calls')
     expect(callFrom(`${callerPath}:5:0`)).toBeUndefined()
@@ -261,14 +267,14 @@ describe('MyBatis data layer', () => {
       codeNode(servicePath, 'method', 'listActive', 4, { qualifiedName: `${servicePath}::WrapperService.listActive` }),
       codeNode(servicePath, 'method', 'finish', 9, { qualifiedName: `${servicePath}::WrapperService.finish` }),
     ])
-    const data = extractMyBatisData([service, orderEntity, schemaSql, sampleJava], existing, 5)
+    const data = extractMyBatisData([service, orderEntity, schemaSql, sampleJava], existing, 5, MYSQL_TEST_CONFIG)
     const wrappers = data.nodes.filter(node => node.kind === 'statement' && node.name.includes('#wrapper'))
     expect(wrappers).toHaveLength(2)
     const read = wrappers.find(node => node.qualifiedName.endsWith('listActive#wrapper'))!
-    expect(data.edges.some(edge => edge.source === read.id && edge.target === 'column:t_order.order_status' && edge.kind === 'reads')).toBe(true)
+    expect(data.edges.some(edge => edge.source === read.id && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'reads')).toBe(true)
     const write = wrappers.find(node => node.qualifiedName.endsWith('finish#wrapper'))!
-    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:t_order.order_status' && edge.kind === 'writes')).toBe(true)
-    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:t_order.id' && edge.kind === 'reads')).toBe(true)
+    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'writes')).toBe(true)
+    expect(data.edges.some(edge => edge.source === write.id && edge.target === 'column:mysql:t_order.id' && edge.kind === 'reads')).toBe(true)
   })
 
   it('retires dropped and renamed DDL columns so only the final schema stays declared', () => {
@@ -278,7 +284,7 @@ describe('MyBatis data layer', () => {
       'ALTER TABLE t_order CHANGE COLUMN old_name new_name varchar(32);',
       'ALTER TABLE t_order ADD COLUMN added_col varchar(32);',
     ].join('\n') }
-    const data = extractMyBatisData([migrations], [], 1)
+    const data = extractMyBatisData([migrations], [], 1, MYSQL_TEST_CONFIG)
     const columns = data.nodes.filter(node => node.kind === 'column')
     expect(columns.map(node => node.name).sort()).toEqual(['added_col', 'id', 'keep_me', 'new_name'])
     expect(columns.every(node => node.decorators.includes('ddl'))).toBe(true)
@@ -291,7 +297,7 @@ describe('MyBatis data layer', () => {
       '  List<Long> findIds(Long id);',
       '}',
     ].join('\n') }
-    const data = extractMyBatisData([scriptMapper, schemaSql], [codeNode('src/ScriptMapper.java', 'method', 'findIds', 3, { qualifiedName: 'src/ScriptMapper.java::ScriptMapper.findIds' })], 1)
+    const data = extractMyBatisData([scriptMapper, schemaSql], [codeNode('src/ScriptMapper.java', 'method', 'findIds', 3, { qualifiedName: 'src/ScriptMapper.java::ScriptMapper.findIds' })], 1, MYSQL_TEST_CONFIG)
     const statement = data.nodes.find(node => node.kind === 'statement')!
     expect(statement.name).toBe('findIds')
     expect(data.edges.some(edge => edge.source === 'src/ScriptMapper.java:3:0' && edge.target === statement.id && edge.kind === 'calls')).toBe(true)
@@ -318,10 +324,10 @@ describe('MyBatis data layer', () => {
       codeNode(entityPath, 'field', 'id', 8, { qualifiedName: `${entityPath}::Inventory.id` }),
       codeNode(entityPath, 'field', 'status', 10, { qualifiedName: `${entityPath}::Inventory.status` }),
     ]
-    const data = extractMyBatisData([entity, schemaSql], existing, 1)
+    const data = extractMyBatisData([entity, schemaSql], existing, 1, MYSQL_TEST_CONFIG)
     const mappedFields = data.edges.filter(edge => edge.kind === 'maps' && edge.provenance === 'mybatis-mapping').map(edge => edge.source)
     expect(mappedFields.sort()).toEqual([`${entityPath}:10:0`, `${entityPath}:8:0`, `${entityPath}:3:0`].sort())
-    expect(data.nodes.some(node => node.id === 'column:t_order.serial_version_uid' || node.id === 'column:t_order.cache_only' || node.id === 'column:t_order.shared_scratch')).toBe(false)
+    expect(data.nodes.some(node => node.id === 'column:mysql:t_order.serial_version_uid' || node.id === 'column:mysql:t_order.cache_only' || node.id === 'column:mysql:t_order.shared_scratch')).toBe(false)
   })
 
   it('records explicit gaps for unterminated SQL literals and unsupported standalone statements', () => {
@@ -330,13 +336,13 @@ describe('MyBatis data layer', () => {
       'CREATE VIEW v_order AS SELECT id FROM t_order;',
       'SET NAMES utf8mb4;',
     ].join('\n') }
-    const data = extractMyBatisData([malformed, unsupported, schemaSql], [], 1)
+    const data = extractMyBatisData([malformed, unsupported, schemaSql], [], 1, MYSQL_TEST_CONFIG)
     expect(data.gaps).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'sql_syntax_error', filePath: 'db/V2__broken_literal.sql', line: 1 }),
       expect.objectContaining({ kind: 'unsupported_sql_statement', filePath: 'db/V3__views_and_session.sql', line: 1 }),
       expect.objectContaining({ kind: 'unsupported_sql_statement', filePath: 'db/V3__views_and_session.sql', line: 2 }),
     ]))
     expect(data.nodes.some(node => node.kind === 'statement' && (node.filePath === malformed.path || node.filePath === unsupported.path))).toBe(false)
-    expect(data.edges.some(edge => edge.kind === 'reads' && edge.target === 'column:t_order.remark')).toBe(false)
+    expect(data.edges.some(edge => edge.kind === 'reads' && edge.target === 'column:mysql:t_order.remark')).toBe(false)
   })
 })

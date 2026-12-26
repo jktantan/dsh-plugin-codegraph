@@ -8,6 +8,8 @@ import type { ParsedMapperXml, XmlResultMap } from './mybatis-xml.ts'
 import { parseSql, splitSqlStatements, tokenizeSql, snakeCase, canonicalSqlName } from './mybatis-sql.ts'
 import { scanJavaFile, annotationString, annotationBoolean } from './mybatis-java.ts'
 import type { JavaAnnotation, JavaClass, JavaFileInfo, JToken } from './mybatis-java.ts'
+import { DEFAULT_SQL_CONFIG, resolveSqlSource } from './sql-config.ts'
+import type { SqlDatabaseConfig, SqlDialect } from './sql-config.ts'
 
 export interface MyBatisSource {
   readonly path: string
@@ -21,6 +23,8 @@ export interface MyBatisGap {
   readonly detail: string
   readonly line?: number
   readonly symbol?: string
+  readonly database: string
+  readonly dialect: SqlDialect
 }
 
 export interface MyBatisData {
@@ -64,6 +68,8 @@ interface PendingStatement {
   readonly possibleLines: ReadonlySet<number>
   readonly methodIds: readonly string[]
   readonly origin: Origin
+  readonly database: string
+  readonly dialect: SqlDialect
   readonly dynamicScript?: boolean
 }
 
@@ -151,14 +157,27 @@ interface WrapperCall {
   readonly line: number
 }
 
-export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number): MyBatisData {
+export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number, sqlConfig?: SqlDatabaseConfig): MyBatisData {
+  const config = sqlConfig ?? DEFAULT_SQL_CONFIG
+  const resolvedSources = new Map<string, ReturnType<typeof resolveSqlSource>>()
+  function resolveSource(path: string): ReturnType<typeof resolveSqlSource> {
+    let resolved = resolvedSources.get(path)
+    if (resolved === undefined) {
+      resolved = resolveSqlSource(path, config)
+      resolvedSources.set(path, resolved)
+    }
+    return resolved
+  }
+  function tableKey(database: string, table: string): string { return database + '\u0000' + table }
+  function tableId(database: string, table: string): string { return 'table:' + database + ':' + table }
+  function columnId(database: string, table: string, column: string): string { return 'column:' + database + ':' + table + '.' + column }
   const nodes: GraphNode[] = []
   const nodeById = new Map<string, GraphNode>()
   const edges: GraphEdge[] = []
   const gaps: MyBatisGap[] = []
   const colKeySet = new Map<string, Set<string>>()
   const ddlColumns = new Map<string, Set<string>>()
-  const retiredColumns = new Map<string, { table: string; column: string }>()
+  const retiredColumns = new Map<string, { database: string; table: string; column: string }>()
   const pendingStatements: PendingStatement[] = []
   const resultMapOwners: { xml: ParsedMapperXml; map: XmlResultMap }[] = []
 
@@ -186,13 +205,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     edges.push(edge)
   }
 
-  function ensureTable(table: string, origin: Origin): void {
-    if (table === '' || nodeById.has('table:' + table)) return
-    addNode(node('table:' + table, 'table', table, table, origin, origin.line, now))
+  function ensureTable(database: string, table: string, origin: Origin): void {
+    const id = tableId(database, table)
+    if (table === '' || nodeById.has(id)) return
+    addNode(node(id, 'table', table, table, origin, origin.line, now))
   }
 
-  function setColumnDdl(table: string, column: string, declared: boolean): void {
-    const id = 'column:' + table + '.' + column
+  function setColumnDdl(database: string, table: string, column: string, declared: boolean): void {
+    const id = columnId(database, table, column)
     if (declared) retiredColumns.delete(id)
     const existing = nodeById.get(id)
     if (existing === undefined) return
@@ -205,73 +225,76 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     nodeById.set(id, updated)
   }
 
-  function ensureColumn(table: string, column: string, origin: Origin, ddl = false): void {
-    ensureTable(table, origin)
-    let cols = colKeySet.get(table)
-    if (cols === undefined) { cols = new Set(); colKeySet.set(table, cols) }
+  function ensureColumn(database: string, table: string, column: string, origin: Origin, ddl = false): void {
+    ensureTable(database, table, origin)
+    const key = tableKey(database, table)
+    let cols = colKeySet.get(key)
+    if (cols === undefined) { cols = new Set(); colKeySet.set(key, cols) }
     cols.add(column)
-    const id = 'column:' + table + '.' + column
+    const id = columnId(database, table, column)
     if (ddl) {
       retiredColumns.delete(id)
-      let ddlCols = ddlColumns.get(table)
-      if (ddlCols === undefined) { ddlCols = new Set(); ddlColumns.set(table, ddlCols) }
+      let ddlCols = ddlColumns.get(key)
+      if (ddlCols === undefined) { ddlCols = new Set(); ddlColumns.set(key, ddlCols) }
       ddlCols.add(column)
     }
     if (!nodeById.has(id)) {
       // The `ddl` decorator records that the column was declared by SQL DDL, not merely named by
       // a query or entity mapping; mapping diagnostics use it to tell a missing DDL column apart.
       addNode(node(id, 'column', column, id, origin, origin.line, now, ddl ? { decorators: ['ddl'] } : undefined))
-      addEdge({ source: 'table:' + table, target: id, kind: 'defines', line: origin.line, provenance: 'mybatis' })
+      addEdge({ source: tableId(database, table), target: id, kind: 'defines', line: origin.line, provenance: 'mybatis', metadata: { database } })
     } else if (ddl) {
-      setColumnDdl(table, column, true)
+      setColumnDdl(database, table, column, true)
     }
   }
 
   // ----- Phase 1: SQL files -------------------------------------------------
   const sqlSources = sources.filter(s => s.language === 'sql' || s.path.toLowerCase().endsWith('.sql'))
 
-  function recordSqlIssues(issues: readonly { kind: string; detail: string; line?: number }[], baseLine: number, origin: Origin, symbol?: string): void {
+  function recordSqlIssues(issues: readonly { kind: string; detail: string; line?: number }[], baseLine: number, origin: Origin, database: string, dialect: SqlDialect, symbol?: string): void {
     for (const issue of issues) {
-      gaps.push({ kind: issue.kind, detail: issue.detail, filePath: origin.filePath, line: baseLine + (issue.line ?? 1) - 1, ...symbol === undefined ? {} : { symbol } })
+      gaps.push({ kind: issue.kind, detail: issue.detail, filePath: origin.filePath, line: baseLine + (issue.line ?? 1) - 1, ...symbol === undefined ? {} : { symbol }, database, dialect })
     }
   }
 
   for (const source of sqlSources) {
-    const segments = splitSqlStatements(source.text, 'mysql')
+    const { database, dialect } = resolveSource(source.path)
+    const segments = splitSqlStatements(source.text, dialect)
     let sqlOrdinal = 0
     for (const segment of segments) {
       const trimmed = segment.text.trim()
       if (trimmed === '') continue
-      const parsed = parseSql(segment.text, { dialect: 'mysql' })
+      const parsed = parseSql(segment.text, { dialect })
       const origin: Origin = { filePath: source.path, language: source.language, line: segment.startLine }
       if (parsed.kind === 'ddl' && parsed.ddl !== undefined) {
         const table = parsed.ddl.table
-        ensureTable(table, origin)
+        ensureTable(database, table, origin)
+        const key = tableKey(database, table)
         for (const action of parsed.ddl.actions) {
           if (action.kind === 'add' || action.kind === 'modify') {
-            ensureColumn(table, action.column, origin, true)
+            ensureColumn(database, table, action.column, origin, true)
           } else if (action.kind === 'change') {
-            const ddlCols = ddlColumns.get(table)
+            const ddlCols = ddlColumns.get(key)
             if (action.newColumn !== undefined) {
-              ensureColumn(table, action.newColumn, origin, true)
+              ensureColumn(database, table, action.newColumn, origin, true)
               if (action.column !== action.newColumn) {
                 ddlCols?.delete(action.column)
-                setColumnDdl(table, action.column, false)
-                retiredColumns.set('column:' + table + '.' + action.column, { table, column: action.column })
+                setColumnDdl(database, table, action.column, false)
+                retiredColumns.set(columnId(database, table, action.column), { database, table, column: action.column })
               }
-            } else ensureColumn(table, action.column, origin, true)
+            } else ensureColumn(database, table, action.column, origin, true)
           } else if (action.kind === 'drop') {
-            ddlColumns.get(table)?.delete(action.column)
-            setColumnDdl(table, action.column, false)
-            retiredColumns.set('column:' + table + '.' + action.column, { table, column: action.column })
+            ddlColumns.get(key)?.delete(action.column)
+            setColumnDdl(database, table, action.column, false)
+            retiredColumns.set(columnId(database, table, action.column), { database, table, column: action.column })
           }
         }
-        if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, segment.startLine, origin)
+        if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, segment.startLine, origin, database, dialect)
         continue
       }
       if (parsed.kind === 'invalid') {
-        if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, segment.startLine, origin)
-        else gaps.push({ kind: 'sql_syntax_error', detail: 'SQL statement could not be parsed', filePath: source.path, line: segment.startLine })
+        if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, segment.startLine, origin, database, dialect)
+        else gaps.push({ kind: 'sql_syntax_error', detail: 'SQL statement could not be parsed', filePath: source.path, line: segment.startLine, database, dialect })
         continue
       }
       if (parsed.kind === 'dml') {
@@ -280,14 +303,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         pendingStatements.push({
           id, name: 'sql:' + sqlOrdinal, qualifiedName: source.path + '#sql:' + sqlOrdinal,
           filePath: source.path, language: source.language, line: segment.startLine, endLine: segment.startLine + segment.text.split('\n').length - 1,
-          signature: parsed.type ?? null, sql: segment.text, possibleLines: new Set(), methodIds: [], origin,
+          signature: parsed.type ?? null, sql: segment.text, possibleLines: new Set(), methodIds: [], origin, database, dialect,
         })
         continue
       }
       // Standalone files also carry views, session directives and migration control statements. They
       // are outside the v1 data model, so report them rather than silently dropping or guessing at them.
-      if (parsed.kind === 'other' && tokenizeSql(segment.text, 'mysql').length > 0) {
-        gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: source.path, line: segment.startLine })
+      if (parsed.kind === 'other' && tokenizeSql(segment.text, dialect).length > 0) {
+        gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: source.path, line: segment.startLine, database, dialect })
       }
     }
   }
@@ -332,13 +355,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   function buildEntity(info: JavaFileInfo, cls: JavaClass, force: boolean): EntityInfo | null {
     const known = entitiesByFqn.get(cls.fqn)
     if (known !== undefined) return known
+    const { database, dialect } = resolveSource(info.path)
     const tableAnn = annotationByName(cls.annotations, 'TableName')
     const hasFieldAnn = cls.fields.some(f => annotationByName(f.annotations, 'TableField') !== undefined || annotationByName(f.annotations, 'TableId') !== undefined)
     if (tableAnn === undefined && !hasFieldAnn && !force) return null
     if (tableAnn !== undefined) {
       const parsed = annotationString(tableAnn)
       if (parsed.constant || parsed.value === null || parsed.value.trim() === '') {
-        gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name })
+        gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database, dialect })
         const unresolved: EntityInfo = { cls, javaPath: info.path, table: '', unresolvedTable: true, fields: new Map() }
         entitiesByFqn.set(cls.fqn, unresolved)
         entitiesBySimple.set(cls.name, unresolved)
@@ -347,7 +371,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     }
     const table = tableAnn !== undefined ? canonicalSqlName(annotationString(tableAnn).value ?? '') : snakeCase(cls.name)
     const origin: Origin = { filePath: info.path, language: 'java', line: cls.line }
-    ensureTable(table, origin)
+    ensureTable(database, table, origin)
     const fields = new Map<string, EntityField>()
     const entity: EntityInfo = { cls, javaPath: info.path, table, unresolvedTable: false, fields }
     entitiesByFqn.set(cls.fqn, entity)
@@ -362,7 +386,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       if (explicitAnn !== undefined) {
         const parsed = annotationString(explicitAnn)
         if (parsed.constant) {
-          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name })
+          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name, database, dialect })
           fields.set(field.name, { fieldName: field.name, column: null, source: 'annotation', fieldNodeId: null, line: field.line })
           continue
         }
@@ -372,15 +396,15 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         } else column = snakeCase(field.name)
       } else column = snakeCase(field.name)
       const fieldNode = existingFieldNode(info, cls, field.name, field.line)
-      ensureColumn(table, column, origin)
+      ensureColumn(database, table, column, origin)
       fields.set(field.name, { fieldName: field.name, column, source, fieldNodeId: fieldNode?.id ?? null, line: field.line })
       if (fieldNode !== undefined) {
-        addEdge({ source: fieldNode.id, target: 'column:' + table + '.' + column, kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source } })
+        addEdge({ source: fieldNode.id, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source, database } })
       }
     }
     const classNode = existingClassNode(info, cls)
     if (classNode !== undefined) {
-      addEdge({ source: classNode.id, target: 'table:' + table, kind: 'maps', line: cls.line, provenance: 'mybatis-mapping', metadata: { source: tableAnn !== undefined ? 'annotation' : 'convention' } })
+      addEdge({ source: classNode.id, target: tableId(database, table), kind: 'maps', line: cls.line, provenance: 'mybatis-mapping', metadata: { source: tableAnn !== undefined ? 'annotation' : 'convention', database } })
     }
     return entity
   }
@@ -396,9 +420,10 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     if (!/<mapper\b/.test(source.text)) continue
     const xml = parseMapperXml(source.path, source.text)
     xmlMappers.push(xml)
+    const { database, dialect } = resolveSource(xml.path)
     for (const gap of xml.gaps) {
       if (gap.kind === 'dynamic_sql') continue
-      gaps.push({ kind: gap.kind, detail: gap.detail, filePath: xml.path, line: gap.line, ...gap.symbol === undefined ? {} : { symbol: gap.symbol } })
+      gaps.push({ kind: gap.kind, detail: gap.detail, filePath: xml.path, line: gap.line, ...gap.symbol === undefined ? {} : { symbol: gap.symbol }, database, dialect })
     }
     for (const map of xml.resultMaps) resultMapOwners.push({ xml, map })
   }
@@ -413,15 +438,16 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   function mappingChain(xml: ParsedMapperXml, map: XmlResultMap, seen: Set<string>): { column: string; property: string; line: number; owner: string }[] {
+    const { database, dialect } = resolveSource(xml.path)
     if (seen.has(map.id)) {
-      gaps.push({ kind: 'result_map_cycle', detail: 'resultMap extends cycle at ' + map.id, filePath: xml.path, line: map.line, symbol: map.id })
+      gaps.push({ kind: 'result_map_cycle', detail: 'resultMap extends cycle at ' + map.id, filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       return []
     }
     seen.add(map.id)
     const out: { column: string; property: string; line: number; owner: string }[] = []
     if (map.extendsId !== undefined && map.extendsId !== '') {
       const parent = xml.resultMaps.find(m => m.id === map.extendsId)
-      if (parent === undefined) gaps.push({ kind: 'result_map_extends_missing', detail: 'resultMap ' + map.id + ' extends unknown ' + map.extendsId, filePath: xml.path, line: map.line, symbol: map.id })
+      if (parent === undefined) gaps.push({ kind: 'result_map_extends_missing', detail: 'resultMap ' + map.id + ' extends unknown ' + map.extendsId, filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       else out.push(...mappingChain(xml, parent, seen))
     }
     for (const mapping of map.mappings) out.push({ ...mapping, owner: map.id })
@@ -430,13 +456,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
 
   for (const owner of resultMapOwners) {
     const { xml, map } = owner
+    const { database, dialect } = resolveSource(xml.path)
     if (map.type === undefined || map.type === '') {
-      gaps.push({ kind: 'result_map_missing_type', detail: 'resultMap ' + map.id + ' has no type', filePath: xml.path, line: map.line, symbol: map.id })
+      gaps.push({ kind: 'result_map_missing_type', detail: 'resultMap ' + map.id + ' has no type', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
     }
     const entity = findEntityForType(map.type)
     if (entity === null) {
-      gaps.push({ kind: 'result_map_unknown_type', detail: 'resultMap type ' + map.type + ' has no scanned Java class', filePath: xml.path, line: map.line, symbol: map.id })
+      gaps.push({ kind: 'result_map_unknown_type', detail: 'resultMap type ' + map.type + ' has no scanned Java class', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
     }
     if (entity.unresolvedTable) continue
@@ -444,13 +471,13 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     for (const mapping of chain) {
       const field = entity.fields.get(mapping.property)
       if (field === undefined) {
-        gaps.push({ kind: 'result_map_unknown_property', detail: 'property ' + mapping.property + ' is not a field of ' + entity.cls.name, filePath: xml.path, line: mapping.line, symbol: map.id + '.' + mapping.property })
+        gaps.push({ kind: 'result_map_unknown_property', detail: 'property ' + mapping.property + ' is not a field of ' + entity.cls.name, filePath: xml.path, line: mapping.line, symbol: map.id + '.' + mapping.property, database, dialect })
         continue
       }
       if (field.fieldNodeId === null) continue
       const column = canonicalSqlName(mapping.column)
-      ensureColumn(entity.table, column, { filePath: entity.javaPath, language: 'java', line: entity.cls.line })
-      addEdge({ source: field.fieldNodeId, target: 'column:' + entity.table + '.' + column, kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: 'resultMap', resultMap: mapping.owner } })
+      ensureColumn(database, entity.table, column, { filePath: entity.javaPath, language: 'java', line: entity.cls.line })
+      addEdge({ source: field.fieldNodeId, target: columnId(database, entity.table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: 'resultMap', resultMap: mapping.owner, database } })
     }
   }
 
@@ -468,51 +495,53 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   for (const xml of xmlMappers) {
+    const { database, dialect } = resolveSource(xml.path)
     let index = 0
     for (const statement of xml.statements) {
       index++
       const id = 'statement:' + xml.path + '#xml:' + statement.id + ':' + index
       const method = findMapperMethod(xml.namespace, statement.id)
       if (method === undefined) {
-        gaps.push({ kind: 'missing_mapper_method', detail: 'no indexed method ' + xml.namespace + '.' + statement.id + ' for XML statement', filePath: xml.path, line: statement.line, symbol: statement.id })
+        gaps.push({ kind: 'missing_mapper_method', detail: 'no indexed method ' + xml.namespace + '.' + statement.id + ' for XML statement', filePath: xml.path, line: statement.line, symbol: statement.id, database, dialect })
       }
       const possible = statement.dynamic && statement.possibleLines.size > 0 ? statement.possibleLines : new Set<number>()
       pendingStatements.push({
         id, name: statement.id, qualifiedName: xml.namespace + '.' + statement.id,
         filePath: xml.path, language: 'xml', line: statement.line, endLine: statement.line + statement.sql.split('\n').length - 1,
         signature: statement.tag, sql: statement.sql, possibleLines: possible,
-        methodIds: method !== undefined ? [method.id] : [], origin: { filePath: xml.path, language: 'xml', line: statement.line },
+        methodIds: method !== undefined ? [method.id] : [], origin: { filePath: xml.path, language: 'xml', line: statement.line }, database, dialect,
       })
     }
   }
 
   // ----- Phase 4: Java SQL annotations --------------------------------------
   for (const info of javaInfos) {
+    const { database, dialect } = resolveSource(info.path)
     for (const cls of info.classes) {
       for (const method of cls.methods) {
         for (const annotation of method.annotations) {
           if (!SQL_ANNOTATIONS.has(annotation.name)) continue
           const parsed = annotationString(annotation)
           if (parsed.constant || parsed.value === null || parsed.value.trim() === '') {
-            gaps.push({ kind: 'annotation_sql_constant', detail: '@' + annotation.name + ' SQL is not a compile-time string literal', filePath: info.path, line: annotation.line, symbol: cls.name + '.' + method.name })
+            gaps.push({ kind: 'annotation_sql_constant', detail: '@' + annotation.name + ' SQL is not a compile-time string literal', filePath: info.path, line: annotation.line, symbol: cls.name + '.' + method.name, database, dialect })
             continue
           }
           const sql = parsed.value
           const dynamicScript = /<\s*script\b/i.test(sql)
           if (dynamicScript) {
-            gaps.push({ kind: 'annotation_sql_dynamic_script', detail: '@' + annotation.name + ' uses dynamic <script> SQL, not parsed in v1', filePath: info.path, line: annotation.line, symbol: cls.name + '.' + method.name })
+            gaps.push({ kind: 'annotation_sql_dynamic_script', detail: '@' + annotation.name + ' uses dynamic <script> SQL, not parsed in v1', filePath: info.path, line: annotation.line, symbol: cls.name + '.' + method.name, database, dialect })
           }
           const qualified = cls.fqn + '.' + method.name
           const methodNode = existingMethodNode(info, method.name, method.line)
           if (methodNode === undefined) {
-            gaps.push({ kind: 'missing_java_method', detail: 'no indexed method node for ' + qualified, filePath: info.path, line: method.line, symbol: method.name })
+            gaps.push({ kind: 'missing_java_method', detail: 'no indexed method node for ' + qualified, filePath: info.path, line: method.line, symbol: method.name, database, dialect })
           }
           const id = 'statement:' + info.path + '#annotation:' + annotation.name + ':' + cls.name + '.' + method.name + ':' + annotation.line
           pendingStatements.push({
             id, name: method.name, qualifiedName: qualified,
             filePath: info.path, language: 'java', line: annotation.line, endLine: method.endLine,
             signature: annotation.name, sql, possibleLines: new Set(), dynamicScript,
-            methodIds: methodNode !== undefined ? [methodNode.id] : [], origin: { filePath: info.path, language: 'java', line: annotation.line },
+            methodIds: methodNode !== undefined ? [methodNode.id] : [], origin: { filePath: info.path, language: 'java', line: annotation.line }, database, dialect,
           })
         }
       }
@@ -520,8 +549,13 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   // ----- Phase 5: materialize statements and parse their SQL ----------------
-  function knownColumnsFor(): ReadonlyMap<string, ReadonlySet<string>> {
-    return colKeySet
+  function knownColumnsFor(database: string): ReadonlyMap<string, ReadonlySet<string>> {
+    const known = new Map<string, ReadonlySet<string>>()
+    const prefix = database + '\u0000'
+    for (const [key, columns] of colKeySet) {
+      if (key.startsWith(prefix)) known.set(key.slice(prefix.length), columns)
+    }
+    return known
   }
 
   function recordStatementSql(item: PendingStatement): string {
@@ -534,28 +568,29 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       addEdge({ source: methodId, target: statementNode.id, kind: 'calls', line: item.line, provenance: 'mybatis', metadata: { source: item.language === 'xml' ? 'xml-statement' : 'annotation' } })
     }
     if (item.dynamicScript === true) return statementNode.id
-    const parsed = parseSql(item.sql, { dialect: 'mysql', known: knownColumnsFor() })
-    if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, item.line, item.origin, item.name)
+    const database = item.database
+    const dialect = item.dialect
+    const parsed = parseSql(item.sql, { dialect, known: knownColumnsFor(database) })
+    if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, item.line, item.origin, database, dialect, item.name)
     if (parsed.kind === 'invalid') return statementNode.id
     if (parsed.kind === 'other' && item.sql.trim() !== '') {
-      gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: item.filePath, line: item.line, symbol: item.name })
+      gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: item.filePath, line: item.line, symbol: item.name, database, dialect })
       return statementNode.id
     }
     if (parsed.kind !== 'dml' && parsed.kind !== 'ddl') return statementNode.id
     for (const ref of parsed.refs) {
+      const origin: Origin = { filePath: item.filePath, language: item.language, line: item.line }
       if (ref.target === 'table') {
         const table = ref.table
-        const origin: Origin = { filePath: item.filePath, language: item.language, line: item.line }
-        ensureTable(table, origin)
+        ensureTable(database, table, origin)
         const certainty = item.possibleLines.size > 0 && lineHasIdentifier(item.sql, item.possibleLines, table) ? 'possible' : 'certain'
-        addEdge({ source: statementNode.id, target: 'table:' + table, kind: ref.access, line: item.line, provenance: 'mybatis', metadata: { certainty } })
+        addEdge({ source: statementNode.id, target: tableId(database, table), kind: ref.access, line: item.line, provenance: 'mybatis', metadata: { certainty, database, dialect } })
       } else if (ref.target === 'column' && ref.column !== undefined) {
         const table = ref.table
         const column = ref.column
-        const origin: Origin = { filePath: item.filePath, language: item.language, line: item.line }
-        ensureColumn(table, column, origin)
+        ensureColumn(database, table, column, origin)
         const certainty = item.possibleLines.size > 0 && lineHasIdentifier(item.sql, item.possibleLines, column) ? 'possible' : 'certain'
-        addEdge({ source: statementNode.id, target: 'column:' + table + '.' + column, kind: ref.access, line: item.line, provenance: 'mybatis', metadata: { certainty } })
+        addEdge({ source: statementNode.id, target: columnId(database, table, column), kind: ref.access, line: item.line, provenance: 'mybatis', metadata: { certainty, database, dialect } })
       }
     }
     return statementNode.id
@@ -596,6 +631,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   for (const info of javaInfos) {
+    const { database, dialect } = resolveSource(info.path)
     const tokens = info.tokens
     for (const cls of info.classes) {
       for (const method of cls.methods) {
@@ -660,16 +696,16 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
           const id = 'statement:' + info.path + '#wrapper:' + cls.name + '.' + method.name + ':' + ordinal
           const origin: Origin = { filePath: info.path, language: 'java', line: decl.line }
           if (entity === null || entity.unresolvedTable) {
-            gaps.push({ kind: 'wrapper_unknown_table', detail: 'wrapper ' + decl.varName + ' has no resolvable entity table', filePath: info.path, line: decl.line, symbol: cls.name + '.' + method.name })
+            gaps.push({ kind: 'wrapper_unknown_table', detail: 'wrapper ' + decl.varName + ' has no resolvable entity table', filePath: info.path, line: decl.line, symbol: cls.name + '.' + method.name, database, dialect })
           }
           const statementNode = addNode(node(id, 'statement', ename, cls.fqn + '.' + method.name + (ordinal === 1 ? '#wrapper' : '#wrapper:' + ordinal), origin, method.endLine, now, { signature: decl.wrapperType }))
           const methodNode = existingMethodNode(info, method.name, method.line)
           if (methodNode !== undefined) addEdge({ source: methodNode.id, target: statementNode.id, kind: 'calls', line: decl.line, provenance: 'mybatis', metadata: { source: 'wrapper' } })
-          else gaps.push({ kind: 'missing_java_method', detail: 'no indexed method node for ' + cls.fqn + '.' + method.name, filePath: info.path, line: method.line, symbol: method.name })
+          else gaps.push({ kind: 'missing_java_method', detail: 'no indexed method node for ' + cls.fqn + '.' + method.name, filePath: info.path, line: method.line, symbol: method.name, database, dialect })
           let hasWrites = false
           for (const call of calls) {
             if (RAW_SQL_METHODS.has(call.name)) {
-              gaps.push({ kind: 'wrapper_raw_sql', detail: 'Wrapper.' + call.name + ' embeds raw SQL not parsed in v1', filePath: info.path, line: call.line, symbol: cls.name + '.' + method.name })
+              gaps.push({ kind: 'wrapper_raw_sql', detail: 'Wrapper.' + call.name + ' embeds raw SQL not parsed in v1', filePath: info.path, line: call.line, symbol: cls.name + '.' + method.name, database, dialect })
               continue
             }
             let isWrite = false
@@ -695,7 +731,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
                 }
                 const field = targetEntity.fields.get(extracted.property)
                 if (field === undefined || field.column === null) {
-                  gaps.push({ kind: 'wrapper_unknown_property', detail: 'wrapper property ' + extracted.property + ' is not mapped on ' + targetEntity.cls.name, filePath: info.path, line: call.line, symbol: cls.name + '.' + method.name })
+                  gaps.push({ kind: 'wrapper_unknown_property', detail: 'wrapper property ' + extracted.property + ' is not mapped on ' + targetEntity.cls.name, filePath: info.path, line: call.line, symbol: cls.name + '.' + method.name, database, dialect })
                   continue
                 }
                 column = field.column
@@ -704,16 +740,16 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               if (column === null) continue
               const table = entity.table
               const colOrigin: Origin = { filePath: info.path, language: 'java', line: call.line }
-              ensureColumn(table, column, colOrigin)
+              ensureColumn(database, table, column, colOrigin)
               if (isWrite) hasWrites = true
-              addEdge({ source: statementNode.id, target: 'column:' + table + '.' + column, kind: isWrite ? 'writes' : 'reads', line: call.line, provenance: 'mybatis-wrapper', metadata: { certainty: 'certain' } })
+              addEdge({ source: statementNode.id, target: columnId(database, table, column), kind: isWrite ? 'writes' : 'reads', line: call.line, provenance: 'mybatis-wrapper', metadata: { certainty: 'certain', database, dialect } })
             }
           }
           if (entity !== null && !entity.unresolvedTable) {
             const table = entity.table
             const isUpdateWrapper = decl.wrapperType.includes('Update') || hasWrites
             const access = isUpdateWrapper ? 'writes' : 'reads'
-            addEdge({ source: statementNode.id, target: 'table:' + table, kind: access, line: decl.line, provenance: 'mybatis-wrapper', metadata: { certainty: 'certain' } })
+            addEdge({ source: statementNode.id, target: tableId(database, table), kind: access, line: decl.line, provenance: 'mybatis-wrapper', metadata: { certainty: 'certain', database, dialect } })
           }
         }
       }
@@ -782,7 +818,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   // read/write), remove their provisional nodes so mapping describes only the final schema; a
   // still-referenced retired column keeps its node with the ddl decorator removed, so the mismatch shows.
   for (const [id, ref] of retiredColumns) {
-    if (!nodeById.has(id) || ddlColumns.get(ref.table)?.has(ref.column) === true) continue
+    if (!nodeById.has(id) || ddlColumns.get(tableKey(ref.database, ref.table))?.has(ref.column) === true) continue
     if (edges.some(edge => edge.target === id && edge.kind !== 'defines')) continue
     nodeById.delete(id)
     const index = nodes.findIndex(n => n.id === id)
