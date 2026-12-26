@@ -469,3 +469,158 @@ describe('generic SQL review regressions', () => {
     expect(columnSet(parsed)).toEqual(['users.id:reads'])
   })
 })
+
+describe('generic SQL niladic keyword identifiers (review round 2)', () => {
+  it('accepts niladic words as qualified columns, table names and table aliases', () => {
+    const qualified = parseSql('SELECT u.user FROM users u', generic)
+    expect(qualified.kind).toBe('dml')
+    expect(qualified.issues).toEqual([])
+    expect(qualified.tables).toEqual(['users'])
+    expect(columnSet(qualified)).toEqual(['users.user:reads'])
+
+    const table = parseSql('SELECT id FROM user', generic)
+    expect(table.kind).toBe('dml')
+    expect(table.issues).toEqual([])
+    expect(table.tables).toEqual(['user'])
+    expect(columnSet(table)).toEqual(['user.id:reads'])
+
+    const alias = parseSql('SELECT id FROM users user', generic)
+    expect(alias.kind).toBe('dml')
+    expect(alias.issues).toEqual([])
+    expect(alias.tables).toEqual(['users'])
+    expect(columnSet(alias)).toEqual(['users.id:reads'])
+
+    const qualifiedByAlias = parseSql('SELECT user.id FROM users user', generic)
+    expect(qualifiedByAlias.kind).toBe('dml')
+    expect(qualifiedByAlias.issues).toEqual([])
+    expect(qualifiedByAlias.tables).toEqual(['users'])
+    expect(columnSet(qualifiedByAlias)).toEqual(['users.id:reads'])
+
+    const qualifiedByTable = parseSql('SELECT user.id FROM user', generic)
+    expect(qualifiedByTable.kind).toBe('dml')
+    expect(qualifiedByTable.issues).toEqual([])
+    expect(qualifiedByTable.tables).toEqual(['user'])
+    expect(columnSet(qualifiedByTable)).toEqual(['user.id:reads'])
+  })
+
+  it('treats SELECT user.id FROM users as an unknown qualifier rather than a literal', () => {
+    const mismatch = parseSql('SELECT user.id FROM users', generic)
+    expect(mismatch.kind).toBe('invalid')
+    expect(mismatch.tables).toEqual([])
+    expect(mismatch.refs).toEqual([])
+    expect(mismatch.issues.map(issue => issue.kind)).toEqual(['unknown_column_qualifier'])
+    expect(mismatch.issues[0]!.detail).toContain('user')
+  })
+
+  it('accepts CURRENT_ROLE/CURRENT_SCHEMA/CURRENT_CATALOG/USER as identifiers in column, table and alias positions', () => {
+    for (const word of ['user', 'current_role', 'current_schema', 'current_catalog']) {
+      const column = parseSql(`SELECT u.${word} FROM users u`, generic)
+      expect(column.kind, word).toBe('dml')
+      expect(column.issues, word).toEqual([])
+      expect(column.tables, word).toEqual(['users'])
+      expect(columnSet(column), word).toEqual([`users.${word}:reads`])
+
+      const table = parseSql(`SELECT id FROM ${word}`, generic)
+      expect(table.kind, word).toBe('dml')
+      expect(table.issues, word).toEqual([])
+      expect(table.tables, word).toEqual([word])
+      expect(columnSet(table), word).toEqual([`${word}.id:reads`])
+
+      const qualifier = parseSql(`SELECT ${word}.id FROM ${word}`, generic)
+      expect(qualifier.kind, word).toBe('dml')
+      expect(qualifier.issues, word).toEqual([])
+      expect(qualifier.tables, word).toEqual([word])
+      expect(columnSet(qualifier), word).toEqual([`${word}.id:reads`])
+
+      const alias = parseSql(`SELECT id FROM users ${word}`, generic)
+      expect(alias.kind, word).toBe('dml')
+      expect(alias.issues, word).toEqual([])
+      expect(alias.tables, word).toEqual(['users'])
+      expect(columnSet(alias), word).toEqual(['users.id:reads'])
+
+      const aliasAs = parseSql(`SELECT id FROM users AS ${word}`, generic)
+      expect(aliasAs.kind, word).toBe('dml')
+      expect(aliasAs.issues, word).toEqual([])
+      expect(columnSet(aliasAs), word).toEqual(['users.id:reads'])
+
+      const aliasQualifier = parseSql(`SELECT ${word}.id FROM users ${word}`, generic)
+      expect(aliasQualifier.kind, word).toBe('dml')
+      expect(aliasQualifier.issues, word).toEqual([])
+      expect(aliasQualifier.tables, word).toEqual(['users'])
+      expect(columnSet(aliasQualifier), word).toEqual(['users.id:reads'])
+
+      const projectionAlias = parseSql(`SELECT id AS ${word} FROM users`, generic)
+      expect(projectionAlias.kind, word).toBe('dml')
+      expect(projectionAlias.issues, word).toEqual([])
+      expect(columnSet(projectionAlias), word).toEqual(['users.id:reads'])
+    }
+  })
+
+  it('accepts niladic words as INSERT, UPDATE and DDL column or table names', () => {
+    for (const word of ['user', 'current_role', 'current_schema', 'current_catalog']) {
+      const insert = parseSql(`INSERT INTO users (${word}, id) VALUES (?, ?)`, generic)
+      expect(insert.kind, word).toBe('dml')
+      expect(insert.issues, word).toEqual([])
+      expect(columnSet(insert), word).toEqual([`users.${word}:writes`, 'users.id:writes'].sort())
+
+      const update = parseSql(`UPDATE users SET ${word} = ?, id = ? WHERE id = ?`, generic)
+      expect(update.kind, word).toBe('dml')
+      expect(update.issues, word).toEqual([])
+      expect(columnSet(update), word).toEqual([`users.${word}:writes`, 'users.id:reads', 'users.id:writes'].sort())
+
+      const create = parseSql(`CREATE TABLE logs (${word} VARCHAR(20), id INT)`, generic)
+      expect(create.kind, word).toBe('ddl')
+      expect(create.issues, word).toEqual([])
+      expect(create.ddl, word).toEqual({ table: 'logs', actions: [{ kind: 'add', column: word }, { kind: 'add', column: 'id' }] })
+
+      const add = parseSql(`ALTER TABLE logs ADD COLUMN ${word} VARCHAR(20)`, generic)
+      expect(add.kind, word).toBe('ddl')
+      expect(add.issues, word).toEqual([])
+      expect(add.ddl, word).toEqual({ table: 'logs', actions: [{ kind: 'add', column: word }] })
+
+      const drop = parseSql(`ALTER TABLE logs DROP COLUMN ${word}`, generic)
+      expect(drop.kind, word).toBe('ddl')
+      expect(drop.issues, word).toEqual([])
+      expect(drop.ddl, word).toEqual({ table: 'logs', actions: [{ kind: 'drop', column: word }] })
+
+      const rename = parseSql(`ALTER TABLE logs RENAME COLUMN ${word} TO renamed_${word}`, generic)
+      expect(rename.kind, word).toBe('ddl')
+      expect(rename.issues, word).toEqual([])
+      expect(rename.ddl, word).toEqual({ table: 'logs', actions: [{ kind: 'change', column: word, newColumn: `renamed_${word}` }] })
+
+      const alter = parseSql(`ALTER TABLE logs ALTER COLUMN ${word} TYPE VARCHAR(40)`, generic)
+      expect(alter.kind, word).toBe('ddl')
+      expect(alter.issues, word).toEqual([])
+      expect(alter.ddl, word).toEqual({ table: 'logs', actions: [{ kind: 'modify', column: word }] })
+
+      const table = parseSql(`ALTER TABLE ${word} ADD COLUMN id INT`, generic)
+      expect(table.kind, word).toBe('ddl')
+      expect(table.issues, word).toEqual([])
+      expect(table.ddl, word).toEqual({ table: word, actions: [{ kind: 'add', column: 'id' }] })
+    }
+  })
+
+  it('keeps bare/parenthesized standard niladics non-columns and dialect niladics ambiguous', () => {
+    for (const word of ['USER', 'CURRENT_ROLE', 'CURRENT_SCHEMA', 'CURRENT_CATALOG']) {
+      for (const expr of [word, word + '()']) {
+        const parsed = parseSql(`SELECT ${expr} FROM users`, generic)
+        expect(parsed.kind, expr).toBe('dml')
+        expect(parsed.issues, expr).toEqual([])
+        expect(columnSet(parsed), expr).toEqual([])
+      }
+      const qualified = parseSql(`SELECT u.${word} FROM users u WHERE u.${word} = ?`, generic)
+      expect(qualified.kind, word).toBe('dml')
+      expect(qualified.issues, word).toEqual([])
+      expect(columnSet(qualified), word).toEqual([`users.${word.toLowerCase()}:reads`])
+    }
+    for (const word of ['ROWNUM', 'SYSDATE', 'SYSTIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP']) {
+      for (const sql of [`SELECT ${word} FROM users`, `SELECT ${word}() FROM users`, `SELECT id FROM ${word}`, `SELECT id FROM users ${word}`]) {
+        const bad = parseSql(sql, generic)
+        expect(bad.kind, sql).toBe('invalid')
+        expect(bad.tables, sql).toEqual([])
+        expect(bad.refs, sql).toEqual([])
+        expect(bad.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax'), sql).toBe(true)
+      }
+    }
+  })
+})

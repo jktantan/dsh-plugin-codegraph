@@ -45,7 +45,6 @@ const RESERVED_WORDS = new Set([
   'NULL', 'NOT', 'AND', 'OR', 'XOR', 'IS', 'IN', 'LIKE', 'ILIKE', 'BETWEEN', 'ESCAPE',
   'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'CAST', 'CONVERT', 'TRUE', 'FALSE', 'UNKNOWN',
   'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_USER', 'LOCALTIME', 'LOCALTIMESTAMP',
-  'CURRENT_ROLE', 'CURRENT_SCHEMA', 'CURRENT_CATALOG', 'USER',
   'SESSION_USER', 'SYSTEM_USER',
   'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'ON', 'USING', 'STRAIGHT_JOIN', 'LATERAL',
   'OVER', 'PARTITION', 'WINDOW', 'ROWS', 'RANGE', 'PRECEDING', 'FOLLOWING', 'UNBOUNDED', 'CURRENT', 'ROW',
@@ -650,7 +649,10 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
   }
   if (token.kind !== 'word') { fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in expression', token.line) }
   const upper = token.upper
-  if (LITERAL_WORDS.has(upper)) {
+  // Standard niladics such as USER and CURRENT_SCHEMA are literal values when bare, but
+  // they remain ordinary identifiers for qualified names like `u.user` or `user.id`.
+  const qualifiedName = !RESERVED_WORDS.has(upper) && isSymbol(peekAt(cur, 1), '.')
+  if (LITERAL_WORDS.has(upper) && !qualifiedName) {
     cur.pos++
     if (NILABLE_VALUE_WORDS.has(upper) && isSymbol(peek(cur), '(')) {
       const arg = peekAt(cur, 1)
