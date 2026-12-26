@@ -423,7 +423,10 @@ interface CteOutput {
 
 interface ExprContext {
   readonly tables: readonly TableRef[]
+  /** ORDER BY / DISTINCT ON alias precedence: skip a bare output name even when an input column has that name. */
   readonly skip?: ReadonlySet<string>
+  /** PostgreSQL GROUP BY: resolve an input column first; skip an output alias only when every input's columns are known and lack it. */
+  readonly aliasFallback?: ReadonlySet<string>
   readonly excludedTable?: string
 }
 
@@ -530,6 +533,17 @@ function makeTableRef(table: string, alias: string | undefined): TableRef {
 function resolveColumn(state: ParseState, ctx: ExprContext, qualifier: string | null, column: string, access: 'reads' | 'writes', line: number): void {
   if (column === '' || column === '*') return
   if (qualifier === null && ctx.skip?.has(column) === true) return
+  if (qualifier === null && ctx.aliasFallback?.has(column) === true) {
+    let anyUnknown = false
+    let present = false
+    for (const table of ctx.tables) {
+      if (table.virtual === true) { anyUnknown = true; continue }
+      const columns = table.columns ?? state.known.get(table.table)
+      if (columns === undefined) { anyUnknown = true; continue }
+      if (columns.has(column)) { present = true; break }
+    }
+    if (!present && !anyUnknown) return
+  }
   if (qualifier === null && ctx.tables.some(table => table.virtual === true)) {
     fail(state, 'ambiguous_column', 'unqualified column ' + column + ' cannot be resolved while the FROM clause contains an unresolved CTE', line)
   }
@@ -836,7 +850,7 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
   }
   if (isSymbol(peek(cur), '(')) { parseFunctionArgs(cur, state, ctx, token.line); return }
   if (parts.length === 1) {
-    if (state.profile.postgres && ctx.tables.some(table => table.alias === parts[0] || table.table === parts[0])) {
+    if (state.profile.postgres && ctx.tables.some(table => (table.alias ?? table.table) === parts[0])) {
       fail(state, 'unsupported_sql', 'bare table reference ' + parts[0] + ' (whole-row reference) is not resolved by the PostgreSQL adapter', token.line)
     }
     resolveColumn(state, ctx, null, parts[0]!, 'reads', token.line)
@@ -1165,7 +1179,7 @@ function parseProjectionItem(cur: Cursor, state: ParseState, ctx: ExprContext): 
   return alias
 }
 
-function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
+function parseSelect(tokens: readonly SqlToken[], state: ParseState, fromTablesOut?: TableRef[]): string[] {
   const line = tokens[0]?.line ?? 1
   let p = 1
   let distinctOn: readonly SqlToken[] | null = null
@@ -1245,10 +1259,10 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
   for (const entry of expandAll) pushStarColumns(state, entry.table, entry.line)
   const seenClauses = new Set<string>()
   // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns,
-  // except PostgreSQL also accepts output names in DISTINCT ON and GROUP BY. Those bare aliases
-  // are skipped rather than guessed as physical columns.
+  // except PostgreSQL also accepts output names in DISTINCT ON and GROUP BY. ORDER BY/DISTINCT ON
+  // prefer the output alias, while GROUP BY prefers an input column when one exists and treats a
+  // bare name as an output alias only when the input columns are known and none has that name.
   const orderCtx: ExprContext = { tables, skip: selectAliases }
-  const groupCtx: ExprContext = state.profile.postgres ? { tables, skip: selectAliases } : columnCtx
   let idx = clauseStart
   while (idx < tokens.length) {
     const token = tokens[idx]!
@@ -1271,7 +1285,11 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const next = nextClauseIndex(tokens, idx + 2, GROUP_STOP_WORDS)
       const parts = splitTopLevelParts(tokens.slice(idx + 2, next))
       if (parts.some(part => part.length === 0)) fail(state, 'sql_syntax_error', 'GROUP BY requires a list of expressions', token.line)
-      for (const part of parts) parseExpressionSlice(part, state, groupCtx, token.line)
+      for (const part of parts) {
+        const alias = state.profile.postgres && part.length === 1 && isNameToken(part[0], state.profile) ? sqlIdentifierName(part[0]!) : null
+        const partCtx: ExprContext = alias !== null && selectAliases.has(alias) ? { tables, aliasFallback: new Set([alias]) } : columnCtx
+        parseExpressionSlice(part, state, partCtx, token.line)
+      }
       idx = next
       continue
     }
@@ -1363,6 +1381,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
     if (upper === 'RETURNING') fail(state, 'dialect_ambiguous_syntax', 'RETURNING is dialect-specific', token.line)
     fail(state, 'sql_syntax_error', 'unexpected keyword ' + upper + ' after SELECT clauses', token.line)
   }
+  fromTablesOut?.push(...tables)
   return [...new Set(tables.filter(table => table.virtual !== true).map(table => table.table))]
 }
 
@@ -2206,13 +2225,15 @@ function parsePostgresTruncate(tokens: readonly SqlToken[], state: ParseState): 
 /**
  * Analyze a single-table CTE body. Only direct column projections with their own names (or `*`)
  * expose physical columns to the outer query. Returns the exact output column set, `null` when a
- * `*` projection cannot be expanded because the physical columns are unknown, or `undefined` when
- * the projection is computed/renamed/otherwise not direct (the CTE stays virtual).
+ * `*` projection cannot be expanded because the source columns are unknown/unresolved, or
+ * `undefined` when the projection is computed/renamed/otherwise not direct (the CTE stays virtual).
+ * `starSourceColumns` is the resolved input column set of the single FROM source: the physical
+ * table's known columns or an upstream CTE's projected subset, so chained stars keep the subset.
  */
 function directCteColumns(
   tokens: readonly SqlToken[],
   profile: SqlDialectProfile,
-  physicalKnown: ReadonlySet<string> | undefined,
+  starSourceColumns: ReadonlySet<string> | null | undefined,
 ): ReadonlySet<string> | null | undefined {
   if (!isWord(tokens[0], 'SELECT')) return undefined
   let p = 1
@@ -2263,8 +2284,8 @@ function directCteColumns(
     columns.add(outputName)
   }
   if (sawStar) {
-    if (physicalKnown === undefined) return null
-    for (const column of physicalKnown) columns.add(column)
+    if (starSourceColumns === null || starSourceColumns === undefined) return null
+    for (const column of starSourceColumns) columns.add(column)
   }
   return columns
 }
@@ -2310,8 +2331,10 @@ function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): Pars
     state.cteTables.set(name, null)
     const bodyFirst = body[0]!
     let bodyTables: string[]
+    let bodyFromTables: TableRef[] | undefined
     if (isWord(bodyFirst, 'SELECT')) {
-      bodyTables = parseSelect(body, state)
+      bodyFromTables = []
+      bodyTables = parseSelect(body, state, bodyFromTables)
     } else if (isWord(bodyFirst, 'WITH')) {
       const nested = parsePostgresWith(body, state)
       bodyTables = [...nested.tables]
@@ -2321,7 +2344,12 @@ function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): Pars
     const physical = [...new Set(bodyTables)]
     let output: CteOutput | null = null
     if (physical.length === 1 && !hasColumnAliases && isWord(bodyFirst, 'SELECT')) {
-      const columns = directCteColumns(body, state.profile, state.known.get(physical[0]!))
+      let starSourceColumns: ReadonlySet<string> | null | undefined
+      if (bodyFromTables !== undefined && bodyFromTables.length === 1) {
+        const source = bodyFromTables[0]!
+        starSourceColumns = source.virtual === true ? null : source.columns ?? state.known.get(source.table)
+      }
+      const columns = directCteColumns(body, state.profile, starSourceColumns)
       if (columns !== null && columns !== undefined) output = { table: physical[0]!, columns }
     }
     state.cteTables.set(name, output)

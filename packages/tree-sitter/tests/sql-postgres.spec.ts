@@ -226,6 +226,30 @@ describe('parseSql postgres dialect — CTE', () => {
     expect(mixed.issues.some(issue => issue.kind === 'ambiguous_column')).toBe(true)
   })
 
+  it('propagates the projected column subset through chained CTE stars', () => {
+    const known = new Map([['orders', new Set(['id', 'user_id', 'amount', 'email'])]])
+    const chained = parseSql('WITH a AS (SELECT id FROM orders), b AS (SELECT * FROM a) SELECT * FROM b', { dialect: 'postgres', known })
+    expect(chained.kind).toBe('dml')
+    expect(chained.issues).toEqual([])
+    expect(chained.tables).toEqual(['orders'])
+    expect(columnRefs(chained)).toEqual(['orders.id:reads'])
+    expect(chained.refs.filter(ref => ref.target === 'column')).toHaveLength(1)
+
+    const deeper = parseSql('WITH a AS (SELECT id, user_id FROM orders WHERE amount > 0), b AS (SELECT * FROM a), c AS (SELECT * FROM b) SELECT * FROM c', { dialect: 'postgres', known })
+    expect(deeper.issues).toEqual([])
+    expect(deeper.tables).toEqual(['orders'])
+    expect(columnRefs(deeper)).toEqual(['orders.amount:reads', 'orders.id:reads', 'orders.user_id:reads'])
+
+    const physical = parseSql('WITH a AS (SELECT * FROM orders), b AS (SELECT * FROM a) SELECT * FROM b', { dialect: 'postgres', known })
+    expect(physical.issues).toEqual([])
+    expect(columnRefs(physical)).toEqual(['orders.amount:reads', 'orders.email:reads', 'orders.id:reads', 'orders.user_id:reads'])
+
+    const missing = parseSql('WITH a AS (SELECT id FROM orders), b AS (SELECT * FROM a) SELECT user_id FROM b', { dialect: 'postgres', known })
+    expect(missing.refs).toEqual([])
+    expect(missing.tables).toEqual([])
+    expect(missing.issues.some(issue => issue.kind === 'ambiguous_column')).toBe(true)
+  })
+
   it('rejects an unsupported CTE body without producing any refs', () => {
     const bad = parseSql('WITH recent AS (SELECT id FROM orders WHERE id IN (SELECT order_id FROM items)) SELECT * FROM recent', pg)
     expect(bad.refs).toEqual([])
@@ -254,6 +278,34 @@ describe('parseSql postgres dialect — alias and whole-row references', () => {
     expect(columnRefs(realColumn)).toEqual(['orders.amount:reads'])
   })
 
+  it('resolves bare GROUP BY names to input columns before output aliases', () => {
+    const known = new Map([
+      ['users', new Set(['id', 'email', 'name'])],
+      ['orders', new Set(['id', 'amount'])],
+    ])
+    for (const sql of [
+      'SELECT count(*) AS id FROM users GROUP BY id',
+      'SELECT 1 AS id FROM users GROUP BY id',
+    ]) {
+      const unknownSchema = parseSql(sql, pg)
+      expect(unknownSchema.kind, sql).toBe('dml')
+      expect(unknownSchema.issues, sql).toEqual([])
+      expect(unknownSchema.tables, sql).toEqual(['users'])
+      expect(columnRefs(unknownSchema), sql).toEqual(['users.id:reads'])
+
+      const knownSchema = parseSql(sql, { dialect: 'postgres', known })
+      expect(knownSchema.issues, sql).toEqual([])
+      expect(knownSchema.tables, sql).toEqual(['users'])
+      expect(columnRefs(knownSchema), sql).toEqual(['users.id:reads'])
+    }
+    const inputWins = parseSql('SELECT 1 AS amount FROM orders GROUP BY amount', { dialect: 'postgres', known })
+    expect(inputWins.issues).toEqual([])
+    expect(columnRefs(inputWins)).toEqual(['orders.amount:reads'])
+    const aliasOnly = parseSql('SELECT id AS total FROM orders GROUP BY total', { dialect: 'postgres', known })
+    expect(aliasOnly.issues).toEqual([])
+    expect(columnRefs(aliasOnly)).toEqual(['orders.id:reads'])
+  })
+
   it('fails closed on bare table aliases used as whole-row references', () => {
     for (const sql of [
       'SELECT row_to_json(o) FROM orders o',
@@ -265,6 +317,17 @@ describe('parseSql postgres dialect — alias and whole-row references', () => {
       expect(q.tables, sql).toEqual([])
       expect(q.issues.some(issue => issue.kind === 'unsupported_sql'), sql).toBe(true)
     }
+  })
+
+  it('treats a table name hidden by an alias as a column name, not a whole-row reference', () => {
+    const known = new Map([
+      ['users', new Set(['id', 'orders'])],
+      ['orders', new Set(['id', 'user_id'])],
+    ])
+    const q = parseSql('SELECT u.id FROM users u JOIN orders o ON o.user_id = u.id WHERE orders > 0', { dialect: 'postgres', known })
+    expect(q.issues).toEqual([])
+    expect(q.tables).toEqual(['users', 'orders'])
+    expect(columnRefs(q)).toEqual(['orders.user_id:reads', 'users.id:reads', 'users.orders:reads'])
   })
 })
 
