@@ -96,6 +96,35 @@ describe('parseSql postgres dialect — SELECT', () => {
     expect(columnRefs(share)).toEqual(['users.id:reads'])
   })
 
+  it('preserves quoted identifier case and folds only unquoted identifiers', () => {
+    const quoted = parseSql('SELECT "ID" FROM "Users"', pg)
+    expect(quoted.kind).toBe('dml')
+    expect(quoted.issues).toEqual([])
+    expect(quoted.tables).toEqual(['Users'])
+    expect(quoted.refs).toEqual(expect.arrayContaining([
+      { target: 'table', table: 'Users', access: 'reads' },
+      { target: 'column', table: 'Users', column: 'ID', access: 'reads' },
+    ]))
+    expect(columnRefs(quoted)).toEqual(['Users.ID:reads'])
+
+    const unquoted = parseSql('SELECT id FROM users', pg)
+    expect(unquoted.issues).toEqual([])
+    expect(unquoted.tables).toEqual(['users'])
+    expect(columnRefs(unquoted)).toEqual(['users.id:reads'])
+
+    const known = new Map([['Users', new Set(['ID'])]]) as ReadonlyMap<string, ReadonlySet<string>>
+    const aliased = parseSql('SELECT "U"."ID" FROM "Users" "U"', { dialect: 'postgres', known })
+    expect(aliased.issues).toEqual([])
+    expect(columnRefs(aliased)).toEqual(['Users.ID:reads'])
+    const wrongAliasCase = parseSql('SELECT u."ID" FROM "Users" "U"', pg)
+    expect(wrongAliasCase.refs).toEqual([])
+    expect(wrongAliasCase.issues.some(issue => issue.kind === 'unknown_column_qualifier')).toBe(true)
+
+    const quotedInsert = parseSql('INSERT INTO "Users" ("ID", "Name") VALUES ($1, $2) RETURNING "ID"', pg)
+    expect(quotedInsert.issues).toEqual([])
+    expect(columnRefs(quotedInsert)).toEqual(['Users.ID:reads', 'Users.ID:writes', 'Users.Name:writes'])
+  })
+
   it('resolves stars through known columns and joins like the common subset', () => {
     const known = new Map([['users', new Set(['id', 'name'])], ['orders', new Set(['id', 'user_id'])]])
     const star = parseSql('SELECT * FROM "public"."users"', { dialect: 'postgres', known })
@@ -147,11 +176,95 @@ describe('parseSql postgres dialect — CTE', () => {
     expect(columnRefs(direct)).toEqual(['orders.id:reads', 'orders.user_id:reads'])
   })
 
+  it('restricts outer CTE stars to the projected columns and rejects non-projected columns', () => {
+    const known = new Map([['orders', new Set(['id', 'user_id', 'amount', 'email'])]])
+    const star = parseSql('WITH recent AS (SELECT id FROM orders) SELECT * FROM recent', { dialect: 'postgres', known })
+    expect(star.kind).toBe('dml')
+    expect(star.issues).toEqual([])
+    expect(star.tables).toEqual(['orders'])
+    expect(columnRefs(star)).toEqual(['orders.id:reads'])
+    expect(star.refs.filter(ref => ref.target === 'column')).toHaveLength(1)
+
+    const qualified = parseSql('WITH recent AS (SELECT id FROM orders) SELECT recent.* FROM recent', { dialect: 'postgres', known })
+    expect(qualified.issues).toEqual([])
+    expect(columnRefs(qualified)).toEqual(['orders.id:reads'])
+    expect(qualified.refs.filter(ref => ref.target === 'column')).toHaveLength(1)
+
+    const subset = parseSql('WITH recent AS (SELECT id, user_id FROM orders) SELECT * FROM recent', { dialect: 'postgres', known })
+    expect(subset.issues).toEqual([])
+    expect(columnRefs(subset)).toEqual(['orders.id:reads', 'orders.user_id:reads'])
+
+    for (const sql of [
+      'WITH recent AS (SELECT id FROM orders) SELECT user_id FROM recent',
+      'WITH recent AS (SELECT id FROM orders) SELECT recent.user_id FROM recent',
+    ]) {
+      const missing = parseSql(sql, { dialect: 'postgres', known })
+      expect(missing.refs, sql).toEqual([])
+      expect(missing.tables, sql).toEqual([])
+      expect(missing.issues.some(issue => issue.kind === 'ambiguous_column'), sql).toBe(true)
+    }
+  })
+
+  it('records a gap with zero refs for a star over an unresolved or computed CTE', () => {
+    const known = new Map([['orders', new Set(['id', 'user_id', 'amount', 'email'])]])
+    for (const sql of [
+      'WITH totals AS (SELECT SUM(amount) AS total FROM orders) SELECT * FROM totals',
+      'WITH totals AS (SELECT SUM(amount) AS total FROM orders) SELECT totals.* FROM totals',
+    ]) {
+      const q = parseSql(sql, { dialect: 'postgres', known })
+      expect(q.refs, sql).toEqual([])
+      expect(q.tables, sql).toEqual([])
+      expect(q.issues.length, sql).toBeGreaterThan(0)
+    }
+    const unresolved = parseSql('WITH recent AS (SELECT * FROM orders) SELECT * FROM recent', pg)
+    expect(unresolved.refs).toEqual([])
+    expect(unresolved.tables).toEqual([])
+    expect(unresolved.issues.some(issue => issue.kind === 'ambiguous_column')).toBe(true)
+    const mixed = parseSql('WITH totals AS (SELECT SUM(amount) AS total FROM orders) UPDATE users SET name = $1 FROM totals WHERE total > 0', { dialect: 'postgres', known })
+    expect(mixed.refs).toEqual([])
+    expect(mixed.tables).toEqual([])
+    expect(mixed.issues.some(issue => issue.kind === 'ambiguous_column')).toBe(true)
+  })
+
   it('rejects an unsupported CTE body without producing any refs', () => {
     const bad = parseSql('WITH recent AS (SELECT id FROM orders WHERE id IN (SELECT order_id FROM items)) SELECT * FROM recent', pg)
     expect(bad.refs).toEqual([])
     expect(bad.tables).toEqual([])
     expect(bad.issues.some(issue => issue.kind === 'subquery_or_derived_table')).toBe(true)
+  })
+})
+
+describe('parseSql postgres dialect — alias and whole-row references', () => {
+  it('does not guess SELECT output aliases as physical columns in DISTINCT ON or GROUP BY', () => {
+    const distinct = parseSql('SELECT DISTINCT ON (lower_email) lower(email) AS lower_email, id FROM users', pg)
+    expect(distinct.kind).toBe('dml')
+    expect(distinct.issues).toEqual([])
+    expect(distinct.tables).toEqual(['users'])
+    expect(columnRefs(distinct)).toEqual(['users.email:reads', 'users.id:reads'])
+
+    const known = new Map([['orders', new Set(['id', 'amount'])]])
+    const grouped = parseSql('SELECT amount * 2 AS doubled FROM orders GROUP BY doubled', { dialect: 'postgres', known })
+    expect(grouped.kind).toBe('dml')
+    expect(grouped.issues).toEqual([])
+    expect(grouped.tables).toEqual(['orders'])
+    expect(columnRefs(grouped)).toEqual(['orders.amount:reads'])
+
+    const realColumn = parseSql('SELECT o.amount AS total FROM orders o GROUP BY o.amount ORDER BY total', pg)
+    expect(realColumn.issues).toEqual([])
+    expect(columnRefs(realColumn)).toEqual(['orders.amount:reads'])
+  })
+
+  it('fails closed on bare table aliases used as whole-row references', () => {
+    for (const sql of [
+      'SELECT row_to_json(o) FROM orders o',
+      'SELECT o FROM orders o',
+      'SELECT row_to_json(orders) FROM orders',
+    ]) {
+      const q = parseSql(sql, pg)
+      expect(q.refs, sql).toEqual([])
+      expect(q.tables, sql).toEqual([])
+      expect(q.issues.some(issue => issue.kind === 'unsupported_sql'), sql).toBe(true)
+    }
   })
 })
 
@@ -270,6 +383,13 @@ describe('parseSql postgres dialect — DDL', () => {
       ],
     })
     expect(q.refs).toEqual([])
+    const quotedCase = parseSql('CREATE TABLE "Users" ("ID" bigserial PRIMARY KEY, "Name" varchar(255))', pg)
+    expect(quotedCase.issues).toEqual([])
+    expect(quotedCase.tables).toEqual(['Users'])
+    expect(quotedCase.ddl).toEqual({ table: 'Users', actions: [
+      { kind: 'add', column: 'ID' },
+      { kind: 'add', column: 'Name' },
+    ] })
     const generated = parseSql("CREATE TABLE IF NOT EXISTS audit_logs (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, payload jsonb DEFAULT '{}'::jsonb, created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP, amount numeric(12, 2) CHECK (amount >= 0), CONSTRAINT fk_user FOREIGN KEY (id) REFERENCES users (id))", pg)
     expect(generated.kind).toBe('ddl')
     expect(generated.issues).toEqual([])
@@ -296,6 +416,14 @@ describe('parseSql postgres dialect — DDL', () => {
     expect(parseSql('ALTER TABLE users ALTER COLUMN name TYPE VARCHAR(255)', pg).ddl).toEqual({ table: 'users', actions: [{ kind: 'modify', column: 'name' }] })
     expect(parseSql('ALTER TABLE users ALTER COLUMN name SET DATA TYPE VARCHAR(255)', pg).ddl).toEqual({ table: 'users', actions: [{ kind: 'modify', column: 'name' }] })
     expect(parseSql('ALTER TABLE users ALTER COLUMN name TYPE TEXT USING name::text', pg).ddl).toEqual({ table: 'users', actions: [{ kind: 'modify', column: 'name' }] })
+    const quotedAlter = parseSql('ALTER TABLE "Users" ADD COLUMN "Email" text, RENAME COLUMN "Name" TO "FullName", ALTER COLUMN "ID" TYPE bigint', pg)
+    expect(quotedAlter.issues).toEqual([])
+    expect(quotedAlter.tables).toEqual(['Users'])
+    expect(quotedAlter.ddl).toEqual({ table: 'Users', actions: [
+      { kind: 'add', column: 'Email' },
+      { kind: 'change', column: 'Name', newColumn: 'FullName' },
+      { kind: 'modify', column: 'ID' },
+    ] })
     const multiple = parseSql('ALTER TABLE users ADD COLUMN nickname VARCHAR(64), DROP COLUMN IF EXISTS legacy, RENAME COLUMN name TO full_name, ALTER COLUMN email TYPE TEXT', pg)
     expect(multiple.issues).toEqual([])
     expect(multiple.ddl).toEqual({ table: 'users', actions: [

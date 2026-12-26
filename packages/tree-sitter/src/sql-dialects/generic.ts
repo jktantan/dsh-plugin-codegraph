@@ -407,7 +407,19 @@ export function splitGenericStatements(sql: string): readonly SqlSegment[] {
   return segments
 }
 
-interface TableRef { readonly table: string; readonly alias?: string; readonly fromCte?: boolean; readonly virtual?: boolean }
+interface TableRef {
+  readonly table: string
+  readonly alias?: string
+  readonly fromCte?: boolean
+  readonly virtual?: boolean
+  /** Exact output columns exposed by a direct-projection CTE (a projected subset of the physical table). */
+  readonly columns?: ReadonlySet<string>
+}
+
+interface CteOutput {
+  readonly table: string
+  readonly columns: ReadonlySet<string>
+}
 
 interface ExprContext {
   readonly tables: readonly TableRef[]
@@ -419,9 +431,8 @@ interface ParseState {
   readonly known: ReadonlyMap<string, ReadonlySet<string>>
   readonly refs: SqlReference[]
   readonly issues: SqlIssue[]
-  readonly selectAliases: Set<string>
   readonly profile: SqlDialectProfile
-  readonly cteTables: Map<string, readonly string[]>
+  readonly cteTables: Map<string, CteOutput | null>
   readonly ctePhysicalTables: string[]
 }
 
@@ -447,6 +458,11 @@ function isNameToken(token: SqlToken | undefined, profile: SqlDialectProfile): b
   if (token === undefined) return false
   if (token.kind === 'quoted') return profile.quotedIdentifiers
   return token.kind === 'word' && !profile.reservedWords.has(token.upper)
+}
+
+/** Names fold to lower case only when unquoted; double-quoted identifiers keep their exact case. */
+function sqlIdentifierName(token: SqlToken): string {
+  return token.kind === 'quoted' ? token.value : token.value.toLowerCase()
 }
 
 /** Identifier in a column chain: reserved words never act as columns; type words may appear after a dot. */
@@ -511,26 +527,36 @@ function makeTableRef(table: string, alias: string | undefined): TableRef {
   return alias === undefined ? { table } : { table, alias }
 }
 
-function resolveColumn(state: ParseState, ctx: ExprContext, rawQualifier: string | null, rawColumn: string, access: 'reads' | 'writes', line: number): void {
-  const column = rawColumn.toLowerCase()
+function resolveColumn(state: ParseState, ctx: ExprContext, qualifier: string | null, column: string, access: 'reads' | 'writes', line: number): void {
   if (column === '' || column === '*') return
-  if (rawQualifier === null && ctx.skip?.has(column) === true) return
+  if (qualifier === null && ctx.skip?.has(column) === true) return
+  if (qualifier === null && ctx.tables.some(table => table.virtual === true)) {
+    fail(state, 'ambiguous_column', 'unqualified column ' + column + ' cannot be resolved while the FROM clause contains an unresolved CTE', line)
+  }
   let candidates: string[]
   const physicalTables = ctx.tables.filter(table => table.virtual !== true)
-  if (rawQualifier !== null) {
-    const qualifier = rawQualifier.toLowerCase()
-    const found = ctx.tables.find(table => table.alias?.toLowerCase() === qualifier || table.table === qualifier)
+  if (qualifier !== null) {
+    const found = ctx.tables.find(table => table.alias === qualifier || table.table === qualifier)
     if (found === undefined) {
-      fail(state, 'unknown_column_qualifier', 'qualifier ' + rawQualifier + ' does not match a table in this statement', line)
+      fail(state, 'unknown_column_qualifier', 'qualifier ' + qualifier + ' does not match a table in this statement', line)
     }
     if (found.virtual === true) {
-      fail(state, 'ambiguous_column', 'qualifier ' + rawQualifier + ' names a CTE that does not map to a single physical table', line)
+      fail(state, 'ambiguous_column', 'qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', line)
+    }
+    if (found.columns !== undefined && !found.columns.has(column)) {
+      fail(state, 'ambiguous_column', 'column ' + column + ' is not projected by CTE ' + (found.alias ?? found.table), line)
     }
     candidates = [found.table]
   } else if (physicalTables.length === 1) {
-    candidates = [physicalTables[0]!.table]
+    const only = physicalTables[0]!
+    if (only.columns !== undefined && !only.columns.has(column)) {
+      fail(state, 'ambiguous_column', 'column ' + column + ' is not projected by CTE ' + (only.alias ?? only.table), line)
+    }
+    candidates = [only.table]
   } else if (physicalTables.length > 1) {
-    candidates = [...new Set(physicalTables.map(table => table.table).filter(table => state.known.get(table)?.has(column) === true))]
+    candidates = [...new Set(physicalTables
+      .filter(table => table.columns !== undefined ? table.columns.has(column) : state.known.get(table.table)?.has(column) === true)
+      .map(table => table.table))]
     if (candidates.length === 0) {
       fail(state, 'ambiguous_column', 'unqualified column ' + column + ' matches no known column of the joined tables', line)
     }
@@ -760,7 +786,7 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
   // referring to the INSERT target's column, never a physical table or a fake column name.
   if (state.profile.postgres && isWordToken && ctx.excludedTable !== undefined && upper === 'EXCLUDED' && isSymbol(peekAt(cur, 1), '.') && isChainPart(peekAt(cur, 2), state.profile)) {
     const columnToken = peekAt(cur, 2)!
-    resolveColumn(state, ctx, ctx.excludedTable, columnToken.value, 'reads', columnToken.line)
+    resolveColumn(state, ctx, ctx.excludedTable, sqlIdentifierName(columnToken), 'reads', columnToken.line)
     cur.pos += 3
     return
   }
@@ -801,16 +827,20 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
     fail(state, 'unsupported_sql', 'keyword ' + upper + ' is not supported in an expression of this SQL dialect subset', token.line)
   }
   cur.pos++
-  const parts: string[] = [token.value]
+  const parts: string[] = [sqlIdentifierName(token)]
   while (isSymbol(peek(cur), '.')) {
     const part = peekAt(cur, 1)
     if (part === undefined || !isChainPart(part, state.profile)) fail(state, 'sql_syntax_error', 'expected an identifier after .', token.line)
-    parts.push(part.value)
+    parts.push(sqlIdentifierName(part))
     cur.pos += 2
   }
   if (isSymbol(peek(cur), '(')) { parseFunctionArgs(cur, state, ctx, token.line); return }
-  if (parts.length === 1) resolveColumn(state, ctx, null, parts[0]!, 'reads', token.line)
-  else resolveColumn(state, ctx, parts[parts.length - 2]!, parts[parts.length - 1]!, 'reads', token.line)
+  if (parts.length === 1) {
+    if (state.profile.postgres && ctx.tables.some(table => table.alias === parts[0] || table.table === parts[0])) {
+      fail(state, 'unsupported_sql', 'bare table reference ' + parts[0] + ' (whole-row reference) is not resolved by the PostgreSQL adapter', token.line)
+    }
+    resolveColumn(state, ctx, null, parts[0]!, 'reads', token.line)
+  } else resolveColumn(state, ctx, parts[parts.length - 2]!, parts[parts.length - 1]!, 'reads', token.line)
 }
 
 function parseFunctionArgs(cur: Cursor, state: ParseState, ctx: ExprContext, line: number): void {
@@ -916,14 +946,14 @@ function parseTableFactor(cur: Cursor, state: ParseState): TableRef {
   if (token.kind === 'dynamic') fail(state, 'dynamic_table_name', 'table name is dynamic: {' + token.value + '}', token.line)
   if (isSymbol(token, '(')) fail(state, 'subquery_or_derived_table', 'derived tables/subqueries are not resolved to physical tables', token.line)
   if (!isNameToken(token, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name, found ' + token.value, token.line)
-  const firstLower = token.value.toLowerCase()
-  let table = firstLower
+  const first = sqlIdentifierName(token)
+  let table = first
   let qualified = false
   cur.pos++
   while (isSymbol(peek(cur), '.')) {
     const part = peekAt(cur, 1)
     if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', token.line)
-    table = part.value.toLowerCase()
+    table = sqlIdentifierName(part)
     qualified = true
     cur.pos += 2
   }
@@ -931,16 +961,18 @@ function parseTableFactor(cur: Cursor, state: ParseState): TableRef {
   if (isWord(peek(cur), 'AS')) {
     const aliasToken = peekAt(cur, 1)
     if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', token.line)
-    alias = aliasToken.value
+    alias = sqlIdentifierName(aliasToken)
     cur.pos += 2
   } else if (isNameToken(peek(cur), state.profile)) {
-    alias = peek(cur)!.value
+    alias = sqlIdentifierName(peek(cur)!)
     cur.pos++
   }
-  if (!qualified && state.profile.postgres && state.cteTables.has(firstLower)) {
-    const physical = state.cteTables.get(firstLower)!
-    if (physical.length === 1) return { table: physical[0]!, alias: alias ?? firstLower, fromCte: true }
-    return { table: firstLower, alias: alias ?? firstLower, fromCte: true, virtual: true }
+  if (!qualified && state.profile.postgres) {
+    const cte = state.cteTables.get(first)
+    if (cte !== undefined) {
+      if (cte !== null) return { table: cte.table, alias: alias ?? first, fromCte: true, columns: cte.columns }
+      return { table: first, alias: alias ?? first, fromCte: true, virtual: true }
+    }
   }
   return makeTableRef(table, alias)
 }
@@ -1008,7 +1040,7 @@ function parseFromClause(tokens: readonly SqlToken[], state: ParseState): { tabl
       while (true) {
         const col = peek(cur)
         if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in USING', col?.line ?? usingToken.line)
-        columns.push({ name: col.value, line: col.line })
+        columns.push({ name: sqlIdentifierName(col), line: col.line })
         cur.pos++
         if (isSymbol(peek(cur), ',')) { cur.pos++; continue }
         break
@@ -1030,12 +1062,13 @@ function resolveFromConditions(conditions: readonly FromCondition[], state: Pars
       continue
     }
     for (const column of condition.columns) {
-      const columnName = column.name.toLowerCase()
+      const columnName = column.name
       const seenTables = new Set<string>()
       for (const table of condition.tables) {
         if (seenTables.has(table.table)) continue
         seenTables.add(table.table)
-        if (state.known.get(table.table)?.has(columnName) === true) {
+        const hasColumn = table.virtual !== true && (table.columns !== undefined ? table.columns.has(columnName) : state.known.get(table.table)?.has(columnName) === true)
+        if (hasColumn) {
           state.refs.push({ target: 'column', table: table.table, column: columnName, access: 'reads' })
         } else {
           fail(state, 'ambiguous_column', 'USING column ' + columnName + ' is not provably present in table ' + table.table, column.line)
@@ -1054,7 +1087,33 @@ function qualifiedStarQualifier(item: readonly SqlToken[], profile: SqlDialectPr
     if (!isNameToken(part, profile)) return null
     if (i + 1 < item.length - 1 && !isSymbol(item[i + 1], '.')) return null
   }
-  return item[item.length - 3]!.value
+  return sqlIdentifierName(item[item.length - 3]!)
+}
+
+/** Expand `*` for one table: CTE stars expose only the CTE's declared output columns. */
+function pushStarColumns(state: ParseState, table: TableRef, line: number): void {
+  if (table.virtual === true) {
+    fail(state, 'ambiguous_column', 'star expansion over CTE ' + (table.alias ?? table.table) + ' cannot be resolved to physical columns', line)
+  }
+  const columns = table.columns ?? state.known.get(table.table)
+  if (columns === undefined) return
+  for (const column of columns) {
+    if (state.refs.some(ref => ref.target === 'column' && ref.table === table.table && ref.column === column && ref.access === 'reads')) continue
+    state.refs.push({ target: 'column', table: table.table, column, access: 'reads' })
+  }
+}
+
+/** Expand `qualifier.*` for one table alias or name, limited to a CTE's output columns. */
+function pushQualifiedStarColumns(state: ParseState, tables: readonly TableRef[], qualifier: string, line: number): void {
+  const found = tables.find(table => table.alias === qualifier || table.table === qualifier)
+  if (found === undefined) fail(state, 'unknown_column_qualifier', 'star qualifier ' + qualifier + ' does not match a table in this statement', line)
+  if (found.virtual === true) fail(state, 'ambiguous_column', 'star qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', line)
+  const columns = found.columns ?? state.known.get(found.table)
+  if (columns === undefined) return
+  for (const column of columns) {
+    if (state.refs.some(ref => ref.target === 'column' && ref.table === found.table && ref.column === column && ref.access === 'reads')) continue
+    state.refs.push({ target: 'column', table: found.table, column, access: 'reads' })
+  }
 }
 
 function parsePostgresLockingClause(tokens: readonly SqlToken[], idx: number, state: ParseState): number {
@@ -1091,12 +1150,12 @@ function parseProjectionItem(cur: Cursor, state: ParseState, ctx: ExprContext): 
     const asToken = peek(cur)!
     const aliasToken = peekAt(cur, 1)
     if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected an alias after AS', asToken.line)
-    alias = aliasToken.value
+    alias = sqlIdentifierName(aliasToken)
     cur.pos += 2
   } else if (!atEnd(cur)) {
     const aliasToken = peek(cur)!
     if (!isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'unexpected token ' + aliasToken.value + ' in SELECT list item', aliasToken.line)
-    alias = aliasToken.value
+    alias = sqlIdentifierName(aliasToken)
     cur.pos++
   }
   if (!atEnd(cur)) {
@@ -1152,40 +1211,44 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
     clauseStart = firstClause < 0 ? tokens.length : firstClause
   }
   const columnCtx: ExprContext = { tables }
-  if (distinctOn !== null) {
+  const selectAliases = new Set<string>()
+  const parseDistinctOn = (skip: ReadonlySet<string> | undefined): void => {
+    if (distinctOn === null) return
+    const ctx: ExprContext = skip === undefined ? columnCtx : { tables, skip }
     for (const part of splitTopLevelParts(distinctOn)) {
       if (part.length === 0) fail(state, 'sql_syntax_error', 'DISTINCT ON requires a list of expressions', line)
-      parseExpressionSlice(part, state, columnCtx, line)
+      parseExpressionSlice(part, state, ctx, line)
     }
   }
+  // PostgreSQL resolves output aliases in DISTINCT ON (ORDER BY rules), so the projection is
+  // scanned first; generic keeps its original column-only resolution order.
+  if (!state.profile.postgres) parseDistinctOn(undefined)
   const itemTokens = tokens.slice(p, listEnd)
   if (itemTokens.length === 0) fail(state, 'sql_syntax_error', 'SELECT requires a projection list', line)
-  const expandAll = new Set<string>()
+  const expandAll: { table: TableRef; line: number }[] = []
   for (const item of splitTopLevelParts(itemTokens)) {
     if (item.length === 0) fail(state, 'sql_syntax_error', 'empty item in SELECT projection list', itemTokens[0]!.line)
     if (item.length === 1 && isSymbol(item[0], '*')) {
-      for (const table of tables) if (table.virtual !== true) expandAll.add(table.table)
+      for (const table of tables) expandAll.push({ table, line: item[0]!.line })
       continue
     }
     const qualifier = qualifiedStarQualifier(item, state.profile)
     if (qualifier !== null) {
-      const q = qualifier.toLowerCase()
-      const found = tables.find(table => table.alias?.toLowerCase() === q || table.table === q)
-      if (found === undefined) fail(state, 'unknown_column_qualifier', 'star qualifier ' + qualifier + ' does not match a table in this statement', item[0]!.line)
-      if (found.virtual === true) fail(state, 'ambiguous_column', 'star qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', item[0]!.line)
-      for (const column of state.known.get(found.table) ?? []) state.refs.push({ target: 'column', table: found.table, column, access: 'reads' })
+      pushQualifiedStarColumns(state, tables, qualifier, item[0]!.line)
       continue
     }
     const cur: Cursor = { tokens: item, pos: 0 }
     const alias = parseProjectionItem(cur, state, { tables })
-    if (alias !== undefined) state.selectAliases.add(alias.toLowerCase())
+    if (alias !== undefined) selectAliases.add(alias)
   }
-  for (const table of expandAll) {
-    for (const column of state.known.get(table) ?? []) state.refs.push({ target: 'column', table, column, access: 'reads' })
-  }
+  if (state.profile.postgres) parseDistinctOn(selectAliases)
+  for (const entry of expandAll) pushStarColumns(state, entry.table, entry.line)
   const seenClauses = new Set<string>()
-  // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns.
-  const orderCtx: ExprContext = { tables, skip: state.selectAliases }
+  // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns,
+  // except PostgreSQL also accepts output names in DISTINCT ON and GROUP BY. Those bare aliases
+  // are skipped rather than guessed as physical columns.
+  const orderCtx: ExprContext = { tables, skip: selectAliases }
+  const groupCtx: ExprContext = state.profile.postgres ? { tables, skip: selectAliases } : columnCtx
   let idx = clauseStart
   while (idx < tokens.length) {
     const token = tokens[idx]!
@@ -1208,7 +1271,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const next = nextClauseIndex(tokens, idx + 2, GROUP_STOP_WORDS)
       const parts = splitTopLevelParts(tokens.slice(idx + 2, next))
       if (parts.some(part => part.length === 0)) fail(state, 'sql_syntax_error', 'GROUP BY requires a list of expressions', token.line)
-      for (const part of parts) parseExpressionSlice(part, state, columnCtx, token.line)
+      for (const part of parts) parseExpressionSlice(part, state, groupCtx, token.line)
       idx = next
       continue
     }
@@ -1306,22 +1369,22 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
 function parseDmlTarget(tokens: readonly SqlToken[], start: number, state: ParseState, clause: string): { table: string; alias: string | undefined; next: number } {
   const token = tokens[start]
   if (token === undefined || !isNameToken(token, state.profile)) fail(state, 'sql_syntax_error', clause + ' requires a table name', token?.line ?? tokens[0]?.line ?? 1)
-  let table = token.value.toLowerCase()
+  let table = sqlIdentifierName(token)
   let p = start + 1
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
     if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
-    table = part.value.toLowerCase()
+    table = sqlIdentifierName(part)
     p += 2
   }
   let alias: string | undefined
   if (isWord(tokens[p], 'AS')) {
     const aliasToken = tokens[p + 1]
     if (aliasToken === undefined || !isNameToken(aliasToken, state.profile)) fail(state, 'sql_syntax_error', 'expected a table alias after AS', tokens[p]!.line)
-    alias = aliasToken.value
+    alias = sqlIdentifierName(aliasToken)
     p += 2
   } else if (isNameToken(tokens[p], state.profile)) {
-    alias = tokens[p]!.value
+    alias = sqlIdentifierName(tokens[p]!)
     p++
   }
   return { table, alias, next: p }
@@ -1561,12 +1624,12 @@ function parseCreateTable(tokens: readonly SqlToken[], state: ParseState): Parse
   }
   const nameToken = tokens[p]
   if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'missing table name after CREATE TABLE', nameToken?.line ?? line)
-  let table = nameToken.value.toLowerCase()
+  let table = sqlIdentifierName(nameToken)
   p++
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
     if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
-    table = part.value.toLowerCase()
+    table = sqlIdentifierName(part)
     p += 2
   }
   const open = tokens[p]
@@ -1602,7 +1665,7 @@ function parseCreateTable(tokens: readonly SqlToken[], state: ParseState): Parse
     if (state.profile.postgres && first.kind === 'word' && (first.upper === 'EXCLUDE' || first.upper === 'LIKE')) continue
     if (!isNameToken(first, state.profile)) fail(state, 'sql_syntax_error', 'unrecognized column definition', first.line)
     validateDdlTail(part.slice(1), state, 'CREATE')
-    actions.push({ kind: 'add', column: first.value.toLowerCase() })
+    actions.push({ kind: 'add', column: sqlIdentifierName(first) })
   }
   if (actions.length === 0) fail(state, 'sql_syntax_error', 'CREATE TABLE has no column definitions', line)
   return { kind: 'ddl', type: 'CREATE_TABLE', ddl: { table, actions }, tables: [table], refs: [], issues: [] }
@@ -1635,7 +1698,7 @@ function parsePostgresAlterAction(part: readonly SqlToken[], state: ParseState):
     if (isSymbol(next, '(')) fail(state, 'unsupported_sql', 'ALTER TABLE ADD (...) with multiple columns is not supported by the PostgreSQL adapter', next.line)
     if (!isNameToken(next, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name after ADD [COLUMN]', next.line)
     validateDdlTail(part.slice(j + 1), state, 'ADD')
-    return { kind: 'add', column: next.value.toLowerCase() }
+    return { kind: 'add', column: sqlIdentifierName(next) }
   }
   if (keyword === 'DROP') {
     let j = 1
@@ -1653,7 +1716,7 @@ function parsePostgresAlterAction(part: readonly SqlToken[], state: ParseState):
     let k = j + 1
     if (isWord(part[k], 'CASCADE') || isWord(part[k], 'RESTRICT')) k++
     if (k < part.length) fail(state, 'sql_syntax_error', 'unexpected token ' + part[k]!.value + ' after DROP COLUMN', part[k]!.line)
-    return { kind: 'drop', column: next.value.toLowerCase() }
+    return { kind: 'drop', column: sqlIdentifierName(next) }
   }
   if (keyword === 'RENAME') {
     let j = 1
@@ -1666,7 +1729,7 @@ function parsePostgresAlterAction(part: readonly SqlToken[], state: ParseState):
       fail(state, 'sql_syntax_error', 'RENAME COLUMN requires old_name TO new_name', first.line)
     }
     if (part.length > j + 3) fail(state, 'sql_syntax_error', 'unexpected trailing tokens after RENAME COLUMN', part[j + 3]!.line)
-    return { kind: 'change', column: oldToken.value.toLowerCase(), newColumn: newToken.value.toLowerCase() }
+    return { kind: 'change', column: sqlIdentifierName(oldToken), newColumn: sqlIdentifierName(newToken) }
   }
   if (keyword === 'ALTER') {
     let j = 1
@@ -1678,12 +1741,12 @@ function parsePostgresAlterAction(part: readonly SqlToken[], state: ParseState):
     const k = j + 1
     if (isWord(part[k], 'SET') && isWord(part[k + 1], 'DATA') && isWord(part[k + 2], 'TYPE')) {
       if (part[k + 3] === undefined) fail(state, 'sql_syntax_error', 'ALTER COLUMN SET DATA TYPE requires a type', first.line)
-      return { kind: 'modify', column: next.value.toLowerCase() }
+      return { kind: 'modify', column: sqlIdentifierName(next) }
     }
     if (isWord(part[k], 'TYPE') || isWord(part[k], 'SET') || isWord(part[k], 'DROP') || isWord(part[k], 'RESET') || isWord(part[k], 'ADD')) {
       if (isWord(part[k], 'TYPE')) {
         if (part[k + 1] === undefined) fail(state, 'sql_syntax_error', 'ALTER COLUMN TYPE requires a type', first.line)
-        return { kind: 'modify', column: next.value.toLowerCase() }
+        return { kind: 'modify', column: sqlIdentifierName(next) }
       }
       // SET/DROP DEFAULT, SET/DROP NOT NULL, SET STATISTICS/STORAGE, identity maintenance and
       // RESET options change column attributes, never the set of columns or their type.
@@ -1780,12 +1843,12 @@ function parseAlterTable(tokens: readonly SqlToken[], state: ParseState): Parsed
   let p = 2
   const nameToken = tokens[p]
   if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'ALTER TABLE requires a table name', nameToken?.line ?? line)
-  let table = nameToken.value.toLowerCase()
+  let table = sqlIdentifierName(nameToken)
   p++
   while (isSymbol(tokens[p], '.')) {
     const part = tokens[p + 1]
     if (part === undefined || !isNameToken(part, state.profile)) fail(state, 'sql_syntax_error', 'expected a table name after .', tokens[p]!.line)
-    table = part.value.toLowerCase()
+    table = sqlIdentifierName(part)
     p += 2
   }
   const remaining = tokens.slice(p)
@@ -1832,19 +1895,12 @@ function parsePostgresReturning(tokens: readonly SqlToken[], state: ParseState, 
   for (const item of splitTopLevelParts(tokens)) {
     if (item.length === 0) fail(state, 'sql_syntax_error', 'empty item in RETURNING list', line)
     if (item.length === 1 && isSymbol(item[0], '*')) {
-      for (const table of tables) {
-        if (table.virtual === true) continue
-        for (const column of state.known.get(table.table) ?? []) state.refs.push({ target: 'column', table: table.table, column, access: 'reads' })
-      }
+      for (const table of tables) pushStarColumns(state, table, item[0]!.line)
       continue
     }
     const qualifier = qualifiedStarQualifier(item, state.profile)
     if (qualifier !== null) {
-      const q = qualifier.toLowerCase()
-      const found = tables.find(table => table.alias?.toLowerCase() === q || table.table === q)
-      if (found === undefined) fail(state, 'unknown_column_qualifier', 'star qualifier ' + qualifier + ' does not match a table in this statement', item[0]!.line)
-      if (found.virtual === true) fail(state, 'ambiguous_column', 'star qualifier ' + qualifier + ' names a CTE that does not map to a single physical table', item[0]!.line)
-      for (const column of state.known.get(found.table) ?? []) state.refs.push({ target: 'column', table: found.table, column, access: 'reads' })
+      pushQualifiedStarColumns(state, tables, qualifier, item[0]!.line)
       continue
     }
     const cur: Cursor = { tokens: item, pos: 0 }
@@ -1882,7 +1938,7 @@ function parsePostgresInsert(tokens: readonly SqlToken[], state: ParseState): st
     while (true) {
       const col = tokens[p]
       if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in INSERT column list', col?.line ?? line)
-      resolveColumn(state, { tables: [targetRef] }, null, col.value, 'writes', col.line)
+      resolveColumn(state, { tables: [targetRef] }, null, sqlIdentifierName(col), 'writes', col.line)
       p++
       if (isSymbol(tokens[p], ',')) { p++; continue }
       break
@@ -1939,7 +1995,7 @@ function parsePostgresInsert(tokens: readonly SqlToken[], state: ParseState): st
         while (true) {
           const col = tokens[idx]
           if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a conflict target column', col?.line ?? token.line)
-          resolveColumn(state, { tables: [targetRef] }, null, col.value, 'reads', col.line)
+          resolveColumn(state, { tables: [targetRef] }, null, sqlIdentifierName(col), 'reads', col.line)
           idx++
           if (isSymbol(tokens[idx], ',')) { idx++; continue }
           break
@@ -1971,7 +2027,7 @@ function parsePostgresInsert(tokens: readonly SqlToken[], state: ParseState): st
         const lhs = part.slice(0, eq)
         if (lhs.length !== 1 || !isNameToken(lhs[0], state.profile)) fail(state, 'sql_syntax_error', 'ON CONFLICT UPDATE target must be a column', lhs[0]?.line ?? token.line)
         const col = lhs[0]!
-        resolveColumn(state, { tables: [targetRef] }, null, col.value, 'writes', col.line)
+        resolveColumn(state, { tables: [targetRef] }, null, sqlIdentifierName(col), 'writes', col.line)
         const rhs = part.slice(eq + 1)
         if (rhs.length === 0) fail(state, 'sql_syntax_error', 'ON CONFLICT UPDATE assignment requires a value', col.line)
         parseExpressionSlice(rhs, state, { tables: [targetRef], excludedTable: table }, col.line)
@@ -2050,12 +2106,11 @@ function parsePostgresUpdate(tokens: readonly SqlToken[], state: ParseState): st
       }
     }
     const col = names[names.length - 1]!
-    const qualifier = names.length >= 2 ? names[names.length - 2]!.value : null
+    const qualifier = names.length >= 2 ? sqlIdentifierName(names[names.length - 2]!) : null
     if (qualifier !== null) {
-      const q = qualifier.toLowerCase()
-      if (!(tableRef.alias?.toLowerCase() === q || tableRef.table === q)) fail(state, 'unknown_column_qualifier', 'UPDATE assignment qualifier ' + qualifier + ' does not name the target table', col.line)
+      if (!(tableRef.alias === qualifier || tableRef.table === qualifier)) fail(state, 'unknown_column_qualifier', 'UPDATE assignment qualifier ' + qualifier + ' does not name the target table', col.line)
     }
-    resolveColumn(state, { tables: [tableRef] }, null, col.value, 'writes', col.line)
+    resolveColumn(state, { tables: [tableRef] }, null, sqlIdentifierName(col), 'writes', col.line)
     const rhs = part.slice(eq + 1)
     if (rhs.length === 0) fail(state, 'sql_syntax_error', 'UPDATE assignment requires a value', col.line)
     parseExpressionSlice(rhs, state, { tables: allTables }, col.line)
@@ -2123,10 +2178,10 @@ function parsePostgresTruncate(tokens: readonly SqlToken[], state: ParseState): 
     if (isWord(tokens[p], 'ONLY')) p++
     const nameToken = tokens[p]
     if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'TRUNCATE requires a table name', nameToken?.line ?? line)
-    let table = nameToken.value.toLowerCase()
+    let table = sqlIdentifierName(nameToken)
     p++
     while (isSymbol(tokens[p], '.') && tokens[p + 1] !== undefined && isNameToken(tokens[p + 1], state.profile)) {
-      table = tokens[p + 1]!.value.toLowerCase()
+      table = sqlIdentifierName(tokens[p + 1]!)
       p += 2
     }
     if (isSymbol(tokens[p], '*')) p++
@@ -2149,12 +2204,17 @@ function parsePostgresTruncate(tokens: readonly SqlToken[], state: ParseState): 
 }
 
 /**
- * A CTE only exposes its underlying physical table to the outer query when every output column is
- * a direct column reference with the same name (or SELECT *): computed/renamed projections and
- * explicit CTE column lists are kept virtual, so outer references become a gap, never a fake column.
+ * Analyze a single-table CTE body. Only direct column projections with their own names (or `*`)
+ * expose physical columns to the outer query. Returns the exact output column set, `null` when a
+ * `*` projection cannot be expanded because the physical columns are unknown, or `undefined` when
+ * the projection is computed/renamed/otherwise not direct (the CTE stays virtual).
  */
-function isSimpleCteProjection(tokens: readonly SqlToken[], profile: SqlDialectProfile): boolean {
-  if (!isWord(tokens[0], 'SELECT')) return false
+function directCteColumns(
+  tokens: readonly SqlToken[],
+  profile: SqlDialectProfile,
+  physicalKnown: ReadonlySet<string> | undefined,
+): ReadonlySet<string> | null | undefined {
+  if (!isWord(tokens[0], 'SELECT')) return undefined
   let p = 1
   if (isWord(tokens[p], 'DISTINCT') || isWord(tokens[p], 'ALL')) p++
   let depth = 0
@@ -2165,10 +2225,12 @@ function isSimpleCteProjection(tokens: readonly SqlToken[], profile: SqlDialectP
     else if (isSymbol(token, ')')) depth--
     else if (depth === 0 && isWord(token, 'FROM')) { fromIdx = i; break }
   }
-  if (fromIdx < 0) return false
+  if (fromIdx < 0) return undefined
+  let sawStar = false
+  const columns = new Set<string>()
   for (const item of splitTopLevelParts(tokens.slice(p, fromIdx))) {
-    if (item.length === 0) return false
-    if (item.length === 1 && isSymbol(item[0], '*')) continue
+    if (item.length === 0) return undefined
+    if (item.length === 1 && isSymbol(item[0], '*')) { sawStar = true; continue }
     let expr: readonly SqlToken[] = item
     depth = 0
     let asIdx = -1
@@ -2178,21 +2240,33 @@ function isSimpleCteProjection(tokens: readonly SqlToken[], profile: SqlDialectP
       else if (isSymbol(token, ')')) depth--
       else if (depth === 0 && isWord(token, 'AS')) { asIdx = i; break }
     }
+    let outputName: string
     if (asIdx >= 0) {
       const aliasToken = item[asIdx + 1]
-      if (asIdx !== item.length - 2 || aliasToken === undefined || !isNameToken(aliasToken, profile)) return false
+      if (asIdx !== item.length - 2 || aliasToken === undefined || !isNameToken(aliasToken, profile)) return undefined
       expr = item.slice(0, asIdx)
       const sourceColumn = expr[expr.length - 1]
-      if (sourceColumn === undefined || !isNameToken(sourceColumn, profile) || sourceColumn.value.toLowerCase() !== aliasToken.value.toLowerCase()) return false
+      if (sourceColumn === undefined || !isNameToken(sourceColumn, profile)) return undefined
+      if (sqlIdentifierName(sourceColumn) !== sqlIdentifierName(aliasToken)) return undefined
+      outputName = sqlIdentifierName(aliasToken)
+    } else {
+      const sourceColumn = expr[expr.length - 1]
+      if (sourceColumn === undefined || !isNameToken(sourceColumn, profile)) return undefined
+      outputName = sqlIdentifierName(sourceColumn)
     }
-    if (expr.length === 0 || expr.length % 2 === 0) return false
+    if (expr.length === 0 || expr.length % 2 === 0) return undefined
     for (let i = 0; i < expr.length; i++) {
       if (i % 2 === 0) {
-        if (!isNameToken(expr[i], profile)) return false
-      } else if (!isSymbol(expr[i], '.')) return false
+        if (!isNameToken(expr[i], profile)) return undefined
+      } else if (!isSymbol(expr[i], '.')) return undefined
     }
+    columns.add(outputName)
   }
-  return true
+  if (sawStar) {
+    if (physicalKnown === undefined) return null
+    for (const column of physicalKnown) columns.add(column)
+  }
+  return columns
 }
 
 function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): ParsedSql {
@@ -2202,7 +2276,7 @@ function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): Pars
   while (true) {
     const nameToken = tokens[p]
     if (nameToken === undefined || !isNameToken(nameToken, state.profile)) fail(state, 'sql_syntax_error', 'WITH requires a CTE name', nameToken?.line ?? line)
-    const name = nameToken.value.toLowerCase()
+    const name = sqlIdentifierName(nameToken)
     p++
     let hasColumnAliases = false
     if (isSymbol(tokens[p], '(')) {
@@ -2232,8 +2306,8 @@ function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): Pars
     const body = tokens.slice(open + 1, close)
     if (body.length === 0) fail(state, 'sql_syntax_error', 'empty WITH CTE query', tokens[open]!.line)
     // Register the CTE name before parsing its body so a recursive self-reference is never
-    // mistaken for a physical table.
-    state.cteTables.set(name, [])
+    // mistaken for a physical table; null marks it virtual/unresolved until the output is known.
+    state.cteTables.set(name, null)
     const bodyFirst = body[0]!
     let bodyTables: string[]
     if (isWord(bodyFirst, 'SELECT')) {
@@ -2245,8 +2319,12 @@ function parsePostgresWith(tokens: readonly SqlToken[], state: ParseState): Pars
       fail(state, 'unsupported_sql', 'WITH CTE body must be a SELECT supported by the PostgreSQL adapter', bodyFirst.line)
     }
     const physical = [...new Set(bodyTables)]
-    const direct = physical.length === 1 && !hasColumnAliases && isSimpleCteProjection(body, state.profile)
-    state.cteTables.set(name, direct ? physical : [])
+    let output: CteOutput | null = null
+    if (physical.length === 1 && !hasColumnAliases && isWord(bodyFirst, 'SELECT')) {
+      const columns = directCteColumns(body, state.profile, state.known.get(physical[0]!))
+      if (columns !== null && columns !== undefined) output = { table: physical[0]!, columns }
+    }
+    state.cteTables.set(name, output)
     for (const table of physical) if (!state.ctePhysicalTables.includes(table)) state.ctePhysicalTables.push(table)
     p = close + 1
     if (isSymbol(tokens[p], ',')) { p++; continue }
@@ -2300,7 +2378,7 @@ function parseStatementTokens(tokens: readonly SqlToken[], state: ParseState): P
 }
 
 function parseGenericTokens(tokens: readonly SqlToken[], known: ReadonlyMap<string, ReadonlySet<string>>, profile: SqlDialectProfile = GENERIC_PROFILE): ParsedSql {
-  const state: ParseState = { known, refs: [], issues: [], selectAliases: new Set(), profile, cteTables: new Map(), ctePhysicalTables: [] }
+  const state: ParseState = { known, refs: [], issues: [], profile, cteTables: new Map(), ctePhysicalTables: [] }
   if (tokens.length === 0) return { kind: 'other', tables: [], refs: [], issues: [] }
   try {
     preScan(tokens, state)
