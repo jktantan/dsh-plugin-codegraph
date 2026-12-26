@@ -58,7 +58,7 @@ CREATE TABLE file_issues (
   PRIMARY KEY (path, reason));
 CREATE TABLE data_gaps (
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, file_path TEXT NOT NULL, detail TEXT NOT NULL,
-  line INTEGER, symbol TEXT);
+  line INTEGER, symbol TEXT, database TEXT, dialect TEXT);
 `
 
 /**
@@ -292,9 +292,9 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
         insertIssue.run(issue.path, issue.reason, issue.detail ?? null, issue.indexed ? 1 : 0)
       }
 
-      const insertDataGap = db.prepare('INSERT INTO data_gaps (kind, file_path, detail, line, symbol) VALUES (?, ?, ?, ?, ?)')
+      const insertDataGap = db.prepare('INSERT INTO data_gaps (kind, file_path, detail, line, symbol, database, dialect) VALUES (?, ?, ?, ?, ?, ?, ?)')
       for (const gap of input.dataGaps ?? []) {
-        insertDataGap.run(gap.kind, gap.filePath, gap.detail, gap.line ?? null, gap.symbol ?? null)
+        insertDataGap.run(gap.kind, gap.filePath, gap.detail, gap.line ?? null, gap.symbol ?? null, gap.database, gap.dialect)
       }
 
       const insertUnresolved = db.prepare('INSERT INTO unresolved_refs (source, file_path, callee_name, line, col, likely_external) VALUES (?, ?, ?, ?, ?, ?)')

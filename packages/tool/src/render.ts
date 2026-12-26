@@ -958,13 +958,19 @@ function renderBody(value: StructgraphToolValue): string {
     }
     case 'mapping': {
       const scope = value.symbol === undefined ? '' : ` matching ${value.symbol}`
+      // Group metadata is present on new graphs; legacy answers without it keep the old shape.
+      const groupTag = (database: string | undefined, dialect: string | undefined): string => {
+        if (database === undefined || database === '') return ''
+        return ` (${database}${dialect === undefined || dialect === '' ? '' : `, ${dialect}`})`
+      }
       const lines: string[] = []
       if (value.tables.length === 0) {
         lines.push(`No indexed SQL tables${scope} in ${value.project_path}.`)
       } else {
         lines.push(`SQL table ↔ entity mapping for ${value.project_path}${scope}${counted(value.tables.length, value.total_tables, value.truncated)}:`)
         for (const table of value.tables) {
-          lines.push(`table ${table.table}`)
+          const tableName = table.database === undefined || table.database === '' ? table.table : `${table.database}.${table.table}`
+          lines.push(`table ${tableName}`)
           if (table.entities.length === 0) {
             lines.push('  entities: (none mapped)')
           } else {
@@ -997,14 +1003,14 @@ function renderBody(value: StructgraphToolValue): string {
         lines.push(`Mapping issues (${value.issues.length}):`)
         for (const issue of value.issues) {
           const where = issue.path === undefined ? '' : ` ${issue.path}${issue.line === undefined ? '' : `:${issue.line}`}`
-          lines.push(`  [${issue.kind}]${where}${issue.symbol === undefined ? '' : ` ${issue.symbol}`}  ${issue.detail}`)
+          lines.push(`  [${issue.kind}]${groupTag(issue.database, issue.dialect)}${where}${issue.symbol === undefined ? '' : ` ${issue.symbol}`}  ${issue.detail}`)
         }
       }
       if (value.gaps.length > 0) {
         lines.push(`Data extraction gaps (${value.gaps.length}):`)
         for (const gap of value.gaps) {
           const where = gap.path === undefined ? '' : ` ${gap.path}${gap.line === undefined ? '' : `:${gap.line}`}`
-          lines.push(`  [${gap.kind}]${where}${gap.symbol === undefined ? '' : ` ${gap.symbol}`}  ${gap.detail}`)
+          lines.push(`  [${gap.kind}]${groupTag(gap.database, gap.dialect)}${where}${gap.symbol === undefined ? '' : ` ${gap.symbol}`}  ${gap.detail}`)
         }
       }
       return lines.join('\n')

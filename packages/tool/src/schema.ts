@@ -272,6 +272,7 @@ const MAPPING_TABLE = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    database: { type: 'string' },
     table: { type: 'string', required: true },
     entities: { type: 'array', required: true, items: MAPPING_ENTITY },
     columns: { type: 'array', required: true, items: MAPPING_COLUMN },
@@ -284,6 +285,8 @@ const MAPPING_ISSUE = {
   additionalProperties: false,
   properties: {
     kind: { type: 'string', required: true },
+    database: { type: 'string' },
+    dialect: { type: 'string', enum: ['mysql', 'postgres', 'generic'] },
     table: { type: 'string' },
     column: { type: 'string' },
     path: { type: 'string' },
@@ -299,6 +302,8 @@ const MAPPING_GAP = {
   additionalProperties: false,
   properties: {
     kind: { type: 'string', required: true },
+    database: { type: 'string' },
+    dialect: { type: 'string', enum: ['mysql', 'postgres', 'generic'] },
     path: { type: 'string' },
     line: { type: 'integer' },
     symbol: { type: 'string' },
@@ -731,6 +736,7 @@ const QUERY_OUTPUT_MEMBERS = [
     }),
     member('mapping', {
       symbol: { type: 'string' },
+      database: { type: 'string' },
       tables: { type: 'array', required: true, items: MAPPING_TABLE },
       total_tables: { type: 'integer', required: true },
       truncated: { type: 'boolean', required: true },
@@ -817,6 +823,10 @@ export const STRUCTGRAPH_PARAMETERS = {
   symbol: {
     type: 'string',
     description: 'Symbol, table/column or entity name for node/callers/callees/impact/tests/explain/mapping.',
+  },
+  database: {
+    type: 'string',
+    description: 'Logical database group filter for mapping; omitted reports every group.',
   },
   query: {
     type: 'string',

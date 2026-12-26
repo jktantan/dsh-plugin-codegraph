@@ -409,6 +409,8 @@ export interface StructgraphMappingRequest extends StructgraphRequestBase {
   readonly operation: 'mapping'
   /** Optional table, column, or entity name to narrow the report; omitted reports every table. */
   readonly symbol?: string
+  /** Optional logical database group to narrow tables, issues and gaps; omitted reports every group. */
+  readonly database?: string
   /** Largest number of tables returned. */
   readonly limit: number
 }
@@ -720,6 +722,8 @@ export interface StructgraphTableEntityMapping {
 /** One SQL table with its mapped entities and columns. */
 export interface StructgraphTableMapping {
   readonly tableId: StructgraphNodeId
+  /** Logical database group parsed from the namespaced table node id. */
+  readonly database: string
   readonly table: string
   readonly entities: readonly StructgraphTableEntityMapping[]
   readonly columns: readonly StructgraphColumnMapping[]
@@ -728,6 +732,10 @@ export interface StructgraphTableMapping {
 /** One mapping diagnostic or recorded MyBatis extraction gap. */
 export interface StructgraphMappingGap {
   readonly kind: string
+  /** Logical database group the gap belongs to, when known. */
+  readonly database?: string
+  /** SQL dialect of the database group, when known. */
+  readonly dialect?: SqlDialect
   /** Related SQL table, when known. */
   readonly table?: string
   /** Related SQL column, when known. */
@@ -745,6 +753,8 @@ export interface StructgraphMappingResult {
   readonly kind: 'mapping'
   /** Normalized symbol filter, or omitted when reporting every table. */
   readonly symbol?: string
+  /** Normalized database filter echoed from the request, or omitted when reporting every group. */
+  readonly database?: string
   readonly tables: readonly StructgraphTableMapping[]
   /** Matching tables before applying the limit. */
   readonly totalTables: number

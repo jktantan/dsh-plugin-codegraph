@@ -1377,13 +1377,16 @@ async function dispatch(
         operation: 'mapping',
         projectRoot: root,
         ...args.symbol === undefined ? {} : { symbol: args.symbol },
+        ...args.database === undefined ? {} : { database: args.database },
         limit,
       }, signal)
       return {
         operation: 'mapping',
         project_path: root,
         ...result.symbol === undefined ? {} : { symbol: result.symbol },
+        ...result.database === undefined ? {} : { database: result.database },
         tables: result.tables.map(table => ({
+          ...table.database === undefined ? {} : { database: table.database },
           table: table.table,
           entities: table.entities.map(entity => ({
             name: entity.entityName,
@@ -1408,6 +1411,8 @@ async function dispatch(
         truncated: result.truncated,
         issues: result.issues.map(issue => ({
           kind: issue.kind,
+          ...issue.database === undefined ? {} : { database: issue.database },
+          ...issue.dialect === undefined ? {} : { dialect: issue.dialect },
           ...issue.table === undefined ? {} : { table: issue.table },
           ...issue.column === undefined ? {} : { column: issue.column },
           ...issue.filePath === undefined ? {} : { path: issue.filePath },
@@ -1417,6 +1422,8 @@ async function dispatch(
         })),
         gaps: result.gaps.map(gap => ({
           kind: gap.kind,
+          ...gap.database === undefined ? {} : { database: gap.database },
+          ...gap.dialect === undefined ? {} : { dialect: gap.dialect },
           ...gap.filePath === undefined ? {} : { path: gap.filePath },
           ...gap.line === undefined ? {} : { line: gap.line },
           ...gap.symbol === undefined ? {} : { symbol: gap.symbol },

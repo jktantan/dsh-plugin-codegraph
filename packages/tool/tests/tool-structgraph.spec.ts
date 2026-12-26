@@ -35,6 +35,7 @@ import { expandTerms, ZH_SYNONYMS } from '../src/zh-synonyms.ts'
 import { toAffected, toHop, toRelation, toSymbol } from '../src/projection.ts'
 import { clearCommandRuns, commandRunHint, recordCommandRun } from '../src/command-log.ts'
 import { renderStructgraph } from '../src/render.ts'
+import { STRUCTGRAPH_PARAMETERS } from '../src/schema.ts'
 import type { StructgraphToolValue } from '../src/schema.ts'
 import { readSlice } from '../src/source.ts'
 import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from '../src/changed-files.ts'
@@ -4324,6 +4325,61 @@ describe('the tool plugin', () => {
     expect(text).toContain('    remark\n      (no mapped entity field)')
     expect(text).toContain(`Mapping issues (1):\n  [entity_column_without_ddl] src/main/java/Order.java:10 com.shop.Order.note  Entity field com.shop.Order.note maps to t_order.missing_ddl, which has no DDL definition`)
     expect(text).toContain(`Data extraction gaps (1):\n  [dynamic_table_name] src/mapper/OrderMapper.xml:18 byTable  table name is dynamic: {tableName}`)
+  })
+
+  it('forwards database, projects group metadata and renders database labels in mapping groups', async () => {
+    const root = await workspace()
+    expect(STRUCTGRAPH_PARAMETERS.database).toMatchObject({ type: 'string' })
+    const mappingAnswer = {
+      kind: 'mapping', symbol: 'users', database: 'report', totalTables: 1, truncated: false,
+      tables: [{
+        database: 'report', tableId: 'table:report:users', table: 'users',
+        entities: [{ entityId: 'class:ReportUser', entityName: 'ReportUser', qualifiedName: 'com.report.ReportUser', filePath: 'src/ReportUser.java', line: 1, source: 'annotation' }],
+        columns: [
+          { column: 'email', columnId: 'column:report:users.email', hasDdl: true, fields: [{ fieldId: 'field:ReportUser.email', fieldName: 'email', qualifiedName: 'com.report.ReportUser.email', filePath: 'src/ReportUser.java', line: 4, source: 'annotation' }] },
+          { column: 'report_only', columnId: 'column:report:users.report_only', hasDdl: true, fields: [] },
+        ],
+      }],
+      issues: [{ kind: 'sql_column_without_entity', database: 'report', table: 'users', column: 'report_only', filePath: 'db/report.sql', line: 4, detail: 'SQL column users.report_only has no mapped entity field' }],
+      gaps: [
+        { kind: 'unsupported_database_id', database: 'report', dialect: 'postgres', filePath: 'src/mapper/ReportMapper.xml', line: 7, symbol: 'findAll', detail: 'unsupported databaseId: oracle' },
+        { kind: 'legacy_untagged', filePath: 'src/legacy.sql', line: 1, detail: 'no database metadata' },
+      ],
+    }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', symbol: 'users', database: 'report', limit: 5 }, 'mapping-database')
+    expect(result.isError).toBe(false)
+    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'users', database: 'report', limit: 5 })
+    const value = valueOf(result)
+    expect(value).toMatchObject({
+      operation: 'mapping', project_path: root, symbol: 'users', database: 'report', total_tables: 1, truncated: false,
+      tables: [{
+        database: 'report', table: 'users',
+        entities: [{ name: 'ReportUser', qualified_name: 'com.report.ReportUser', path: 'src/ReportUser.java', line: 1, source: 'annotation' }],
+        columns: [
+          { column: 'email', has_ddl: true, fields: [{ name: 'email', qualified_name: 'com.report.ReportUser.email', path: 'src/ReportUser.java', line: 4, source: 'annotation' }] },
+          { column: 'report_only', has_ddl: true, fields: [] },
+        ],
+      }],
+      issues: [{ kind: 'sql_column_without_entity', database: 'report', table: 'users', column: 'report_only', path: 'db/report.sql', line: 4, detail: 'SQL column users.report_only has no mapped entity field' }],
+      gaps: [
+        { kind: 'unsupported_database_id', database: 'report', dialect: 'postgres', path: 'src/mapper/ReportMapper.xml', line: 7, symbol: 'findAll', detail: 'unsupported databaseId: oracle' },
+        { kind: 'legacy_untagged', path: 'src/legacy.sql', line: 1, detail: 'no database metadata' },
+      ],
+    })
+    // Internal table/column ids stay out of both the structured value and rendered text.
+    expect(JSON.stringify(value)).not.toContain('table:report:users')
+    expect(validateJsonSchemaValue(ctx.tools.get('structgraph')!.output.schema, value)).toEqual([])
+    const untaggedGap = (value.gaps as Record<string, unknown>[])[1]!
+    expect(untaggedGap).not.toHaveProperty('database')
+    expect(untaggedGap).not.toHaveProperty('dialect')
+    const text = resultText(result)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching users (1):`)
+    expect(text).toContain('table report.users')
+    expect(text).toContain(`Mapping issues (1):\n  [sql_column_without_entity] (report) db/report.sql:4  SQL column users.report_only has no mapped entity field`)
+    expect(text).toContain(`Data extraction gaps (2):\n  [unsupported_database_id] (report, postgres) src/mapper/ReportMapper.xml:7 findAll  unsupported databaseId: oracle`)
+    expect(text).toContain(`  [legacy_untagged] src/legacy.sql:1  no database metadata`)
+    expect(text).not.toContain('(undefined')
   })
 
   it('renders mapping truncation and an empty report honestly', async () => {
