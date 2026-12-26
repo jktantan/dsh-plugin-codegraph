@@ -49,10 +49,16 @@ interface EntityField {
 
 interface EntityInfo {
   readonly cls: JavaClass
+  readonly info: JavaFileInfo
   readonly javaPath: string
   readonly table: string
   readonly unresolvedTable: boolean
   readonly fields: Map<string, EntityField>
+  readonly tableSource: 'annotation' | 'convention'
+  /** Database groups of mapper sources that reference this entity. */
+  readonly mapperGroups: Set<string>
+  /** Database groups in which this entity's table/column maps edges have been materialized. */
+  readonly groups: Set<string>
 }
 
 interface PendingStatement {
@@ -323,13 +329,17 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     javaInfos.push(scanJavaFile(source.path, source.text))
   }
   const classByName = new Map<string, { info: JavaFileInfo; cls: JavaClass }>()
+  const classByFqn = new Map<string, { info: JavaFileInfo; cls: JavaClass }>()
   for (const info of javaInfos) {
     for (const cls of info.classes) {
       if (!classByName.has(cls.name)) classByName.set(cls.name, { info, cls })
+      if (!classByFqn.has(cls.fqn)) classByFqn.set(cls.fqn, { info, cls })
     }
   }
-  const entitiesBySimple = new Map<string, EntityInfo>()
+  const entityByClass = new Map<JavaClass, EntityInfo>()
+  const entitiesBySimple = new Map<string, EntityInfo[]>()
   const entitiesByFqn = new Map<string, EntityInfo>()
+  const resolvedEntities: EntityInfo[] = []
 
   function existingClassNode(info: JavaFileInfo, cls: JavaClass): GraphNode | undefined {
     const candidates = existingNodes.filter(n => n.filePath === info.path && n.name === cls.name && ['class', 'interface', 'enum', 'record', 'struct'].includes(n.kind))
@@ -353,30 +363,39 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     return candidates.slice().sort((a, b) => Math.abs(a.startLine - line) - Math.abs(b.startLine - line))[0]
   }
 
-  function buildEntity(info: JavaFileInfo, cls: JavaClass, force: boolean): EntityInfo | null {
-    const known = entitiesByFqn.get(cls.fqn)
+  function registerEntity(entity: EntityInfo): EntityInfo {
+    entityByClass.set(entity.cls, entity)
+    resolvedEntities.push(entity)
+    if (!entitiesByFqn.has(entity.cls.fqn)) entitiesByFqn.set(entity.cls.fqn, entity)
+    const list = entitiesBySimple.get(entity.cls.name) ?? []
+    list.push(entity)
+    entitiesBySimple.set(entity.cls.name, list)
+    return entity
+  }
+
+  // Resolve an entity's table and field metadata once. Materializing it into a database group is a
+  // separate step: the same code nodes may map into several groups without being duplicated.
+  function resolveEntityDescriptor(info: JavaFileInfo, cls: JavaClass, force: boolean): EntityInfo | null {
+    const known = entityByClass.get(cls)
     if (known !== undefined) return known
-    const { database, dialect } = resolveSource(info.path)
+    const own = resolveSource(info.path)
     const tableAnn = annotationByName(cls.annotations, 'TableName')
     const hasFieldAnn = cls.fields.some(f => annotationByName(f.annotations, 'TableField') !== undefined || annotationByName(f.annotations, 'TableId') !== undefined)
     if (tableAnn === undefined && !hasFieldAnn && !force) return null
     if (tableAnn !== undefined) {
       const parsed = annotationString(tableAnn)
       if (parsed.constant || parsed.value === null || parsed.value.trim() === '') {
-        gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database, dialect })
-        const unresolved: EntityInfo = { cls, javaPath: info.path, table: '', unresolvedTable: true, fields: new Map() }
-        entitiesByFqn.set(cls.fqn, unresolved)
-        entitiesBySimple.set(cls.name, unresolved)
-        return unresolved
+        gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database: own.database, dialect: own.dialect })
+        return registerEntity({ cls, info, javaPath: info.path, table: '', unresolvedTable: true, fields: new Map(), tableSource: 'annotation', mapperGroups: new Set(), groups: new Set() })
       }
     }
     const table = tableAnn !== undefined ? canonicalSqlName(annotationString(tableAnn).value ?? '') : snakeCase(cls.name)
-    const origin: Origin = { filePath: info.path, language: 'java', line: cls.line }
-    ensureTable(database, table, origin)
     const fields = new Map<string, EntityField>()
-    const entity: EntityInfo = { cls, javaPath: info.path, table, unresolvedTable: false, fields }
-    entitiesByFqn.set(cls.fqn, entity)
-    entitiesBySimple.set(cls.name, entity)
+    const entity: EntityInfo = {
+      cls, info, javaPath: info.path, table, unresolvedTable: false, fields,
+      tableSource: tableAnn !== undefined ? 'annotation' : 'convention', mapperGroups: new Set(), groups: new Set(),
+    }
+    registerEntity(entity)
     for (const field of cls.fields) {
       const tableFieldAnn = annotationByName(field.annotations, 'TableField')
       const tableIdAnn = annotationByName(field.annotations, 'TableId')
@@ -387,7 +406,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       if (explicitAnn !== undefined) {
         const parsed = annotationString(explicitAnn)
         if (parsed.constant) {
-          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name, database, dialect })
+          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name, database: own.database, dialect: own.dialect })
           fields.set(field.name, { fieldName: field.name, column: null, source: 'annotation', fieldNodeId: null, line: field.line })
           continue
         }
@@ -397,21 +416,75 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         } else column = snakeCase(field.name)
       } else column = snakeCase(field.name)
       const fieldNode = existingFieldNode(info, cls, field.name, field.line)
-      ensureColumn(database, table, column, origin)
       fields.set(field.name, { fieldName: field.name, column, source, fieldNodeId: fieldNode?.id ?? null, line: field.line })
-      if (fieldNode !== undefined) {
-        addEdge({ source: fieldNode.id, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source, database } })
-      }
-    }
-    const classNode = existingClassNode(info, cls)
-    if (classNode !== undefined) {
-      addEdge({ source: classNode.id, target: tableId(database, table), kind: 'maps', line: cls.line, provenance: 'mybatis-mapping', metadata: { source: tableAnn !== undefined ? 'annotation' : 'convention', database } })
     }
     return entity
   }
 
+  /** Build one entity's table/column nodes and maps edges inside a single database group. */
+  function materializeEntity(entity: EntityInfo, database: string, mapperReference: boolean): void {
+    if (entity.unresolvedTable) return
+    if (mapperReference) entity.mapperGroups.add(database)
+    if (entity.groups.has(database)) return
+    entity.groups.add(database)
+    const origin: Origin = { filePath: entity.javaPath, language: 'java', line: entity.cls.line }
+    ensureTable(database, entity.table, origin)
+    for (const field of entity.fields.values()) {
+      if (field.column === null) continue
+      ensureColumn(database, entity.table, field.column, origin)
+      if (field.fieldNodeId !== null) {
+        addEdge({ source: field.fieldNodeId, target: columnId(database, entity.table, field.column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: field.source, database } })
+      }
+    }
+    const classNode = existingClassNode(entity.info, entity.cls)
+    if (classNode !== undefined) {
+      addEdge({ source: classNode.id, target: tableId(database, entity.table), kind: 'maps', line: entity.cls.line, provenance: 'mybatis-mapping', metadata: { source: entity.tableSource, database } })
+    }
+  }
+
+  function findEntityByType(typeName: string, preferredDatabase?: string): EntityInfo | null {
+    const simple = typeName.split('.').pop() ?? typeName
+    let entity = entitiesByFqn.get(typeName)
+    if (entity === undefined) {
+      const matches = entitiesBySimple.get(simple)
+      if (matches !== undefined && matches.length > 0) {
+        entity = preferredDatabase !== undefined
+          ? (matches.find(candidate => candidate.groups.has(preferredDatabase)) ?? matches[0])
+          : matches[0]
+      }
+    }
+    if (entity === undefined) {
+      const found = classByFqn.get(typeName) ?? classByName.get(simple)
+      if (found !== undefined) entity = resolveEntityDescriptor(found.info, found.cls, true) ?? undefined
+    }
+    return entity ?? null
+  }
+
+  /** A mapper reference makes the entity belong to the referencing source's database group. */
+  function referenceEntityForMapper(typeName: string, database: string): EntityInfo | null {
+    const entity = findEntityByType(typeName, database)
+    if (entity === null) return null
+    materializeEntity(entity, database, true)
+    return entity
+  }
+
+  /** A Wrapper uses the entity model in the database group of the Java file that declares it. */
+  function referenceEntityForUsage(typeName: string, database: string): EntityInfo | null {
+    const entity = findEntityByType(typeName, database)
+    if (entity === null) return null
+    materializeEntity(entity, database, false)
+    return entity
+  }
+
+  function materializeFallbacks(): void {
+    for (const entity of resolvedEntities) {
+      if (entity.unresolvedTable || entity.mapperGroups.size > 0) continue
+      materializeEntity(entity, resolveSource(entity.javaPath).database, false)
+    }
+  }
+
   for (const info of javaInfos) {
-    for (const cls of info.classes) buildEntity(info, cls, false)
+    for (const cls of info.classes) resolveEntityDescriptor(info, cls, false)
   }
 
   // ----- Phase 3: Mapper XML (resultMap + statements) ------------------------
@@ -429,13 +502,29 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     for (const map of xml.resultMaps) resultMapOwners.push({ xml, map })
   }
 
-  function findEntityForType(typeName: string): EntityInfo | null {
-    const simple = typeName.split('.').pop() ?? typeName
-    const direct = entitiesByFqn.get(typeName) ?? entitiesBySimple.get(simple)
-    if (direct !== undefined) return direct
-    const found = classByName.get(simple)
-    if (found !== undefined) return buildEntity(found.info, found.cls, true)
-    return null
+  // Mapper references decide which database groups an entity belongs to. The entity Java file's
+  // own path is only a fallback when no mapper source references it.
+  for (const info of javaInfos) {
+    const database = resolveSource(info.path).database
+    for (const cls of info.classes) {
+      if (cls.baseMapperEntity !== null) referenceEntityForMapper(cls.baseMapperEntity, database)
+      for (const field of cls.fields) {
+        if (field.typeName === null) continue
+        const typeName = field.typeName.replace(/<[\s\S]*>$/, '').trim()
+        const mapper = classByFqn.get(typeName) ?? classByName.get(typeName)
+        if (mapper === undefined) continue
+        if (mapper.info === info && mapper.cls === cls) continue
+        if (mapper.cls.baseMapperEntity !== null) referenceEntityForMapper(mapper.cls.baseMapperEntity, database)
+      }
+    }
+  }
+  for (const xml of xmlMappers) {
+    if (xml.namespace === null) continue
+    const simple = xml.namespace.split('.').pop() ?? xml.namespace
+    const mapper = classByFqn.get(xml.namespace) ?? classByName.get(simple)
+    if (mapper?.cls.baseMapperEntity != null) {
+      referenceEntityForMapper(mapper.cls.baseMapperEntity, resolveSource(xml.path).database)
+    }
   }
 
   function mappingChain(xml: ParsedMapperXml, map: XmlResultMap, seen: Set<string>): { column: string; property: string; line: number; owner: string }[] {
@@ -462,7 +551,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       gaps.push({ kind: 'result_map_missing_type', detail: 'resultMap ' + map.id + ' has no type', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
     }
-    const entity = findEntityForType(map.type)
+    const entity = referenceEntityForMapper(map.type, database)
     if (entity === null) {
       gaps.push({ kind: 'result_map_unknown_type', detail: 'resultMap type ' + map.type + ' has no scanned Java class', filePath: xml.path, line: map.line, symbol: map.id, database, dialect })
       continue
@@ -481,6 +570,8 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       addEdge({ source: field.fieldNodeId, target: columnId(database, entity.table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: 'resultMap', resultMap: mapping.owner, database } })
     }
   }
+
+  materializeFallbacks()
 
   function findMapperMethod(namespace: string | null, statementId: string): GraphNode | undefined {
     const qualified = namespace ?? ''
@@ -668,7 +759,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
           ordinal++
           let entityType = decl.entityType
           if (entityType === null) entityType = mapperEntityForWrapper(cls, tokens, bodyStart, bodyEnd, decl.varName)
-          let entity = entityType !== null ? findEntityForType(entityType) : null
+          let entity = entityType !== null ? referenceEntityForUsage(entityType, database) : null
           const calls: WrapperCall[] = []
           for (let i = bodyStart; i < bodyEnd; i++) {
             if (tokens[i]?.kind !== 'word' || tokens[i]!.value !== decl.varName) continue
@@ -691,7 +782,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               }
               if (entityType !== null) break
             }
-            if (entityType !== null) entity = findEntityForType(entityType)
+            if (entityType !== null) entity = referenceEntityForUsage(entityType, database)
           }
           const ename = method.name + (ordinal === 1 ? '#wrapper' : '#wrapper:' + ordinal)
           const id = 'statement:' + info.path + '#wrapper:' + cls.name + '.' + method.name + ':' + ordinal
@@ -727,7 +818,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               else {
                 let targetEntity = entity
                 if (extracted.typeName !== null && extracted.typeName !== entity.cls.name) {
-                  const other = findEntityForType(extracted.typeName)
+                  const other = referenceEntityForUsage(extracted.typeName, database)
                   if (other !== null && !other.unresolvedTable) targetEntity = other
                 }
                 const field = targetEntity.fields.get(extracted.property)
@@ -756,6 +847,8 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       }
     }
   }
+
+  materializeFallbacks()
 
   // ----- Phase 7: typed mapper-field calls ---------------------------------
   // General Java call resolution does not type arbitrary variable receivers, so a service holding
