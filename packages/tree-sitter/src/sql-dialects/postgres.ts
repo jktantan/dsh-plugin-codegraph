@@ -8,8 +8,9 @@
  * tables/columns for the PostgreSQL profile; anything unrecognized yields zero refs with a gap.
  */
 import type { ParsedSql, SqlIssue, SqlSegment, SqlToken, SqlTokenKind } from '../mybatis-sql.ts'
-import { GENERIC_PROFILE, parseSqlWithProfile } from './generic.ts'
-import type { SqlDialectProfile, SqlLexResult } from './generic.ts'
+import { GENERIC_PROFILE } from './generic.ts'
+import { parseSqlWithProfile } from './engine.ts'
+import type { SqlDialectProfile, SqlLexResult } from './engine.ts'
 
 /** Keywords and operators PostgreSQL adds on top of the generic reserved-word set. */
 const PG_EXTRA_RESERVED = ['ILIKE', 'SIMILAR']
