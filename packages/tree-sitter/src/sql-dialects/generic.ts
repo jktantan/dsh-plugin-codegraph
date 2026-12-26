@@ -14,6 +14,7 @@ const DIALECT_AMBIGUOUS_WORDS = new Set([
   'ENGINE', 'CHARSET', 'COLLATE', 'CONFLICT', 'DUPLICATE', 'RETURNING', 'EXCLUDED',
   'MATERIALIZED', 'LATERAL', 'RECURSIVE', 'FETCH', 'INTERVAL',
   'MODIFY', 'CHANGE', 'FULLTEXT', 'SPATIAL',
+  'DUAL', 'ROWNUM', 'SYSDATE', 'SYSTIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP',
 ])
 
 const ALLOWED_SYMBOLS = new Set(['(', ')', ',', '.', '=', '<', '>', '<=', '>=', '<>', '!=', '+', '-', '*', '/', '%', '||', '&', '|', '^', '~'])
@@ -44,6 +45,7 @@ const RESERVED_WORDS = new Set([
   'NULL', 'NOT', 'AND', 'OR', 'XOR', 'IS', 'IN', 'LIKE', 'ILIKE', 'BETWEEN', 'ESCAPE',
   'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'CAST', 'CONVERT', 'TRUE', 'FALSE', 'UNKNOWN',
   'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_USER', 'LOCALTIME', 'LOCALTIMESTAMP',
+  'CURRENT_ROLE', 'CURRENT_SCHEMA', 'CURRENT_CATALOG', 'USER',
   'SESSION_USER', 'SYSTEM_USER',
   'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'ON', 'USING', 'STRAIGHT_JOIN', 'LATERAL',
   'OVER', 'PARTITION', 'WINDOW', 'ROWS', 'RANGE', 'PRECEDING', 'FOLLOWING', 'UNBOUNDED', 'CURRENT', 'ROW',
@@ -59,8 +61,16 @@ const RESERVED_WORDS = new Set([
 
 const LITERAL_WORDS = new Set([
   'NULL', 'TRUE', 'FALSE', 'UNKNOWN', 'DEFAULT', 'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME',
-  'CURRENT_USER', 'LOCALTIME', 'LOCALTIMESTAMP', 'SESSION_USER', 'SYSTEM_USER',
+  'CURRENT_USER', 'CURRENT_ROLE', 'CURRENT_SCHEMA', 'CURRENT_CATALOG', 'USER',
+  'LOCALTIME', 'LOCALTIMESTAMP', 'SESSION_USER', 'SYSTEM_USER',
 ])
+
+const NILABLE_VALUE_WORDS = new Set([
+  'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_USER', 'CURRENT_ROLE', 'CURRENT_SCHEMA',
+  'CURRENT_CATALOG', 'USER', 'LOCALTIME', 'LOCALTIMESTAMP', 'SESSION_USER', 'SYSTEM_USER',
+])
+
+const PRECISION_NILABLE_WORDS = new Set(['CURRENT_TIMESTAMP', 'CURRENT_TIME', 'LOCALTIME', 'LOCALTIMESTAMP'])
 
 const CLAUSE_WORDS = new Set(['WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
 const WHERE_STOP_WORDS = new Set(['GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FOR', 'UNION', 'INTERSECT', 'EXCEPT', 'LOCK', 'WINDOW', 'INTO', 'RETURNING'])
@@ -96,6 +106,12 @@ function lexGeneric(sql: string): { tokens: SqlToken[]; issues: SqlIssue[] } {
     if (ch === '-' && next === '-') { while (i < len && sql.charAt(i) !== '\n') i++; continue }
     if (ch === '/' && next === '*') {
       const startLine = line
+      const marker = sql.charAt(i + 2)
+      if (marker === '!') {
+        report('dialect_ambiguous_syntax', 'MySQL executable comments /*! ... */ are dialect-specific', startLine)
+      } else if (marker === '+') {
+        report('dialect_ambiguous_syntax', 'optimizer hints /*+ ... */ are dialect-specific', startLine)
+      }
       let depth = 1
       i += 2
       while (i < len && depth > 0) {
@@ -634,7 +650,16 @@ function parsePrimary(cur: Cursor, state: ParseState, ctx: ExprContext): void {
   }
   if (token.kind !== 'word') { fail(state, 'sql_syntax_error', 'unexpected token ' + token.value + ' in expression', token.line) }
   const upper = token.upper
-  if (LITERAL_WORDS.has(upper)) { cur.pos++; return }
+  if (LITERAL_WORDS.has(upper)) {
+    cur.pos++
+    if (NILABLE_VALUE_WORDS.has(upper) && isSymbol(peek(cur), '(')) {
+      const arg = peekAt(cur, 1)
+      if (isSymbol(arg, ')')) { cur.pos += 2; return }
+      if (PRECISION_NILABLE_WORDS.has(upper) && arg?.kind === 'number' && isSymbol(peekAt(cur, 2), ')')) { cur.pos += 3; return }
+      fail(state, 'sql_syntax_error', 'literal keyword ' + upper + ' does not accept these arguments', token.line)
+    }
+    return
+  }
   if (upper === 'CASE') { parseCase(cur, state, ctx); return }
   if (upper === 'CAST') { parseCast(cur, state, ctx); return }
   if (upper === 'EXISTS') { fail(state, 'subquery_or_derived_table', 'EXISTS subqueries are not resolved by the generic SQL subset', token.line) }
@@ -970,7 +995,9 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
     for (const column of state.known.get(table) ?? []) state.refs.push({ target: 'column', table, column, access: 'reads' })
   }
   const seenClauses = new Set<string>()
-  const exprCtx: ExprContext = { tables, skip: state.selectAliases }
+  // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns.
+  const columnCtx: ExprContext = { tables }
+  const orderCtx: ExprContext = { tables, skip: state.selectAliases }
   let idx = clauseStart
   while (idx < tokens.length) {
     const token = tokens[idx]!
@@ -982,7 +1009,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const next = nextClauseIndex(tokens, idx + 1, WHERE_STOP_WORDS)
       const slice = tokens.slice(idx + 1, next)
       if (slice.length === 0) fail(state, 'sql_syntax_error', 'WHERE requires a condition', token.line)
-      parseExpressionSlice(slice, state, exprCtx, token.line)
+      parseExpressionSlice(slice, state, columnCtx, token.line)
       idx = next
       continue
     }
@@ -993,7 +1020,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const next = nextClauseIndex(tokens, idx + 2, GROUP_STOP_WORDS)
       const parts = splitTopLevelParts(tokens.slice(idx + 2, next))
       if (parts.some(part => part.length === 0)) fail(state, 'sql_syntax_error', 'GROUP BY requires a list of expressions', token.line)
-      for (const part of parts) parseExpressionSlice(part, state, exprCtx, token.line)
+      for (const part of parts) parseExpressionSlice(part, state, columnCtx, token.line)
       idx = next
       continue
     }
@@ -1003,7 +1030,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       const next = nextClauseIndex(tokens, idx + 1, HAVING_STOP_WORDS)
       const slice = tokens.slice(idx + 1, next)
       if (slice.length === 0) fail(state, 'sql_syntax_error', 'HAVING requires a condition', token.line)
-      parseExpressionSlice(slice, state, exprCtx, token.line)
+      parseExpressionSlice(slice, state, columnCtx, token.line)
       idx = next
       continue
     }
@@ -1016,7 +1043,7 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState): string[] {
       if (parts.some(part => part.length === 0)) fail(state, 'sql_syntax_error', 'ORDER BY requires a list of expressions', token.line)
       for (const part of parts) {
         const cur: Cursor = { tokens: part, pos: 0 }
-        parseExpr(cur, state, exprCtx)
+        parseExpr(cur, state, orderCtx)
         if (isWord(peek(cur), 'ASC') || isWord(peek(cur), 'DESC')) cur.pos++
         if (!atEnd(cur)) {
           const extra = peek(cur)!

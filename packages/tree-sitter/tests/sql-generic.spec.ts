@@ -389,3 +389,83 @@ describe('parseSql generic dialect edge cases', () => {
     expect(parsed.refs).toEqual(expect.arrayContaining([{ target: 'table', table: 'users', access: 'reads' }]))
   })
 })
+
+describe('generic SQL review regressions', () => {
+  it('rejects DUAL as a dialect-specific pseudo-table while MySQL v1 stays unchanged', () => {
+    for (const sql of ['SELECT 1 FROM DUAL', 'SELECT 1 FROM DUAL d WHERE d.x = 1']) {
+      const bad = parseSql(sql, generic)
+      expect(bad.kind, sql).toBe('invalid')
+      expect(bad.tables, sql).toEqual([])
+      expect(bad.refs, sql).toEqual([])
+      expect(bad.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax'), sql).toBe(true)
+    }
+    const mysqlDual = parseSql('SELECT 1 FROM DUAL', mysql)
+    expect(mysqlDual.kind).toBe('dml')
+    expect(mysqlDual.type).toBe('SELECT')
+    expect(mysqlDual.tables).toEqual(['dual'])
+    expect(mysqlDual.refs).toEqual(expect.arrayContaining([{ target: 'table', table: 'dual', access: 'reads' }]))
+    expect(mysqlDual.issues).toEqual([])
+  })
+
+  it('treats standard niladic value keywords as literals in bare and parenthesized forms', () => {
+    const bare = parseSql('SELECT USER, CURRENT_ROLE, CURRENT_SCHEMA, CURRENT_CATALOG FROM users', generic)
+    expect(bare.kind).toBe('dml')
+    expect(bare.issues).toEqual([])
+    expect(bare.tables).toEqual(['users'])
+    expect(columnSet(bare)).toEqual([])
+    const called = parseSql('SELECT USER(), CURRENT_ROLE(), CURRENT_SCHEMA(), CURRENT_CATALOG(), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(3) FROM users', generic)
+    expect(called.kind).toBe('dml')
+    expect(called.issues).toEqual([])
+    expect(called.tables).toEqual(['users'])
+    expect(columnSet(called)).toEqual([])
+    const where = parseSql('SELECT id FROM users WHERE CURRENT_USER = USER AND CURRENT_SCHEMA = ?', generic)
+    expect(where.issues).toEqual([])
+    expect(columnSet(where)).toEqual(['users.id:reads'])
+  })
+
+  it('rejects dialect-specific niladic value functions in bare and parenthesized forms', () => {
+    for (const word of ['ROWNUM', 'SYSDATE', 'SYSTIMESTAMP', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP']) {
+      for (const expr of [word, word + '()']) {
+        const sql = word === 'ROWNUM' ? 'SELECT id FROM users WHERE ' + expr + ' <= 10' : 'SELECT id FROM users WHERE ' + expr + ' >= ?'
+        const bad = parseSql(sql, generic)
+        expect(bad.kind, sql).toBe('invalid')
+        expect(bad.tables, sql).toEqual([])
+        expect(bad.refs, sql).toEqual([])
+        expect(bad.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax'), sql).toBe(true)
+      }
+    }
+  })
+
+  it('flags MySQL executable comments and optimizer hints instead of ignoring them', () => {
+    for (const sql of [
+      'SELECT id FROM users /*!50000 , secret_col */ WHERE id = ?',
+      'SELECT /*! , secret_col */ id FROM users WHERE id = ?',
+      'SELECT /*+ INDEX(users idx) */ id FROM users WHERE id = ?',
+    ]) {
+      const bad = parseSql(sql, generic)
+      expect(bad.kind, sql).toBe('invalid')
+      expect(bad.tables, sql).toEqual([])
+      expect(bad.refs, sql).toEqual([])
+      expect(bad.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax'), sql).toBe(true)
+    }
+    const ok = parseSql('SELECT id FROM users /* plain comment */ WHERE id = ?', generic)
+    expect(ok.issues).toEqual([])
+    expect(columnSet(ok)).toEqual(['users.id:reads'])
+  })
+
+  it('does not suppress a real column in WHERE when it shadows a SELECT alias', () => {
+    const parsed = parseSql('SELECT u.id AS status FROM users u WHERE status = ?', generic)
+    expect(parsed.kind).toBe('dml')
+    expect(parsed.issues).toEqual([])
+    expect(parsed.tables).toEqual(['users'])
+    expect(columnSet(parsed)).toEqual(['users.id:reads', 'users.status:reads'])
+  })
+
+  it('resolves ORDER BY select aliases without inventing a column read', () => {
+    const parsed = parseSql('SELECT u.id AS status FROM users u ORDER BY status DESC', generic)
+    expect(parsed.kind).toBe('dml')
+    expect(parsed.issues).toEqual([])
+    expect(parsed.tables).toEqual(['users'])
+    expect(columnSet(parsed)).toEqual(['users.id:reads'])
+  })
+})
