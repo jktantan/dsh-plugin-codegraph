@@ -54,6 +54,18 @@ describe('MyBatis multi-database extraction', () => {
     const tables = data.nodes.filter(node => node.kind === 'table')
     expect(tables.map(node => node.qualifiedName).sort()).toEqual(['users', 'users'])
     expect(tables.every(node => node.name === 'users')).toBe(true)
+    expect(data.nodes.find(node => node.id === 'table:shop:users')?.qualifiedName).toBe('users')
+    expect(data.nodes.find(node => node.id === 'table:report:users')?.qualifiedName).toBe('users')
+
+    const columns = data.nodes.filter(node => node.kind === 'column')
+    expect(columns.length).toBeGreaterThan(0)
+    for (const column of columns) {
+      expect(column.id).toMatch(/^column:(shop|report):users\./)
+      expect(column.qualifiedName).toBe(`column:users.${column.name}`)
+      expect(column.qualifiedName).not.toMatch(/shop|report/)
+    }
+    expect(data.nodes.find(node => node.id === 'column:shop:users.name')?.qualifiedName).toBe('column:users.name')
+    expect(data.nodes.find(node => node.id === 'column:report:users.email')?.qualifiedName).toBe('column:users.email')
 
     const defines = data.edges.filter(edge => edge.kind === 'defines')
     const definesFor = (database: string) => defines.filter(edge => edge.source === `table:${database}:users`).map(edge => edge.target).sort()

@@ -137,7 +137,9 @@ describe('MyBatis data layer', () => {
     expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'maps')).toBe(true)
     expect(data.edges.some(edge => edge.source === `${orderEntityPath}:7:0` && edge.target === 'column:mysql:t_order.order_status' && edge.kind === 'maps' && edge.metadata?.source === 'resultMap')).toBe(true)
     expect(data.edges.some(edge => edge.source === `${orderEntityPath}:8:0` && edge.target === 'column:mysql:t_order.amount' && edge.kind === 'maps' && edge.metadata?.source === 'convention')).toBe(true)
-    expect(data.nodes.some(node => node.qualifiedName === 'column:mysql:t_order.ghost')).toBe(true)
+    const ghost = data.nodes.find(node => node.id === 'column:mysql:t_order.ghost')
+    expect(ghost?.qualifiedName).toBe('column:t_order.ghost')
+    expect(ghost?.name).toBe('ghost')
   })
 
   it('records gaps for constant annotation SQL, dynamic table names and broken SQL instead of guessing', () => {

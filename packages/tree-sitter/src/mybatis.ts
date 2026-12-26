@@ -171,6 +171,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   function tableKey(database: string, table: string): string { return database + '\u0000' + table }
   function tableId(database: string, table: string): string { return 'table:' + database + ':' + table }
   function columnId(database: string, table: string, column: string): string { return 'column:' + database + ':' + table + '.' + column }
+  function columnQualifiedName(table: string, column: string): string { return 'column:' + table + '.' + column }
   const nodes: GraphNode[] = []
   const nodeById = new Map<string, GraphNode>()
   const edges: GraphEdge[] = []
@@ -241,7 +242,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     if (!nodeById.has(id)) {
       // The `ddl` decorator records that the column was declared by SQL DDL, not merely named by
       // a query or entity mapping; mapping diagnostics use it to tell a missing DDL column apart.
-      addNode(node(id, 'column', column, id, origin, origin.line, now, ddl ? { decorators: ['ddl'] } : undefined))
+      addNode(node(id, 'column', column, columnQualifiedName(table, column), origin, origin.line, now, ddl ? { decorators: ['ddl'] } : undefined))
       addEdge({ source: tableId(database, table), target: id, kind: 'defines', line: origin.line, provenance: 'mybatis', metadata: { database } })
     } else if (ddl) {
       setColumnDdl(database, table, column, true)
