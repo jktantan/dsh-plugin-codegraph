@@ -96,6 +96,25 @@ const READ_ALL_METHODS = new Set(['select', 'groupBy', 'orderByAsc', 'orderByDes
 const WRITE_FIRST_METHODS = new Set(['set', 'setIncrBy', 'setDecrBy'])
 const RAW_SQL_METHODS = new Set(['setSql', 'apply', 'last', 'exists', 'notExists', 'inSql', 'notInSql', 'having'])
 
+interface StatementDialectResolution {
+  readonly dialect: SqlDialect
+  /** Original databaseId value when it has no dialect mapping and falls back to generic. */
+  readonly unsupportedDatabaseId?: string
+}
+
+/**
+ * Resolve the effective dialect of one XML statement. A statement-level MyBatis databaseId overrides
+ * only the dialect resolved from the source path; the database group is always the XML path rule's.
+ * `mysql` maps to the MySQL adapter, `postgresql`/`postgres` to the PostgreSQL adapter, and every
+ * other value falls back to the conservative generic dialect while reporting the original value.
+ */
+function resolveStatementDialect(sourceDialect: SqlDialect, databaseId: string | undefined): StatementDialectResolution {
+  if (databaseId === undefined || databaseId.trim() === '') return { dialect: sourceDialect }
+  if (databaseId === 'mysql') return { dialect: 'mysql' }
+  if (databaseId === 'postgresql' || databaseId === 'postgres') return { dialect: 'postgres' }
+  return { dialect: 'generic', unsupportedDatabaseId: databaseId }
+}
+
 function node(id: string, kind: string, name: string, qualifiedName: string, origin: Origin, endLine: number, now: number, extra?: Partial<GraphNode>): GraphNode {
   return {
     id, kind, name, qualifiedName, filePath: origin.filePath, language: origin.language,
@@ -791,11 +810,19 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   for (const xml of xmlMappers) {
-    const { database, dialect } = resolveSource(xml.path)
+    const { database, dialect: sourceDialect } = resolveSource(xml.path)
     let index = 0
     for (const statement of xml.statements) {
       index++
       const id = 'statement:' + xml.path + '#xml:' + statement.id + ':' + index
+      const { dialect, unsupportedDatabaseId } = resolveStatementDialect(sourceDialect, statement.databaseId)
+      if (unsupportedDatabaseId !== undefined) {
+        gaps.push({
+          kind: 'unsupported_database_id',
+          detail: 'unsupported databaseId "' + unsupportedDatabaseId + '" on <' + statement.tag + ' id="' + statement.id + '">: parsed with the generic dialect',
+          filePath: xml.path, line: statement.line, symbol: statement.id, database, dialect,
+        })
+      }
       const method = findMapperMethod(xml.namespace, statement.id)
       if (method === undefined) {
         gaps.push({ kind: 'missing_mapper_method', detail: 'no indexed method ' + xml.namespace + '.' + statement.id + ' for XML statement', filePath: xml.path, line: statement.line, symbol: statement.id, database, dialect })

@@ -20,6 +20,8 @@ export interface XmlStatement {
   /** Declared resultType / parameterType attributes, when present and non-empty. */
   readonly resultType?: string
   readonly parameterType?: string
+  /** MyBatis statement-level databaseId attribute, preserved verbatim when non-blank. */
+  readonly databaseId?: string
 }
 
 export interface XmlResultMapping {
@@ -71,6 +73,12 @@ function parseAttrs(raw: string): Record<string, string> {
   return attrs
 }
 
+/** Return an attribute value verbatim when present and non-blank, otherwise undefined. */
+function presentAttr(attrs: Record<string, string>, name: string): string | undefined {
+  const value = attrs[name]
+  return value === undefined || value.trim() === '' ? undefined : value
+}
+
 interface Builder {
   text: string
   readonly ranges: Array<{ start: number; end: number }>
@@ -120,6 +128,12 @@ function flattenChildren(children: readonly XmlNode[], b: Builder, conditional: 
       const suffix = child.attrs.suffix
       if (suffix !== undefined && suffix !== '') append(b, ' ' + suffix + ' ', conditional)
     } else if (name === 'include') {
+      // databaseId on <include> does not participate in fragment variant selection; keep flattening the
+      // referenced fragment as before and report the unsupported selector.
+      const includeDatabaseId = presentAttr(child.attrs, 'databaseId')
+      if (includeDatabaseId !== undefined) {
+        ctx.gaps.push({ kind: 'unsupported_sql_database_id', detail: '<include databaseId="' + includeDatabaseId + '"> is ignored: fragment variants are not selected and the included fragment is flattened as-is', line: child.line, symbol: statementId })
+      }
       const refid = child.attrs.refid
       if (refid === undefined || refid === '') {
         ctx.gaps.push({ kind: 'missing_include_refid', detail: '<include> has no refid', line: child.line, symbol: statementId })
@@ -240,12 +254,17 @@ export function parseMapperXml(path: string, source: string): ParsedMapperXml {
   const fragments = new Map<string, XmlElement>()
   const resultMaps: XmlResultMap[] = []
   const statements: XmlStatement[] = []
-  const statementIds = new Set<string>()
+  const statementKeys = new Set<string>()
   for (const child of root.children) {
     if (child.type !== 'element') continue
     const tag = child.name.toLowerCase()
     if (tag === 'sql') {
       const id = child.attrs.id
+      // databaseId on <sql> never selects between fragment variants; fragments remain keyed by id alone.
+      const sqlDatabaseId = presentAttr(child.attrs, 'databaseId')
+      if (sqlDatabaseId !== undefined) {
+        gaps.push({ kind: 'unsupported_sql_database_id', detail: '<sql databaseId="' + sqlDatabaseId + '"> is ignored: fragment variants are not selected and the fragment is flattened as-is', line: child.line, ...id !== undefined && id !== '' ? { symbol: id } : {} })
+      }
       if (id === undefined || id === '') gaps.push({ kind: 'missing_fragment_id', detail: '<sql> fragment has no id', line: child.line })
       else if (fragments.has(id)) gaps.push({ kind: 'duplicate_fragment_id', detail: 'duplicate <sql id="' + id + '"> ignored', line: child.line })
       else fragments.set(id, child)
@@ -276,8 +295,15 @@ export function parseMapperXml(path: string, source: string): ParsedMapperXml {
     } else if (tag === 'select' || tag === 'insert' || tag === 'update' || tag === 'delete') {
       const id = child.attrs.id
       if (id === undefined || id === '') { gaps.push({ kind: 'missing_statement_id', detail: '<' + tag + '> statement has no id', line: child.line }); continue }
-      if (statementIds.has(id)) { gaps.push({ kind: 'duplicate_statement_id', detail: 'duplicate statement id ' + id + ' ignored', line: child.line, symbol: id }); continue }
-      statementIds.add(id)
+      const databaseId = presentAttr(child.attrs, 'databaseId')
+      // Statements sharing an id but carrying different databaseId values are distinct variants and are
+      // all kept; only an identical id+databaseId pair is a duplicate.
+      const statementKey = id + '\u0000' + (databaseId ?? '')
+      if (statementKeys.has(statementKey)) {
+        gaps.push({ kind: 'duplicate_statement_id', detail: 'duplicate statement id ' + id + (databaseId === undefined ? '' : ' for databaseId "' + databaseId + '"') + ' ignored', line: child.line, symbol: id })
+        continue
+      }
+      statementKeys.add(statementKey)
       const builder: Builder = { text: '', ranges: [] }
       flattenChildren(child.children, builder, false, { fragments, gaps, stack: [] }, id)
       const possibleLines = conditionalLines(builder.text, builder.ranges)
@@ -287,6 +313,7 @@ export function parseMapperXml(path: string, source: string): ParsedMapperXml {
         id, tag, line: child.line, sql: builder.text, possibleLines, dynamic: builder.ranges.length > 0,
         ...resultType !== undefined && resultType !== '' ? { resultType } : {},
         ...parameterType !== undefined && parameterType !== '' ? { parameterType } : {},
+        ...databaseId !== undefined ? { databaseId } : {},
       })
     } else if (tag === 'cache' || tag === 'cache-ref') {
       // not SQL
