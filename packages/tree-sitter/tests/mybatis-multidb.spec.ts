@@ -1034,3 +1034,182 @@ describe('MyBatis multi-database review regressions', () => {
     expect(reportStatementTargets.every(target => target.includes(':report:'))).toBe(true)
   })
 })
+
+describe('MyBatis PostgreSQL quoted-identifier mapping regressions', () => {
+  it('honors quoted mixed-case table and column annotations per database group', () => {
+    const entityPath = 'report/entity/ReportUser.java'
+    const entity: MyBatisSource = {
+      path: entityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("\\"Users\\"")',
+        'public class ReportUser {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  @TableField("\\"Name\\"")',
+        '  private String name;',
+        '  @TableField("Email")',
+        '  private String email;',
+        '}',
+      ].join('\n'),
+    }
+    const shopMapper: MyBatisSource = {
+      path: 'shop/ShopReportUserMapper.java', language: 'java', text: [
+        'package shop;',
+        'public interface ShopReportUserMapper extends BaseMapper<ReportUser> {',
+        '}',
+      ].join('\n'),
+    }
+    const reportMapper: MyBatisSource = {
+      path: 'report/ReportUserMapper.java', language: 'java', text: [
+        'package report;',
+        'public interface ReportUserMapper extends BaseMapper<ReportUser> {',
+        '}',
+      ].join('\n'),
+    }
+    const shopSchema: MyBatisSource = {
+      path: 'shop/schema.sql', language: 'sql', text: 'CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR(64), email VARCHAR(128));',
+    }
+    const reportSchema: MyBatisSource = {
+      path: 'report/schema.sql', language: 'sql', text: 'CREATE TABLE "Users" (id bigint PRIMARY KEY, "Name" text, email varchar(128));',
+    }
+    const existing = [
+      codeNode(entityPath, 'class', 'ReportUser', 3),
+      codeNode(entityPath, 'field', 'id', 5),
+      codeNode(entityPath, 'field', 'name', 7),
+      codeNode(entityPath, 'field', 'email', 9),
+    ]
+    const data = extractMyBatisData([entity, shopMapper, reportMapper, shopSchema, reportSchema], existing, 71, MULTI_CONFIG)
+    expect(data.nodes.filter(node => node.kind === 'table').map(node => node.id).sort()).toEqual(['table:report:Users', 'table:shop:users'])
+    const columnIds = data.nodes.filter(node => node.kind === 'column').map(node => node.id).sort()
+    expect(columnIds).toEqual([
+      'column:report:Users.Name', 'column:report:Users.email', 'column:report:Users.id',
+      'column:shop:users.email', 'column:shop:users.id', 'column:shop:users.name',
+    ])
+    const mapsTargets = (source: string) =>
+      [...new Set(data.edges.filter(edge => edge.kind === 'maps' && edge.source === source).map(edge => edge.target))].sort()
+    expect(mapsTargets(`${entityPath}:3:0`)).toEqual(['table:report:Users', 'table:shop:users'])
+    expect(mapsTargets(`${entityPath}:5:0`)).toEqual(['column:report:Users.id', 'column:shop:users.id'])
+    expect(mapsTargets(`${entityPath}:7:0`)).toEqual(['column:report:Users.Name', 'column:shop:users.name'])
+    expect(mapsTargets(`${entityPath}:9:0`)).toEqual(['column:report:Users.email', 'column:shop:users.email'])
+    const nameMaps = data.edges.filter(edge => edge.kind === 'maps' && edge.source === `${entityPath}:7:0`)
+    expect(nameMaps.find(edge => edge.target === 'column:report:Users.Name')?.metadata).toMatchObject({ source: 'annotation', database: 'report' })
+    expect(nameMaps.find(edge => edge.target === 'column:shop:users.name')?.metadata).toMatchObject({ source: 'annotation', database: 'shop' })
+    expect(data.gaps).toEqual([])
+  })
+
+  it('honors quoted mixed-case resultMap column names and unquoted folding in PostgreSQL', () => {
+    const entityPath = 'report/entity/ReportUser.java'
+    const mapperPath = 'report/ReportUserMapper.java'
+    const entity: MyBatisSource = {
+      path: entityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("users")',
+        'public class ReportUser {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  @TableField("\\"Name\\"")',
+        '  private String name;',
+        '  @TableField("Email")',
+        '  private String email;',
+        '}',
+      ].join('\n'),
+    }
+    const mapper: MyBatisSource = {
+      path: mapperPath, language: 'java', text: [
+        'package report;',
+        'public interface ReportUserMapper {',
+        '  ReportUser findAll();',
+        '}',
+      ].join('\n'),
+    }
+    const xml: MyBatisSource = {
+      path: 'report/mapper/ReportUserMapper.xml', language: 'xml', text: [
+        '<?xml version="1.0"?>',
+        '<mapper namespace="report.ReportUserMapper">',
+        '  <resultMap id="ReportUserMap" type="report.entity.ReportUser">',
+        '    <id column="id" property="id"/>',
+        '    <result column="&quot;Name&quot;" property="name"/>',
+        '    <result column="Email" property="email"/>',
+        '  </resultMap>',
+        '  <select id="findAll" resultMap="ReportUserMap">SELECT id, "Name", email FROM users</select>',
+        '</mapper>',
+      ].join('\n'),
+    }
+    const schema: MyBatisSource = {
+      path: 'report/schema.sql', language: 'sql', text: 'CREATE TABLE users (id bigint PRIMARY KEY, "Name" text, email varchar(128));',
+    }
+    const existing = [
+      codeNode(entityPath, 'class', 'ReportUser', 3),
+      codeNode(entityPath, 'field', 'id', 5),
+      codeNode(entityPath, 'field', 'name', 7),
+      codeNode(entityPath, 'field', 'email', 9),
+      codeNode(mapperPath, 'class', 'ReportUserMapper', 2),
+      codeNode(mapperPath, 'method', 'findAll', 3),
+    ]
+    const data = extractMyBatisData([entity, mapper, xml, schema], existing, 73, MULTI_CONFIG)
+    expect(data.nodes.filter(node => node.kind === 'column').map(node => node.id).sort()).toEqual([
+      'column:report:users.Name', 'column:report:users.email', 'column:report:users.id',
+    ])
+    const resultMapTargets = (source: string) =>
+      data.edges.filter(edge => edge.kind === 'maps' && edge.source === source && edge.metadata?.source === 'resultMap')
+        .map(edge => `${edge.metadata?.resultMap}:${edge.target}`).sort()
+    expect(resultMapTargets(`${entityPath}:5:0`)).toEqual(['ReportUserMap:column:report:users.id'])
+    expect(resultMapTargets(`${entityPath}:7:0`)).toEqual(['ReportUserMap:column:report:users.Name'])
+    expect(resultMapTargets(`${entityPath}:9:0`)).toEqual(['ReportUserMap:column:report:users.email'])
+    expect(data.gaps).toEqual([])
+    const statement = data.nodes.find(node => node.kind === 'statement' && node.filePath === 'report/mapper/ReportUserMapper.xml')!
+    const targets = data.edges.filter(edge => edge.source === statement.id && edge.kind === 'reads').map(edge => edge.target)
+    expect(targets).toEqual(expect.arrayContaining(['column:report:users.id', 'column:report:users.Name', 'column:report:users.email']))
+  })
+
+  it('honors quoted mixed-case Wrapper string columns in PostgreSQL', () => {
+    const entityPath = 'report/entity/ReportOrder.java'
+    const entity: MyBatisSource = {
+      path: entityPath, language: 'java', text: [
+        'package report.entity;',
+        '@TableName("\\"Orders\\"")',
+        'public class ReportOrder {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  @TableField("\\"Status\\"")',
+        '  private String status;',
+        '}',
+      ].join('\n'),
+    }
+    const servicePath = 'report/ReportOrderService.java'
+    const service: MyBatisSource = {
+      path: servicePath, language: 'java', text: [
+        'package report;',
+        'public class ReportOrderService {',
+        '  public int listActive() {',
+        '    LambdaQueryWrapper<ReportOrder> q = new LambdaQueryWrapper<>();',
+        '    q.eq("\\"Status\\"", "PAID");',
+        '    return 1;',
+        '  }',
+        '}',
+      ].join('\n'),
+    }
+    const schema: MyBatisSource = {
+      path: 'report/schema.sql', language: 'sql', text: 'CREATE TABLE "Orders" (id bigint PRIMARY KEY, "Status" text);',
+    }
+    const existing = [
+      codeNode(entityPath, 'class', 'ReportOrder', 3),
+      codeNode(entityPath, 'field', 'id', 5),
+      codeNode(entityPath, 'field', 'status', 7),
+      codeNode(servicePath, 'class', 'ReportOrderService', 2),
+      codeNode(servicePath, 'method', 'listActive', 3),
+    ]
+    const data = extractMyBatisData([entity, service, schema], existing, 79, MULTI_CONFIG)
+    const wrapperId = `statement:${servicePath}#wrapper:ReportOrderService.listActive:1`
+    expect(data.nodes.find(node => node.id === wrapperId)).toBeDefined()
+    const wrapperEdges = data.edges.filter(edge => edge.source === wrapperId && (edge.kind === 'reads' || edge.kind === 'writes'))
+    const columnEdge = wrapperEdges.find(edge => edge.target === 'column:report:Orders.Status')
+    expect(columnEdge?.kind).toBe('reads')
+    expect(columnEdge?.metadata).toMatchObject({ certainty: 'certain', database: 'report', dialect: 'postgres' })
+    expect(wrapperEdges.find(edge => edge.target === 'table:report:Orders')?.kind).toBe('reads')
+    expect(wrapperEdges.some(edge => edge.target.includes('.status') || edge.target.includes('orders'))).toBe(false)
+    expect(data.nodes.some(node => node.id === 'column:report:Orders.status')).toBe(false)
+    expect(data.nodes.some(node => node.id === 'table:report:orders')).toBe(false)
+    expect(data.gaps).toEqual([])
+  })
+})

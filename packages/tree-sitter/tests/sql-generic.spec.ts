@@ -632,3 +632,34 @@ describe('generic SQL niladic keyword identifiers (review round 2)', () => {
     }
   })
 })
+
+describe('generic SQL case-folding regressions (final review)', () => {
+  it('folds unquoted INSERT column lists and UPDATE assignment targets like MySQL', () => {
+    const statements = [
+      'INSERT INTO Users (ID, Name) VALUES (1, ?)',
+      'INSERT INTO users (ID, Name) VALUES (1, ?)',
+      'UPDATE Users SET Name = ?, ID = ? WHERE ID = 1',
+      'UPDATE users SET Name = ? WHERE ID = 1',
+    ]
+    for (const sql of statements) {
+      const genericParsed = parseSql(sql, generic)
+      const mysqlParsed = parseSql(sql, mysql)
+      expect(genericParsed.issues, sql).toEqual([])
+      expect(mysqlParsed.issues, sql).toEqual([])
+      expect(genericParsed.kind, sql).toBe('dml')
+      expect(columnSet(genericParsed), sql).toEqual(columnSet(mysqlParsed))
+      expect(columnSet(genericParsed).every(entry => entry.match(/[A-Z]/) === null), sql).toBe(true)
+    }
+    expect(columnSet(parseSql(statements[0]!, generic))).toEqual(['users.id:writes', 'users.name:writes'])
+    expect(columnSet(parseSql(statements[2]!, generic))).toEqual(['users.id:reads', 'users.id:writes', 'users.name:writes'])
+  })
+
+  it('folds qualified UPDATE assignment qualifiers and targets without fake column nodes', () => {
+    const qualified = parseSql('UPDATE Users u SET u.Name = ?, U.ID = ? WHERE u.ID = 1', generic)
+    expect(qualified.kind).toBe('dml')
+    expect(qualified.issues).toEqual([])
+    expect(qualified.tables).toEqual(['users'])
+    expect(columnSet(qualified)).toEqual(['users.id:reads', 'users.id:writes', 'users.name:writes'])
+    expect(qualified.refs.every(ref => ref.table === 'users')).toBe(true)
+  })
+})

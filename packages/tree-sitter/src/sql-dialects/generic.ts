@@ -1228,10 +1228,12 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState, fromTablesO
   const selectAliases = new Set<string>()
   const parseDistinctOn = (skip: ReadonlySet<string> | undefined): void => {
     if (distinctOn === null) return
-    const ctx: ExprContext = skip === undefined ? columnCtx : { tables, skip }
     for (const part of splitTopLevelParts(distinctOn)) {
       if (part.length === 0) fail(state, 'sql_syntax_error', 'DISTINCT ON requires a list of expressions', line)
-      parseExpressionSlice(part, state, ctx, line)
+      const first = part[0]
+      // PostgreSQL output-alias precedence applies only when the whole item is that bare alias.
+      const bareAlias = skip !== undefined && part.length === 1 && first !== undefined && isNameToken(first, state.profile) && skip.has(sqlIdentifierName(first))
+      parseExpressionSlice(part, state, bareAlias ? { tables, skip } : columnCtx, line)
     }
   }
   // PostgreSQL resolves output aliases in DISTINCT ON (ORDER BY rules), so the projection is
@@ -1260,9 +1262,10 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState, fromTablesO
   const seenClauses = new Set<string>()
   // SELECT aliases are only clearly portable in ORDER BY; WHERE/GROUP BY/HAVING name table columns,
   // except PostgreSQL also accepts output names in DISTINCT ON and GROUP BY. ORDER BY/DISTINCT ON
-  // prefer the output alias, while GROUP BY prefers an input column when one exists and treats a
-  // bare name as an output alias only when the input columns are known and none has that name.
-  const orderCtx: ExprContext = { tables, skip: selectAliases }
+  // prefer the output alias only when the whole item is one bare identifier (optionally followed
+  // by ASC/DESC/NULLS); inside an expression the identifier names an input column, while GROUP BY
+  // prefers an input column when one exists and treats a bare name as an output alias only when
+  // the input columns are known and none has that name.
   let idx = clauseStart
   while (idx < tokens.length) {
     const token = tokens[idx]!
@@ -1312,7 +1315,11 @@ function parseSelect(tokens: readonly SqlToken[], state: ParseState, fromTablesO
       if (parts.some(part => part.length === 0)) fail(state, 'sql_syntax_error', 'ORDER BY requires a list of expressions', token.line)
       for (const part of parts) {
         const cur: Cursor = { tokens: part, pos: 0 }
-        parseExpr(cur, state, orderCtx)
+        const head = part[0]
+        const suffix = part[1]
+        const bareAlias = head !== undefined && isNameToken(head, state.profile) && selectAliases.has(sqlIdentifierName(head))
+          && (suffix === undefined || (suffix.kind === 'word' && (suffix.upper === 'ASC' || suffix.upper === 'DESC' || suffix.upper === 'NULLS')))
+        parseExpr(cur, state, bareAlias ? { tables, skip: selectAliases } : columnCtx)
         if (isWord(peek(cur), 'ASC') || isWord(peek(cur), 'DESC')) cur.pos++
         if (state.profile.postgres && isWord(peek(cur), 'NULLS')) {
           cur.pos++
@@ -1428,7 +1435,7 @@ function parseInsert(tokens: readonly SqlToken[], state: ParseState): string[] {
     while (true) {
       const col = tokens[p]
       if (col === undefined || !isNameToken(col, state.profile)) fail(state, 'sql_syntax_error', 'expected a column name in INSERT column list', col?.line ?? line)
-      resolveColumn(state, { tables: [tableRef] }, null, col.value, 'writes', col.line)
+      resolveColumn(state, { tables: [tableRef] }, null, sqlIdentifierName(col), 'writes', col.line)
       p++
       if (isSymbol(tokens[p], ',')) { p++; continue }
       break
@@ -1516,8 +1523,8 @@ function parseUpdate(tokens: readonly SqlToken[], state: ParseState): string[] {
       }
     }
     const col = names[names.length - 1]!
-    const qualifier = names.length >= 2 ? names[names.length - 2]!.value : null
-    resolveColumn(state, { tables: [tableRef] }, qualifier, col.value, 'writes', col.line)
+    const qualifier = names.length >= 2 ? sqlIdentifierName(names[names.length - 2]!) : null
+    resolveColumn(state, { tables: [tableRef] }, qualifier, sqlIdentifierName(col), 'writes', col.line)
     const rhs = part.slice(eq + 1)
     if (rhs.length === 0) fail(state, 'sql_syntax_error', 'UPDATE assignment requires a value', col.line)
     parseExpressionSlice(rhs, state, { tables: [tableRef] }, col.line)

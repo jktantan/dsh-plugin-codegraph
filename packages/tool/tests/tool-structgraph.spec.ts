@@ -4374,7 +4374,7 @@ describe('the tool plugin', () => {
     expect(untaggedGap).not.toHaveProperty('database')
     expect(untaggedGap).not.toHaveProperty('dialect')
     const text = resultText(result)
-    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching users (1):`)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching users for database report (1):`)
     expect(text).toContain('table report.users')
     expect(text).toContain(`Mapping issues (1):\n  [sql_column_without_entity] (report) db/report.sql:4  SQL column users.report_only has no mapped entity field`)
     expect(text).toContain(`Data extraction gaps (2):\n  [unsupported_database_id] (report, postgres) src/mapper/ReportMapper.xml:7 findAll  unsupported databaseId: oracle`)
@@ -4406,6 +4406,17 @@ describe('the tool plugin', () => {
     const emptyCtx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
     const emptyResult = await call(emptyCtx, agent(emptyCtx, root), { operation: 'mapping', symbol: 't_missing' }, 'mapping-empty')
     expect(resultText(emptyResult)).toContain(`No indexed SQL tables matching t_missing in ${root}.`)
+  })
+
+  it('shows the active database filter in empty mapping reports', async () => {
+    const root = await workspace()
+    const empty = { kind: 'mapping', database: 'report', tables: [], totalTables: 0, truncated: false, issues: [], gaps: [] }
+    const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
+    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', database: 'report' }, 'mapping-empty-database')
+    expect(result.isError).toBe(false)
+    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, database: 'report', limit: 20 })
+    expect(valueOf(result)).toMatchObject({ operation: 'mapping', project_path: root, database: 'report', tables: [], total_tables: 0 })
+    expect(resultText(result)).toContain(`No indexed SQL tables for database report in ${root}.`)
   })
 
   it('leaves small queries untrimmed under the default output budgets', async () => {

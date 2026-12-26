@@ -21,7 +21,9 @@ const PG_EXTRA_TYPES = [
   'TSVECTOR', 'TSQUERY', 'REGCLASS', 'HSTORE', 'CITEXT', 'LTREE', 'INT2', 'INT4', 'INT8', 'VARCHAR', 'NUMERIC',
   'DECIMAL', 'TIMESTAMPTZ', 'TIMESTAMP', 'TEXT', 'UUID', 'XML', 'MONEY', 'CHARACTER', 'PRECISION', 'VARYING',
 ]
-const PG_DIALECT_FUNCTIONS = new Set([...GENERIC_PROFILE.dialectFunctions].filter(name => name !== 'MD5' && name !== 'RAND'))
+/** Functions from the generic dialect deny list that PostgreSQL also accepts with ordinary call syntax. */
+const PG_ALLOWED_FUNCTIONS = new Set(['CONVERT', 'LPAD', 'MD5', 'RAND', 'RPAD', 'VERSION'])
+const PG_DIALECT_FUNCTIONS = new Set([...GENERIC_PROFILE.dialectFunctions].filter(name => !PG_ALLOWED_FUNCTIONS.has(name)))
 
 /** PostgreSQL parser profile: the shared engine with PG keyword/type sets and PG branches enabled. */
 export const POSTGRES_PROFILE: SqlDialectProfile = {

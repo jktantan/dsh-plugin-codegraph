@@ -957,7 +957,8 @@ function renderBody(value: StructgraphToolValue): string {
       return lines.join('\n')
     }
     case 'mapping': {
-      const scope = value.symbol === undefined ? '' : ` matching ${value.symbol}`
+      const symbolScope = value.symbol === undefined ? '' : ` matching ${value.symbol}`
+      const scope = `${symbolScope}${value.database === undefined || value.database === '' ? '' : ` for database ${value.database}`}`
       // Group metadata is present on new graphs; legacy answers without it keep the old shape.
       const groupTag = (database: string | undefined, dialect: string | undefined): string => {
         if (database === undefined || database === '') return ''

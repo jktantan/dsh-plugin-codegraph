@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseSql, splitSqlStatements, tokenizeSql } from '../src/mybatis-sql.ts'
+import { canonicalSqlName, parseSql, splitSqlStatements, tokenizeSql } from '../src/mybatis-sql.ts'
 import type { ParsedSql } from '../src/mybatis-sql.ts'
 
 const pg = { dialect: 'postgres' as const }
@@ -668,5 +668,69 @@ describe('tokenizeSql postgres dialect', () => {
     expect(tokens.some(token => token.value === 'comment')).toBe(false)
     const comment = tokenizeSql('SELECT id FROM users --no-space; SELECT secret FROM hidden', 'postgres')
     expect(comment.some(token => token.upper === 'SECRET' || token.value === 'hidden')).toBe(false)
+  })
+})
+
+describe('parseSql postgres dialect — final review regressions', () => {
+  it('normalizes mapping names with PostgreSQL quoted case preserved and unquoted names folded', () => {
+    expect(canonicalSqlName('"Name"', 'postgres')).toBe('Name')
+    expect(canonicalSqlName('"a""b"', 'postgres')).toBe('a"b')
+    expect(canonicalSqlName('"public"."Users"', 'postgres')).toBe('Users')
+    expect(canonicalSqlName('Email', 'postgres')).toBe('email')
+    expect(canonicalSqlName('`Name`', 'postgres')).toBe('name')
+    expect(canonicalSqlName('"Name"')).toBe('name')
+    expect(canonicalSqlName('"Name"', 'mysql')).toBe('name')
+    expect(canonicalSqlName('"Name"', 'generic')).toBe('name')
+  })
+
+  it('applies output alias precedence only to bare ORDER BY and DISTINCT ON items', () => {
+    const known = new Map([['users', new Set(['id', 'name', 'other'])]])
+    const options = { dialect: 'postgres' as const, known }
+    const expression = parseSql('SELECT upper(other) AS name FROM users ORDER BY lower(name)', options)
+    expect(expression.kind).toBe('dml')
+    expect(expression.issues).toEqual([])
+    expect(expression.tables).toEqual(['users'])
+    expect(columnRefs(expression)).toEqual(['users.name:reads', 'users.other:reads'])
+
+    const operatorExpression = parseSql("SELECT upper(other) AS name FROM users ORDER BY name || 'x'", options)
+    expect(operatorExpression.issues).toEqual([])
+    expect(columnRefs(operatorExpression)).toEqual(['users.name:reads', 'users.other:reads'])
+
+    const bare = parseSql('SELECT upper(other) AS name FROM users ORDER BY name DESC NULLS LAST', options)
+    expect(bare.issues).toEqual([])
+    expect(columnRefs(bare)).toEqual(['users.other:reads'])
+
+    const distinctExpression = parseSql('SELECT DISTINCT ON (lower(name)) upper(other) AS name FROM users', options)
+    expect(distinctExpression.issues).toEqual([])
+    expect(columnRefs(distinctExpression)).toEqual(['users.name:reads', 'users.other:reads'])
+
+    const distinctBare = parseSql('SELECT DISTINCT ON (name) upper(other) AS name FROM users', options)
+    expect(distinctBare.issues).toEqual([])
+    expect(columnRefs(distinctBare)).toEqual(['users.other:reads'])
+  })
+
+  it('accepts standard/PostgreSQL functions previously over-rejected while keeping MySQL-only names conservative', () => {
+    const calls = parseSql("SELECT version(), lpad(name, 10), rpad(name, 10, '.'), md5(name), rand(), convert(name, 'UTF8') FROM users WHERE lpad(name, 10) = $1", pg)
+    expect(calls.kind).toBe('dml')
+    expect(calls.issues).toEqual([])
+    expect(calls.tables).toEqual(['users'])
+    expect(columnRefs(calls)).toEqual(['users.name:reads'])
+    const version = parseSql('SELECT version()', pg)
+    expect(version.kind).toBe('dml')
+    expect(version.issues).toEqual([])
+    expect(version.refs).toEqual([])
+    expect(version.tables).toEqual([])
+    for (const sql of [
+      "SELECT ifnull(name, 'x') FROM users",
+      "SELECT date_format(created_at, '%Y') FROM users",
+      'SELECT group_concat(name) FROM users',
+      'SELECT uuid()',
+      'SELECT extract(year FROM created_at) FROM users',
+    ]) {
+      const rejected = parseSql(sql, pg)
+      expect(rejected.refs, sql).toEqual([])
+      expect(rejected.tables, sql).toEqual([])
+      expect(rejected.issues.some(issue => issue.kind === 'dialect_ambiguous_syntax'), sql).toBe(true)
+    }
   })
 })

@@ -42,6 +42,8 @@ interface Origin {
 interface EntityField {
   readonly fieldName: string
   readonly column: string | null
+  /** Raw explicit annotation identifier before dialect normalization; null for conventions and unresolved constants. */
+  readonly rawColumn: string | null
   readonly source: 'annotation' | 'convention'
   readonly fieldNodeId: string | null
   readonly line: number
@@ -52,6 +54,8 @@ interface EntityInfo {
   readonly info: JavaFileInfo
   readonly javaPath: string
   readonly table: string
+  /** Raw explicit @TableName string before dialect normalization; null for snake_case convention names. */
+  readonly rawTable: string | null
   readonly unresolvedTable: boolean
   readonly fields: Map<string, EntityField>
   readonly tableSource: 'annotation' | 'convention'
@@ -207,6 +211,18 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   function tableId(database: string, table: string): string { return 'table:' + database + ':' + table }
   function columnId(database: string, table: string, column: string): string { return 'column:' + database + ':' + table + '.' + column }
   function columnQualifiedName(table: string, column: string): string { return 'column:' + table + '.' + column }
+  function dialectForDatabase(database: string): SqlDialect {
+    for (const rule of config.rules) if (rule.database === database) return rule.dialect
+    return 'generic'
+  }
+  /** Normalize one explicit identifier with the dialect of the database group being materialized. */
+  function entityTableName(entity: EntityInfo, dialect: SqlDialect): string {
+    return entity.rawTable === null ? entity.table : canonicalSqlName(entity.rawTable, dialect)
+  }
+  function entityFieldColumn(field: EntityField, dialect: SqlDialect): string | null {
+    if (field.column === null) return null
+    return field.rawColumn === null ? field.column : canonicalSqlName(field.rawColumn, dialect)
+  }
   const nodes: GraphNode[] = []
   const nodeById = new Map<string, GraphNode>()
   const edges: GraphEdge[] = []
@@ -419,13 +435,14 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       const parsed = annotationString(tableAnn)
       if (parsed.constant || parsed.value === null || parsed.value.trim() === '') {
         gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database: own.database, dialect: own.dialect })
-        return registerEntity({ cls, info, javaPath: info.path, table: '', unresolvedTable: true, fields: new Map(), tableSource: 'annotation', mapperGroups: new Set(), groups: new Set() })
+        return registerEntity({ cls, info, javaPath: info.path, table: '', rawTable: null, unresolvedTable: true, fields: new Map(), tableSource: 'annotation', mapperGroups: new Set(), groups: new Set() })
       }
     }
-    const table = tableAnn !== undefined ? canonicalSqlName(annotationString(tableAnn).value ?? '') : snakeCase(cls.name)
+    const rawTable = tableAnn === undefined ? null : annotationString(tableAnn).value ?? ''
+    const table = rawTable === null ? snakeCase(cls.name) : canonicalSqlName(rawTable)
     const fields = new Map<string, EntityField>()
     const entity: EntityInfo = {
-      cls, info, javaPath: info.path, table, unresolvedTable: false, fields,
+      cls, info, javaPath: info.path, table, rawTable, unresolvedTable: false, fields,
       tableSource: tableAnn !== undefined ? 'annotation' : 'convention', mapperGroups: new Set(), groups: new Set(),
     }
     registerEntity(entity)
@@ -435,21 +452,23 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       const explicitAnn = tableFieldAnn ?? tableIdAnn
       if (tableFieldAnn !== undefined && annotationBoolean(tableFieldAnn, 'exist') === false) continue
       let column: string | null = null
+      let rawColumn: string | null = null
       let source: 'annotation' | 'convention' = 'convention'
       if (explicitAnn !== undefined) {
         const parsed = annotationString(explicitAnn)
         if (parsed.constant) {
           gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name, database: own.database, dialect: own.dialect })
-          fields.set(field.name, { fieldName: field.name, column: null, source: 'annotation', fieldNodeId: null, line: field.line })
+          fields.set(field.name, { fieldName: field.name, column: null, rawColumn: null, source: 'annotation', fieldNodeId: null, line: field.line })
           continue
         }
         if (parsed.value !== null && parsed.value.trim() !== '') {
+          rawColumn = parsed.value
           column = canonicalSqlName(parsed.value)
           source = 'annotation'
         } else column = snakeCase(field.name)
       } else column = snakeCase(field.name)
       const fieldNode = existingFieldNode(info, cls, field.name, field.line)
-      fields.set(field.name, { fieldName: field.name, column, source, fieldNodeId: fieldNode?.id ?? null, line: field.line })
+      fields.set(field.name, { fieldName: field.name, column, rawColumn, source, fieldNodeId: fieldNode?.id ?? null, line: field.line })
     }
     return entity
   }
@@ -460,18 +479,21 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     if (mapperReference) entity.mapperGroups.add(database)
     if (entity.groups.has(database)) return
     entity.groups.add(database)
+    const dialect = dialectForDatabase(database)
+    const table = entityTableName(entity, dialect)
     const origin: Origin = { filePath: entity.javaPath, language: 'java', line: entity.cls.line }
-    ensureTable(database, entity.table, origin)
+    ensureTable(database, table, origin)
     for (const field of entity.fields.values()) {
-      if (field.column === null) continue
-      ensureColumn(database, entity.table, field.column, origin)
+      const column = entityFieldColumn(field, dialect)
+      if (column === null) continue
+      ensureColumn(database, table, column, origin)
       if (field.fieldNodeId !== null) {
-        addEdge({ source: field.fieldNodeId, target: columnId(database, entity.table, field.column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: field.source, database } })
+        addEdge({ source: field.fieldNodeId, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: field.source, database } })
       }
     }
     const classNode = existingClassNode(entity.info, entity.cls)
     if (classNode !== undefined) {
-      addEdge({ source: classNode.id, target: tableId(database, entity.table), kind: 'maps', line: entity.cls.line, provenance: 'mybatis-mapping', metadata: { source: entity.tableSource, database } })
+      addEdge({ source: classNode.id, target: tableId(database, table), kind: 'maps', line: entity.cls.line, provenance: 'mybatis-mapping', metadata: { source: entity.tableSource, database } })
     }
   }
 
@@ -780,6 +802,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       continue
     }
     if (entity.unresolvedTable) continue
+    const table = entityTableName(entity, dialect)
     const chain = mappingChain(xml, map, new Set())
     for (const mapping of chain) {
       const field = entity.fields.get(mapping.property)
@@ -788,9 +811,9 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         continue
       }
       if (field.fieldNodeId === null) continue
-      const column = canonicalSqlName(mapping.column)
-      ensureColumn(database, entity.table, column, { filePath: entity.javaPath, language: 'java', line: entity.cls.line })
-      addEdge({ source: field.fieldNodeId, target: columnId(database, entity.table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: 'resultMap', resultMap: mapping.owner, database } })
+      const column = canonicalSqlName(mapping.column, dialect)
+      ensureColumn(database, table, column, { filePath: entity.javaPath, language: 'java', line: entity.cls.line })
+      addEdge({ source: field.fieldNodeId, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: 'resultMap', resultMap: mapping.owner, database } })
     }
   }
 
@@ -956,7 +979,8 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
         return { typeName, property: propertyFromLambdaGetter(arg[i + 2]!.value) }
       }
     }
-    if (arg.length === 1 && arg[0]!.kind === 'string') return { column: canonicalSqlName(arg[0]!.value) }
+    // Raw string: the caller normalizes it with the wrapper source's dialect.
+    if (arg.length === 1 && arg[0]!.kind === 'string') return { column: arg[0]!.value }
     return null
   }
 
@@ -1066,7 +1090,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
               if (extracted === null) continue
               if (entity === null || entity.unresolvedTable) continue
               let column: string | null = null
-              if ('column' in extracted) column = extracted.column
+              if ('column' in extracted) column = canonicalSqlName(extracted.column, dialect)
               else {
                 let targetEntity = entity
                 if (extracted.typeName !== null && extracted.typeName !== entity.cls.name) {
@@ -1074,15 +1098,16 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
                   if (other !== null && !other.unresolvedTable) targetEntity = other
                 }
                 const field = targetEntity.fields.get(extracted.property)
-                if (field === undefined || field.column === null) {
+                const mappedColumn = field === undefined ? null : entityFieldColumn(field, dialect)
+                if (field === undefined || mappedColumn === null) {
                   gaps.push({ kind: 'wrapper_unknown_property', detail: 'wrapper property ' + extracted.property + ' is not mapped on ' + targetEntity.cls.name, filePath: info.path, line: call.line, symbol: cls.name + '.' + method.name, database, dialect })
                   continue
                 }
-                column = field.column
+                column = mappedColumn
                 entity = targetEntity
               }
               if (column === null) continue
-              const table = entity.table
+              const table = entityTableName(entity, dialect)
               const colOrigin: Origin = { filePath: info.path, language: 'java', line: call.line }
               ensureColumn(database, table, column, colOrigin)
               if (isWrite) hasWrites = true
@@ -1090,7 +1115,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
             }
           }
           if (entity !== null && !entity.unresolvedTable) {
-            const table = entity.table
+            const table = entityTableName(entity, dialect)
             ensureTable(database, table, origin)
             const isUpdateWrapper = decl.wrapperType.includes('Update') || hasWrites
             const access = isUpdateWrapper ? 'writes' : 'reads'
