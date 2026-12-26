@@ -52,6 +52,7 @@ export { INDEX_FAILURE_RELATIVE_PATH, INDEX_STATUS_RELATIVE_PATH, INDEX_WATCH_ST
 export type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from './status.ts'
 export { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from './brand.ts'
 export type {
+  SqlDialect,
   StructgraphCalleesRequest,
   StructgraphCallersRequest,
   StructgraphChangedFile,

@@ -48,6 +48,8 @@ import type {
   IndexFailureFile,
   IndexWatchStateFile,
 } from '@jktantan/dsh-plugin-structgraph-service'
+import { DEFAULT_SQL_DATABASE, validateSqlConfig } from './sql-config.ts'
+import type { SqlDatabaseRule } from './sql-config.ts'
 import { LANGUAGE_TABLE, languageFor } from './languages.ts'
 import { isExcluded, walkAndExtract } from './walk.ts'
 import type { EngineMode } from './walk.ts'
@@ -63,6 +65,8 @@ import type { GraphBuildCounts, GraphBuildJob } from './graph-worker.ts'
 
 export { LANGUAGE_TABLE, languageFor } from './languages.ts'
 export type { DefinitionRule, ImportRule, LanguageSpec } from './languages.ts'
+export { DEFAULT_SQL_CONFIG, DEFAULT_SQL_DATABASE, resolveSqlSource, validateSqlConfig } from './sql-config.ts'
+export type { SqlDatabaseConfig, SqlDatabaseRule, SqlDialect } from './sql-config.ts'
 export { extractFile } from './extract.ts'
 export type { FileExtraction, RawCall, RawDefinition, RawImport } from './extract.ts'
 export { loadGitignore, matchesGitignore, parseGitignore } from './gitignore.ts'
@@ -342,6 +346,17 @@ export interface Config {
    * unanswered run needs a deadline at all.
    */
   autoIndexTimeoutMs?: number
+  /**
+   * SQL source routing rules: workspace-relative POSIX path globs mapped to a database group and
+   * dialect (default `[]`). Rules are evaluated in array order and the first matching rule wins;
+   * sources matching none fall back to `defaultDatabase` with the conservative `generic` dialect.
+   */
+  sqlDatabases?: SqlDatabaseRule[]
+  /**
+   * Database group for SQL sources no rule matches (default `'default'`). Must be a valid lowercase
+   * database name and must not equal any rule's `database`.
+   */
+  defaultDatabase?: string
 }
 
 // Keep the exported schema typed by the plugin's resolved Config while tolerating newer
@@ -368,6 +383,12 @@ export const Config = z.object({
   autoIndexOnSession: z.boolean().default(true),
   autoRefreshAfterMs: z.number().default(DEFAULT_AUTO_REFRESH_AFTER_MS),
   autoIndexTimeoutMs: z.number().default(DEFAULT_AUTO_INDEX_TIMEOUT_MS),
+  sqlDatabases: z.array(z.object({
+    database: z.string().required(),
+    dialect: z.union([z.const('mysql'), z.const('postgres'), z.const('generic')]).required(),
+    include: z.array(z.string()).required(),
+  })).default([]),
+  defaultDatabase: z.string().default(DEFAULT_SQL_DATABASE),
 }) as unknown as z<Config>
 
 type ResolvedConfig = Required<Config>
@@ -386,6 +407,7 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxWatchedDirectories', resolved.maxWatchedDirectories)
   assertPositiveInteger('maxWatchedEntries', resolved.maxWatchedEntries)
   assertPositiveInteger('autoIndexTimeoutMs', resolved.autoIndexTimeoutMs)
+  validateSqlConfig({ rules: resolved.sqlDatabases, defaultDatabase: resolved.defaultDatabase })
 
   // A caller-supplied exclude list replaces the schema default wholesale. The plugin's own graph
   // directories must stay excluded regardless: otherwise the indexer's writes trigger the watcher,

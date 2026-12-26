@@ -396,6 +396,12 @@ export interface StructgraphExplainRequest extends StructgraphRequestBase, Struc
 }
 
 /**
+ * SQL dialect used to interpret one database group's sources. `generic` is the conservative
+ * cross-dialect subset used for sources that no routing rule matches.
+ */
+export type SqlDialect = 'mysql' | 'postgres' | 'generic'
+
+/**
  * Read-only MyBatis data mapping report: tables and their SQL columns joined to mapped entity
  * fields, plus diagnostic issues and recorded extraction gaps. It never modifies a source file.
  */
