@@ -48,8 +48,8 @@ import type {
   IndexFailureFile,
   IndexWatchStateFile,
 } from '@jktantan/dsh-plugin-structgraph-service'
-import { DEFAULT_SQL_DATABASE, validateSqlConfig } from './sql-config.ts'
-import type { SqlDatabaseRule } from './sql-config.ts'
+import { DEFAULT_JPA_NAMING, DEFAULT_SQL_DATABASE, validateSqlConfig } from './sql-config.ts'
+import type { JpaNaming, SqlDatabaseRule } from './sql-config.ts'
 import { LANGUAGE_TABLE, languageFor } from './languages.ts'
 import { isExcluded, walkAndExtract } from './walk.ts'
 import type { EngineMode } from './walk.ts'
@@ -65,8 +65,8 @@ import type { GraphBuildCounts, GraphBuildJob } from './graph-worker.ts'
 
 export { LANGUAGE_TABLE, languageFor } from './languages.ts'
 export type { DefinitionRule, ImportRule, LanguageSpec } from './languages.ts'
-export { DEFAULT_SQL_CONFIG, DEFAULT_SQL_DATABASE, resolveSqlSource, validateSqlConfig } from './sql-config.ts'
-export type { SqlDatabaseConfig, SqlDatabaseRule, SqlDialect } from './sql-config.ts'
+export { DEFAULT_JPA_NAMING, DEFAULT_SQL_CONFIG, DEFAULT_SQL_DATABASE, resolveSqlSource, validateSqlConfig } from './sql-config.ts'
+export type { JpaNaming, SqlDatabaseConfig, SqlDatabaseRule, SqlDialect } from './sql-config.ts'
 export { extractFile } from './extract.ts'
 export type { FileExtraction, RawCall, RawDefinition, RawImport } from './extract.ts'
 export { loadGitignore, matchesGitignore, parseGitignore } from './gitignore.ts'
@@ -357,6 +357,11 @@ export interface Config {
    * database name and must not equal any rule's `database`.
    */
   defaultDatabase?: string
+  /**
+   * Default JPA table/column naming when `@Table(name)` / `@Column(name)` is absent (default
+   * `'snake'`). `'literal'` keeps the class/field name before SQL identifier normalization.
+   */
+  jpaNaming?: JpaNaming
 }
 
 // Keep the exported schema typed by the plugin's resolved Config while tolerating newer
@@ -389,6 +394,7 @@ export const Config = z.object({
     include: z.array(z.string()).required(),
   })).default([]),
   defaultDatabase: z.string().default(DEFAULT_SQL_DATABASE),
+  jpaNaming: z.union([z.const('snake'), z.const('literal')]).default(DEFAULT_JPA_NAMING),
 }) as unknown as z<Config>
 
 type ResolvedConfig = Required<Config>
@@ -936,6 +942,7 @@ async function runIndex(
   const job: GraphBuildJob = {
     projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues, auxiliarySources,
     sqlConfig: { rules: config.sqlDatabases, defaultDatabase: config.defaultDatabase },
+    jpaNaming: config.jpaNaming,
   }
   let counts: GraphBuildCounts
   if (files.length >= GRAPH_WORKER_MIN_FILES) {

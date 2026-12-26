@@ -18,6 +18,7 @@ function codeNode(path: string, kind: string, name: string, line = 1, extra: Par
     isExported: true, isAsync: false, isStatic: false, isAbstract: false,
     visibility: null, signature: null, docstring: null, typeParameters: [], decorators: [], updatedAt: 0,
     ...extra,
+    isTest: extra.isTest ?? false,
   }
 }
 
@@ -346,5 +347,51 @@ describe('MyBatis data layer', () => {
     ]))
     expect(data.nodes.some(node => node.kind === 'statement' && (node.filePath === malformed.path || node.filePath === unsupported.path))).toBe(false)
     expect(data.edges.some(edge => edge.kind === 'reads' && edge.target === 'column:mysql:t_order.remark')).toBe(false)
+  })
+
+  it('keeps MyBatis entity column definitions on the mybatis provenance', () => {
+    const data = extractMyBatisData([orderEntity], existingNodes(), 1, MYSQL_TEST_CONFIG)
+    const defines = data.edges.filter(edge => edge.kind === 'defines' && edge.source === 'table:mysql:t_order')
+    expect(defines.map(edge => edge.target).sort()).toEqual([
+      'column:mysql:t_order.amount',
+      'column:mysql:t_order.ghost',
+      'column:mysql:t_order.id',
+      'column:mysql:t_order.order_status',
+    ])
+    expect(defines.every(edge => edge.provenance === 'mybatis')).toBe(true)
+    const maps = data.edges.filter(edge => edge.kind === 'maps')
+    expect(maps).toHaveLength(5)
+    expect(maps.every(edge => edge.provenance === 'mybatis-mapping')).toBe(true)
+  })
+
+  it('does not treat a custom Entity annotation as JPA when MyBatis mappings are present', () => {
+    const entity = {
+      path: 'src/main/java/com/shop/order/LegacyOrder.java', language: 'java', text: [
+        'package com.shop.order;',
+        'import org.example.Entity;',
+        'import com.baomidou.mybatisplus.annotation.TableName;',
+        'import com.baomidou.mybatisplus.annotation.TableId;',
+        'import com.baomidou.mybatisplus.annotation.TableField;',
+        '@Entity',
+        '@TableName("t_legacy_orders")',
+        'public class LegacyOrder {',
+        '  @TableId("id")',
+        '  private Long id;',
+        '  @TableField("state_code")',
+        '  private String state;',
+        '}',
+      ].join('\n'),
+    }
+    const prefix = entity.path
+    const nodes = [
+      codeNode(prefix, 'class', 'LegacyOrder', 8, { qualifiedName: `${prefix}::LegacyOrder` }),
+      codeNode(prefix, 'field', 'id', 10, { qualifiedName: `${prefix}::LegacyOrder.id` }),
+      codeNode(prefix, 'field', 'state', 12, { qualifiedName: `${prefix}::LegacyOrder.state` }),
+    ]
+    const data = extractMyBatisData([entity], nodes, 1, MYSQL_TEST_CONFIG)
+    expect(data.nodes.filter(node => node.kind === 'table').map(node => node.name)).toEqual(['t_legacy_orders'])
+    expect(data.nodes.filter(node => node.kind === 'column').map(node => node.name).sort()).toEqual(['id', 'state_code'])
+    expect(data.edges.filter(edge => edge.kind === 'maps')).toHaveLength(3)
+    expect(data.edges.filter(edge => edge.provenance === 'jpa-mapping')).toEqual([])
   })
 })

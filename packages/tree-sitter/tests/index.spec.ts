@@ -1166,6 +1166,14 @@ describe('structgraph-tree-sitter plugin', () => {
     await expect(ctx.plugin(StructgraphTreeSitter, { engine: 'wasm' } as never)).rejects.toThrow()
   })
 
+  it('defaults jpaNaming to snake and rejects an unknown policy at load', async () => {
+    expect(StructgraphTreeSitter.Config({}).jpaNaming).toBe('snake')
+    const ctx = new Context()
+    await ctx.plugin(Structgraph)
+    new FakeFs(ctx)
+    await expect(ctx.plugin(StructgraphTreeSitter, { jpaNaming: 'camel' } as never)).rejects.toThrow()
+  })
+
   it('defaults the engine to auto, which indexes the same workspace as js', async () => {
     expect(StructgraphTreeSitter.Config({}).engine).toBe('auto')
     const root = await writeProject({

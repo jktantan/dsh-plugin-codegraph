@@ -14,7 +14,7 @@ import type { ExtractedFile } from './resolve.ts'
 import { writeGraph } from './schema.ts'
 import { extractMyBatisData } from './mybatis.ts'
 import type { MyBatisSource } from './mybatis.ts'
-import type { SqlDatabaseConfig } from './sql-config.ts'
+import type { JpaNaming, SqlDatabaseConfig } from './sql-config.ts'
 import { loadPathAliases } from './tsconfig-paths.ts'
 
 /** Everything needed to resolve and write one graph, independent of the main thread's state. */
@@ -30,6 +30,8 @@ export interface GraphBuildJob {
   readonly auxiliarySources?: readonly MyBatisSource[]
   /** SQL source routing rules shared by every MyBatis extraction phase. */
   readonly sqlConfig?: SqlDatabaseConfig
+  /** Default naming for JPA entities and fields without explicit annotation names. */
+  readonly jpaNaming?: JpaNaming
 }
 
 /** The counts the index report needs from a completed graph build. */
@@ -86,7 +88,7 @@ export async function buildGraphJob(job: GraphBuildJob): Promise<GraphBuildCount
   const graph = resolveWorkspace(job.files, job.indexedAt, { pathAliases: loadPathAliases(job.projectRoot) })
   const data = job.auxiliarySources === undefined || job.auxiliarySources.length === 0
     ? { nodes: [], edges: [], gaps: [] }
-    : extractMyBatisData(job.auxiliarySources, graph.nodes, job.indexedAt, job.sqlConfig)
+    : extractMyBatisData(job.auxiliarySources, graph.nodes, job.indexedAt, job.sqlConfig, job.jpaNaming)
   const knownNodeIds = new Set(graph.nodes.map(n => n.id))
   const nodes = [...graph.nodes, ...data.nodes.filter(n => !knownNodeIds.has(n.id))]
   const edges = [...graph.edges, ...data.edges]

@@ -6,10 +6,12 @@ import type { GraphEdge, GraphNode } from './resolve.ts'
 import { parseMapperXml } from './mybatis-xml.ts'
 import type { ParsedMapperXml, XmlResultMap } from './mybatis-xml.ts'
 import { parseSql, splitSqlStatements, tokenizeSql, snakeCase, canonicalSqlName } from './mybatis-sql.ts'
-import { scanJavaFile, annotationString, annotationBoolean } from './mybatis-java.ts'
-import type { JavaAnnotation, JavaClass, JavaFileInfo, JToken } from './mybatis-java.ts'
-import { DEFAULT_SQL_CONFIG, resolveSqlSource } from './sql-config.ts'
-import type { SqlDatabaseConfig, SqlDialect } from './sql-config.ts'
+import { scanJavaFile, annotationString, annotationBoolean, annotationHasArgument } from './mybatis-java.ts'
+import type { JavaAnnotation, JavaClass, JavaField, JavaFileInfo, JavaMethod, JToken } from './mybatis-java.ts'
+import { DEFAULT_SQL_CONFIG, resolveSqlSource, DEFAULT_JPA_NAMING } from './sql-config.ts'
+import type { JpaNaming, SqlDatabaseConfig, SqlDialect } from './sql-config.ts'
+import { parseDerivedQuery, parseJpql } from './spring-data.ts'
+import type { JpqlEntity, JpqlEntityResolution, JpqlReference, SpringDataIssue } from './spring-data.ts'
 
 export interface MyBatisSource {
   readonly path: string
@@ -63,6 +65,10 @@ interface EntityInfo {
   readonly mapperGroups: Set<string>
   /** Database groups in which this entity's table/column maps edges have been materialized. */
   readonly groups: Set<string>
+  /** Mapping dialect that produced this entity: MyBatis annotations or JPA annotations. */
+  readonly framework: 'mybatis' | 'jpa'
+  /** JPQL entity name from @Entity(name); null when the annotation name is not a string literal. */
+  readonly jpaName: string | null
 }
 
 interface EntityReference {
@@ -99,6 +105,14 @@ const FILTER_METHODS = new Set(['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'like', 'not
 const READ_ALL_METHODS = new Set(['select', 'groupBy', 'orderByAsc', 'orderByDesc', 'orderBy'])
 const WRITE_FIRST_METHODS = new Set(['set', 'setIncrBy', 'setDecrBy'])
 const RAW_SQL_METHODS = new Set(['setSql', 'apply', 'last', 'exists', 'notExists', 'inSql', 'notInSql', 'having'])
+const SPRING_REPOSITORY_INTERFACES: ReadonlySet<string> = new Set([
+  'org.springframework.data.repository.Repository',
+  'org.springframework.data.repository.CrudRepository',
+  'org.springframework.data.repository.ListCrudRepository',
+  'org.springframework.data.repository.PagingAndSortingRepository',
+  'org.springframework.data.repository.ListPagingAndSortingRepository',
+  'org.springframework.data.jpa.repository.JpaRepository',
+])
 
 interface StatementDialectResolution {
   readonly dialect: SqlDialect
@@ -196,7 +210,7 @@ interface WrapperCall {
   readonly line: number
 }
 
-export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number, sqlConfig?: SqlDatabaseConfig): MyBatisData {
+export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number, sqlConfig?: SqlDatabaseConfig, jpaNaming: JpaNaming = DEFAULT_JPA_NAMING): MyBatisData {
   const config = sqlConfig ?? DEFAULT_SQL_CONFIG
   const resolvedSources = new Map<string, ReturnType<typeof resolveSqlSource>>()
   function resolveSource(path: string): ReturnType<typeof resolveSqlSource> {
@@ -277,7 +291,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     nodeById.set(id, updated)
   }
 
-  function ensureColumn(database: string, table: string, column: string, origin: Origin, ddl = false): void {
+  function ensureColumn(database: string, table: string, column: string, origin: Origin, ddl = false, provenance = 'mybatis'): void {
     ensureTable(database, table, origin)
     const key = tableKey(database, table)
     let cols = colKeySet.get(key)
@@ -294,7 +308,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       // The `ddl` decorator records that the column was declared by SQL DDL, not merely named by
       // a query or entity mapping; mapping diagnostics use it to tell a missing DDL column apart.
       addNode(node(id, 'column', column, columnQualifiedName(table, column), origin, origin.line, now, ddl ? { decorators: ['ddl'] } : undefined))
-      addEdge({ source: tableId(database, table), target: id, kind: 'defines', line: origin.line, provenance: 'mybatis', metadata: { database } })
+      addEdge({ source: tableId(database, table), target: id, kind: 'defines', line: origin.line, provenance, metadata: { database } })
     } else if (ddl) {
       setColumnDdl(database, table, column, true)
     }
@@ -389,6 +403,8 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   const entitiesBySimple = new Map<string, EntityInfo[]>()
   const entitiesByFqn = new Map<string, EntityInfo>()
   const resolvedEntities: EntityInfo[] = []
+  /** Spring Data repository interfaces discovered after entity resolution; included in typed-field calls. */
+  const springRepositoryClasses = new Set<JavaClass>()
 
   function existingClassNode(info: JavaFileInfo, cls: JavaClass): GraphNode | undefined {
     const candidates = existingNodes.filter(n => n.filePath === info.path && n.name === cls.name && ['class', 'interface', 'enum', 'record', 'struct'].includes(n.kind))
@@ -430,12 +446,20 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     const own = resolveSource(info.path)
     const tableAnn = annotationByName(cls.annotations, 'TableName')
     const hasFieldAnn = cls.fields.some(f => annotationByName(f.annotations, 'TableField') !== undefined || annotationByName(f.annotations, 'TableId') !== undefined)
+    const entityAnn = annotationByName(cls.annotations, 'Entity')
+    if (entityAnn !== undefined) {
+      // A bare @Entity is accepted as JPA for source-only fixtures, but a conflicting MyBatis @TableName/@TableField
+      // wins unless an import proves this annotation is jakarta/javax.persistence.Entity.
+      const persistenceImport = info.imports.some(name => name === 'jakarta.persistence.Entity' || name === 'javax.persistence.Entity' || name === 'jakarta.persistence.*' || name === 'javax.persistence.*')
+      const persistencePackage = info.packageName === 'jakarta.persistence' || info.packageName === 'javax.persistence'
+      if (persistenceImport || persistencePackage || (tableAnn === undefined && !hasFieldAnn)) return resolveJpaEntityDescriptor(info, cls)
+    }
     if (tableAnn === undefined && !hasFieldAnn && !force) return null
     if (tableAnn !== undefined) {
       const parsed = annotationString(tableAnn)
       if (parsed.constant || parsed.value === null || parsed.value.trim() === '') {
         gaps.push({ kind: 'entity_table_constant', detail: 'table name in @TableName is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database: own.database, dialect: own.dialect })
-        return registerEntity({ cls, info, javaPath: info.path, table: '', rawTable: null, unresolvedTable: true, fields: new Map(), tableSource: 'annotation', mapperGroups: new Set(), groups: new Set() })
+        return registerEntity({ cls, info, javaPath: info.path, table: '', rawTable: null, unresolvedTable: true, fields: new Map(), tableSource: 'annotation', mapperGroups: new Set(), groups: new Set(), framework: 'mybatis', jpaName: null })
       }
     }
     const rawTable = tableAnn === undefined ? null : annotationString(tableAnn).value ?? ''
@@ -443,7 +467,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     const fields = new Map<string, EntityField>()
     const entity: EntityInfo = {
       cls, info, javaPath: info.path, table, rawTable, unresolvedTable: false, fields,
-      tableSource: tableAnn !== undefined ? 'annotation' : 'convention', mapperGroups: new Set(), groups: new Set(),
+      tableSource: tableAnn !== undefined ? 'annotation' : 'convention', mapperGroups: new Set(), groups: new Set(), framework: 'mybatis', jpaName: null,
     }
     registerEntity(entity)
     for (const field of cls.fields) {
@@ -482,19 +506,128 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
     const dialect = dialectForDatabase(database)
     const table = entityTableName(entity, dialect)
     const origin: Origin = { filePath: entity.javaPath, language: 'java', line: entity.cls.line }
+    const definesProvenance = entity.framework === 'jpa' ? 'jpa-mapping' : 'mybatis'
+    const mappingProvenance = entity.framework === 'jpa' ? 'jpa-mapping' : 'mybatis-mapping'
     ensureTable(database, table, origin)
     for (const field of entity.fields.values()) {
       const column = entityFieldColumn(field, dialect)
       if (column === null) continue
-      ensureColumn(database, table, column, origin)
+      ensureColumn(database, table, column, origin, false, definesProvenance)
       if (field.fieldNodeId !== null) {
-        addEdge({ source: field.fieldNodeId, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: 'mybatis-mapping', metadata: { source: field.source, database } })
+        addEdge({ source: field.fieldNodeId, target: columnId(database, table, column), kind: 'maps', line: field.line, provenance: mappingProvenance, metadata: { source: field.source, database } })
       }
     }
     const classNode = existingClassNode(entity.info, entity.cls)
     if (classNode !== undefined) {
-      addEdge({ source: classNode.id, target: tableId(database, table), kind: 'maps', line: entity.cls.line, provenance: 'mybatis-mapping', metadata: { source: entity.tableSource, database } })
+      addEdge({ source: classNode.id, target: tableId(database, table), kind: 'maps', line: entity.cls.line, provenance: mappingProvenance, metadata: { source: entity.tableSource, database } })
     }
+  }
+
+  // ----- JPA entity descriptors ---------------------------------------------
+  function jpaConventionName(name: string): string {
+    return canonicalSqlName(jpaNaming === 'literal' ? name : snakeCase(name))
+  }
+
+  /** Own fields plus fields inherited through @MappedSuperclass ancestors. */
+  function jpaFieldOwners(info: JavaFileInfo, cls: JavaClass, visited: Set<JavaClass>, reportInheritance: boolean): { info: JavaFileInfo; cls: JavaClass; field: JavaField }[] {
+    if (visited.has(cls)) return []
+    visited.add(cls)
+    const out: { info: JavaFileInfo; cls: JavaClass; field: JavaField }[] = []
+    const own = resolveSource(info.path)
+    for (const supertype of cls.supertypes) {
+      const resolved = resolveClassReference(supertype.name, own.database, info)
+      if (resolved === null) continue
+      if (annotationByName(resolved.cls.annotations, 'MappedSuperclass') !== undefined) {
+        out.push(...jpaFieldOwners(resolved.info, resolved.cls, visited, reportInheritance))
+      } else if (reportInheritance && annotationByName(resolved.cls.annotations, 'Entity') !== undefined) {
+        gaps.push({ kind: 'jpa_entity_inheritance_unsupported', detail: 'fields of @Entity superclass ' + resolved.cls.name + ' are not inherited; only @MappedSuperclass is mapped', filePath: info.path, line: cls.line, symbol: cls.name, database: own.database, dialect: own.dialect })
+      }
+    }
+    for (const field of cls.fields) out.push({ info, cls, field })
+    return out
+  }
+
+  /**
+   * Build a JPA entity descriptor. Only fields with a statically known column participate;
+   * embedded/association mappings outside the phase-1 subset either record a gap or stay unmapped.
+   */
+  function resolveJpaEntityDescriptor(info: JavaFileInfo, cls: JavaClass): EntityInfo {
+    const own = resolveSource(info.path)
+    const entityAnn = annotationByName(cls.annotations, 'Entity')!
+    let jpaName: string | null = cls.name
+    const parsedName = annotationString(entityAnn, 'name')
+    if (parsedName.constant) {
+      gaps.push({ kind: 'entity_name_constant', detail: 'entity name in @Entity is not a string literal', filePath: info.path, line: entityAnn.line, symbol: cls.name, database: own.database, dialect: own.dialect })
+      jpaName = null
+    } else if (parsedName.value !== null && parsedName.value.trim() !== '') jpaName = parsedName.value
+    const tableAnn = annotationByName(cls.annotations, 'Table')
+    let rawTable: string | null = null
+    let tableSource: 'annotation' | 'convention' = 'convention'
+    let unresolvedTable = false
+    if (tableAnn !== undefined) {
+      const parsed = annotationString(tableAnn, 'name')
+      if (parsed.constant) {
+        gaps.push({ kind: 'entity_table_constant', detail: 'table name in @Table is not a string literal', filePath: info.path, line: tableAnn.line, symbol: cls.name, database: own.database, dialect: own.dialect })
+        unresolvedTable = true
+      } else if (parsed.value !== null && parsed.value.trim() !== '') {
+        rawTable = parsed.value
+        tableSource = 'annotation'
+      }
+    }
+    const table = rawTable === null ? jpaConventionName(cls.name) : canonicalSqlName(rawTable)
+    const fields = new Map<string, EntityField>()
+    const entity: EntityInfo = {
+      cls, info, javaPath: info.path, table, rawTable, unresolvedTable, fields, tableSource,
+      mapperGroups: new Set(), groups: new Set(), framework: 'jpa', jpaName,
+    }
+    registerEntity(entity)
+    if (unresolvedTable) return entity
+    for (const owner of jpaFieldOwners(info, cls, new Set(), true)) {
+      const field = owner.field
+      if (annotationByName(field.annotations, 'Transient') !== undefined) continue
+      const embedded = annotationByName(field.annotations, 'Embedded') ?? annotationByName(field.annotations, 'EmbeddedId') ?? annotationByName(field.annotations, 'ElementCollection')
+      if (embedded !== undefined) {
+        gaps.push({ kind: embedded.name.endsWith('ElementCollection') ? 'jpa_collection_unsupported' : 'jpa_embedded_unsupported', detail: '@' + embedded.name + ' field ' + cls.name + '.' + field.name + ' is not flattened in phase 1', filePath: info.path, line: embedded.line, symbol: cls.name + '.' + field.name, database: own.database, dialect: own.dialect })
+        continue
+      }
+      const toMany = annotationByName(field.annotations, 'OneToMany') ?? annotationByName(field.annotations, 'ManyToMany')
+      if (toMany !== undefined) continue
+      const toOne = annotationByName(field.annotations, 'ManyToOne') ?? annotationByName(field.annotations, 'OneToOne')
+      let explicitAnn: JavaAnnotation | undefined
+      if (toOne !== undefined) {
+        const joinColumn = annotationByName(field.annotations, 'JoinColumn')
+        if (joinColumn === undefined) continue
+        const parsed = annotationString(joinColumn, 'name')
+        if (parsed.constant) {
+          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @JoinColumn is not a string literal', filePath: info.path, line: joinColumn.line, symbol: cls.name + '.' + field.name, database: own.database, dialect: own.dialect })
+          fields.set(field.name, { fieldName: field.name, column: null, rawColumn: null, source: 'annotation', fieldNodeId: null, line: field.line })
+          continue
+        }
+        if (parsed.value === null || parsed.value.trim() === '') continue
+        explicitAnn = joinColumn
+      } else {
+        explicitAnn = annotationByName(field.annotations, 'Column')
+      }
+      let column: string | null = null
+      let rawColumn: string | null = null
+      let source: 'annotation' | 'convention' = 'convention'
+      if (explicitAnn !== undefined) {
+        const parsed = annotationString(explicitAnn, 'name')
+        if (parsed.constant) {
+          gaps.push({ kind: 'entity_column_constant', detail: 'column name in @' + explicitAnn.name + ' is not a string literal', filePath: info.path, line: explicitAnn.line, symbol: cls.name + '.' + field.name, database: own.database, dialect: own.dialect })
+          fields.set(field.name, { fieldName: field.name, column: null, rawColumn: null, source: 'annotation', fieldNodeId: null, line: field.line })
+          continue
+        }
+        if (parsed.value !== null && parsed.value.trim() !== '') {
+          rawColumn = parsed.value
+          column = canonicalSqlName(parsed.value)
+          source = 'annotation'
+        } else column = jpaConventionName(field.name)
+      } else column = jpaConventionName(field.name)
+      const fieldNode = existingFieldNode(owner.info, owner.cls, field.name, field.line)
+      fields.set(field.name, { fieldName: field.name, column, rawColumn, source, fieldNodeId: fieldNode?.id ?? null, line: field.line })
+    }
+    return entity
   }
 
   function simpleImportFqn(info: JavaFileInfo | undefined, simple: string): string | null {
@@ -944,6 +1077,196 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
 
   for (const item of pendingStatements) recordStatementSql(item)
 
+  // ----- Phase 5.5: Spring Data JPA repositories ----------------------------
+  /** Only Spring's own repository contracts count, not a local interface that happens to share a simple name. */
+  function isSpringRepositorySupertype(info: JavaFileInfo, name: string): boolean {
+    if (SPRING_REPOSITORY_INTERFACES.has(name)) return true
+    if (name.includes('.')) return false
+    const fqn = [...SPRING_REPOSITORY_INTERFACES].find(candidate => candidate.endsWith('.' + name))
+    if (fqn === undefined) return false
+    const declaredHere = (info.packageName === '' ? '' : info.packageName + '.') + name
+    if (declaredHere === fqn) return true
+    return info.imports.some(imported => imported === fqn || (imported.endsWith('.*') && fqn.startsWith(imported.slice(0, -1))))
+  }
+
+  function isSpringRepository(info: JavaFileInfo, cls: JavaClass): boolean {
+    if (cls.kind !== 'interface') return false
+    return cls.supertypes.some(supertype => isSpringRepositorySupertype(info, supertype.name))
+  }
+
+  /** Resolve the first generic argument of the standard Spring Data repository superinterface(s). */
+  function springRepositoryEntity(info: JavaFileInfo, cls: JavaClass, database: string): EntityInfo | null {
+    const dialect = resolveSource(info.path).dialect
+    let resolved: EntityInfo | null = null
+    let sawStandard = false
+    for (const supertype of cls.supertypes) {
+      if (!isSpringRepositorySupertype(info, supertype.name)) continue
+      sawStandard = true
+      const argument = supertype.typeArguments[0]
+      if (argument === undefined || argument.name === '?' || argument.name === '') {
+        gaps.push({ kind: 'repository_entity_unresolved', detail: 'repository ' + cls.name + ' does not declare a concrete entity type argument', filePath: info.path, line: cls.line, symbol: cls.name, database, dialect })
+        return null
+      }
+      const candidate = findEntityByType(argument.name, database, info, false)
+      if (candidate === null || candidate.framework !== 'jpa') {
+        gaps.push({ kind: 'repository_entity_unresolved', detail: 'repository entity ' + argument.name + ' is not an @Entity class', filePath: info.path, line: cls.line, symbol: cls.name, database, dialect })
+        return null
+      }
+      if (resolved !== null && resolved !== candidate) {
+        gaps.push({ kind: 'repository_entity_unresolved', detail: 'repository ' + cls.name + ' declares conflicting entity type arguments', filePath: info.path, line: cls.line, symbol: cls.name, database, dialect })
+        return null
+      }
+      resolved = candidate
+    }
+    return sawStandard ? resolved : null
+  }
+
+  function jpaEntityForJpql(entity: EntityInfo, dialect: SqlDialect): JpqlEntity | null {
+    if (entity.framework !== 'jpa' || entity.unresolvedTable || entity.jpaName === null) return null
+    return {
+      name: entity.jpaName,
+      table: entityTableName(entity, dialect),
+      resolveColumn: property => {
+        const field = entity.fields.get(property)
+        if (field === undefined) return null
+        return entityFieldColumn(field, dialect)
+      },
+    }
+  }
+
+  function resolveJpqlEntity(name: string, database: string, dialect: SqlDialect): JpqlEntityResolution {
+    // A repository's JPQL is resolved against entities materialized in, or owned by, its own
+    // database group. Matching the global name registry would report a false ambiguity when two
+    // groups define the same simple entity name.
+    const candidates = resolvedEntities.filter(entity => entity.framework === 'jpa' &&
+      (entity.groups.has(database) || resolveSource(entity.info.path).database === database) &&
+      (name.includes('.') ? entity.cls.fqn === name || entity.jpaName === name : entity.jpaName === name))
+    if (candidates.length === 0) return null
+    if (candidates.length > 1) return 'ambiguous'
+    return jpaEntityForJpql(candidates[0]!, dialect)
+  }
+
+  function recordSpringIssues(issues: readonly SpringDataIssue[], info: JavaFileInfo, method: JavaMethod, database: string, dialect: SqlDialect, line = method.line): void {
+    for (const issue of issues) {
+      gaps.push({ kind: issue.kind, detail: issue.detail, filePath: info.path, line, symbol: method.name, database, dialect })
+    }
+  }
+
+  function addSpringStatement(info: JavaFileInfo, cls: JavaClass, method: JavaMethod, database: string, dialect: SqlDialect, signature: string, source: string): string {
+    const id = 'statement:' + info.path + '#spring-data:' + cls.name + '.' + method.name + ':' + method.line
+    let statementNode = nodeById.get(id)
+    if (statementNode === undefined) {
+      statementNode = addNode(node(id, 'statement', method.name, cls.fqn + '.' + method.name, { filePath: info.path, language: 'java', line: method.line }, method.endLine, now, { signature, language: 'java' }))
+    }
+    const methodNode = existingMethodNode(info, method.name, method.line)
+    if (methodNode === undefined) {
+      gaps.push({ kind: 'missing_java_method', detail: 'no indexed method node for ' + cls.fqn + '.' + method.name, filePath: info.path, line: method.line, symbol: method.name, database, dialect })
+    } else {
+      addEdge({ source: methodNode.id, target: statementNode.id, kind: 'calls', line: method.line, provenance: 'spring-data', metadata: { source } })
+    }
+    return statementNode.id
+  }
+
+  function recordSpringRefs(statementId: string, refs: readonly JpqlReference[], info: JavaFileInfo, method: JavaMethod, database: string, dialect: SqlDialect): void {
+    const origin: Origin = { filePath: info.path, language: 'java', line: method.line }
+    for (const ref of refs) {
+      if (ref.target === 'table') {
+        ensureTable(database, ref.table, origin)
+        addEdge({ source: statementId, target: tableId(database, ref.table), kind: ref.access, line: method.line, provenance: 'spring-data', metadata: { certainty: 'certain', database, dialect } })
+      } else if (ref.column !== undefined) {
+        ensureColumn(database, ref.table, ref.column, origin, false, 'spring-data')
+        addEdge({ source: statementId, target: columnId(database, ref.table, ref.column), kind: ref.access, line: method.line, provenance: 'spring-data', metadata: { certainty: 'certain', database, dialect } })
+      }
+    }
+  }
+
+  for (const info of javaInfos) {
+    const { database, dialect } = resolveSource(info.path)
+    for (const cls of info.classes) {
+      if (!isSpringRepository(info, cls)) continue
+      springRepositoryClasses.add(cls)
+      const entity = springRepositoryEntity(info, cls, database)
+      if (entity === null) continue
+      materializeEntity(entity, database, true)
+      for (const method of cls.methods) {
+        if (method.bodyStart !== null) continue
+        const queryAnn = annotationByName(method.annotations, 'Query')
+        if (queryAnn !== undefined) {
+          const parsedQuery = annotationString(queryAnn, 'value')
+          if (parsedQuery.constant) {
+            gaps.push({ kind: 'spring_query_constant', detail: '@Query JPQL is not a compile-time string literal', filePath: info.path, line: queryAnn.line, symbol: method.name, database, dialect })
+            continue
+          }
+          if (parsedQuery.value === null || parsedQuery.value.trim() === '') {
+            gaps.push({ kind: 'spring_query_constant', detail: '@Query has no literal JPQL value', filePath: info.path, line: queryAnn.line, symbol: method.name, database, dialect })
+            continue
+          }
+          const sql = parsedQuery.value
+          if (sql.includes('#{')) {
+            gaps.push({ kind: 'spring_query_dynamic', detail: '@Query contains a SpEL expression and is not parsed statically', filePath: info.path, line: queryAnn.line, symbol: method.name, database, dialect })
+            continue
+          }
+          const nativeQuery = annotationBoolean(queryAnn, 'nativeQuery')
+          if (nativeQuery === undefined && annotationHasArgument(queryAnn, 'nativeQuery')) {
+            gaps.push({ kind: 'spring_query_constant', detail: 'nativeQuery in @Query is not a literal boolean; the query dialect is unresolved', filePath: info.path, line: queryAnn.line, symbol: method.name, database, dialect })
+            continue
+          }
+          if (nativeQuery === true) {
+            const statementId = addSpringStatement(info, cls, method, database, dialect, '@Query(nativeQuery=true)', 'native-query')
+            const parsedSql = parseSql(sql, { dialect, known: knownColumnsFor(database) })
+            const origin: Origin = { filePath: info.path, language: 'java', line: method.line }
+            if (parsedSql.issues.length > 0) recordSqlIssues(parsedSql.issues, method.line, origin, database, dialect, method.name)
+            if (parsedSql.kind === 'invalid') continue
+            if (parsedSql.kind === 'other' && sql.trim() !== '') {
+              gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: info.path, line: method.line, symbol: method.name, database, dialect })
+              continue
+            }
+            if (parsedSql.kind !== 'dml' && parsedSql.kind !== 'ddl') continue
+            recordSpringRefs(statementId, parsedSql.refs, info, method, database, dialect)
+            continue
+          }
+          const statementId = addSpringStatement(info, cls, method, database, dialect, '@Query', 'query-annotation')
+          const result = parseJpql(sql, name => resolveJpqlEntity(name, database, dialect))
+          if (result.issues.length > 0) {
+            recordSpringIssues(result.issues, info, method, database, dialect, queryAnn.line)
+            continue
+          }
+          recordSpringRefs(statementId, result.refs, info, method, database, dialect)
+          continue
+        }
+        // A derived query depends on the entity's table identity. If @Table(name=CONSTANT) was unresolved,
+        // emitting the convention table would invent a data edge for a class that has no known mapping.
+        if (entity.unresolvedTable) continue
+        const resolution = parseDerivedQuery(method.name, [...entity.fields.keys()])
+        if (resolution.plan === null) {
+          recordSpringIssues(resolution.issues, info, method, database, dialect)
+          continue
+        }
+        const statementId = addSpringStatement(info, cls, method, database, dialect, 'derived-query', 'derived-query')
+        recordSpringIssues(resolution.issues, info, method, database, dialect)
+        const table = entityTableName(entity, dialect)
+        const origin: Origin = { filePath: info.path, language: 'java', line: method.line }
+        ensureTable(database, table, origin)
+        addEdge({ source: statementId, target: tableId(database, table), kind: resolution.plan.operation === 'write' ? 'writes' : 'reads', line: method.line, provenance: 'spring-data', metadata: { certainty: 'certain', database, dialect } })
+        const refs: JpqlReference[] = []
+        for (const property of resolution.plan.properties) {
+          const field = entity.fields.get(property)
+          if (field === undefined) {
+            gaps.push({ kind: 'spring_data_unknown_property', detail: 'property "' + property + '" is not a field of ' + entity.cls.name, filePath: info.path, line: method.line, symbol: method.name, database, dialect })
+            continue
+          }
+          const column = entityFieldColumn(field, dialect)
+          if (column === null) {
+            gaps.push({ kind: 'spring_data_unmapped_property', detail: 'property "' + property + '" has no statically known column on ' + entity.cls.name, filePath: info.path, line: method.line, symbol: method.name, database, dialect })
+            continue
+          }
+          refs.push({ target: 'column', table, column, access: 'reads' })
+        }
+        recordSpringRefs(statementId, refs, info, method, database, dialect)
+      }
+    }
+  }
+
   // ----- Phase 6: Wrapper statements ----------------------------------------
   function mapperEntityForWrapper(cls: JavaClass, info: JavaFileInfo, tokens: readonly JToken[], bodyStart: number, bodyEnd: number, varName: string, database: string): EntityReference | null {
     for (let i = bodyStart; i < bodyEnd; i++) {
@@ -1132,12 +1455,13 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   // General Java call resolution does not type arbitrary variable receivers, so a service holding
   // `private OrderMapper orderMapper` would otherwise leave `orderMapper.updateStatus(...)`
   // unresolved and the mapper method (and its service caller) unreachable from column impact. A
-  // field whose declared type is unambiguously a scanned MyBatis mapper interface is a proven
-  // receiver; add the call only when the named method is unique on that mapper, keeping the
-  // resolver's "missing edge over wrong edge" policy.
+  // field whose declared type is unambiguously a scanned MyBatis mapper or Spring Data repository
+  // interface is a proven receiver; add the call only when the named method is unique on that
+  // interface, keeping the resolver's "missing edge over wrong edge" policy.
   const xmlNamespaces = new Set(xmlMappers.map(xml => xml.namespace).filter((value): value is string => value !== null))
   function isMapperClass(cls: JavaClass): boolean {
     if (cls.kind !== 'interface') return false
+    if (springRepositoryClasses.has(cls)) return true
     if (cls.baseMapperEntity !== null || xmlNamespaces.has(cls.fqn)) return true
     return cls.methods.some(method => method.annotations.some(annotation => SQL_ANNOTATIONS.has(annotation.name)))
   }
@@ -1179,7 +1503,15 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
             if (targets.length !== 1) continue
             const targetNode = existingMethodNode(typed.mapper, targets[0]!.name, targets[0]!.line)
             if (targetNode === undefined) continue
-            addEdge({ source: callerNode.id, target: targetNode.id, kind: 'calls', line: tokens[i]!.line, provenance: 'mybatis-mapping', metadata: { source: 'mapper-field' } })
+            const repository = springRepositoryClasses.has(typed.mapperClass)
+            addEdge({
+              source: callerNode.id,
+              target: targetNode.id,
+              kind: 'calls',
+              line: tokens[i]!.line,
+              provenance: repository ? 'spring-data' : 'mybatis-mapping',
+              metadata: { source: repository ? 'repository-field' : 'mapper-field' },
+            })
           }
         }
       }

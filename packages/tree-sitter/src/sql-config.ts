@@ -23,6 +23,11 @@ export interface SqlDatabaseConfig {
 /** Database group that receives SQL sources matching no configured rule. */
 export const DEFAULT_SQL_DATABASE = 'default'
 
+/** Naming policy for JPA table/column defaults that have no explicit annotation name. */
+export type JpaNaming = 'snake' | 'literal'
+
+export const DEFAULT_JPA_NAMING: JpaNaming = 'snake'
+
 /** Configuration with no rules: every SQL source belongs to `default` and uses `generic`. */
 export const DEFAULT_SQL_CONFIG: SqlDatabaseConfig = {
   rules: [],

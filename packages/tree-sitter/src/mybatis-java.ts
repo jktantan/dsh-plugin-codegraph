@@ -46,6 +46,14 @@ export interface JavaClass {
   readonly fields: readonly JavaField[]
   readonly methods: readonly JavaMethod[]
   readonly baseMapperEntity: string | null
+  /** Direct `extends` and `implements` types in declaration order, with generic arguments. */
+  readonly supertypes: readonly JavaTypeRef[]
+}
+
+export interface JavaTypeRef {
+  /** Qualified or simple type name as written, without generic arguments. */
+  readonly name: string
+  readonly typeArguments: readonly JavaTypeRef[]
 }
 
 export interface JavaFileInfo {
@@ -224,10 +232,15 @@ export function annotationString(annotation: JavaAnnotation, key = 'value'): { v
 export function annotationBoolean(annotation: JavaAnnotation, key: string): boolean | undefined {
   const part = namedArgs(annotation).get(key)
   if (part === undefined || part.length === 0) return undefined
+  if (part.length !== 1) return undefined
   const first = part[0]
-  if (first?.value === 'false') return false
-  if (first?.value === 'true') return true
+  if (first?.kind === 'word' && first.value === 'false') return false
+  if (first?.kind === 'word' && first.value === 'true') return true
   return undefined
+}
+
+export function annotationHasArgument(annotation: JavaAnnotation, key: string): boolean {
+  return namedArgs(annotation).has(key)
 }
 
 function fieldType(tokens: readonly JToken[], start: number, nameIndex: number): string | null {
@@ -491,6 +504,74 @@ function scanImports(tokens: readonly JToken[]): string[] {
   return imports
 }
 
+function parseTypeRefAt(tokens: readonly JToken[], start: number, limit: number): { type: JavaTypeRef; next: number } | null {
+  let i = start
+  if (i >= limit) return null
+  if (tokens[i]!.value === '?') {
+    i++
+    if (i < limit && (tokens[i]!.value === 'extends' || tokens[i]!.value === 'super')) {
+      i++
+      const bound = parseTypeRefAt(tokens, i, limit)
+      if (bound !== null) i = bound.next
+    }
+    return { type: { name: '?', typeArguments: [] }, next: i }
+  }
+  if (tokens[i]!.kind !== 'word') return null
+  let name = ''
+  while (i < limit && tokens[i]!.kind === 'word') {
+    name += tokens[i]!.value
+    i++
+    if (i < limit && tokens[i]!.value === '.') { name += '.'; i++; continue }
+    break
+  }
+  if (name === '') return null
+  const typeArguments: JavaTypeRef[] = []
+  if (i < limit && tokens[i]!.value === '<') {
+    i++
+    while (i < limit) {
+      const v = tokens[i]!.value
+      if (v === '>') { i++; break }
+      if (v === ',') { i++; continue }
+      const nested = parseTypeRefAt(tokens, i, limit)
+      if (nested === null) break
+      typeArguments.push(nested.type)
+      i = nested.next
+      if (i < limit && tokens[i]!.value === ',') { i++; continue }
+      if (i < limit && tokens[i]!.value === '>') { i++; break }
+      break
+    }
+  }
+  return { type: { name, typeArguments }, next: i }
+}
+
+function parseSupertypes(tokens: readonly JToken[], start: number, end: number): JavaTypeRef[] {
+  const supertypes: JavaTypeRef[] = []
+  let i = start
+  while (i < end) {
+    const value = tokens[i]!.value
+    if (value === '<') {
+      const close = matchToken(tokens, i, '<', '>')
+      i = close < 0 || close >= end ? end : close + 1
+      continue
+    }
+    if (tokens[i]!.kind === 'word' && (value === 'extends' || value === 'implements')) {
+      i++
+      while (i < end) {
+        if (tokens[i]!.kind === 'word' && tokens[i]!.value === 'permits') break
+        const parsed = parseTypeRefAt(tokens, i, end)
+        if (parsed === null) { i++; break }
+        supertypes.push(parsed.type)
+        i = parsed.next
+        if (i < end && tokens[i]!.value === ',') { i++; continue }
+        break
+      }
+      continue
+    }
+    i++
+  }
+  return supertypes
+}
+
 export function scanJavaFile(path: string, text: string): JavaFileInfo {
   const tokens = tokenizeJava(text)
   let packageName = ''
@@ -549,7 +630,7 @@ export function scanJavaFile(path: string, text: string): JavaFileInfo {
       const fqn = packageName === '' ? nameTok.value : packageName + '.' + nameTok.value
       const draft: JavaClass = {
         name: nameTok.value, fqn, kind: t.value, line: tokens[i]!.line, endLine: tokens[close]?.line ?? tokens[i]!.line,
-        annotations: pending, fields: [], methods: [], baseMapperEntity,
+        annotations: pending, fields: [], methods: [], baseMapperEntity, supertypes: parseSupertypes(tokens, i + 2, open),
       }
       pending = []
       const body = scanClassBody(tokens, open, close)
