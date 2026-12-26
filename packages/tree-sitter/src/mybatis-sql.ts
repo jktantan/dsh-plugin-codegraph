@@ -1,7 +1,13 @@
 /**
- * Lightweight MySQL 8 SQL tokenizer/parser for the MyBatis data layer.
- * Unknown constructs produce an explicit issue and no guessed edge.
+ * SQL tokenizer/parser entry points for the MyBatis data layer.
+ *
+ * The MySQL 8 implementation below keeps the v1 behaviour unchanged (unknown constructs produce
+ * an explicit issue and no guessed edge). `parseSql`/`splitSqlStatements`/`tokenizeSql` dispatch
+ * by dialect; `generic` lives in `./sql-dialects/generic.ts` and accepts only the conservative
+ * common SQL subset. PostgreSQL is an explicit placeholder until its adapter lands.
  */
+import type { SqlDialect } from './sql-config.ts'
+import { parseGenericSql, splitGenericStatements, tokenizeGenericSql } from './sql-dialects/generic.ts'
 
 export type SqlTokenKind = 'word' | 'quoted' | 'string' | 'number' | 'param' | 'dynamic' | 'symbol'
 
@@ -80,7 +86,7 @@ export function snakeCase(name: string): string {
     .toLowerCase()
 }
 
-export function splitSqlStatements(sql: string): readonly SqlSegment[] {
+export function splitMysqlStatements(sql: string): readonly SqlSegment[] {
   const segments: SqlSegment[] = []
   let start = 0
   let line = 1
@@ -130,7 +136,7 @@ export function splitSqlStatements(sql: string): readonly SqlSegment[] {
   return segments
 }
 
-export function tokenizeSql(sql: string): SqlToken[] {
+export function tokenizeMysqlSql(sql: string): SqlToken[] {
   const out: SqlToken[] = []
   let line = 1
   let i = 0
@@ -678,13 +684,13 @@ function parseDelete(tokens: readonly SqlToken[], ctx: RefContext): string[] {
   return r.tables.map(t => t.table)
 }
 
-export function parseSql(sql: string, known: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ParsedSql {
-  const tokens = tokenizeSql(sql)
+export function parseMysqlSql(sql: string, known: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ParsedSql {
+  const tokens = tokenizeMysqlSql(sql)
   const issues: SqlIssue[] = []
   // An unterminated string, quoted identifier or block comment swallows the rest of the input.
   // Tokenizing alone would still yield a plausible prefix (and therefore plausible-looking
   // columns), so reject the statement before any refs are derived from it.
-  const malformed = splitSqlStatements(sql).find(segment => segment.malformed)
+  const malformed = splitMysqlStatements(sql).find(segment => segment.malformed)
   if (malformed !== undefined) {
     issues.push({ kind: 'sql_syntax_error', detail: 'unterminated SQL string, quoted identifier or block comment', line: malformed.startLine })
     return { kind: 'invalid', tables: [], refs: [], issues }
@@ -734,4 +740,45 @@ export function parseSql(sql: string, known: ReadonlyMap<string, ReadonlySet<str
     if (isName(t)) { const table = canonicalSqlName(t.value); return { kind: 'dml', type: 'TRUNCATE', tables: [table], refs: [{ target: 'table', table, access: 'writes' }], issues } }
   }
   return { kind: 'other', tables: [], refs: [], issues }
+}
+
+/** Dialect plus optional known-column map for {@link parseSql}. */
+export interface ParseSqlOptions {
+  readonly dialect: SqlDialect
+  readonly known?: ReadonlyMap<string, ReadonlySet<string>>
+}
+
+/**
+ * Split a SQL script into statements. The optional dialect defaults to `mysql` so existing v1
+ * callers keep their exact behaviour; `generic` uses the conservative common-subset lexer.
+ * PostgreSQL segmentation is a temporary placeholder until its adapter lands (parseSql already
+ * refuses to produce refs for it).
+ */
+export function splitSqlStatements(sql: string, dialect: SqlDialect = 'mysql'): readonly SqlSegment[] {
+  return dialect === 'generic' ? splitGenericStatements(sql) : splitMysqlStatements(sql)
+}
+
+/**
+ * Tokenize one SQL statement. The optional dialect defaults to `mysql` so existing v1 callers
+ * keep their exact behaviour; `generic` recognises `?`, `:name`, `$n`, `#{...}` as parameters
+ * and `${...}` as a dynamic fragment. PostgreSQL tokenization is a placeholder until Task 8.
+ */
+export function tokenizeSql(sql: string, dialect: SqlDialect = 'mysql'): readonly SqlToken[] {
+  return dialect === 'generic' ? tokenizeGenericSql(sql) : tokenizeMysqlSql(sql)
+}
+
+/**
+ * Parse one SQL statement for the requested dialect. `mysql` is field-for-field identical to the
+ * v1 parser; `generic` only accepts the unambiguous common subset and returns zero refs for any
+ * statement that records an issue; `postgres` returns an explicit placeholder with no refs.
+ */
+export function parseSql(sql: string, options: ParseSqlOptions): ParsedSql {
+  if (options.dialect === 'mysql') return parseMysqlSql(sql, options.known ?? new Map())
+  if (options.dialect === 'generic') return parseGenericSql(sql, options.known ?? new Map())
+  return {
+    kind: 'other',
+    tables: [],
+    refs: [],
+    issues: [{ kind: 'unsupported_sql_dialect', detail: 'postgres adapter pending', line: 1 }],
+  }
 }

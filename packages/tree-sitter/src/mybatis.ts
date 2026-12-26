@@ -237,12 +237,12 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
   }
 
   for (const source of sqlSources) {
-    const segments = splitSqlStatements(source.text)
+    const segments = splitSqlStatements(source.text, 'mysql')
     let sqlOrdinal = 0
     for (const segment of segments) {
       const trimmed = segment.text.trim()
       if (trimmed === '') continue
-      const parsed = parseSql(segment.text)
+      const parsed = parseSql(segment.text, { dialect: 'mysql' })
       const origin: Origin = { filePath: source.path, language: source.language, line: segment.startLine }
       if (parsed.kind === 'ddl' && parsed.ddl !== undefined) {
         const table = parsed.ddl.table
@@ -286,7 +286,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       }
       // Standalone files also carry views, session directives and migration control statements. They
       // are outside the v1 data model, so report them rather than silently dropping or guessing at them.
-      if (parsed.kind === 'other' && tokenizeSql(segment.text).length > 0) {
+      if (parsed.kind === 'other' && tokenizeSql(segment.text, 'mysql').length > 0) {
         gaps.push({ kind: 'unsupported_sql_statement', detail: 'SQL statement shape is not supported by the v1 data extractor', filePath: source.path, line: segment.startLine })
       }
     }
@@ -534,7 +534,7 @@ export function extractMyBatisData(sources: readonly MyBatisSource[], existingNo
       addEdge({ source: methodId, target: statementNode.id, kind: 'calls', line: item.line, provenance: 'mybatis', metadata: { source: item.language === 'xml' ? 'xml-statement' : 'annotation' } })
     }
     if (item.dynamicScript === true) return statementNode.id
-    const parsed = parseSql(item.sql, knownColumnsFor())
+    const parsed = parseSql(item.sql, { dialect: 'mysql', known: knownColumnsFor() })
     if (parsed.issues.length > 0) recordSqlIssues(parsed.issues, item.line, item.origin, item.name)
     if (parsed.kind === 'invalid') return statementNode.id
     if (parsed.kind === 'other' && item.sql.trim() !== '') {
