@@ -1,12 +1,13 @@
 name: Publish
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  release:
+    # Fires when a GitHub Release (including a draft release) is published.
+    # Tag pushes alone never publish to npm.
+    types: [published]
 
 concurrency:
-  # Two tag pushes must never interleave their platform and JS publishes.
+  # Two release publishes must never interleave their platform and JS publishes.
   group: npm-publish
   cancel-in-progress: false
 
@@ -16,6 +17,8 @@ jobs:
   # published package shipped only the JS path. One binary per platform, published as its own optional
   # dependency, is how `pnpm add` ends up with the one the machine can actually `dlopen`.
   build-native:
+    # Only stable v* releases publish. A prerelease can never become npm's latest.
+    if: github.event.release.prerelease == false && startsWith(github.event.release.tag_name, 'v')
     strategy:
       # A missing platform must not silently produce a release that lacks that platform's binary:
       # fail the run instead, so the release is retried rather than half-published.
@@ -45,6 +48,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,7 +82,7 @@ jobs:
 
   publish:
     needs: build-native
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event.release.prerelease == false && startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
     permissions:
       # Required for npm provenance: mints the OIDC token that lets npm attest
@@ -90,6 +95,8 @@ jobs:
       NPM_CONFIG_PROVENANCE: 'true'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - uses: pnpm/action-setup@v4
 
@@ -99,7 +106,7 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
-      # Publishing is tag-only. The trigger already limits runs to v*.*.* tags;
+      # Publishing is release-only. The trigger only runs for stable v* releases;
       # this check additionally proves the tag names the version in the
       # manifests, so a typo cannot publish a different version than intended.
       - name: Verify release tag matches package version

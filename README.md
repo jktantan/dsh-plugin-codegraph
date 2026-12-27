@@ -345,15 +345,16 @@ Questions or need support? Open an [issue](https://github.com/jktantan/dsh-plugi
 
 ## Releasing
 
-Every release must add a dated section for the release version to [CHANGELOG.md](CHANGELOG.md); `release:prepare` and `check:versions` refuse a version without one. See [RELEASING.md](RELEASING.md) for the full checklist. Publishing to npmjs is triggered only by a `v<version>` tag pushed from this repository's GitHub Actions workflow; a branch or manual run never publishes.
+Every release must add a dated section for the release version to [CHANGELOG.md](CHANGELOG.md); `release:prepare` and `check:versions` refuse a version without one. See [RELEASING.md](RELEASING.md) for the full checklist. Publishing to npmjs is triggered only by publishing a stable GitHub Release for a `v<version>` tag; pushing a tag or branch, or a manual run, never publishes.
 
-Two commands, because `pnpm-lock.yaml` cannot be regenerated before the platform addons exist on the registry: an addon version only becomes resolvable after the tag-triggered workflow publishes it.
+Two commands, because `pnpm-lock.yaml` cannot be regenerated before the platform addons exist on the registry: an addon version only becomes resolvable after the release-triggered workflow publishes it.
 
 ```sh
 # 1. add the release section to CHANGELOG.md first
 pnpm run release:prepare 0.7.0      # every published manifest + the five addon pins + the exclude list
 git commit -am "chore(release): 0.7.0"
-git tag v0.7.0 && git push origin v0.7.0   # publish.yml verifies, then builds/publishes the addons and six packages
+git tag v0.7.0 && git push origin v0.7.0   # tag push alone does not publish
+# then create and publish a stable GitHub Release for v0.7.0; that triggers publish.yml
 pnpm run release:finish             # regenerate the lockfile, then re-run the gate CI runs
 git add pnpm-lock.yaml && git commit -m "chore: record platform packages in lockfile"
 ```

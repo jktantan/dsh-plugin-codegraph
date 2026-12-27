@@ -345,15 +345,16 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 ## 发布
 
-每次发布都必须在 [CHANGELOG.md](CHANGELOG.md) 添加当前版本对应的小节；`release:prepare` 和 `check:versions` 会拒绝缺少该小节的版本。完整清单见 [RELEASING.md](RELEASING.md)。npmjs 发布只由从本仓库 GitHub Actions 推送的 `v<version>` tag 触发；分支或手动运行不会发布。
+每次发布都必须在 [CHANGELOG.md](CHANGELOG.md) 添加当前版本对应的小节；`release:prepare` 和 `check:versions` 会拒绝缺少该小节的版本。完整清单见 [RELEASING.md](RELEASING.md)。npmjs 发布只由发布稳定的、指向 `v<version>` tag 的 GitHub Release 触发；只推 tag 或分支、或手动运行都不会发布。
 
-需要两条命令，因为平台插件尚未出现在 registry 前无法重新生成 `pnpm-lock.yaml`：只有 tag 触发的工作流发布它之后，插件版本才可被解析。
+需要两条命令，因为平台插件尚未出现在 registry 前无法重新生成 `pnpm-lock.yaml`：只有 release 触发的工作流发布它之后，插件版本才可被解析。
 
 ```sh
 # 1. 先在 CHANGELOG.md 写好本次发布小节
 pnpm run release:prepare 0.7.0      # 所有发布清单 + 五个插件版本 pin + exclude 列表
 git commit -am "chore(release): 0.7.0"
-git tag v0.7.0 && git push origin v0.7.0   # publish.yml 先验证，再构建并发布平台插件和六个包
+git tag v0.7.0 && git push origin v0.7.0   # 只推 tag 不会发布
+# 然后为该 tag 创建并发布稳定的 GitHub Release，才会触发 publish.yml
 pnpm run release:finish             # 重新生成 lockfile，再跑一遍 CI 门禁
 git add pnpm-lock.yaml && git commit -m "chore: 补上平台包在 lockfile 里的记录"
 ```

@@ -1,6 +1,6 @@
 # Releasing
 
-This repository publishes six JavaScript packages and five native platform packages to npmjs under `@jktantan/dsh-plugin-codegraph*`. npm publication happens **only** from GitHub Actions on a pushed `v<version>` tag. There is no manual `workflow_dispatch` publish path, branch push, or GitHub release trigger.
+This repository publishes six JavaScript packages and five native platform packages to npmjs under `@jktantan/dsh-plugin-codegraph*`. npm publication happens **only** from GitHub Actions when a stable GitHub Release for a `v<version>` tag is published. Pushing a tag, pushing a branch, publishing a draft or prerelease, or running a workflow manually never publishes to npm.
 
 ## Changelog policy
 
@@ -26,8 +26,8 @@ This repository publishes six JavaScript packages and five native platform packa
    git diff --stat
    ```
 
-   The script deliberately does not rewrite `pnpm-lock.yaml`: the platform addon versions do not exist on npm until the tag workflow publishes them.
-5. Commit and tag:
+   The script deliberately does not rewrite `pnpm-lock.yaml`: the platform addon versions do not exist on npm until the release workflow publishes them.
+5. Commit, tag, and push (the tag push does not publish by itself):
 
    ```sh
    git commit -am "chore(release): 0.7.0"
@@ -35,7 +35,7 @@ This repository publishes six JavaScript packages and five native platform packa
    git push origin main && git push origin v0.7.0
    ```
 
-6. Watch the `Publish` workflow. It checks out the tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog gate), installs with the frozen lockfile, typechecks, runs tests with the native addon required, builds TypeScript, then publishes platform packages before the six JS packages.
+6. Create a GitHub Release targeting `v0.7.0` (a draft can be prepared and reviewed first) and publish it. Only a **stable** published release triggers the `Publish` workflow; prereleases are ignored. The workflow checks out the release tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog gate), installs with the frozen lockfile, typechecks, runs tests with the native addon required, builds TypeScript, then publishes platform packages before the six JS packages.
 7. After the workflow succeeds, finish the lockfile update on a clean checkout:
 
    ```sh
@@ -48,7 +48,7 @@ This repository publishes six JavaScript packages and five native platform packa
 ## Requirements and safety notes
 
 - `id-token: write` is required for npm provenance; workflow publishing uses npm provenance. The repository secret `NPM_TOKEN` must be an npm granular/automation token allowed to publish all eleven packages (six JS packages and five platform packages). If npm Trusted Publishing is configured for all those packages on npmjs, the token requirement can later be removed; while the project uses `NODE_AUTH_TOKEN`, keep the token scoped to this repository and rotate it when maintainers change.
-- Configure protected tags/environments in GitHub if you want a reviewer gate before a `v*` tag can trigger publishing. The workflow itself refuses tags whose name does not equal `v` plus the manifest version, and its publish job is serialized with `concurrency: npm-publish`.
-- npm versions are immutable: never reuse or move a published tag to different content. If publishing fails after the platform addons were published, fix the problem, bump to a new version, add its changelog section, and push a new tag. A re-run of the same workflow tolerates already-published platform packages at the same version, but every verification step runs before the first publish.
-- Do not add `workflow_dispatch`, `release`, or branch-push triggers to the publish job. If a manual workflow is ever needed for verification only, it must not have access to npm credentials or the `publish` job.
+- A GitHub Release is the reviewer gate: prepare it as a draft, then publish it when ready. The workflow itself refuses release tags whose name does not equal `v` plus the manifest version, skips prereleases, and serializes its publish job with `concurrency: npm-publish`.
+- npm versions are immutable: never reuse or move a published tag to different content. If publishing fails after the platform addons were published, fix the problem, bump to a new version, add its changelog section, and publish a new stable GitHub Release for the new tag. A re-run of the same workflow tolerates already-published platform packages at the same version, but every verification step runs before the first publish.
+- Do not add `workflow_dispatch`, `push.tags`, branch-push, or prerelease triggers to the publish job. If a manual workflow is ever needed for verification only, it must not have access to npm credentials or the `publish` job.
 - `CHANGELOG.md` is the single source of release notes for users; ensure every user-visible change in the release is listed there before tagging.
