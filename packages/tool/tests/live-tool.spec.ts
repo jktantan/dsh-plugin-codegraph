@@ -112,7 +112,7 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(owner)
+    ctx.agents.enter(owner)
 
     const calls: Record<string, unknown>[] = [
       { operation: 'status' },

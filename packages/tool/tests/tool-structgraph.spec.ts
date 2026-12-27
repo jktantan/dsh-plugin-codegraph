@@ -85,7 +85,7 @@ async function workspace(files: Record<string, string> = {}): Promise<string> {
 
 
 /**
- * Execute one tool through the DSH 0.3 batch API and return its single result, keeping the
+ * Execute one tool through the DSH 0.4 batch API and return its single result, keeping the
  * assertions below focused on what the plugin's tools answer.
  */
 async function executeTool(
@@ -1236,7 +1236,7 @@ describe('the tool plugin', () => {
   it('separates real structgraph queries from structgraph_index calls in the reminder state', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-query'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1263,7 +1263,7 @@ describe('the tool plugin', () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
 
-    const indexOnly = agent(ctx, root, SessionId('structgraph-wiring-index-only'))
+    const indexOnly = await agent(ctx, root, SessionId('structgraph-wiring-index-only'))
     const only = recordingScope()
     emitAgentCreated(ctx, { agent: { id: indexOnly.id, ctx: only.scope } })
     only.runResult(indexOnly.id, 'edit')
@@ -1273,7 +1273,7 @@ describe('the tool plugin', () => {
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
 
-    const rechecked = agent(ctx, root, SessionId('structgraph-wiring-rechecked'))
+    const rechecked = await agent(ctx, root, SessionId('structgraph-wiring-rechecked'))
     const full = recordingScope()
     emitAgentCreated(ctx, { agent: { id: rechecked.id, ctx: full.scope } })
     full.runResult(rechecked.id, 'edit')
@@ -1288,7 +1288,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { status: Promise.reject(new Error('query unavailable')) },
     })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-query'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1305,7 +1305,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       index: () => Promise.reject(new Error('index unavailable')),
     })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-index'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1322,7 +1322,7 @@ describe('the tool plugin', () => {
   it('does not count a graph query whose successful body is blocked by final policy', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-query'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-query')
@@ -1343,7 +1343,7 @@ describe('the tool plugin', () => {
   it('does not count a synchronous index whose successful body is blocked by final policy', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-index'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-index')
@@ -1367,7 +1367,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-completed-job'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-completed-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1392,7 +1392,7 @@ describe('the tool plugin', () => {
       jobs: registry.jobs,
       index: () => Promise.reject(new Error('background index exploded')),
     })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-failed-job'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1412,7 +1412,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-blocked-job'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-job')
@@ -1437,7 +1437,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-rewritten-background'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-rewritten-background'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const rewriteId = ToolCallId('wiring-rewritten-background')
@@ -1477,7 +1477,7 @@ describe('the tool plugin', () => {
   it('counts a synchronous index whose accepted value was rewritten to a started report', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-rewritten-sync'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-rewritten-sync'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const rewriteId = ToolCallId('wiring-rewritten-sync')
@@ -1505,7 +1505,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs({ runOnStart: true })
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-immediate-job'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-immediate-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1526,7 +1526,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = agent(ctx, root, SessionId('structgraph-wiring-started-index'))
+    const owner = await agent(ctx, root, SessionId('structgraph-wiring-started-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1544,7 +1544,7 @@ describe('the tool plugin', () => {
     expect(reminderText(stillDue)).toContain('文件已改动')
   })
 
-  function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('structgraph-unit')): Agent {
+  async function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('structgraph-unit')): Promise<Agent> {
     const scope = ctx.plugin(() => {})
     const id = agentId
     // The tool runtime only needs the session identity and header; a real Session also needs a
@@ -1559,7 +1559,8 @@ describe('the tool plugin', () => {
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(value)
+    ctx.agents.enter(value)
+    await ctx.agents.announce(value, 'startup')
     return value
   }
 
@@ -1624,7 +1625,7 @@ describe('the tool plugin', () => {
   it('rejects "index" as an operation on the query tool', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'index' })
     expect(result.isError).toBe(true)
   })
@@ -1632,7 +1633,7 @@ describe('the tool plugin', () => {
   it('runs the dedicated index tool against the resolved project root', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await callIndex(ctx, owner, {})
     expect(result.isError).toBe(false)
     expect(indexed).toEqual([root])
@@ -1658,7 +1659,7 @@ describe('the tool plugin', () => {
       }),
     })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const assembly = await ctx.systemPrompt.assemble({ session: owner.session })
     const section = assembly.sections.find(entry => entry.name === 'tool:structgraph')
     expect(section?.text).toContain('Use structgraph for structural questions')
@@ -1670,7 +1671,7 @@ describe('the tool plugin', () => {
   it('mentions a recent /structgraph run to the session whose prompt is being assembled', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     recordCommandRun(owner.session.id, {
       input: 'status', text: '已索引：2 文件', ok: true, at: Date.now(),
     })
@@ -1690,7 +1691,7 @@ describe('the tool plugin', () => {
   it('runs every operation and passes the resolved bounds down', async () => {
     const root = await workspace({ 'app.ts': 'function main() {}\n' })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     for (const args of [
       { operation: 'search', query: 'main', kind: 'function', language: 'typescript' },
       { operation: 'node', symbol: 'main', include_code: true },
@@ -1719,7 +1720,7 @@ describe('the tool plugin', () => {
       'app.ts': 'function main() {}\nline2\nline3\nline4\nline5\nline6\nline7\n',
     })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     await call(ctx, owner, { operation: 'search', query: 'main', path: 'src', kind: 'function', language: 'typescript' }, 'search-path')
     await call(ctx, owner, { operation: 'node', symbol: 'main', path: 'src' }, 'node-path')
     await call(ctx, owner, { operation: 'callers', symbol: 'main', path: 'src' }, 'callers-path')
@@ -1774,7 +1775,7 @@ describe('the tool plugin', () => {
         callers: { kind: 'callers', subject: graphNode(), relations: [alpha, beta], total: 2, truncated: false },
       },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'callers', symbol: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'callers', symbol: 'main' })
     expect(result.isError).toBe(false)
     const text = resultText(result)
     expect(text).toContain('call site alpha.ts:1: alpha()')
@@ -1806,7 +1807,7 @@ describe('the tool plugin', () => {
       }],
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { impact: impactAnswer } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const impact = await call(ctx, owner, { operation: 'impact', symbol: 'main' }, 'impact-site')
     expect(impact.isError ? undefined : impact.value).toMatchObject({
       operation: 'impact',
@@ -1828,7 +1829,7 @@ describe('the tool plugin', () => {
         },
       },
     })
-    const trace = await call(ctx2, agent(ctx2, root), { operation: 'trace', from: 'main', to: 'far' }, 'trace-site')
+    const trace = await call(ctx2, await agent(ctx2, root), { operation: 'trace', from: 'main', to: 'far' }, 'trace-site')
     expect(trace.isError ? undefined : trace.value).toMatchObject({
       operation: 'trace',
       paths: [[{ name: 'main' }, { name: 'far', via: 'calls', site_line: 7, site_path: 'app.ts', site_code: 'return far()' }]],
@@ -1842,7 +1843,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false }, {
       answers: { status: { ...status, staleFileCount: 2, staleFileCountTruncated: true } },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const stale = await call(ctx, owner, { operation: 'search', query: 'main' }, 'stale')
     expect(stale.isError ? undefined : stale.value).toMatchObject({
       operation: 'search',
@@ -1864,7 +1865,7 @@ describe('the tool plugin', () => {
     const degradedCtx = await mount(degradedRoot, { updateCheck: false }, {
       answers: { status: { ...status, staleFileCount: 0, staleFileCountTruncated: false } },
     })
-    const degraded = await call(degradedCtx, agent(degradedCtx, degradedRoot), { operation: 'search', query: 'main' }, 'degraded')
+    const degraded = await call(degradedCtx, await agent(degradedCtx, degradedRoot), { operation: 'search', query: 'main' }, 'degraded')
     expect(degraded.isError ? undefined : degraded.value).toMatchObject({
       operation: 'search',
       freshness: { stale_files: 0, rebuilding: false, live_rebuild: false },
@@ -1885,7 +1886,7 @@ describe('the tool plugin', () => {
         return { ...report, projectRoot }
       },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const pending = callIndex(ctx, owner, {})
     await started
     const during = await call(ctx, owner, { operation: 'search', query: 'main' }, 'during-rebuild')
@@ -1905,7 +1906,7 @@ describe('the tool plugin', () => {
   it('omits source for node unless the model asks for it', async () => {
     const root = await workspace({ 'app.ts': 'function main() {}\n' })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const plain = await call(ctx, owner, { operation: 'node', symbol: 'main' }, 'plain')
     expect(plain.content.map(block => block.type === 'text' ? block.text : '').join(''))
       .not.toContain('function main() {}')
@@ -1916,7 +1917,7 @@ describe('the tool plugin', () => {
       '.structgraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
     })
     const ctx = await mount(root)
-    const result = await call(ctx, agent(ctx, root), { operation: 'status' }, 'failed-but-indexed')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'status' }, 'failed-but-indexed')
     expect(result.isError).toBe(false)
     // A usable graph plus a failed refresh is its own state: both halves travel in one answer.
     expect(result.isError ? undefined : result.value).toMatchObject({
@@ -1932,7 +1933,7 @@ describe('the tool plugin', () => {
       '.structgraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 }),
     })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const degraded = await call(ctx, owner, { operation: 'status' }, 'watch-degraded')
     expect(degraded.isError ? undefined : degraded.value).toMatchObject({
       operation: 'status',
@@ -1965,7 +1966,7 @@ describe('the tool plugin', () => {
     }
     const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...summary, engine }) })
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const current = await call(ctx, owner, { operation: 'status' }, 'engine-status')
     expect(current.isError).toBe(false)
     expect(current.isError ? undefined : current.value).toMatchObject({ operation: 'status', indexed: true, engine: ENGINE })
@@ -1987,7 +1988,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, undefined, {
       index: async projectRoot => ({ ...indexReport, projectRoot, engine }),
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await callIndex(ctx, owner, {})
     expect(result.isError).toBe(false)
     expect(result.isError ? undefined : result.value).toMatchObject({ engine: ENGINE })
@@ -1998,7 +1999,7 @@ describe('the tool plugin', () => {
   it('clamps a model-supplied limit and depth into the configured range', async () => {
     const root = await workspace()
     const ctx = await mount(root, { defaultLimit: 7, maxLimit: 9, defaultDepth: 2, maxDepth: 3 })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     await call(ctx, owner, { operation: 'search', query: 'main' }, 'default')
     await call(ctx, owner, { operation: 'search', query: 'main', limit: 500 }, 'over')
     await call(ctx, owner, { operation: 'search', query: 'main', limit: 0 }, 'under')
@@ -2011,7 +2012,7 @@ describe('the tool plugin', () => {
   it('searches the English identifiers a Chinese task stands for', async () => {
     const root = await workspace({ 'app.ts': 'function main() {}\n' })
     const ctx = await mount(root, { contextSynonyms: { 漏斗: ['funnel'] } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'context', task: '报表的漏斗' }, 'zh')
     expect(result.isError).toBe(false)
     // The built-in `报表` reading and the deployment's own `漏斗` reading reach the store together.
@@ -2032,7 +2033,7 @@ describe('the tool plugin', () => {
   ])('rejects %s without its required argument', async (_label, args, pattern) => {
     const root = await workspace()
     const ctx = await mount(root)
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await call(ctx, owner, args)
     expect(result.isError).toBe(true)
     expect(result.content.map(block => block.type === 'text' ? block.text : '').join('')).toMatch(pattern)
@@ -2092,7 +2093,7 @@ describe('the tool plugin', () => {
     // still answers rather than the optional chain short-circuiting the tool itself.
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     expect((await call(ctx, owner, { operation: 'status' })).isError).toBe(false)
     expect((await callIndex(ctx, owner, { project_path: root })).isError).toBe(false)
   })
@@ -2334,7 +2335,7 @@ describe('the tool plugin', () => {
         { text: 'src/new.ts\0tests/a.spec.ts\0' },
       ])
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { changed: changedAnswer } })
-      const result = await call(ctx, agent(ctx, root), { operation: 'changed', depth: 3, limit: 7 })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'changed', depth: 3, limit: 7 })
       expect(result.isError).toBe(false)
       expect(git.specs).toHaveLength(2)
       expect(seen.find(request => request.operation === 'changed')).toMatchObject({
@@ -2394,7 +2395,7 @@ describe('the tool plugin', () => {
           },
         },
       })
-      const result = await call(ctx, agent(ctx, root), { operation: 'changed' })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'changed' })
       expect(result.isError).toBe(false)
       const request = seen.find(entry => entry.operation === 'changed')
       expect(request).toMatchObject({ operation: 'changed', projectRoot: root, depth: 2, limit: 20 })
@@ -2432,7 +2433,7 @@ describe('the tool plugin', () => {
         total: 1, truncated: false, ambiguous: false, candidates: [],
       }
       const ctx = await mount(root, { updateCheck: false }, { answers: { tests: answer } })
-      const result = await call(ctx, agent(ctx, root), { operation: 'tests', symbol: 'main', path: 'src', depth: 3, limit: 9 })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'tests', symbol: 'main', path: 'src', depth: 3, limit: 9 })
       expect(result.isError).toBe(false)
       expect(seen.find(entry => entry.operation === 'tests')).toMatchObject({
         operation: 'tests', projectRoot: root, symbol: 'main', path: 'src', depth: 3, limit: 9,
@@ -2474,7 +2475,7 @@ describe('the tool plugin', () => {
           },
         },
       })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const files = await call(ctx, owner, { operation: 'files', path: 'src', limit: 2 }, 'files-issues')
       expect(files.isError).toBe(false)
       expect(seen.find(entry => entry.operation === 'files')).toMatchObject({
@@ -2540,7 +2541,7 @@ describe('the tool plugin', () => {
         ],
       }
       const ctx = await mount(root, { updateCheck: false }, { answers: { impact: answer } })
-      const result = await call(ctx, agent(ctx, root), { operation: 'impact', symbol: 'main' })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'impact', symbol: 'main' })
       expect(result.isError).toBe(false)
       expect(result.isError ? undefined : result.value).toMatchObject({
         operation: 'impact', production_count: 1, test_count: 1,
@@ -2745,7 +2746,7 @@ describe('the tool plugin', () => {
       const ctx = await mount(root, { updateCheck: false, maxTotalSourceChars: 10 }, {
         subprocess: git.port, answers: { review: reviewAnswer },
       })
-      const result = await call(ctx, agent(ctx, root), { operation: 'review', depth: 2, limit: 10 })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'review', depth: 2, limit: 10 })
       expect(result.isError).toBe(false)
       const value = result.isError ? undefined : result.value as Record<string, any>
       expect(value).toMatchObject({
@@ -2830,7 +2831,7 @@ describe('the tool plugin', () => {
         { text: diff }, { text: '' },
       ])
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const first = await call(ctx, owner, { operation: 'review', limit: 1 }, 'review-default')
       const firstValue = valueOf(first)
       expect(firstValue).toMatchObject({ hunks_total: 2, hunks_truncated: true, symbols_total: 12, symbols_truncated: true })
@@ -2869,7 +2870,7 @@ describe('the tool plugin', () => {
       const emptyCtx = await mount(emptyRoot, { updateCheck: false }, {
         subprocess: emptyGit.port, answers: { changed: emptyChanged },
       })
-      const emptyResult = await call(emptyCtx, agent(emptyCtx, emptyRoot), { operation: 'review' })
+      const emptyResult = await call(emptyCtx, await agent(emptyCtx, emptyRoot), { operation: 'review' })
       expect(emptyResult.isError).toBe(false)
       const emptyValue = valueOf(emptyResult)
       expect(emptyValue).toMatchObject({
@@ -2907,7 +2908,7 @@ describe('the tool plugin', () => {
       const listCtx = await mount(listRoot, { updateCheck: false }, {
         subprocess: listGit.port, answers: { changed: listChanged },
       })
-      const listResult = await call(listCtx, agent(listCtx, listRoot), { operation: 'review' })
+      const listResult = await call(listCtx, await agent(listCtx, listRoot), { operation: 'review' })
       const listValue = valueOf(listResult)
       expect(listValue).toMatchObject({
         mode: 'changed', fallback_reason: 'no_hunks', source: 'git',
@@ -2945,7 +2946,7 @@ describe('the tool plugin', () => {
       const failCtx = await mount(failRoot, { updateCheck: false }, {
         subprocess: failGit.port, answers: { changed: failChanged },
       })
-      const failResult = await call(failCtx, agent(failCtx, failRoot), { operation: 'review' })
+      const failResult = await call(failCtx, await agent(failCtx, failRoot), { operation: 'review' })
       const failValue = valueOf(failResult)
       expect(failValue).toMatchObject({
         mode: 'changed', fallback_reason: 'git_unavailable', source: 'staleness',
@@ -2992,7 +2993,7 @@ describe('the tool plugin', () => {
         { text: diff }, { text: 'src/a.ts\0tests/a.spec.ts\0notes.txt\0' },
       ])
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const prefix = await call(ctx, owner, { operation: 'review', path: './src/' }, 'review-prefix')
       const prefixValue = valueOf(prefix)
       expect(prefixValue).toMatchObject({
@@ -3074,7 +3075,7 @@ describe('the tool plugin', () => {
         { text: diff }, { text: '' },
       ])
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { changed: changedAnswer } })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const full = await call(ctx, owner, { operation: 'review', path: 'src', include_symbols: 'full' }, 'review-fallback-full')
       const fullValue = valueOf(full)
       expect(fullValue).toMatchObject({
@@ -3136,7 +3137,7 @@ describe('the tool plugin', () => {
         }),
       }
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { review: reviewAnswer } })
-      const result = await call(ctx, agent(ctx, root), { operation: 'review' }, 'review-test-file')
+      const result = await call(ctx, await agent(ctx, root), { operation: 'review' }, 'review-test-file')
       const value = valueOf(result)
       expect(value).toMatchObject({ mode: 'hunks', symbols_total: 1, files: [{ path: 'tests/a.spec.ts', is_test: true }] })
       expect(resultText(result)).toContain('tests/a.spec.ts (test)')
@@ -3177,7 +3178,7 @@ describe('the tool plugin', () => {
         risk: graphRisk({ directProduction: 8, transitiveProduction: 1, indexedTests: 5, directTests: 2, transitiveTests: 3, directCallersWithoutIndexedTest: 1, directCallersChecked: 8, changedSymbols: 12, changedExported: 12, changedProductionSymbols: 12, symbolsWithoutIndexedTest: 1 }),
       }
       const ctxFull = await mount(root, { updateCheck: false }, { subprocess: gitPort([{ text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
-      const fullResult = await call(ctxFull, agent(ctxFull, root), { operation: 'review' }, 'review-brief-full')
+      const fullResult = await call(ctxFull, await agent(ctxFull, root), { operation: 'review' }, 'review-brief-full')
       const fullValue = valueOf(fullResult)
       expect(fullValue.brief).toBeUndefined()
       const fullRender = resultText(fullResult).length
@@ -3187,7 +3188,7 @@ describe('the tool plugin', () => {
       const renderBudget = 3000
       const jsonBudget = 6000
       const ctx = await mount(root, { updateCheck: false, reviewBriefRenderChars: renderBudget, reviewBriefJsonChars: jsonBudget }, { subprocess: gitPort([{ text: diff }, { text: '' }, { text: diff }, { text: '' }, { text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const briefResult = await call(ctx, owner, { operation: 'review' }, 'review-brief-default')
       const brief = valueOf(briefResult)
       expect(brief.brief).toBe(true)
@@ -3213,7 +3214,7 @@ describe('the tool plugin', () => {
       expect(omitted.symbols_truncated).toBe(true)
       expect(resultText(omittedResult)).toContain('12 intersecting declarations omitted from this brief')
       const wideCtx = await mount(root, { updateCheck: false, reviewBriefRenderChars: fullRender - 1, reviewBriefJsonChars: fullJson - 1 }, { subprocess: gitPort([{ text: diff }, { text: '' }]).port, answers: { review: reviewAnswer } })
-      const wideResult = await call(wideCtx, agent(wideCtx, root), { operation: 'review', include_symbols: 'full' }, 'review-brief-wide-symbols')
+      const wideResult = await call(wideCtx, await agent(wideCtx, root), { operation: 'review', include_symbols: 'full' }, 'review-brief-wide-symbols')
       const wide = valueOf(wideResult)
       expect(wide.brief).toBe(true)
       expect((wide.files as any[])[0].symbols).toHaveLength(12)
@@ -3228,7 +3229,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(1000)
       const registry = fakeJobs()
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
-      const owner = agent(ctx, root)
+      const owner = await agent(ctx, root)
       const result = await callIndex(ctx, owner, {})
       expect(result.isError).toBe(false)
       // A job means the call did not index anything itself.
@@ -3248,7 +3249,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(999)
       const registry = fakeJobs()
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
       expect(indexed).toEqual([root])
     })
@@ -3257,7 +3258,7 @@ describe('the tool plugin', () => {
       const root = await workspace()
       const registry = fakeJobs()
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
       expect(indexed).toEqual([root])
     })
@@ -3266,7 +3267,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(4)
       const registry = fakeJobs()
       const ctx = await mount(root, { backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(1)
     })
 
@@ -3274,7 +3275,7 @@ describe('the tool plugin', () => {
       const root = await workspace()
       const registry = fakeJobs()
       const ctx = await mount(root, { backgroundIndex: true }, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(1)
       expect(indexed).toEqual([])
     })
@@ -3283,7 +3284,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(5000)
       const registry = fakeJobs()
       const ctx = await mount(root, { backgroundIndex: false }, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
       expect(indexed).toEqual([root])
     })
@@ -3291,7 +3292,7 @@ describe('the tool plugin', () => {
     it('indexes synchronously when the composition has no jobs service', async () => {
       const root = await sizedWorkspace(5000)
       const ctx = await mount(root)
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       expect(indexed).toEqual([root])
     })
 
@@ -3299,7 +3300,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(5000)
       const registry = fakeJobs({ refuse: true })
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
-      const result = await callIndex(ctx, agent(ctx, root), {})
+      const result = await callIndex(ctx, await agent(ctx, root), {})
       expect(result.isError).toBe(false)
       expect(indexed).toEqual([root])
       expect(resultText(result)).toContain('files indexed')
@@ -3309,7 +3310,7 @@ describe('the tool plugin', () => {
       const root = await sizedWorkspace(1000)
       const registry = fakeJobs()
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       const job = registry.started[0] as RecordedJob
       const { output, progress, hooks } = driveJob(job)
       const outcome = await hooks.done
@@ -3327,7 +3328,7 @@ describe('the tool plugin', () => {
         jobs: registry.jobs,
         index: () => Promise.reject(new Error('stub exploded')),
       })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       const { output, hooks } = driveJob(registry.started[0] as RecordedJob)
       const outcome = await hooks.done
       expect(output).toEqual([`structgraph index failed for ${root}: stub exploded\n`])
@@ -3341,7 +3342,7 @@ describe('the tool plugin', () => {
         jobs: registry.jobs,
         index: () => Promise.reject('plain string'),
       })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       const { output, hooks } = driveJob(registry.started[0] as RecordedJob)
       expect(await hooks.done).toEqual({ status: 'failed', detail: 'plain string' })
       expect(output[0]).toContain('plain string')
@@ -3363,7 +3364,7 @@ describe('the tool plugin', () => {
           })
         },
       })
-      await callIndex(ctx, agent(ctx, root), {})
+      await callIndex(ctx, await agent(ctx, root), {})
       const { output, hooks } = driveJob(registry.started[0] as RecordedJob)
       hooks.cancel('the model changed its mind')
       expect(await hooks.done).toEqual({ status: 'failed', detail: 'index aborted' })
@@ -3383,7 +3384,7 @@ describe('the tool plugin', () => {
         return promise.then(report => ({ ...report, projectRoot }))
       },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const first = callIndex(ctx, owner, {}, 'first')
     const second = callIndex(ctx, owner, {}, 'second')
     await vi.waitFor(() => expect(gates).toHaveLength(2))
@@ -3421,7 +3422,7 @@ describe('the tool plugin', () => {
         },
       },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     expect(valueOf(await call(ctx, owner, { operation: 'node', symbol: 'missing' }))).toMatchObject({
       operation: 'node', symbol: null, incoming: [], outgoing: [], alternatives: [],
       ambiguous: false, candidates: [], code: null,
@@ -3483,7 +3484,7 @@ describe('the tool plugin', () => {
         symbol_at: { kind: 'symbol_at', symbol: null, ...ambiguous },
       },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const projected = [expect.objectContaining({ name: 'main', path: 'src/main.ts', line: 3 })]
     for (const operation of ['node', 'callers', 'callees', 'impact', 'tests'] as const) {
       const value = valueOf(await call(ctx, owner, { operation, symbol: 'main' }))
@@ -3510,7 +3511,7 @@ describe('the tool plugin', () => {
         status: { ...(answers.status as Record<string, unknown>), fileIssueCount: 2 },
       },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     expect(valueOf(await call(ctx, owner, { operation: 'files' }))).toMatchObject({
       files: [{ path: 'app.ts', symbol_count: 2, is_test: true }],
       issues: [{ path: 'bad.ts', reason: 'parse_error', detail: 'oops', indexed: true }],
@@ -3527,7 +3528,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       indexes: () => Promise.resolve(claims++ === 0),
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'search', query: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'search', query: 'main' })
     expect(result.isError).toBe(false)
     expect(valueOf(result)).not.toHaveProperty('freshness')
     expect(claims).toBe(2)
@@ -3536,7 +3537,7 @@ describe('the tool plugin', () => {
   it('passes path filters through explore and context searches', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     valueOf(await call(ctx, owner, { operation: 'explore', query: 'main', path: 'src' }))
     valueOf(await call(ctx, owner, { operation: 'context', task: 'main', path: 'src' }))
     const searches = seen.filter(request => request.operation === 'search') as unknown as { path?: string }[]
@@ -3550,7 +3551,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false, maxSourceChars: 4 }, {
       answers: { callers: { kind: 'callers', subject: graphNode(), relations: [atLineOne], total: 1, truncated: false } },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'callers', symbol: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'callers', symbol: 'main' })
     expect(valueOf(result).relations).toEqual([
       expect.objectContaining({ site_path: 'app.ts', site_line: 1, site_code: 'alph', site_code_truncated: true }),
     ])
@@ -3567,7 +3568,7 @@ describe('the tool plugin', () => {
       entries: [], total: 0, truncated: false, ambiguous: false, candidates: [], productionCount: 0, testCount: 0,
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { changed: changedAnswer } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     type ChangedValue = { files: { path: string; symbols: { name: string }[]; symbols_total: number; symbols_truncated: boolean }[] }
 
     const capped = await call(ctx, owner, { operation: 'changed' }, 'changed-default')
@@ -3601,7 +3602,7 @@ describe('the tool plugin', () => {
       symbol_at: { kind: 'symbol_at', symbol: docNode, ambiguous: false, candidates: [] },
       callers: { kind: 'callers', subject: docNode, relations: [callerRelation], total: 1, truncated: false },
     } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     type SymbolValue = { symbols: { docstring?: string }[] }
     type NodeValue = { symbol: { docstring?: string } }
     type RelationValue = { relations: { docstring?: string }[] }
@@ -3636,7 +3637,7 @@ describe('the tool plugin', () => {
       staleFileCount: 0, staleFileCountTruncated: false,
     }
     const freshCtx = await mount(root, { updateCheck: false }, { answers: { status: healthy } })
-    const fresh = await call(freshCtx, agent(freshCtx, root), { operation: 'search', query: 'main' }, 'fresh-envelope')
+    const fresh = await call(freshCtx, await agent(freshCtx, root), { operation: 'search', query: 'main' }, 'fresh-envelope')
     expect(valueOf(fresh)).not.toHaveProperty('freshness')
     expect(resultText(fresh)).not.toContain('graph freshness')
   })
@@ -3649,7 +3650,7 @@ describe('the tool plugin', () => {
       staleFileCount: 2, staleFileCountTruncated: false,
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { status: stale } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'search', query: 'main' }, 'stale-envelope')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'search', query: 'main' }, 'stale-envelope')
     expect(valueOf(result).freshness).toMatchObject({ stale_files: 2, rebuilding: false, live_rebuild: true })
     expect(resultText(result)).toContain('graph freshness')
   })
@@ -3671,7 +3672,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false, maxSourceFiles: 10 }, { answers: {
       search: { kind: 'search', nodes, total: nodes.length, truncated: false },
     } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     type ExploreValue = { files: { path: string; code: string | null; source_omitted?: string }[]; files_total: number; files_truncated: boolean; truncated: boolean }
 
     const result = await call(ctx, owner, { operation: 'explore', query: 'a' }, 'explore-omitted')
@@ -3705,7 +3706,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, { answers: {
       search: { kind: 'search', nodes, total: nodes.length, truncated: false },
     } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     type ExploreValue = { files: { path: string; code: string | null; truncated: boolean; source_omitted?: string }[]; files_total: number; files_truncated: boolean }
 
     const result = await call(ctx, owner, { operation: 'explore', query: 'x' }, 'explore-budget')
@@ -3746,7 +3747,7 @@ describe('the tool plugin', () => {
       callers: { kind: 'callers', subject, relations: [], total: 0, truncated: false },
       callees: { kind: 'callees', subject, relations: [], total: 0, truncated: false },
     } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     type ContextValue = { files: { path: string; code: string | null }[]; files_total: number; files_truncated: boolean; truncated: boolean }
 
     const result = await call(ctx, owner, { operation: 'context', task: 'main' }, 'context-budget')
@@ -3788,7 +3789,7 @@ describe('the tool plugin', () => {
       tests: { files: 1, symbols: 2, productionTargets: 3, edges: 4 },
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { overview: production, status: healthyStatus(root) } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'overview', limit: 2 }, 'overview-mapped')
     expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, limit: 2 })
     const value = valueOf(result)
@@ -3833,7 +3834,7 @@ describe('the tool plugin', () => {
       unresolvedTotal: null, unresolvedLikelyInternal: null, tests: null,
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { overview: empty, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'overview' }, 'overview-empty')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'overview' }, 'overview-empty')
     const value = valueOf(result)
     expect(value).toMatchObject({
       operation: 'overview', test_metadata: false, scope: 'all', tests: null,
@@ -3863,7 +3864,7 @@ describe('the tool plugin', () => {
       tests: { files: 1, symbols: 1, productionTargets: 1, edges: 1 },
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { overview: all, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'overview', include_tests: true }, 'overview-tests')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'overview', include_tests: true }, 'overview-tests')
     expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, includeTests: true, limit: 20 })
     const value = valueOf(result)
     expect(value).toMatchObject({ scope: 'all', modules_truncated: false, hubs_truncated: false })
@@ -3889,7 +3890,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { impact: { ...(answers.impact as object), risk }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'impact', symbol: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'impact', symbol: 'main' })
     const value = valueOf(result)
     expect(value.risk).toEqual({
       test_metadata: true, exported: true,
@@ -3916,7 +3917,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { impact: { ...(answers.impact as object), risk }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'impact', symbol: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'impact', symbol: 'main' })
     const value = valueOf(result)
     expect(value.risk).toEqual({
       test_metadata: false, exported: false,
@@ -3942,7 +3943,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { tests: { ...(answers.tests as object), risk }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'tests', symbol: 'main' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'tests', symbol: 'main' })
     const text = resultText(result)
     expect(text).toContain('Risk (within searched depth): exported symbol; direct production dependents 0; transitive production dependents 0; indexed tests 1 (direct 1, transitive 0); unresolved likely-internal call sites 0 (graph-wide).')
     expect(text.match(/direct production dependents 0/g)).toHaveLength(1)
@@ -3963,7 +3964,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { changed: { ...(answers.changed as object), risk }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'changed', files: ['app.ts'] })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'changed', files: ['app.ts'] })
     const value = valueOf(result)
     expect(value.risk).toEqual({
       test_metadata: true,
@@ -3993,7 +3994,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { changed: { ...(answers.changed as object), risk: unknown }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, agent(ctx, root), { operation: 'changed' })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'changed' })
     expect(resultText(result)).toContain('Risk: 1 changed declarations (0 exported); test metadata is absent from this graph (test_nodes/test_files), so production/test fan-in and indexed-test reach are unknown, not zero; unresolved likely-internal call sites 5 (graph-wide).')
   })
 
@@ -4022,7 +4023,7 @@ describe('the tool plugin', () => {
       risk,
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { explain: explainAnswer, status: healthyStatus(root) } })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'explain', symbol: 'target', path: 'src/lib.ts', limit: 3 }, 'explain-mapped')
     expect(result.isError).toBe(false)
     expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'target', path: 'src/lib.ts', limit: 3 })
@@ -4083,7 +4084,7 @@ describe('the tool plugin', () => {
       },
       status: healthyStatus(root),
     } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'run' }, 'explain-ambiguous')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'explain', symbol: 'run' }, 'explain-ambiguous')
     expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'run' })
     const value = valueOf(result) as Record<string, any>
     expect(value).toMatchObject({
@@ -4121,7 +4122,7 @@ describe('the tool plugin', () => {
       },
       status: healthyStatus(root),
     } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-old-graph')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-old-graph')
     const value = valueOf(result) as Record<string, any>
     expect(value).toMatchObject({
       test_metadata: false, callers_total: 2, test_callers: null, test_callers_total: null, test_callers_truncated: null,
@@ -4167,7 +4168,7 @@ describe('the tool plugin', () => {
       },
       status: healthyStatus(root),
     } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main', limit: 30 }, 'explain-budget')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'explain', symbol: 'main', limit: 30 }, 'explain-budget')
     expect(result.isError).toBe(false)
     const value = valueOf(result) as Record<string, any>
     const text = resultText(result)
@@ -4193,7 +4194,7 @@ describe('the tool plugin', () => {
   it('keeps every fact and flags a brief whose skeleton exceeds the configured budget', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false, explainBriefRenderChars: 1, explainBriefJsonChars: 1 }, { answers: { status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-tiny')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'explain', symbol: 'main' }, 'explain-tiny')
     expect(result.isError).toBe(false)
     const value = valueOf(result) as Record<string, any>
     expect(value).toMatchObject({
@@ -4232,7 +4233,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false, outputBudgetRenderChars: 300, outputBudgetJsonChars: 600 }, {
       answers: { status: healthyStatus(root), changed: bigChanged, search: bigSearch },
     })
-    const owner = agent(ctx, root)
+    const owner = await agent(ctx, root)
 
     const changed = await call(ctx, owner, { operation: 'changed' }, 'changed-budget')
     const changedValue = valueOf(changed)
@@ -4294,7 +4295,7 @@ describe('the tool plugin', () => {
       gaps: [{ kind: 'dynamic_table_name', filePath: 'src/mapper/OrderMapper.xml', line: 18, symbol: 'byTable', detail: 'table name is dynamic: {tableName}' }],
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', symbol: 'order_status' }, 'mapping-report')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', symbol: 'order_status' }, 'mapping-report')
     expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'order_status', limit: 20 })
     const value = valueOf(result)
     expect(value).toMatchObject({
@@ -4347,7 +4348,7 @@ describe('the tool plugin', () => {
       ],
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', symbol: 'users', database: 'report', limit: 5 }, 'mapping-database')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', symbol: 'users', database: 'report', limit: 5 }, 'mapping-database')
     expect(result.isError).toBe(false)
     expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'users', database: 'report', limit: 5 })
     const value = valueOf(result)
@@ -4389,7 +4390,7 @@ describe('the tool plugin', () => {
       totalTables: 3, truncated: true, issues: [], gaps: [],
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: truncated, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', limit: 1 }, 'mapping-truncated')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', limit: 1 }, 'mapping-truncated')
     expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, limit: 1 })
     const value = valueOf(result)
     expect(value).toMatchObject({ operation: 'mapping', total_tables: 3, truncated: true })
@@ -4404,7 +4405,7 @@ describe('the tool plugin', () => {
 
     const empty = { kind: 'mapping', symbol: 't_missing', tables: [], totalTables: 0, truncated: false, issues: [], gaps: [] }
     const emptyCtx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
-    const emptyResult = await call(emptyCtx, agent(emptyCtx, root), { operation: 'mapping', symbol: 't_missing' }, 'mapping-empty')
+    const emptyResult = await call(emptyCtx, await agent(emptyCtx, root), { operation: 'mapping', symbol: 't_missing' }, 'mapping-empty')
     expect(resultText(emptyResult)).toContain(`No indexed SQL tables matching t_missing in ${root}.`)
   })
 
@@ -4412,7 +4413,7 @@ describe('the tool plugin', () => {
     const root = await workspace()
     const empty = { kind: 'mapping', database: 'report', tables: [], totalTables: 0, truncated: false, issues: [], gaps: [] }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'mapping', database: 'report' }, 'mapping-empty-database')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', database: 'report' }, 'mapping-empty-database')
     expect(result.isError).toBe(false)
     expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, database: 'report', limit: 20 })
     expect(valueOf(result)).toMatchObject({ operation: 'mapping', project_path: root, database: 'report', tables: [], total_tables: 0 })
@@ -4422,7 +4423,7 @@ describe('the tool plugin', () => {
   it('leaves small queries untrimmed under the default output budgets', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false }, { answers: { status: healthyStatus(root) } })
-    const result = await call(ctx, agent(ctx, root), { operation: 'search', query: 'main' }, 'search-small')
+    const result = await call(ctx, await agent(ctx, root), { operation: 'search', query: 'main' }, 'search-small')
     expect(result.isError).toBe(false)
     const value = valueOf(result)
     expect(value.truncated_by).toBeUndefined()
@@ -4459,7 +4460,7 @@ describe('status against a root no store claims', () => {
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(value)
+    ctx.agents.enter(value)
     return value
   }
 
@@ -4595,7 +4596,7 @@ describe('answers a store returns when nothing resolves', () => {
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(value)
+    ctx.agents.enter(value)
     return value
   }
 
@@ -4691,7 +4692,7 @@ describe('the last shapes a trace answer can take', () => {
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(value)
+    ctx.agents.enter(value)
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('trace-no-origin'),

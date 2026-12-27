@@ -20,7 +20,7 @@ Indexes, status files, failure records, and parse caches live inside the indexed
 
 ## Requirements and limits
 
-- DeepSeek Harness `^0.3.0-rc.4` is the supported host range declared by this package.
+- DeepSeek Harness `^0.4.0-rc.1` is the supported host range declared by this package.
 - Indexing uses bundled WebAssembly grammars. A native Rust addon is optional and accelerates supported languages when available; otherwise extraction falls back to JavaScript and the reason is visible in the status dialog.
 - Minified/generated files and directories excluded by the workspace are skipped. The status view reports counts separately rather than treating them as unresolved symbols.
 - The model-facing tools keep a stable English interface. The `/structgraph` HITL command currently reports in Chinese because host command descriptors have no UI locale.

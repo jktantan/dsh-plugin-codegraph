@@ -2,7 +2,7 @@
 
 Browser half of **[@jktantan/dsh-plugin-structgraph](https://github.com/jktantan/dsh-plugin-structgraph)** — the graph status pill in the session composer's statistics row.
 
-本包只在 DSH 客户端里跑，零构建、零 npm 依赖（`react`、`react-dom` 由宿主注入）：`lib/client.js` 通过 `window.__ModuleLoader__.load({ id, factory })` 向 `conversation.composer.dock` 注册一个列表项（id `structgraph`、order 2），位置就在输入框底部 token 与缓存命中率统计所在的那一行。该插槽是 DSH 0.3.0-rc.4 的 `session` scope 插槽，由 `@deepseek-ai/dsh-client-ui-conversation` 提供（`package.json` 的 `dsh.client.inject` 已声明）；宿主会自动给组件传入 `sessionId` 和 `useSessions`，本包据此读取当前会话的 `cwd` 作为工作区，不再有手输路径或 `localStorage`。
+本包只在 DSH 客户端里跑，零构建、零 npm 依赖（`react`、`react-dom` 由宿主注入）：`lib/client.js` 通过 `window.__ModuleLoader__.load({ id, factory })` 向 `conversation.composer.dock` 注册一个列表项（id `structgraph`、order 2），位置就在输入框底部 token 与缓存命中率统计所在的那一行。该插槽是 DSH 0.4.0-rc.1 的 `session` scope 插槽，由 `@deepseek-ai/dsh-client-ui-conversation` 提供（`package.json` 的 `dsh.client.inject` 已声明）；宿主会自动给组件传入 `sessionId` 和 `useSessions`，本包据此读取当前会话的 `cwd` 作为工作区，不再有手输路径或 `localStorage`。
 
 ## 界面
 
@@ -20,7 +20,7 @@ Browser half of **[@jktantan/dsh-plugin-structgraph](https://github.com/jktantan
 
 点击胶囊打开的弹层通过 portal 挂到 `document.body`，显示只读的当前工作区路径、索引时间、文件 / 符号 / 边 / 未解析 / 疑似内部缺口 / 跳过生成文件数、待更新文件数、抽取引擎（requested → actual、Rust 抽取数、JS 回退数、回退原因）、语言分布，以及比最近一次索引更新的最近失败原因。没有索引时提供 **建立图谱**，已有索引时提供 **刷新索引**；构建期间按钮禁用并显示 `构建中…`，完成后自动重读状态。再点胶囊、按 Escape 或点弹层以外会关闭弹层。打开弹层与切换工作区都会重读 `/state`，不轮询。
 
-胶囊、弹层、按钮、统计字段、失败来源、回退原因、tooltip 与 ARIA 标签都提供中文和英文两套文案（上表为中文示例）。客户端模块把 `locale` 与 `slots` 一起声明为 Cordis 注入依赖，待两者就绪后通过官方浏览器端 `ctx.locale` 服务注册 `dsh-plugin-structgraph.panel` 字典，并在 slot 注册时声明 `locale`，因此切换 DSH 界面语言会即时重渲胶囊与已打开的弹层。面板要求宿主提供客户端 locale 服务（`engines` 要求 DSH `^0.3.0-rc.4`）；若字典注册失败，面板继续工作并回退英文。面向模型的工具不受这里的面板语言影响。
+胶囊、弹层、按钮、统计字段、失败来源、回退原因、tooltip 与 ARIA 标签都提供中文和英文两套文案（上表为中文示例）。客户端模块把 `locale` 与 `slots` 一起声明为 Cordis 注入依赖，待两者就绪后通过官方浏览器端 `ctx.locale` 服务注册 `dsh-plugin-structgraph.panel` 字典，并在 slot 注册时声明 `locale`，因此切换 DSH 界面语言会即时重渲胶囊与已打开的弹层。面板要求宿主提供客户端 locale 服务（`engines` 要求 DSH `^0.4.0-rc.1`）；若字典注册失败，面板继续工作并回退英文。面向模型的工具不受这里的面板语言影响。
 
 ## 数据
 

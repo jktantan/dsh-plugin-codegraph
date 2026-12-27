@@ -201,9 +201,9 @@ let agentSequence = 0
  * a hand-rolled callback.
  * @param ctx - a context with the `agents` service mounted.
  * @param cwd - the session workspace; omit to model an agent created without one.
- * @returns the registered agent's session id, which owns any background job it starts.
+ * @returns the announced agent's session id, which owns any background job it starts.
  */
-function registerAgent(ctx: Context, cwd?: string): string {
+async function registerAgent(ctx: Context, cwd?: string): Promise<string> {
   const id = SessionId(`structgraph-auto-index-${agentSequence++}`)
   const session = {
     id,
@@ -230,7 +230,8 @@ function registerAgent(ctx: Context, cwd?: string): string {
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
   }
-  ctx.agents.register(value)
+  ctx.agents.enter(value)
+  await ctx.agents.announce(value, 'startup')
   return id
 }
 
@@ -1230,7 +1231,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         // `indexer.index` records the failure as the explicit path first — the seam has no way to tell
         // which caller asked. The automatic run then overwrites it, so waiting for 'auto' is waiting
         // for the final record rather than for a race.
@@ -1252,19 +1253,19 @@ describe('structgraph-tree-sitter plugin', () => {
       // A run that ignores its signal entirely: the worst case the deadline exists for.
       const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation(() => new Promise(() => {}))
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 1)
         // Past the one-millisecond freshness window but well inside the deadline: a second session
         // must be turned away by the in-flight set, not race a second build over the same files.
         await new Promise(resolve => setTimeout(resolve, 50))
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         expect(indexSpy.mock.calls.length).toBe(1)
 
         await waitFor(async () => (await readFailure(root))?.message.includes('timed out') === true)
         expect(indexSpy.mock.calls[0]?.[1]?.aborted).toBe(true)
 
         // The run above will never settle, so only the deadline itself can have released the root.
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 2)
         expect((await readFailure(root))?.source).toBe('auto')
       } finally {
@@ -1282,7 +1283,7 @@ describe('structgraph-tree-sitter plugin', () => {
           signal?.addEventListener('abort', () => { reject(new Error('This operation was aborted')) })
         }))
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         // The record is written before the catch logs, so waiting for both would be waiting on the
         // slower of the two; the record is what the user reads back later.
         await waitFor(async () => (await readFailure(root))?.message.includes('timed out') === true)
@@ -1302,7 +1303,7 @@ describe('structgraph-tree-sitter plugin', () => {
         return new Promise(() => {})
       })
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 1)
         // Unloading the plugin must stop the parse it no longer serves, not leave it writing into a
         // graph this instance is no longer responsible for.
@@ -1369,7 +1370,7 @@ describe('structgraph-tree-sitter plugin', () => {
           signal?.addEventListener('abort', () => { reject(new Error('This operation was aborted')) })
         }))
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 1)
         await ctx.fiber.dispose()
         // The run's catch settles after disposal; a deliberate abort is not a failure to report.
@@ -1396,19 +1397,19 @@ describe('structgraph-tree-sitter plugin', () => {
         return new Promise<never>(() => {})
       })
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 1)
         await waitFor(async () => (await readFailure(root))?.message.includes('timed out') === true, 5_000)
         // The deadline released the room, so a second session may claim it — and this run never
         // settles, which leaves only the first run's `finally` able to touch the in-flight set.
         await new Promise(resolve => setTimeout(resolve, 5))
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 2)
         // The first run finally settles while the second one still owns the workspace.
         await new Promise(resolve => setTimeout(resolve, 5))
         settleFirst?.()
         await new Promise(resolve => setTimeout(resolve, 10))
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         await new Promise(resolve => setTimeout(resolve, 10))
         // The second run is in flight, so this session is turned away rather than racing a third build.
         expect(indexSpy.mock.calls.length).toBe(2)
@@ -1424,7 +1425,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
       const ctx = await autoIndexSeam()
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       // Session creation returns before the parse finishes; the graph lands on its own.
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
@@ -1439,7 +1440,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam({ jobs: { start } })
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
       expect(start).not.toHaveBeenCalled()
@@ -1457,12 +1458,12 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam()
       const indexSpy = vi.spyOn(ctx.structgraph, 'index')
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         // An automatic run's first await is the size scan, so "not called yet" on its own would also
         // be true with the guard removed. A control workspace registered in the same context proves
         // the automatic path does reach this call; the guarded root must never appear in the log.
         const control = await writeProject({ 'a.ts': 'export function control() {}\n' })
-        registerAgent(ctx, control)
+        await registerAgent(ctx, control)
         await waitFor(() => indexSpy.mock.calls.some(([projectRoot]) => projectRoot === control))
         expect(indexSpy.mock.calls.some(([projectRoot]) => projectRoot === root)).toBe(false)
         expect(existsSync(join(root, DATABASE_RELATIVE_PATH))).toBe(false)
@@ -1483,7 +1484,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam({ config: { autoIndexMaxFiles: 3 } })
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
 
         await waitFor(() => errorSpy.mock.calls.some(args => String(args[0]).includes('session-start limit')))
         // Declining is a decision, not a crash: nothing is written, and the run says why.
@@ -1504,7 +1505,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam({ config: { autoIndexMaxFiles: 10 } })
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
     })
@@ -1520,7 +1521,7 @@ describe('structgraph-tree-sitter plugin', () => {
       await writeDirectoryLink(join(root, 'linked.ts'))
       const ctx = await autoIndexSeam({ config: { autoIndexMaxFiles: 2 } })
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
     })
@@ -1537,7 +1538,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam({ config: { autoIndexMaxFiles: 3 } })
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
 
         await waitFor(() => errorSpy.mock.calls.some(args => String(args[0]).includes('session-start limit')))
         expect(existsSync(join(root, DATABASE_RELATIVE_PATH))).toBe(false)
@@ -1556,14 +1557,14 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam()
       const indexSpy = vi.spyOn(ctx.structgraph, 'index')
       try {
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
         // Same reasoning as the harness-home case: a stale control workspace registered here proves
         // the automatic path reaches the index call, so the fresh root's absence is about freshness.
         const stale = await writeProject({
           'a.ts': 'export function staleWorkspace() {}\n',
           '.structgraph/status.json': JSON.stringify({ indexedAt: 0 }),
         })
-        registerAgent(ctx, stale)
+        await registerAgent(ctx, stale)
         await waitFor(() => indexSpy.mock.calls.some(([projectRoot]) => projectRoot === stale))
         expect(indexSpy.mock.calls.some(([projectRoot]) => projectRoot === root)).toBe(false)
         expect(existsSync(join(root, DATABASE_RELATIVE_PATH))).toBe(false)
@@ -1579,7 +1580,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam()
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       // A rebuild on session start is what re-establishes the watcher's baseline: watching only
       // begins after a successful index, so a stale workspace would otherwise stay frozen at whatever
@@ -1595,7 +1596,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam()
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
     })
@@ -1607,7 +1608,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam()
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       // `null` parses fine but describes nothing; a reader that only guards `typeof === 'object'`
       // would dereference it next.
@@ -1621,7 +1622,7 @@ describe('structgraph-tree-sitter plugin', () => {
       })
       const ctx = await autoIndexSeam()
 
-      registerAgent(ctx, root)
+      await registerAgent(ctx, root)
 
       await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
     })
@@ -1633,8 +1634,8 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
-        registerAgent(ctx, root)
-        registerAgent(ctx, root)
+        await registerAgent(ctx, root)
+        await registerAgent(ctx, root)
 
         await waitFor(() => existsSync(join(root, DATABASE_RELATIVE_PATH)))
         await new Promise(resolve => setTimeout(resolve, 100))
@@ -1649,8 +1650,8 @@ describe('structgraph-tree-sitter plugin', () => {
 
       // A real agent whose session was created without a `cwd`, then the payload shapes a malformed
       // dispatch could carry: no agent at all, and an agent whose session is missing.
+      await registerAgent(ctx)
       expect(() => {
-        registerAgent(ctx)
         emitAgentCreated(ctx, {})
         emitAgentCreated(ctx, { agent: { id: 'agent-without-session' } })
       }).not.toThrow()
@@ -1666,10 +1667,10 @@ describe('structgraph-tree-sitter plugin', () => {
         // The mounted composition is the positive control: the same dispatch, the same workspace and
         // the same test body reach `index` there, so its absence below is about the config rather
         // than about an event this test failed to deliver.
-        registerAgent(on, root)
+        await registerAgent(on, root)
         await waitFor(() => onSpy.mock.calls.length === 1)
 
-        registerAgent(off, root)
+        await registerAgent(off, root)
         await settleDispatch()
         expect(offSpy).not.toHaveBeenCalled()
       } finally {
@@ -1696,13 +1697,13 @@ describe('structgraph-tree-sitter plugin', () => {
       await ctx.plugin(AgentRegistry)
       const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation(() => new Promise(() => {}))
       try {
-        registerAgent(ctx, first)
+        await registerAgent(ctx, first)
         await waitFor(() => indexSpy.mock.calls.length === 1)
 
         await indexer.dispose()
         // A workspace this instance never saw, so neither the freshness window nor the in-flight set
         // can be what turns the second session away: only a listener that is gone can.
-        registerAgent(ctx, second)
+        await registerAgent(ctx, second)
         await settleDispatch()
         expect(indexSpy.mock.calls.length).toBe(1)
       } finally {
@@ -1721,7 +1722,7 @@ describe('structgraph-tree-sitter plugin', () => {
       try {
         // A throwing creation listener vetoes publication in the host, so a failed background run has
         // to be logged and swallowed, never rethrown into the dispatch.
-        expect(() => registerAgent(ctx, missingRoot)).not.toThrow()
+        await expect(registerAgent(ctx, missingRoot)).resolves.toBeTypeOf('string')
         await waitFor(() => errorSpy.mock.calls.some(args => String(args[0]).includes('automatic index for')))
         // A workspace that does not exist is not a failure record's home: creating the directory to
         // hold one would make the next attempt succeed against an empty tree.
