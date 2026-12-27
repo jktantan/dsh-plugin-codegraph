@@ -20,5 +20,11 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git"
+  },
+  "homepage": "https://github.com/jktantan/dsh-plugin-codegraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

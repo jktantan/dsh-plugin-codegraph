@@ -22,6 +22,10 @@
   },
   "homepage": "https://github.com/jktantan/dsh-plugin-codegraph#readme",
   "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "type": "module",
   "engines": {
     "dsh": "^0.4.0-rc.1"
