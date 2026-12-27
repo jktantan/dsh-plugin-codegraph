@@ -62,6 +62,12 @@ import { decideWatch, readProcVersion } from './watch-policy.ts'
 import { RootRunCoordinator } from './root-runs.ts'
 import { GraphWorkerClient, GraphWorkerUnavailableError, buildGraphJob } from './graph-worker.ts'
 import type { GraphBuildCounts, GraphBuildJob } from './graph-worker.ts'
+import {
+  DEFAULT_CONCURRENCY,
+  DEFAULT_EXCLUDE,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES,
+} from './walk-defaults.ts'
 
 export { LANGUAGE_TABLE, languageFor } from './languages.ts'
 export type { DefinitionRule, ImportRule, LanguageSpec } from './languages.ts'
@@ -132,36 +138,12 @@ export { DATABASE_RELATIVE_PATH }
 /** Default branded identity this indexer reserves on the seam. */
 export const DEFAULT_INDEXER_ID = 'codegraph-tree-sitter'
 
-/**
- * Directory segments never descended into by default. Includes both on-disk layout directories —
- * without them, a watcher would treat its own `writeGraph()` as an in-scope change and rebuild forever.
- *
- * `target` is here for a reason that cost real file descriptors to learn: this plugin is developed
- * in its own repository, and `crates/indexer-rust/target/` holds thousands of cargo artefacts
- * across ~1000 directories. Without the exclusion the walk descends into every one of them, and on
- * macOS each watched file pins a descriptor — a single workspace accumulated 9.7k open handles,
- * which is what makes a host's `spawn()` fail with `EBADF` long before any real limit is reached.
- * `.scratch` and `vendor` cover the same shape of accident for working copies and dependency
- * checkouts.
- */
-export const DEFAULT_EXCLUDE = [
-  'node_modules',
-  'dist',
-  'build',
-  'coverage',
-  '.git',
-  LEGACY_GRAPH_DIRECTORY,
-  GRAPH_DIRECTORY,
-  'target',
-  '.scratch',
-  'vendor',
-]
-
-/** Default ceiling on a single file's size before it is skipped. */
-export const DEFAULT_MAX_FILE_BYTES = 2_000_000
-
-/** Default ceiling on how many files one run indexes. */
-export const DEFAULT_MAX_FILES = 50_000
+export {
+  DEFAULT_CONCURRENCY,
+  DEFAULT_EXCLUDE,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES,
+} from './walk-defaults.ts'
 
 /**
  * How many candidate source files a workspace may contain before a **session-start** index declines
@@ -174,9 +156,6 @@ export const DEFAULT_MAX_FILES = 50_000
  * costs one `readdir` pass; declining late costs the whole machine.
  */
 export const DEFAULT_AUTO_INDEX_MAX_FILES = 8_000
-
-/** Default number of files parsed concurrently. */
-export const DEFAULT_CONCURRENCY = 4
 
 /** Default quiet period after the last change before a watch-triggered refresh runs. */
 export const DEFAULT_WATCH_DEBOUNCE_MS = 2_000

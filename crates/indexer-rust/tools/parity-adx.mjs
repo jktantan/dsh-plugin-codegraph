@@ -35,7 +35,7 @@ import {
   DEFAULT_EXCLUDE,
   DEFAULT_MAX_FILES,
   DEFAULT_MAX_FILE_BYTES,
-} from '../../../packages/tree-sitter/src/index.ts'
+} from '../../../packages/tree-sitter/src/walk-defaults.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const crateRoot = join(here, '..')

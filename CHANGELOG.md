@@ -22,6 +22,10 @@ First release under the `@jktantan/dsh-plugin-codegraph` name, renamed from `@jk
 
 - `CHANGELOG.md` and `RELEASING.md`, plus release gate checks that require a dated, non-empty changelog section for the release version before `release:prepare` or publishing succeeds.
 
+### Fixed
+
+- Node 22 release runs no longer fail `parity-harness.spec.ts` on Node's `node:sqlite` `ExperimentalWarning`: the parity harness now imports the walker defaults from a leaf module instead of loading the plugin entry that pulls in SQLite.
+
 ### Upgrade notes
 
 - Remove `@jktantan/dsh-plugin-structgraph` from your DSH profile and install `@jktantan/dsh-plugin-codegraph`; update profile row overrides and any prompts/tool references from `structgraph*` to `codegraph*`.
