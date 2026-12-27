@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.6.5] - 2026-12-27
+## [0.7.0] - 2026-12-27
 
 First release under the `@jktantan/dsh-plugin-codegraph` name, renamed from `@jktantan/dsh-plugin-structgraph`.
 

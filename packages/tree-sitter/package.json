@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-tree-sitter",
-  "version": "0.6.5",
+  "version": "0.7.0",
   "description": "Self-built code-graph indexer for DeepSeek Harness — parses a workspace with web-tree-sitter and writes schema version 4 to .codegraph/codegraph.db, or .structgraph/structgraph.db for pre-rename legacy workspaces, the same on-disk format the codegraph CLI writes",
   "keywords": [
     "dsh",
@@ -67,11 +67,11 @@
     "@deepseek-ai/dsh-fs": "^0.4.0-rc.1"
   },
   "optionalDependencies": {
-    "@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64": "0.6.5",
-    "@jktantan/dsh-plugin-codegraph-indexer-darwin-x64": "0.6.5",
-    "@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu": "0.6.5",
-    "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu": "0.6.5",
-    "@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc": "0.6.5"
+    "@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64": "0.7.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-darwin-x64": "0.7.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu": "0.7.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu": "0.7.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc": "0.7.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.3.0",
