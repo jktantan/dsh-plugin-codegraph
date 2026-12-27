@@ -8,7 +8,7 @@
  * targets loads its full grammar set eagerly and must run its bundled Node with `--liftoff-only` to
  * survive V8 running out of WASM code space. This harness cannot pass that flag to the Node process
  * that runs it, so it must never load a grammar the workspace does not use.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/grammar
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/grammar
  */
 
 import { fileURLToPath } from 'node:url'
@@ -35,12 +35,12 @@ export async function loadGrammar(spec: LanguageSpec): Promise<Language> {
   if (pending === undefined) {
     const wasmFile = spec.wasmFile
     if (wasmFile === undefined) {
-      throw new Error(`structgraph-tree-sitter: ${spec.language} has no standalone grammar; embedded scripts must be parsed by their own language grammar`)
+      throw new Error(`codegraph-tree-sitter: ${spec.language} has no standalone grammar; embedded scripts must be parsed by their own language grammar`)
     }
     pending = (async () => {
       await ensureInitialized()
       if (spec.vendoredWasmPath === undefined) {
-        throw new Error(`structgraph-tree-sitter: ${spec.language} names ${wasmFile} but has no vendoredWasmPath`)
+        throw new Error(`codegraph-tree-sitter: ${spec.language} names ${wasmFile} but has no vendoredWasmPath`)
       }
       const wasmPath = fileURLToPath(new URL(`../${spec.vendoredWasmPath}`, import.meta.url))
       return Language.load(wasmPath)

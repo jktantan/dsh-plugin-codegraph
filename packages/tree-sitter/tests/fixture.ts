@@ -11,7 +11,7 @@ import { join } from 'node:path'
  * @returns the absolute project root.
  */
 export async function writeProject(files: Record<string, string>): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-tree-sitter-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-tree-sitter-'))
   for (const [path, content] of Object.entries(files)) {
     const absolute = join(root, path)
     await mkdir(join(absolute, '..'), { recursive: true })
@@ -28,6 +28,6 @@ export async function writeProject(files: Record<string, string>): Promise<strin
  * @param linkPath - absolute path of the entry to create.
  */
 export async function writeDirectoryLink(linkPath: string): Promise<void> {
-  const target = await mkdtemp(join(tmpdir(), 'dsh-structgraph-link-'))
+  const target = await mkdtemp(join(tmpdir(), 'dsh-codegraph-link-'))
   await symlink(target, linkPath, process.platform === 'win32' ? 'junction' : undefined)
 }

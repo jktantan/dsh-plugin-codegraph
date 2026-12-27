@@ -2,7 +2,7 @@
  * Per-root read/write gate for graph files. Queries may share a root; a graph build is exclusive.
  * The gate lives on the main thread where both the store and the indexer dispatch work, so a
  * worker-held SQLite connection cannot overlap a Windows rename of the same database.
- * @module @jktantan/dsh-plugin-structgraph-service/root-gate
+ * @module @jktantan/dsh-plugin-codegraph-service/root-gate
  */
 
 interface Waiter {

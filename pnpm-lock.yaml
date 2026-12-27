@@ -63,19 +63,19 @@ importers:
 
   packages/bundle:
     dependencies:
-      '@jktantan/dsh-plugin-structgraph-panel':
+      '@jktantan/dsh-plugin-codegraph-panel':
         specifier: workspace:^
         version: link:../panel
-      '@jktantan/dsh-plugin-structgraph-service':
+      '@jktantan/dsh-plugin-codegraph-service':
         specifier: workspace:^
         version: link:../service
-      '@jktantan/dsh-plugin-structgraph-sqlite':
+      '@jktantan/dsh-plugin-codegraph-sqlite':
         specifier: workspace:^
         version: link:../sqlite
-      '@jktantan/dsh-plugin-structgraph-tool':
+      '@jktantan/dsh-plugin-codegraph-tool':
         specifier: workspace:^
         version: link:../tool
-      '@jktantan/dsh-plugin-structgraph-tree-sitter':
+      '@jktantan/dsh-plugin-codegraph-tree-sitter':
         specifier: workspace:^
         version: link:../tree-sitter
     devDependencies:
@@ -112,7 +112,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.21.0
         version: 3.21.0
-      '@jktantan/dsh-plugin-structgraph-service':
+      '@jktantan/dsh-plugin-codegraph-service':
         specifier: workspace:^
         version: link:../service
     devDependencies:
@@ -131,7 +131,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.21.0
         version: 3.21.0
-      '@jktantan/dsh-plugin-structgraph-service':
+      '@jktantan/dsh-plugin-codegraph-service':
         specifier: workspace:^
         version: link:../service
     devDependencies:
@@ -156,10 +156,10 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(4cab0d0d8a286cc358b450eb0ba566dd)
-      '@jktantan/dsh-plugin-structgraph-sqlite':
+      '@jktantan/dsh-plugin-codegraph-sqlite':
         specifier: workspace:^
         version: link:../sqlite
-      '@jktantan/dsh-plugin-structgraph-tree-sitter':
+      '@jktantan/dsh-plugin-codegraph-tree-sitter':
         specifier: workspace:^
         version: link:../tree-sitter
 
@@ -171,7 +171,7 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ^3.21.0
         version: 3.21.0
-      '@jktantan/dsh-plugin-structgraph-service':
+      '@jktantan/dsh-plugin-codegraph-service':
         specifier: workspace:^
         version: link:../service
       web-tree-sitter:
@@ -188,19 +188,19 @@ importers:
         specifier: 2.0.5
         version: 2.0.5
     optionalDependencies:
-      '@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64':
+      '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64':
         specifier: 0.6.5
         version: link:../../crates/indexer-rust/npm/darwin-arm64
-      '@jktantan/dsh-plugin-structgraph-indexer-darwin-x64':
+      '@jktantan/dsh-plugin-codegraph-indexer-darwin-x64':
         specifier: 0.6.5
         version: link:../../crates/indexer-rust/npm/darwin-x64
-      '@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu':
+      '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu':
         specifier: 0.6.5
         version: link:../../crates/indexer-rust/npm/linux-arm64-gnu
-      '@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu':
+      '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu':
         specifier: 0.6.5
         version: link:../../crates/indexer-rust/npm/linux-x64-gnu
-      '@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc':
+      '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc':
         specifier: 0.6.5
         version: link:../../crates/indexer-rust/npm/win32-x64-msvc
 

@@ -24,7 +24,7 @@ afterEach(() => {
 
 describe('native parity harness', () => {
   it('awaits async addon results, compares them with the JS baseline and writes portable outputs', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'structgraph-parity-harness-'))
+    const root = mkdtempSync(join(tmpdir(), 'codegraph-parity-harness-'))
     roots.push(root)
     const workspace = join(root, 'workspace')
     const output = join(root, 'output')
@@ -50,12 +50,12 @@ describe('native parity harness', () => {
     const addonPath = join(root, 'stand-in-addon.cjs')
     writeFileSync(addonPath, [
       "const { readFileSync } = require('node:fs')",
-      "const expected = JSON.parse(readFileSync(process.env.STRUCTGRAPH_FAKE_EXTRACTION, 'utf8'))",
+      "const expected = JSON.parse(readFileSync(process.env.CODEGRAPH_FAKE_EXTRACTION, 'utf8'))",
       'exports.extractWorkspace = async (inputs) => JSON.stringify({',
       "  supported: ['typescript'],",
       '  results: inputs.map(input => ({',
       '    path: input.path,',
-      "    extraction: process.env.STRUCTGRAPH_FAKE_BREAK === '1' ? { ...expected, definitions: [] } : expected,",
+      "    extraction: process.env.CODEGRAPH_FAKE_BREAK === '1' ? { ...expected, definitions: [] } : expected,",
       '  })),',
       '})',
       '',
@@ -69,10 +69,10 @@ describe('native parity harness', () => {
         encoding: 'utf8',
         env: {
           ...process.env,
-          STRUCTGRAPH_PARITY_ADDON: addonPath,
-          STRUCTGRAPH_PARITY_OUTPUT_DIR: output,
-          STRUCTGRAPH_FAKE_EXTRACTION: extractionPath,
-          ...(breakParity ? { STRUCTGRAPH_FAKE_BREAK: '1' } : {}),
+          CODEGRAPH_PARITY_ADDON: addonPath,
+          CODEGRAPH_PARITY_OUTPUT_DIR: output,
+          CODEGRAPH_FAKE_EXTRACTION: extractionPath,
+          ...(breakParity ? { CODEGRAPH_FAKE_BREAK: '1' } : {}),
         },
         timeout: 30_000,
       },
@@ -85,10 +85,10 @@ describe('native parity harness', () => {
     expect(accepted.stdout).toContain('parity: returned 1/1 equal; omitted 0')
     expect(accepted.stdout).toContain('timing js   :')
     expect(accepted.stdout).toContain('timing rust :')
-    for (const name of ['structgraph-adx-inputs.json', 'structgraph-adx-everything.json', 'structgraph-adx-omitted.txt']) {
+    for (const name of ['codegraph-adx-inputs.json', 'codegraph-adx-everything.json', 'codegraph-adx-omitted.txt']) {
       expect(existsSync(join(output, name)), name).toBe(true)
     }
-    expect(JSON.parse(readFileSync(join(output, 'structgraph-adx-inputs.json'), 'utf8'))).toHaveLength(1)
+    expect(JSON.parse(readFileSync(join(output, 'codegraph-adx-inputs.json'), 'utf8'))).toHaveLength(1)
 
     const rejected = run(true)
     expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1)

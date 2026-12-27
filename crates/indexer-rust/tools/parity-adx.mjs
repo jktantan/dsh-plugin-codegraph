@@ -11,10 +11,10 @@
  * Reports:
  *   1. parity: every file's Rust extraction `isDeepStrictEqual` to the JS one
  *   2. timing: JS parse / extract / pipeline vs the Rust addon call
- * and writes `structgraph-adx-inputs.json` (plus the everything-set and omitted list) under
- * the OS temp directory, or `STRUCTGRAPH_PARITY_OUTPUT_DIR`, for `cargo run --release --example bench`.
+ * and writes `codegraph-adx-inputs.json` (plus the everything-set and omitted list) under
+ * the OS temp directory, or `CODEGRAPH_PARITY_OUTPUT_DIR`, for `cargo run --release --example bench`.
  *
- * `STRUCTGRAPH_PARITY_ADDON` overrides the artifact path. It exists so this harness can be
+ * `CODEGRAPH_PARITY_ADDON` overrides the artifact path. It exists so this harness can be
  * exercised with a stand-in addon on a machine without a Rust toolchain; with no addon the
  * real artifact under `crates/indexer-rust/artifacts/` is used.
  */
@@ -104,7 +104,7 @@ for (const file of productionNative) {
 }
 
 // Warm the addon once so the timed run is not paying first-call costs.
-let addonPath = process.env.STRUCTGRAPH_PARITY_ADDON
+let addonPath = process.env.CODEGRAPH_PARITY_ADDON
 if (addonPath !== undefined) {
   addonPath = resolve(addonPath)
 } else {
@@ -291,11 +291,11 @@ console.log(
     `(parse+extract+serialize, ${chunks.length} calls)`,
 )
 
-const outputDirectory = resolve(process.env.STRUCTGRAPH_PARITY_OUTPUT_DIR ?? tmpdir())
+const outputDirectory = resolve(process.env.CODEGRAPH_PARITY_OUTPUT_DIR ?? tmpdir())
 mkdirSync(outputDirectory, { recursive: true })
-const inputsPath = join(outputDirectory, 'structgraph-adx-inputs.json')
-const everythingPath = join(outputDirectory, 'structgraph-adx-everything.json')
-const omittedPath = join(outputDirectory, 'structgraph-adx-omitted.txt')
+const inputsPath = join(outputDirectory, 'codegraph-adx-inputs.json')
+const everythingPath = join(outputDirectory, 'codegraph-adx-everything.json')
+const omittedPath = join(outputDirectory, 'codegraph-adx-omitted.txt')
 writeFileSync(
   inputsPath,
   JSON.stringify(productionNative.map(file => ({ path: file.path, language: file.language, text: texts.get(file.path) }))),

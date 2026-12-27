@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { applyExplainBrief, type ExplainValue } from '../src/explain-brief.ts'
-import { renderStructgraph } from '../src/render.ts'
+import { renderCodegraph } from '../src/render.ts'
 
 function sym(name: string, overrides: Record<string, unknown> = {}) {
   return {
@@ -90,11 +90,11 @@ describe('explain brief', () => {
     expect(exceeded.test_callers_total).toBe(1)
     expect(exceeded.tests_total).toBe(1)
     expect(exceeded.risk).toEqual(RISK)
-    expect(renderStructgraph(exceeded)).toContain('Brief budget exceeded:')
+    expect(renderCodegraph(exceeded)).toContain('Brief budget exceeded:')
     const skeleton = { ...exceeded } as ExplainValue & { brief_budget_exceeded?: boolean }
     delete skeleton.brief_budget_exceeded
     const tight = applyExplainBrief(original, {
-      renderChars: renderStructgraph(skeleton).length,
+      renderChars: renderCodegraph(skeleton).length,
       jsonChars: JSON.stringify(skeleton).length,
     })
     expect(tight.brief).toBe(true)
@@ -116,7 +116,7 @@ describe('explain brief', () => {
     expect(tight.test_callees_total).toBe(1)
     expect(tight.tests_total).toBe(1)
     expect(tight.risk).toEqual(RISK)
-    const text = renderStructgraph(tight)
+    const text = renderCodegraph(tight)
     expect(text).toContain('Explain brief:')
     expect(text).toContain('Direct production callers: 2 exist but are omitted from this brief')
     expect(text).toContain('Direct test callers: 1 exist but are omitted from this brief')
@@ -143,7 +143,7 @@ describe('explain brief', () => {
     const brief = applyExplainBrief(original, { renderChars: 2500, jsonChars: 6000 })
     expect(brief.brief).toBe(true)
     expect(brief.brief_budget_exceeded).toBeUndefined()
-    expect(renderStructgraph(brief).length).toBeLessThanOrEqual(2500)
+    expect(renderCodegraph(brief).length).toBeLessThanOrEqual(2500)
     expect(JSON.stringify(brief).length).toBeLessThanOrEqual(6000)
     expect(brief.callers.length).toBeGreaterThan(0)
     expect(brief.callees.length).toBeGreaterThan(0)
@@ -153,8 +153,8 @@ describe('explain brief', () => {
     expect(brief.tests_truncated).toBe(true)
     expect(brief.callers_total).toBe(12)
     expect(brief.brief_trimmed).toEqual(expect.arrayContaining(['callers', 'callees']))
-    expect(renderStructgraph(brief)).toContain('(trimmed to fit the brief character budget; pass path to narrow, or call the dedicated operation for the full list)')
-    expect(renderStructgraph(brief)).toContain('Graph-only briefing:')
+    expect(renderCodegraph(brief)).toContain('(trimmed to fit the brief character budget; pass path to narrow, or call the dedicated operation for the full list)')
+    expect(renderCodegraph(brief)).toContain('Graph-only briefing:')
   })
 
   it('keeps limit-truncated lists named as capped by limit when the brief does not trim them', () => {
@@ -182,7 +182,7 @@ describe('explain brief', () => {
     expect(brief.tests.length).toBeLessThan(30)
     expect(brief.brief_trimmed).toContain('tests')
     expect(brief.brief_trimmed).not.toContain('callers')
-    const text = renderStructgraph(brief)
+    const text = renderCodegraph(brief)
     expect(text).toContain('Direct production callers (1 of 5 shown):')
     expect(text).toContain('Direct production callees (1 of 5 shown):')
     expect(text).toContain('Direct test callers: 3 exist but are omitted from this brief; call the dedicated operation for the full list.')
@@ -225,7 +225,7 @@ describe('explain brief', () => {
     expect(brief.tests).toBeNull()
     expect(brief.tests_truncated).toBeNull()
     expect(brief.brief_trimmed).toEqual(['candidates'])
-    const text = renderStructgraph(brief)
+    const text = renderCodegraph(brief)
     expect(text).toContain('Ambiguous name (')
     expect(text).toContain('Re-run with "path" set to the file or directory of the declaration you mean; no symbol was guessed.')
     expect(text).toContain('(candidate list trimmed to fit this brief; pass path to narrow, or call search with a higher limit)')
@@ -284,7 +284,7 @@ describe('explain brief', () => {
       tests: [{ ...entry('testA', true), distance: 2, site: { path: 'tests/a.spec.ts' } }],
       tests_total: 1,
     })
-    const text = renderStructgraph(value)
+    const text = renderCodegraph(value)
     expect(text).toContain('  tests/a.spec.ts:1  function testA (test)  [2 hops, via calls]')
     expect(text).not.toContain('call at tests/a.spec.ts')
   })

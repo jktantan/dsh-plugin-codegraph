@@ -1,4 +1,4 @@
-# The @jktantan/dsh-plugin-structgraph bundle patch: adds the code-graph
+# The @jktantan/dsh-plugin-codegraph bundle patch: adds the code-graph
 # capability to an existing dsh profile as one bundle, with six ordinary rows.
 #
 # The first row is a no-op root anchor (`lib/host.js`). Its name equals the
@@ -11,19 +11,19 @@
 # hides them from the profile and mounts a second copy when these rows exist.
 # Keep the root anchor enabled for the Hub loaded check.
 #
-# Historical ids: service has always been `structgraph`; the others keep their
-# `structgraph-*` ids so existing profile patches continue to target them.
+# Historical ids: service has always been `codegraph`; the others keep their
+# `codegraph-*` ids so existing profile patches continue to target them.
 
 - insert:
-    - id: structgraph-root
-      name: '@jktantan/dsh-plugin-structgraph'
-    - id: structgraph
-      name: '@jktantan/dsh-plugin-structgraph-service'
-    - id: structgraph-sqlite
-      name: '@jktantan/dsh-plugin-structgraph-sqlite'
-    - id: structgraph-tree-sitter
-      name: '@jktantan/dsh-plugin-structgraph-tree-sitter'
-    - id: structgraph-tool
-      name: '@jktantan/dsh-plugin-structgraph-tool'
-    - id: structgraph-panel
-      name: '@jktantan/dsh-plugin-structgraph-panel'
+    - id: codegraph-root
+      name: '@jktantan/dsh-plugin-codegraph'
+    - id: codegraph
+      name: '@jktantan/dsh-plugin-codegraph-service'
+    - id: codegraph-sqlite
+      name: '@jktantan/dsh-plugin-codegraph-sqlite'
+    - id: codegraph-tree-sitter
+      name: '@jktantan/dsh-plugin-codegraph-tree-sitter'
+    - id: codegraph-tool
+      name: '@jktantan/dsh-plugin-codegraph-tool'
+    - id: codegraph-panel
+      name: '@jktantan/dsh-plugin-codegraph-panel'

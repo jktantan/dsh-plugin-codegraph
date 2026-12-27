@@ -6,12 +6,12 @@
  * Databases open READ-ONLY. The external indexer may be writing through its own daemon while the
  * harness reads, so this store never takes a write lock, never recovers a journal, and never repairs
  * an index it does not own.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/database
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/database
  */
 
 import { DatabaseSync } from 'node:sqlite'
 import { statSync } from 'node:fs'
-import { DATABASE_RELATIVE_PATH, StructgraphError, graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
+import { DATABASE_RELATIVE_PATH, CodegraphError, graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 
 /** The current-layout database path. A real workspace may use the legacy layout instead. */
 export { DATABASE_RELATIVE_PATH }
@@ -43,7 +43,7 @@ function readFormatVersion(db: DatabaseSync): number {
     | undefined
   const version = row?.version
   if (version === null || version === undefined) {
-    throw new StructgraphError('the code graph records no schema version', 'STRUCTGRAPH_MALFORMED_INDEX')
+    throw new CodegraphError('the code graph records no schema version', 'CODEGRAPH_MALFORMED_INDEX')
   }
   return Number(version)
 }
@@ -90,9 +90,9 @@ export function openGraph(projectRoot: string): DatabaseSync {
   try {
     db = new DatabaseSync(path, { readOnly: true })
   } catch (cause) {
-    throw new StructgraphError(
+    throw new CodegraphError(
       `cannot open the code graph at "${path}"`,
-      'STRUCTGRAPH_UNAVAILABLE',
+      'CODEGRAPH_UNAVAILABLE',
       { cause },
     )
   }
@@ -105,9 +105,9 @@ export function openGraph(projectRoot: string): DatabaseSync {
   }
   if (version !== SUPPORTED_FORMAT_VERSION) {
     db.close()
-    throw new StructgraphError(
+    throw new CodegraphError(
       `the code graph at "${path}" is format version ${version}; this store reads version ${SUPPORTED_FORMAT_VERSION}`,
-      'STRUCTGRAPH_UNSUPPORTED_FORMAT',
+      'CODEGRAPH_UNSUPPORTED_FORMAT',
     )
   }
   return db
@@ -149,7 +149,7 @@ export class GraphPool {
    */
   acquire(projectRoot: string): DatabaseSync {
     if (this.disposed) {
-      throw new StructgraphError('the code-graph store is disposed', 'STRUCTGRAPH_DISPOSED')
+      throw new CodegraphError('the code-graph store is disposed', 'CODEGRAPH_DISPOSED')
     }
     const cached = this.open.get(projectRoot)
     if (cached !== undefined) {
@@ -197,7 +197,7 @@ export class GraphPool {
     this.open.delete(projectRoot)
   }
 
-  /** Close every open connection; further {@link acquire} calls fail as `STRUCTGRAPH_DISPOSED`. */
+  /** Close every open connection; further {@link acquire} calls fail as `CODEGRAPH_DISPOSED`. */
   close(): void {
     this.disposed = true
     for (const { db } of this.open.values()) db.close()

@@ -4,7 +4,7 @@
  *
  * This is a diagnostic, not a bug fix. The reference implementation's original incident here was
  * index resolution walking *up* from a linked worktree and finding the main repository's
- * `.codegraph/` or `.structgraph/`, silently querying the wrong graph. This package has no such code path —
+ * `.codegraph/` or `.codegraph/`, silently querying the wrong graph. This package has no such code path —
  * `databasePath()` always calls `graphPaths(projectRoot)` and never walks upward, and `walkAndExtract`
  * never looks outside the `projectRoot` it was given. If a caller ever *does* end up pointed at the
  * wrong root, the bug is almost certainly in how the host resolves a session's working directory, not
@@ -17,7 +17,7 @@
  * capped before they can exhaust this process, and the host may satisfy the request by running the
  * command in another execution world entirely. `execFileSync` would bypass all of that, so the module
  * takes the seam as a structural port and the caller supplies `execGit(ctx.subprocess)`.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/worktree
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/worktree
  */
 
 import { dirname, resolve } from 'node:path'

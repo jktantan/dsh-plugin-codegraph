@@ -20,7 +20,7 @@ vi.mock('node:fs', async (importOriginal) => {
   ) => {
     if (fsControl.mode === 'throw') throw new Error('the graph is mid-replace')
     const stats = actual.statSync(path, options as never)
-    if (String(path).endsWith('structgraph.db')) {
+    if (String(path).endsWith('codegraph.db')) {
       const ino = fsControl.ino ?? stats.ino
       if (fsControl.mode === 'other') {
         // Windows file ids routinely exceed Number.MAX_SAFE_INTEGER, where `ino + 1` rounds

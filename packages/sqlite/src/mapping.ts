@@ -1,20 +1,20 @@
 /**
  * Read-only MyBatis mapping report: joins table/column nodes to mapped entity classes/fields via
  * maps edges, and reports missing mappings and DDL gaps without touching any source file.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/mapping
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/mapping
  */
 
 import type { DatabaseSync } from 'node:sqlite'
 import type {
-  StructgraphColumnFieldMapping,
-  StructgraphColumnMapping,
-  StructgraphMappingGap,
-  StructgraphMappingRequest,
-  StructgraphMappingResult,
+  CodegraphColumnFieldMapping,
+  CodegraphColumnMapping,
+  CodegraphMappingGap,
+  CodegraphMappingRequest,
+  CodegraphMappingResult,
   SqlDialect,
-  StructgraphTableEntityMapping,
-  StructgraphTableMapping,
-} from '@jktantan/dsh-plugin-structgraph-service'
+  CodegraphTableEntityMapping,
+  CodegraphTableMapping,
+} from '@jktantan/dsh-plugin-codegraph-service'
 import { toEdge, toNode } from './rows.ts'
 import type { NodeRow } from './rows.ts'
 import { NODE_COLUMNS } from './sql.ts'
@@ -65,7 +65,7 @@ function edgesFrom(db: DatabaseSync, sql: string, ...params: string[]): ReturnTy
  * @param request - normalized mapping request with optional symbol filter and limit.
  * @returns mapping tables, missing-mapping issues, and recorded extraction gaps.
  */
-export function mapping(db: DatabaseSync, request: StructgraphMappingRequest): StructgraphMappingResult {
+export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): CodegraphMappingResult {
   const limit = Math.max(0, Math.floor(request.limit))
   const symbol = request.symbol?.trim()
   const needle = symbol === undefined || symbol === '' ? undefined : symbol.toLowerCase()
@@ -103,8 +103,8 @@ export function mapping(db: DatabaseSync, request: StructgraphMappingRequest): S
   }
   const matched = allTables.filter(entry => (databaseNeedle === undefined || entry.database.toLowerCase() === databaseNeedle) && matchedIds.has(entry.table.id))
   const selected = matched.slice(0, limit)
-  const tables: StructgraphTableMapping[] = []
-  const issues: StructgraphMappingGap[] = []
+  const tables: CodegraphTableMapping[] = []
+  const issues: CodegraphMappingGap[] = []
   const nodeCache = new Map<string, NodeRow | undefined>()
   const node = (id: string): NodeRow | undefined => {
     if (!nodeCache.has(id)) nodeCache.set(id, nodeById(db, id))
@@ -113,7 +113,7 @@ export function mapping(db: DatabaseSync, request: StructgraphMappingRequest): S
   for (const entry of selected) {
     const table = entry.table
     const entityEdges = edgesFrom(db, 'SELECT ' + EDGE_COLUMNS + " FROM edges e WHERE e.target = ? AND e.kind = 'maps' ORDER BY e.id", table.id)
-    const entities: StructgraphTableEntityMapping[] = []
+    const entities: CodegraphTableEntityMapping[] = []
     for (const row of entityEdges) {
       const raw = node(row.source)
       if (raw === undefined) continue
@@ -122,10 +122,10 @@ export function mapping(db: DatabaseSync, request: StructgraphMappingRequest): S
       entities.push({ entityId: source.id, entityName: source.name, qualifiedName: source.qualifiedName, filePath: source.filePath, line: source.startLine, source: row.metadata?.source ?? 'unknown' })
     }
     const columnRows = db.prepare('SELECT ' + NODE_COLUMNS + " FROM nodes n JOIN edges e ON e.target = n.id AND e.kind = 'defines' WHERE e.source = ? AND n.kind = 'column' GROUP BY n.id ORDER BY n.name, n.id").all(table.id) as NodeRow[]
-    const columns: StructgraphColumnMapping[] = []
+    const columns: CodegraphColumnMapping[] = []
     for (const column of columnRows.map(toNode)) {
       const fieldEdges = edgesFrom(db, 'SELECT ' + EDGE_COLUMNS + " FROM edges e WHERE e.target = ? AND e.kind = 'maps' ORDER BY e.id", column.id)
-      const fields: StructgraphColumnFieldMapping[] = []
+      const fields: CodegraphColumnFieldMapping[] = []
       for (const edge of fieldEdges) {
         const rawField = node(edge.source)
         if (rawField === undefined) continue
@@ -144,7 +144,7 @@ export function mapping(db: DatabaseSync, request: StructgraphMappingRequest): S
     }
     tables.push({ tableId: table.id, database: entry.database, table: table.name, entities, columns })
   }
-  const gaps: StructgraphMappingGap[] = []
+  const gaps: CodegraphMappingGap[] = []
   if (hasTable(db, 'data_gaps')) {
     // Older graphs predate database/dialect metadata; select only the columns that exist so they
     // remain readable, and omit the new fields from legacy rows.

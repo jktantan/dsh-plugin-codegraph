@@ -21,6 +21,8 @@
  *     `minimumReleaseAge` to 1440 minutes, so an addon published seconds ago is
  *     unresolvable until it is excluded; a stale list kills the release job
  *     *after* the addons are already published.
+ *   - `CHANGELOG.md`, which must carry a dated `## [<version>] - YYYY-MM-DD`
+ *     section with release notes before any tag can publish that version.
  *
  * A repo with no `crates/*​/npm` (a pure-TypeScript plugin) publishes only the JS
  * packages; the addon, lockfile-pin and exclude checks then simply do not apply.
@@ -72,6 +74,7 @@ const LOCKFILE = 'pnpm-lock.yaml'
 const EXCLUDE_KEY = 'minimumReleaseAgeExclude'
 const LICENSE_FILE = 'LICENSE'
 const NOTICES_FILE = 'THIRD-PARTY-NOTICES'
+const CHANGELOG_FILE = 'CHANGELOG.md'
 const MIT_MARKERS = [
   'Permission is hereby granted, free of charge',
   'THE SOFTWARE IS PROVIDED "AS IS"',
@@ -137,6 +140,33 @@ function versionOf(relativePath, manifest) {
     return undefined
   }
   return manifest.version
+}
+
+/**
+ * Validate the release's CHANGELOG.md section. A release must have a dated
+ * `## [<version>] - YYYY-MM-DD` heading followed by non-empty notes.
+ */
+function changelogProblem(version) {
+  let text
+  try {
+    text = readFileSync(join(REPO_ROOT, CHANGELOG_FILE), 'utf8')
+  } catch (error) {
+    return `cannot be read (${error.code ?? error.message})`
+  }
+  const header = new RegExp(`^##\\s+\\[${escapeRegExp(version)}\\]\\s+-\\s+\\d{4}-\\d{2}-\\d{2}\\s*$`)
+  const lines = text.split(/\r?\n/)
+  const start = lines.findIndex(line => header.test(line))
+  if (start < 0) {
+    return `add a dated "## [${version}] - YYYY-MM-DD" section for this release`
+  }
+  const body = []
+  for (let index = start + 1; index < lines.length && !/^##\s/.test(lines[index]); index += 1) {
+    body.push(lines[index])
+  }
+  if (body.join('\n').trim() === '') {
+    return `the "[${version}]" section is empty; describe the release changes`
+  }
+  return undefined
 }
 
 /**
@@ -691,6 +721,10 @@ function main() {
 
   // --- license files every release tarball must ship ------------------------
   checkLicenseCompliance(jsPackages)
+
+  // --- every release has a dated changelog section --------------------------
+  const changelogIssue = changelogProblem(expected)
+  if (changelogIssue !== undefined) complain(`${CHANGELOG_FILE}: ${changelogIssue}`)
 
   // --- the workspace root stays unpublished ---------------------------------
   const rootManifest = readManifest('package.json')

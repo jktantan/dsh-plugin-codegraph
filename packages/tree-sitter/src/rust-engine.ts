@@ -13,7 +13,7 @@
  * The addon never touches the filesystem: it takes every file's text as an input and answers with
  * JSON. That keeps the seam honest — filesystem policy (mtime, minified skips, cache reuse) stays in
  * `walk.ts`, and this module only turns text into {@link FileExtraction}s.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/rust-engine
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/rust-engine
  */
 
 import { createRequire } from 'node:module'
@@ -97,7 +97,7 @@ const require = createRequire(import.meta.url)
  */
 export function nativePackageName(platform: string, arch: string): string | undefined {
   const suffix = NATIVE_PACKAGES[`${platform}-${arch}`]
-  return suffix === undefined ? undefined : `@jktantan/dsh-plugin-structgraph-indexer-${suffix}`
+  return suffix === undefined ? undefined : `@jktantan/dsh-plugin-codegraph-indexer-${suffix}`
 }
 
 /**
@@ -119,7 +119,7 @@ const NATIVE_PACKAGES: Record<string, string> = {
  * The artifact filename napi builds for one platform, including its ABI suffix.
  *
  * The packaged addon's `main` uses this same full suffix (for example
- * `structgraph-indexer.linux-x64-gnu.node`), and the publish workflow stages the artifact under it.
+ * `codegraph-indexer.linux-x64-gnu.node`), and the publish workflow stages the artifact under it.
  * The checkout layouts under `artifacts/` must use it too, or a local native build would never be
  * found even though the installed platform package resolves through its manifest. Platforms with no
  * published build keep the plain `platform-arch` spelling.
@@ -129,7 +129,7 @@ const NATIVE_PACKAGES: Record<string, string> = {
  */
 export function nativeArtifactName(platform: string, arch: string): string {
   const suffix = NATIVE_PACKAGES[`${platform}-${arch}`] ?? `${platform}-${arch}`
-  return `structgraph-indexer.${suffix}.node`
+  return `codegraph-indexer.${suffix}.node`
 }
 
 /**
@@ -215,7 +215,7 @@ let forcedUnavailableForTests = false
 function reportUnavailable(reason: string): void {
   if (reportedFailure) return
   reportedFailure = true
-  console.error(`structgraph-tree-sitter: Rust extraction unavailable (${reason}); falling back to the JavaScript extractor`)
+  console.error(`codegraph-tree-sitter: Rust extraction unavailable (${reason}); falling back to the JavaScript extractor`)
 }
 
 /** Whether `value` is a plain object, which is all the JSON and module shapes checked here ever are. */

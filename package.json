@@ -1,5 +1,5 @@
 {
-  "name": "dsh-plugin-structgraph-root",
+  "name": "dsh-plugin-codegraph-root",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",

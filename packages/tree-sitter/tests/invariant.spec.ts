@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { InvariantRegistry } from '@deepseek-ai/dsh-invariants'
 import { apply, inject, name } from '../src/invariant.ts'
 
-const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph-tree-sitter'
+const PACKAGE_NAME = '@jktantan/dsh-plugin-codegraph-tree-sitter'
 
 async function seam(): Promise<Context> {
   const ctx = new Context()
@@ -13,7 +13,7 @@ async function seam(): Promise<Context> {
 
 describe('tree-sitter invariant companion', () => {
   it('names itself and declares its invariants dependency', () => {
-    expect(name).toBe('structgraph-tree-sitter-invariant')
+    expect(name).toBe('codegraph-tree-sitter-invariant')
     expect(inject).toEqual(['invariants'])
   })
 

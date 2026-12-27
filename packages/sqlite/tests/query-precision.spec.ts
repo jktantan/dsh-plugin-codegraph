@@ -7,8 +7,8 @@ import { rm } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Structgraph from '@jktantan/dsh-plugin-structgraph-service'
-import * as StructgraphSqlite from '../src/index.ts'
+import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphSqlite from '../src/index.ts'
 import { openGraph } from '../src/database.ts'
 import { impact, node, outline, relations, search, symbolAt, trace } from '../src/queries.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
@@ -588,17 +588,17 @@ describe('impact keeps the call site and the reachable route', () => {
 })
 
 describe('the store serves the two new operations through the seam', () => {
-  it('routes outline and symbol_at through ctx.structgraph.query', async () => {
+  it('routes outline and symbol_at through ctx.codegraph.query', async () => {
     const ctx = new Context()
     try {
-      await ctx.plugin(Structgraph)
-      await ctx.plugin(StructgraphSqlite)
-      const outlined = await ctx.structgraph.query({ operation: 'outline', projectRoot: root, file: 'src/a.ts', limit: 10 })
+      await ctx.plugin(Codegraph)
+      await ctx.plugin(CodegraphSqlite)
+      const outlined = await ctx.codegraph.query({ operation: 'outline', projectRoot: root, file: 'src/a.ts', limit: 10 })
       expect(outlined.kind).toBe('outline')
       expect(outlined.file).toBe('src/a.ts')
       expect(outlined.nodes.map(found => found.id)).toEqual(['a:parse', 'a:parseStep', 'a:callerA', 'a:leaf'])
       expect(outlined.total).toBe(4)
-      const located = await ctx.structgraph.query({ operation: 'symbol_at', projectRoot: root, file: 'src/a.ts', line: 5, column: 2 })
+      const located = await ctx.codegraph.query({ operation: 'symbol_at', projectRoot: root, file: 'src/a.ts', line: 5, column: 2 })
       expect(located.kind).toBe('symbol_at')
       expect(located.symbol?.id).toBe('a:parseStep')
       expect(located.ambiguous).toBe(false)

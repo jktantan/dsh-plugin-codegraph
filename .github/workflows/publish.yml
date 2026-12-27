@@ -1,9 +1,14 @@
 name: Publish
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+
+concurrency:
+  # Two tag pushes must never interleave their platform and JS publishes.
+  group: npm-publish
+  cancel-in-progress: false
 
 jobs:
   # The native addon is the whole reason a workspace indexes in seconds instead of minutes, and until
@@ -61,7 +66,7 @@ jobs:
           set -euo pipefail
           dir="crates/indexer-rust/npm/${{ matrix.suffix }}"
           mkdir -p "$dir"
-          cp "crates/indexer-rust/artifacts/structgraph-indexer.${{ matrix.suffix }}.node" "$dir/"
+          cp "crates/indexer-rust/artifacts/codegraph-indexer.${{ matrix.suffix }}.node" "$dir/"
           ls -l "$dir"
 
       - uses: actions/upload-artifact@v4
@@ -72,6 +77,7 @@ jobs:
 
   publish:
     needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       # Required for npm provenance: mints the OIDC token that lets npm attest
@@ -79,6 +85,9 @@ jobs:
       # publish still succeeds, but silently drops the provenance badge.
       id-token: write
       contents: read
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      NPM_CONFIG_PROVENANCE: 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -89,6 +98,21 @@ jobs:
           node-version: 22
           cache: pnpm
           registry-url: https://registry.npmjs.org
+
+      # Publishing is tag-only. The trigger already limits runs to v*.*.* tags;
+      # this check additionally proves the tag names the version in the
+      # manifests, so a typo cannot publish a different version than intended.
+      - name: Verify release tag matches package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="$(node --input-type=commonjs -e "const fs = require('node:fs'); console.log(JSON.parse(fs.readFileSync('packages/bundle/package.json', 'utf8')).version)")"
+          echo "tag=$tag version=$version"
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::tag '$tag' does not match package version '$version' (expected 'v$version')"
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         with:
@@ -117,21 +141,48 @@ jobs:
             fi
           done
 
-      # npm forbids re-using a version, so every version/license invariant must hold before
-      # the first `npm publish`. The same gate runs in ci.yml.
-      - name: Release version and license gate
+      # npm forbids re-using a version, so every invariant must hold before the
+      # first `npm publish`. This includes the CHANGELOG.md entry for this version.
+      - name: Release version, license and changelog gate
         run: node scripts/check-release-versions.mjs --require-binaries
 
-      # Platform packages go first so an npm consumer never sees the main package before its optional
-      # native prerequisites exist. The checkout itself installs them as workspace links, so its
-      # `pnpm install --frozen-lockfile` no longer waits on the registry. A re-run after a partial
-      # publish finds them already present — that is a success, not a failure, which is why the
-      # "already published" message is tolerated here.
+      # The native platform packages resolve as workspace links in the committed
+      # lockfile, so verification runs against the staged binaries before anything
+      # reaches npm. Keep the freshness window open for the packages this release
+      # is about to publish.
+      - run: pnpm install --frozen-lockfile --config.minimumReleaseAge=0
+
+      # Publishing an artifact that does not typecheck or pass its own tests is
+      # not recoverable: npm forbids re-using a version number.
+      #
+      # `verifyDepsBeforeRun` is disabled after the frozen install: pnpm 11 would
+      # otherwise re-check the lockfile before each script and apply the default
+      # minimumReleaseAge policy now, allowing a release to fail mid-verification
+      # on unrelated packages that were just published. The install above has
+      # already verified the lockfile and populated node_modules.
+      - name: Typecheck
+        run: pnpm --config.verifyDepsBeforeRun=false run typecheck
+
+      - name: Test
+        env:
+          CODEGRAPH_REQUIRE_NATIVE: '1'
+        run: pnpm --config.verifyDepsBeforeRun=false test
+
+      - name: Build
+        run: pnpm --config.verifyDepsBeforeRun=false run build
+
+      # The bundle is what users install, so its npm page must render the
+      # project README. Copied at publish time rather than committed, so the
+      # two can never drift apart.
+      - name: Stage bundle README
+        run: cp README.md packages/bundle/README.md
+
+      # Platform packages go first so an npm consumer never sees the main package
+      # before its optional native prerequisites exist. A re-run after a partial
+      # publish finds them already present — that is a success, not a failure,
+      # which is why the "already published" message is tolerated here.
       - name: Publish platform packages
         shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: true
         run: |
           set -uo pipefail
           for pkg in crates/indexer-rust/npm/*/; do
@@ -145,36 +196,9 @@ jobs:
             fi
           done
 
-      # The native platform packages resolve as workspace links in the committed lockfile, so the
-      # checkout does not need a registry round-trip (or lockfile rewrite) before building. Keep the
-      # freshness window open for the JS packages this release is about to publish.
-      - run: pnpm install --frozen-lockfile --config.minimumReleaseAge=0
-
-      # Publishing an artifact that does not typecheck or pass its own tests is
-      # not recoverable: npm forbids re-using a version number.
-      - name: Typecheck
-        run: pnpm run typecheck
-
-      - name: Test
-        env:
-          STRUCTGRAPH_REQUIRE_NATIVE: '1'
-        run: pnpm test
-
-      - name: Build
-        run: pnpm run build
-
-      # The bundle is what users install, so its npm page must render the
-      # project README. Copied at publish time rather than committed, so the
-      # two can never drift apart.
-      - name: Stage bundle README
-        run: cp README.md packages/bundle/README.md
-
       # Walk only `packages/*` (the six JS packages), in dependency order, rewriting every
       # `workspace:^` range into the concrete published version. The native directories are now
       # workspace members too, but they were published individually above; including them here
       # would attempt a second publish of each platform package.
       - name: Publish
-        run: pnpm -r --filter "./packages/*" publish --access public --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: true
+        run: pnpm --config.verifyDepsBeforeRun=false -r --filter "./packages/*" publish --access public --no-git-checks

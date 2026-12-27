@@ -244,7 +244,7 @@ describe('detectWorktree', () => {
   })
 
   it('detects a real linked worktree created with `git worktree add`', async () => {
-    const stage = await mkdtemp(join(tmpdir(), 'dsh-structgraph-worktree-'))
+    const stage = await mkdtemp(join(tmpdir(), 'dsh-codegraph-worktree-'))
     const mainRoot = join(stage, 'main')
     const worktreeRoot = join(stage, 'wt')
     await mkdir(mainRoot, { recursive: true })
@@ -276,7 +276,7 @@ describe('detectWorktree', () => {
   })
 
   it('treats a real non-repository directory as "not a worktree" through the real port', async () => {
-    const notARepo = await mkdtemp(join(tmpdir(), 'dsh-structgraph-no-git-'))
+    const notARepo = await mkdtemp(join(tmpdir(), 'dsh-codegraph-no-git-'))
     const exec = execGit(realPort())
     await expect(exec(['rev-parse', '--show-toplevel'], notARepo)).rejects.toThrow(/exited with code 128/)
     expect(await detectWorktree(notARepo, exec)).toBeUndefined()

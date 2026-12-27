@@ -70,28 +70,28 @@ describe('commandRunHint', () => {
   it('reports a bare command as status', () => {
     recordCommandRun('agent-1', { input: '', text: '已索引：2 文件', ok: true, at: NOW })
     expect(commandRunHint('agent-1', NOW)).toBe(
-      'In this session the user ran /structgraph status and saw: 已索引：2 文件',
+      'In this session the user ran /codegraph status and saw: 已索引：2 文件',
     )
   })
 
   it('carries the subcommand the user actually typed', () => {
     recordCommandRun('agent-1', { input: 'files *report*', text: 'a.ts  typescript  3 声明', ok: true, at: NOW })
     expect(commandRunHint('agent-1', NOW)).toBe(
-      'In this session the user ran /structgraph files *report* and saw: a.ts  typescript  3 声明',
+      'In this session the user ran /codegraph files *report* and saw: a.ts  typescript  3 声明',
     )
   })
 
   it('says a failed command failed', () => {
     recordCommandRun('agent-1', { input: 'index', text: 'Error: boom', ok: false, at: NOW })
     expect(commandRunHint('agent-1', NOW)).toBe(
-      'In this session the user ran /structgraph index and it failed: Error: boom',
+      'In this session the user ran /codegraph index and it failed: Error: boom',
     )
   })
 
   it('keeps only the first line of a multi-line answer', () => {
     recordCommandRun('agent-1', { input: 'files x', text: 'header\nsecond\nthird', ok: true, at: NOW })
     expect(commandRunHint('agent-1', NOW)).toBe(
-      'In this session the user ran /structgraph files x and saw: header',
+      'In this session the user ran /codegraph files x and saw: header',
     )
   })
 

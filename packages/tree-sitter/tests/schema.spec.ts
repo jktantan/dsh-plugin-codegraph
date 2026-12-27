@@ -55,8 +55,8 @@ const SECONDARY_INDEXES = [
 ]
 
 async function tempDatabasePath(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-tree-sitter-schema-'))
-  return join(root, '.structgraph', 'structgraph.db')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-tree-sitter-schema-'))
+  return join(root, '.codegraph', 'codegraph.db')
 }
 
 /** Build just enough distinct rows to exercise the writer's index-size boundaries. */
@@ -181,7 +181,7 @@ describe('writeGraph', () => {
   })
 
   it('lets two runs on one workspace overlap without failing on the status sidecar', async () => {
-    // A session-start build and an explicit `structgraph_index` are allowed to race. The graph itself
+    // A session-start build and an explicit `codegraph_index` are allowed to race. The graph itself
     // stages under a unique name, so the only shared file was `status.json` — and a fixed
     // `status.json.tmp` made the loser's rename fail with ENOENT after the winner moved it, turning a
     // harmless duplicate run into a failed tool call.
@@ -194,7 +194,7 @@ describe('writeGraph', () => {
     expect(results.map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
     const entries = await readdir(dirname(path))
     // Nothing of either run is left staged, and exactly one sidecar remains — whichever finished last.
-    expect(entries.sort()).toEqual(['status.json', 'structgraph.db'])
+    expect(entries.sort()).toEqual(['codegraph.db', 'status.json'])
     const db = new DatabaseSync(path, { readOnly: true })
     try {
       expect(db.prepare('SELECT count(*) AS c FROM nodes').get()).toEqual({ c: 2 })
@@ -210,7 +210,7 @@ describe('writeGraph', () => {
     await expect(writeGraph(path, { files: [FILE], nodes: duplicateNodes, edges: [], unresolved: [], filesMinified: 0, indexedAt: NOW + 1 }))
       .rejects.toThrow()
     const entries = await readdir(dirname(path))
-    expect(entries.sort()).toEqual(['status.json', 'structgraph.db'])
+    expect(entries.sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('defaults legacy optional columns and records test and issue rows', async () => {
@@ -276,7 +276,7 @@ describe('writeGraph lock', () => {
   const input = (indexedAt: number) =>
     ({ files: [FILE], nodes: NODES, edges: EDGES, unresolved: UNRESOLVED, filesMinified: 0, indexedAt })
 
-  /** A temp database path whose `.structgraph` directory already exists, plus that directory. */
+  /** A temp database path whose `.codegraph` directory already exists, plus that directory. */
   async function preparedPath(): Promise<{ path: string; dir: string; lockPath: string }> {
     const path = await tempDatabasePath()
     const dir = dirname(path)
@@ -290,7 +290,7 @@ describe('writeGraph lock', () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '999999')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('treats an empty lock file as a dead holder', async () => {
@@ -298,14 +298,14 @@ describe('writeGraph lock', () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('treats a non-positive pid as a dead holder', async () => {
     const { path, dir, lockPath } = await preparedPath()
     await writeFile(lockPath, '-1')
     await writeGraph(path, input(NOW))
-    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('waits for a live holder instead of stealing its lock', async () => {

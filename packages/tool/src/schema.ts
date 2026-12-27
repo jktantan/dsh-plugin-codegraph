@@ -1,19 +1,19 @@
 /**
- * The `structgraph` tool's model-facing schemas: the parameter spec the model fills in and the
+ * The `codegraph` tool's model-facing schemas: the parameter spec the model fills in and the
  * canonical output union each operation returns.
  *
  * The output is a closed `oneOf` keyed on `operation`, not one loose object with every field
  * optional, so a Code Mode program that switches on `operation` gets exactly the fields that
  * operation produces and nothing it must test for. Members are built from shared field groups
  * because every operation's hand-written member would otherwise duplicate a symbol projection.
- * @module @jktantan/dsh-plugin-structgraph-tool/schema
+ * @module @jktantan/dsh-plugin-codegraph-tool/schema
  */
 
 import type { InferArgs, InferValue } from '@deepseek-ai/dsh-tools'
 
 /**
-* Operations the primary `structgraph` tool accepts. Fifteen map to a seam query (including
- * `overview`, `review` and `explain`); `explore` and `context` compose. `index` is deliberately absent: it runs through the dedicated `structgraph_index` tool, which
+* Operations the primary `codegraph` tool accepts. Fifteen map to a seam query (including
+ * `overview`, `review` and `explain`); `explore` and `context` compose. `index` is deliberately absent: it runs through the dedicated `codegraph_index` tool, which
  * carries its own (much larger) timeout budget instead of this tool's query-sized one.
  */
 const QUERY_OPERATIONS = [
@@ -39,10 +39,10 @@ const QUERY_OPERATIONS = [
 ] as const
 
 /** Every operation the tool family exposes, across both the query tool and the dedicated index tool. */
-export const STRUCTGRAPH_OPERATIONS = [...QUERY_OPERATIONS, 'index'] as const
+export const CODEGRAPH_OPERATIONS = [...QUERY_OPERATIONS, 'index'] as const
 
 /** One operation name. */
-export type StructgraphToolOperation = (typeof STRUCTGRAPH_OPERATIONS)[number]
+export type CodegraphToolOperation = (typeof CODEGRAPH_OPERATIONS)[number]
 
 /** The model-facing projection of one declaration. */
 const SYMBOL = {
@@ -485,7 +485,7 @@ const OVERVIEW_TESTS = {
  * @param properties - the fields this operation returns beyond the shared two.
  * @returns the member's value schema.
  */
-function member<const O extends StructgraphToolOperation, const P extends Record<string, unknown>>(
+function member<const O extends CodegraphToolOperation, const P extends Record<string, unknown>>(
   operation: O,
   properties: P,
 ) {
@@ -800,25 +800,25 @@ const INDEX_OUTPUT_MEMBERS = [
     }),
 ] as const
 
-/** The canonical value every query `structgraph` call returns, discriminated by `operation`. */
-export const STRUCTGRAPH_QUERY_OUTPUT_SCHEMA = { oneOf: QUERY_OUTPUT_MEMBERS } as const
+/** The canonical value every query `codegraph` call returns, discriminated by `operation`. */
+export const CODEGRAPH_QUERY_OUTPUT_SCHEMA = { oneOf: QUERY_OUTPUT_MEMBERS } as const
 
-/** The canonical value `structgraph_index` returns: a started job, or the finished run's report. */
-export const STRUCTGRAPH_INDEX_OUTPUT_SCHEMA = { oneOf: INDEX_OUTPUT_MEMBERS } as const
+/** The canonical value `codegraph_index` returns: a started job, or the finished run's report. */
+export const CODEGRAPH_INDEX_OUTPUT_SCHEMA = { oneOf: INDEX_OUTPUT_MEMBERS } as const
 
 /**
  * The full tool-family value union. Kept as a public export for callers and renderers that handle both
  * tools; each registered tool carries only its own half so the model is not shown the other's types.
  */
-export const STRUCTGRAPH_OUTPUT_SCHEMA = { oneOf: [...QUERY_OUTPUT_MEMBERS, ...INDEX_OUTPUT_MEMBERS] } as const
+export const CODEGRAPH_OUTPUT_SCHEMA = { oneOf: [...QUERY_OUTPUT_MEMBERS, ...INDEX_OUTPUT_MEMBERS] } as const
 
 /** The parameters the model fills in. Which ones apply depends on `operation`. */
-export const STRUCTGRAPH_PARAMETERS = {
+export const CODEGRAPH_PARAMETERS = {
   operation: {
     type: 'string',
     required: true,
     enum: [...QUERY_OPERATIONS],
-    description: 'Operation to run; use structgraph_index to build or refresh the index.',
+    description: 'Operation to run; use codegraph_index to build or refresh the index.',
   },
   symbol: {
     type: 'string',
@@ -882,32 +882,32 @@ export const STRUCTGRAPH_PARAMETERS = {
 } as const
 
 /**
- * The parameters the dedicated `structgraph_index` tool takes: only the project to (re)index. It
+ * The parameters the dedicated `codegraph_index` tool takes: only the project to (re)index. It
  * needs no `operation` — building the index is the only thing this tool does — and none of the
  * query-side fields (`symbol`, `query`, `limit`, …), which an index run has no use for.
  */
-export const STRUCTGRAPH_INDEX_PARAMETERS = {
+export const CODEGRAPH_INDEX_PARAMETERS = {
   project_path: {
     type: 'string',
     description: 'Absolute path of the project to index; defaults to the workspace.',
   },
 } as const
 
-/** The canonical value, inferred from {@link STRUCTGRAPH_OUTPUT_SCHEMA} so the two cannot drift. */
-export type StructgraphToolValue = InferValue<typeof STRUCTGRAPH_OUTPUT_SCHEMA>
+/** The canonical value, inferred from {@link CODEGRAPH_OUTPUT_SCHEMA} so the two cannot drift. */
+export type CodegraphToolValue = InferValue<typeof CODEGRAPH_OUTPUT_SCHEMA>
 
-/** The canonical value of the query tool, inferred from {@link STRUCTGRAPH_QUERY_OUTPUT_SCHEMA}. */
-export type StructgraphQueryValue = InferValue<typeof STRUCTGRAPH_QUERY_OUTPUT_SCHEMA>
+/** The canonical value of the query tool, inferred from {@link CODEGRAPH_QUERY_OUTPUT_SCHEMA}. */
+export type CodegraphQueryValue = InferValue<typeof CODEGRAPH_QUERY_OUTPUT_SCHEMA>
 
-/** The canonical value of the index tool, inferred from {@link STRUCTGRAPH_INDEX_OUTPUT_SCHEMA}. */
-export type StructgraphIndexValue = InferValue<typeof STRUCTGRAPH_INDEX_OUTPUT_SCHEMA>
+/** The canonical value of the index tool, inferred from {@link CODEGRAPH_INDEX_OUTPUT_SCHEMA}. */
+export type CodegraphIndexValue = InferValue<typeof CODEGRAPH_INDEX_OUTPUT_SCHEMA>
 
-/** The validated arguments, inferred from {@link STRUCTGRAPH_PARAMETERS}. */
-export type StructgraphToolArgs = InferArgs<typeof STRUCTGRAPH_PARAMETERS>
+/** The validated arguments, inferred from {@link CODEGRAPH_PARAMETERS}. */
+export type CodegraphToolArgs = InferArgs<typeof CODEGRAPH_PARAMETERS>
 
-/** The validated arguments, inferred from {@link STRUCTGRAPH_INDEX_PARAMETERS}. */
-export type StructgraphIndexToolArgs = InferArgs<typeof STRUCTGRAPH_INDEX_PARAMETERS>
+/** The validated arguments, inferred from {@link CODEGRAPH_INDEX_PARAMETERS}. */
+export type CodegraphIndexToolArgs = InferArgs<typeof CODEGRAPH_INDEX_PARAMETERS>
 
 /** The canonical value for one operation. */
-export type StructgraphValueFor<O extends StructgraphToolOperation> =
-  Extract<StructgraphToolValue, { operation: O }>
+export type CodegraphValueFor<O extends CodegraphToolOperation> =
+  Extract<CodegraphToolValue, { operation: O }>

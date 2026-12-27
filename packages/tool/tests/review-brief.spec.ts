@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { applyReviewBrief, type ReviewValue } from '../src/review-brief.ts'
-import { renderStructgraph } from '../src/render.ts'
+import { renderCodegraph } from '../src/render.ts'
 
 function sym(name: string, overrides: Record<string, unknown> = {}) {
   return {
@@ -112,11 +112,11 @@ describe('review brief', () => {
     expect(exceeded.brief).toBe(true)
     expect(exceeded.brief_budget_exceeded).toBe(true)
     expect(exceeded.files.map((file) => file.path)).toEqual(['src/a.ts', 'src/b.ts'])
-    expect(renderStructgraph(exceeded)).toContain('Review brief budget exceeded:')
+    expect(renderCodegraph(exceeded)).toContain('Review brief budget exceeded:')
     const baseOnly = { ...exceeded } as ReviewValue & { brief_budget_exceeded?: boolean }
     delete baseOnly.brief_budget_exceeded
     const tight = applyReviewBrief(original, {
-      renderChars: renderStructgraph(baseOnly).length,
+      renderChars: renderCodegraph(baseOnly).length,
       jsonChars: JSON.stringify(baseOnly).length,
     })
     expect(tight.brief).toBe(true)
@@ -140,7 +140,7 @@ describe('review brief', () => {
     expect(tight.symbols_truncated).toBe(true)
     expect(tight.production_count).toBe(0)
     expect(tight.test_count).toBe(0)
-    const tightText = renderStructgraph(tight)
+    const tightText = renderCodegraph(tight)
     expect(tightText).toContain('Review brief:')
     expect(tightText).toContain('4 hunks exist but are omitted from this brief')
     expect(tightText).toContain('Direct production callers: 3 exist but are omitted from this brief')
@@ -199,11 +199,11 @@ describe('review brief', () => {
       symbols_total: 23,
       symbols_truncated: false,
     })
-    expect(renderStructgraph(original).length).toBeGreaterThan(15000)
+    expect(renderCodegraph(original).length).toBeGreaterThan(15000)
     const brief = applyReviewBrief(original, { renderChars: 15000, jsonChars: 20000 })
     expect(brief.brief).toBe(true)
     expect(brief.brief_budget_exceeded).toBeUndefined()
-    expect(renderStructgraph(brief).length).toBeLessThanOrEqual(15000)
+    expect(renderCodegraph(brief).length).toBeLessThanOrEqual(15000)
     expect(JSON.stringify(brief).length).toBeLessThanOrEqual(20000)
     expect(brief.files.map((file) => file.symbols.length)).toEqual([2, 2])
     expect(brief.files[0]).toMatchObject({ symbols_total: 20, symbols_truncated: true, spans_total: 8, spans_truncated: true })
@@ -229,7 +229,7 @@ describe('review brief', () => {
     expect(brief.untracked_truncated).toBe(true)
     expect(brief.symbols_total).toBe(23)
     expect(brief.symbols_truncated).toBe(true)
-    const rendered = renderStructgraph(brief)
+    const rendered = renderCodegraph(brief)
     expect(rendered).toContain('Review brief:')
     expect(rendered).toContain('hunk source truncated to the brief budget')
     expect(rendered).toContain('hunk source omitted from this brief')
@@ -266,7 +266,7 @@ describe('review brief', () => {
       symbols_truncated: false,
     })
     const brief = applyReviewBrief(original, {
-      renderChars: renderStructgraph(original).length - 1,
+      renderChars: renderCodegraph(original).length - 1,
       jsonChars: JSON.stringify(original).length - 1,
     })
     expect(brief.brief).toBe(true)
@@ -319,13 +319,13 @@ describe('review brief', () => {
     expect(brief.hunks[0].source_omitted).toBe('brief')
     expect(brief.symbols_truncated).toBe(false)
     expect(brief.hunks_truncated).toBe(false)
-    expect(renderStructgraph(brief)).toContain('hunk source omitted from this brief')
+    expect(renderCodegraph(brief)).toContain('hunk source omitted from this brief')
   })
 
   it('omits symbol lists when symbolsPerFile is zero', () => {
     const original = review()
     const brief = applyReviewBrief(original, {
-      renderChars: renderStructgraph(original).length - 1,
+      renderChars: renderCodegraph(original).length - 1,
       jsonChars: JSON.stringify(original).length - 1,
     }, { symbolsPerFile: 0 })
     expect(brief.brief).toBe(true)
@@ -333,7 +333,7 @@ describe('review brief', () => {
     expect(brief.files[0].symbols_total).toBe(3)
     expect(brief.files[0].symbols_truncated).toBe(true)
     expect(brief.symbols_truncated).toBe(true)
-    expect(renderStructgraph(brief)).toContain('3 intersecting declarations omitted from this brief')
+    expect(renderCodegraph(brief)).toContain('3 intersecting declarations omitted from this brief')
   })
 
   it('uses the reported lists when fallback totals are unknown', () => {
@@ -369,7 +369,7 @@ describe('review brief', () => {
     expect(brief.untracked_truncated).toBe(false)
     expect(brief.files[0].symbols).toHaveLength(2)
     expect(brief.files[0].symbols_truncated).toBe(true)
-    expect(renderStructgraph(brief)).toContain('Untracked files: unknown (git could not be queried).')
+    expect(renderCodegraph(brief)).toContain('Untracked files: unknown (git could not be queried).')
   })
 
   it('briefs a changed fallback without tests and keeps every skipped and untracked summary', () => {
@@ -413,7 +413,7 @@ describe('review brief', () => {
     expect(brief.untracked).toHaveLength(5)
     expect(brief.untracked_truncated).toBe(true)
     expect(brief.symbols_truncated).toBe(true)
-    const rendered = renderStructgraph(brief)
+    const rendered = renderCodegraph(brief)
     expect(rendered).toContain('Review fallback (no_hunks):')
     expect(rendered).toContain('Review brief:')
     expect(rendered).toContain('Changed files from git diff:')

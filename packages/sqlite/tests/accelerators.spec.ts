@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 async function newRoot(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-accelerators-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-accelerators-'))
   roots.push(root)
   return root
 }
@@ -224,7 +224,7 @@ function names(snapshot: Snapshot, label: string): string[] {
 describe('large-graph query accelerators', () => {
   it('indexes ASCII substrings, aggregates and unresolved scopes with results identical to scans', async () => {
     const root = await newRoot()
-    const databasePath = join(root, '.structgraph', 'structgraph.db')
+    const databasePath = join(root, '.codegraph', 'codegraph.db')
     const input = makeInput()
     await writeGraph(databasePath, input)
     const raw = new DatabaseSync(databasePath, { readOnly: true })

@@ -73,7 +73,7 @@ describe('walkAndExtract', () => {
 
   it('names the build and working-copy directories in the default exclude list', () => {
     // A default nobody asserts is a default that can be dropped by an unrelated edit.
-    for (const name of ['node_modules', 'dist', 'build', 'coverage', '.git', '.structgraph', 'target', '.scratch', 'vendor']) {
+    for (const name of ['node_modules', 'dist', 'build', 'coverage', '.git', '.codegraph', 'target', '.scratch', 'vendor']) {
       expect(DEFAULT_EXCLUDE).toContain(name)
     }
   })

@@ -1,14 +1,14 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph-tool",
+  "name": "@jktantan/dsh-plugin-codegraph-tool",
   "version": "0.6.5",
-  "description": "Model-facing structgraph tools for DeepSeek Harness — a read-only structgraph tool with ten structural query operations plus a structgraph_index tool that builds or refreshes the index on its own timeout budget",
+  "description": "Model-facing codegraph tools for DeepSeek Harness — a read-only codegraph tool with ten structural query operations plus a codegraph_index tool that builds or refreshes the index on its own timeout budget",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "cordis",
     "cordis-plugin",
-    "structgraph",
+    "codegraph",
     "code-graph",
     "call-graph",
     "code-intelligence",
@@ -20,11 +20,11 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",
     "directory": "packages/tool"
   },
-  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
-  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-codegraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
   "type": "module",
   "engines": {
     "dsh": "^0.4.0-rc.1"
@@ -54,7 +54,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.21.0",
-    "@jktantan/dsh-plugin-structgraph-service": "workspace:^"
+    "@jktantan/dsh-plugin-codegraph-service": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.3.0",
@@ -72,7 +72,7 @@
     "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
     "@deepseek-ai/dsh-timeout": "0.4.0-rc.1",
     "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
-    "@jktantan/dsh-plugin-structgraph-sqlite": "workspace:^",
-    "@jktantan/dsh-plugin-structgraph-tree-sitter": "workspace:^"
+    "@jktantan/dsh-plugin-codegraph-sqlite": "workspace:^",
+    "@jktantan/dsh-plugin-codegraph-tree-sitter": "workspace:^"
   }
 }

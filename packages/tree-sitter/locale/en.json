@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Structgraph Tree-sitter Indexer",
+    "title": "Codegraph Tree-sitter Indexer",
     "description": "Builds and refreshes code graphs with web-tree-sitter and optional Rust acceleration, keeping indexes current as workspaces change."
   }
 }

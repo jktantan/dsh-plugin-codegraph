@@ -11,7 +11,7 @@ afterEach(async () => {
 })
 
 async function workspace(files: Record<string, string> = {}): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-hint-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-hint-'))
   roots.push(root)
   for (const [path, text] of Object.entries(files)) {
     await mkdir(join(root, path, '..'), { recursive: true })
@@ -46,7 +46,7 @@ const WATCH = {
 
 describe('readIndexStatus', () => {
   it('reads a well-formed summary', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
     expect(readIndexStatus(root)).toEqual(STATUS)
   })
 
@@ -56,44 +56,44 @@ describe('readIndexStatus', () => {
   })
 
   it('answers undefined when the file is not JSON', async () => {
-    const root = await workspace({ '.structgraph/status.json': 'not json' })
+    const root = await workspace({ '.codegraph/status.json': 'not json' })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('answers undefined when the parsed value is JSON null', async () => {
-    const root = await workspace({ '.structgraph/status.json': 'null' })
+    const root = await workspace({ '.codegraph/status.json': 'null' })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('answers undefined for a JSON primitive', async () => {
-    const root = await workspace({ '.structgraph/status.json': '42' })
+    const root = await workspace({ '.codegraph/status.json': '42' })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('answers undefined when the value is an array carrying none of the fields', async () => {
-    const root = await workspace({ '.structgraph/status.json': '[1,2,3]' })
+    const root = await workspace({ '.codegraph/status.json': '[1,2,3]' })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('answers undefined when a field is missing', async () => {
     const partial = { ...STATUS } as Record<string, unknown>
     delete partial['unresolvedLikelyInternalCount']
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(partial) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(partial) })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('answers undefined when a field carries the wrong type', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...STATUS, filesIndexed: '337' }) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...STATUS, filesIndexed: '337' }) })
     expect(readIndexStatus(root)).toBeUndefined()
   })
 
   it('reads a validated engine block beside the summary', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...STATUS, engine: ENGINE }) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...STATUS, engine: ENGINE }) })
     expect(readIndexStatus(root)).toEqual({ ...STATUS, engine: ENGINE })
   })
 
   it('keeps the legacy summary shape when the engine block is absent', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
     expect(readIndexStatus(root)).not.toHaveProperty('engine')
   })
 
@@ -107,7 +107,7 @@ describe('readIndexStatus', () => {
     ['a non-numeric fallback count', { ...ENGINE, fallback: { ...ENGINE.fallback, declined: '2' } }],
   ])('drops a malformed engine block carrying %s but keeps the summary', async (_label, engine) => {
     for (const raw of [engine, null, 'auto']) {
-      const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...STATUS, engine: raw }) })
+      const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...STATUS, engine: raw }) })
       expect(readIndexStatus(root)).toEqual(STATUS)
       expect(readIndexStatus(root)).not.toHaveProperty('engine')
     }
@@ -123,22 +123,22 @@ describe('formatIndexedAt', () => {
 describe('indexStatusHint', () => {
   it('names the workspace it cannot see when the session has none', () => {
     expect(indexStatusHint(undefined)).toBe(
-      'This session has no workspace bound, so structgraph needs an explicit project_path on every call.',
+      'This session has no workspace bound, so codegraph needs an explicit project_path on every call.',
     )
   })
 
   it('reports only stable availability from the summary', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
     expect(indexStatusHint(root)).toBe(
-      `A code graph is available for ${root}. Call structgraph status for counts, freshness and engine details.`,
+      `A code graph is available for ${root}. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
   it('keeps the prompt text unchanged when only counts, age or engine usage change', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
     const before = indexStatusHint(root)
     await writeFile(
-      join(root, '.structgraph/status.json'),
+      join(root, '.codegraph/status.json'),
       JSON.stringify({ ...STATUS, indexedAt: STATUS.indexedAt + 60_000, nodeCount: 9, edgeCount: 10, filesMinified: 0, engine: ENGINE }),
     )
     expect(indexStatusHint(root)).toBe(before)
@@ -147,16 +147,16 @@ describe('indexStatusHint', () => {
   })
 
   it('uses the same availability sentence for an index without a summary', async () => {
-    const withGraph = await workspace({ '.structgraph/structgraph.db': '' })
+    const withGraph = await workspace({ '.codegraph/codegraph.db': '' })
     expect(indexStatusHint(withGraph)).toBe(
-      `A code graph is available for ${withGraph}. Call structgraph status for counts, freshness and engine details.`,
+      `A code graph is available for ${withGraph}. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
   it('says so plainly when nothing has been indexed', async () => {
     const empty = await workspace()
     expect(indexStatusHint(empty)).toBe(
-      `No code graph exists for ${empty} yet. Call structgraph_index once to build one; queries fail until then.`,
+      `No code graph exists for ${empty} yet. Call codegraph_index once to build one; queries fail until then.`,
     )
   })
 
@@ -164,8 +164,8 @@ describe('indexStatusHint', () => {
     // "The graph exists" and "nothing refreshes it" are both facts about this workspace; a prompt
     // line that dropped either half would mislead about the graph or about the editing loop.
     const root = await workspace({
-      '.structgraph/status.json': JSON.stringify({ ...STATUS, filesMinified: 0 }),
-      '.structgraph/watch-state.json': JSON.stringify(WATCH),
+      '.codegraph/status.json': JSON.stringify({ ...STATUS, filesMinified: 0 }),
+      '.codegraph/watch-state.json': JSON.stringify(WATCH),
     })
     const hint = indexStatusHint(root)
     expect(hint).toContain(`A code graph is available for ${root}.`)
@@ -176,7 +176,7 @@ describe('indexStatusHint', () => {
 
 describe('readWatchState', () => {
   it('reads a recorded degradation', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify(WATCH) })
+    const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify(WATCH) })
     expect(readWatchState(root)).toEqual(WATCH)
   })
 
@@ -185,33 +185,33 @@ describe('readWatchState', () => {
   })
 
   it('answers undefined when the file is not JSON', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': 'not json' })
+    const root = await workspace({ '.codegraph/watch-state.json': 'not json' })
     expect(readWatchState(root)).toBeUndefined()
   })
 
   it('answers undefined for a JSON null or primitive', async () => {
     for (const raw of ['null', '42']) {
-      const root = await workspace({ '.structgraph/watch-state.json': raw })
+      const root = await workspace({ '.codegraph/watch-state.json': raw })
       expect(readWatchState(root)).toBeUndefined()
     }
   })
 
   it('answers undefined without a boolean `watching`', async () => {
     for (const raw of [{ at: 1 }, { watching: 'no', at: 1 }]) {
-      const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify(raw) })
+      const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify(raw) })
       expect(readWatchState(root)).toBeUndefined()
     }
   })
 
   it('answers undefined without a numeric `at`', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify({ watching: false, at: '1' }) })
+    const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify({ watching: false, at: '1' }) })
     expect(readWatchState(root)).toBeUndefined()
   })
 
   it('keeps the boolean half when the recorded code is not text', async () => {
     // A record this reader cannot fully trust still carries the fact that matters: watching is off.
     const root = await workspace({
-      '.structgraph/watch-state.json': JSON.stringify({ watching: false, code: 7, at: 1 }),
+      '.codegraph/watch-state.json': JSON.stringify({ watching: false, code: 7, at: 1 }),
     })
     expect(readWatchState(root)).toEqual({ watching: false, at: 1 })
   })
@@ -219,7 +219,7 @@ describe('readWatchState', () => {
 
 describe('watchStateHint', () => {
   it('says nothing while watching is running', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify({ watching: true, at: 1 }) })
+    const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify({ watching: true, at: 1 }) })
     expect(watchStateHint(root)).toBe('')
   })
 
@@ -228,15 +228,15 @@ describe('watchStateHint', () => {
   })
 
   it('quotes the reason code the watcher recorded', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify(WATCH) })
+    const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify(WATCH) })
     expect(watchStateHint(root)).toBe(
       `Live rebuilding is NOT running for ${root}: watching stopped, so edits will not refresh the `
-      + 'graph on their own — run structgraph_index after changes. Reasons code: WATCH_COST_EXCEEDED.',
+      + 'graph on their own — run codegraph_index after changes. Reasons code: WATCH_COST_EXCEEDED.',
     )
   })
 
   it('still reports the degradation when the record carries no code', async () => {
-    const root = await workspace({ '.structgraph/watch-state.json': JSON.stringify({ watching: false, at: 1 }) })
+    const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify({ watching: false, at: 1 }) })
     expect(watchStateHint(root)).toContain('Live rebuilding is NOT running')
     expect(watchStateHint(root)).not.toContain('Reasons code')
   })

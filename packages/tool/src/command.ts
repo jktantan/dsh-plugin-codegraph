@@ -1,25 +1,25 @@
 /**
- * The human `/structgraph` slash command.
+ * The human `/codegraph` slash command.
  *
  * The model-facing tools answer the same questions, but a person at the composer should not have to
  * spend a model turn asking "is this workspace indexed?". This command runs directly against
- * `ctx.structgraph` in the UI's command plane: nothing it returns becomes a model message or a token.
+ * `ctx.codegraph` in the UI's command plane: nothing it returns becomes a model message or a token.
  *
  * Registered through conditional injection (`ctx.inject(['commands'], …)`) for the same reason the
  * panel routes are: the command registry is a host composition choice, and its absence must not hide
  * the tools this plugin also registers. `@deepseek-ai/dsh-commands` is deliberately not imported —
  * the service may be absent, so its public shape is mirrored structurally here.
- * @module @jktantan/dsh-plugin-structgraph-tool/command
+ * @module @jktantan/dsh-plugin-codegraph-tool/command
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { StructgraphStatusResult } from '@jktantan/dsh-plugin-structgraph-service'
+import type { CodegraphStatusResult } from '@jktantan/dsh-plugin-codegraph-service'
 import { engineUsageText, engineValue } from './engine-usage.ts'
 import { formatIndexedAt, readIndexFailureFile, readIndexStatus, sessionIdOf, workspaceOf } from './status-hint.ts'
 import { recordCommandRun } from './command-log.ts'
 
 /** Command name, without the leading slash. */
-export const COMMAND_NAME = 'structgraph'
+export const COMMAND_NAME = 'codegraph'
 
 /** One-line discovery copy the UI shows in its command list. */
 export const COMMAND_DESCRIPTION = '查看或重建当前会话工作区的代码图谱索引'
@@ -48,7 +48,7 @@ function commandDefinitionId(value: string): CommandDefinitionId {
 }
 
 /** Stable identity, independent of the display name or the UI's per-run id. */
-export const COMMAND_DEFINITION_ID = commandDefinitionId('@jktantan/dsh-plugin-structgraph/command/structgraph')
+export const COMMAND_DEFINITION_ID = commandDefinitionId('@jktantan/dsh-plugin-codegraph/command/codegraph')
 
 /** What a handler settles with; mirrors the registry's `success | error` result. */
 export type CommandResult =
@@ -100,8 +100,8 @@ export interface CommandRegistry {
 }
 
 /**
- * Register the `/structgraph` command when the host composition provides a command registry.
- * @param ctx - the plugin context (must carry `structgraph`; `commands` is optional).
+ * Register the `/codegraph` command when the host composition provides a command registry.
+ * @param ctx - the plugin context (must carry `codegraph`; `commands` is optional).
  */
 export function registerCommands(ctx: Context): void {
   try {
@@ -115,11 +115,11 @@ export function registerCommands(ctx: Context): void {
           input: { hint: COMMAND_INPUT_HINT },
           handler: invocation => runCommand(ctx, invocation),
         }),
-        'structgraph: slash command',
+        'codegraph: slash command',
       )
     })
   } catch (error) {
-    console.warn('[structgraph] commands service unavailable; /structgraph is not registered:', error)
+    console.warn('[codegraph] commands service unavailable; /codegraph is not registered:', error)
   }
 }
 
@@ -129,7 +129,7 @@ export function registerCommands(ctx: Context): void {
  * A handler that throws makes the registry settle the command as an error from the thrown value
  * instead of from a result, so every expected failure is returned as `kind: 'error'` here; only a
  * defect escapes, and it still surfaces as the command's error.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param invocation - the accepted command line and its context.
  * @returns the settled result.
  */
@@ -151,7 +151,7 @@ async function runCommand(ctx: Context, invocation: CommandInvocation): Promise<
 
 /**
  * Execute one parsed invocation, without recording it.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param invocation - the accepted command line and its context.
  * @returns the settled result.
  */
@@ -161,7 +161,7 @@ async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Pro
     return { kind: 'error', text: '这个命令需要会话工作区：请在一个绑定了工作区的会话里运行' }
   }
   const trimmed = invocation.rawInput.trim()
-  // The registry keeps the separator whitespace in `rawInput`, so a bare `/structgraph` arrives as an
+  // The registry keeps the separator whitespace in `rawInput`, so a bare `/codegraph` arrives as an
   // empty string (or spaces) and must still mean `status`.
   const [subcommand = 'status', ...rest] = trimmed === '' ? [] : trimmed.split(/\s+/u)
   try {
@@ -184,10 +184,10 @@ async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Pro
  * Report the workspace's index at a glance, including why the last build failed when it did.
  *
  * `available` is asked first so "no index yet" is a helpful answer rather than the seam's
- * `STRUCTGRAPH_UNAVAILABLE` failure — the same distinction the `status` tool operation makes. The
+ * `CODEGRAPH_UNAVAILABLE` failure — the same distinction the `status` tool operation makes. The
  * failure sidecar is read beside it: the reason an index is missing is most valuable exactly when no
  * store can answer, and "the newest rebuild broke" is its own state even when a graph exists.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param root - the session workspace root.
  * @param signal - stops the check and the query.
  * @returns one status line, or how to build the missing index.
@@ -197,10 +197,10 @@ async function statusCommand(ctx: Context, root: string, signal?: AbortSignal): 
   const lastFailure = failure === undefined
     ? ''
     : `\n上次索引尝试（${failure.source}）失败：${failure.message}。可以跑 /${COMMAND_NAME} index 重试。`
-  if (!(await ctx.structgraph.available(root, signal))) {
+  if (!(await ctx.codegraph.available(root, signal))) {
     return { kind: 'success', text: `这个工作区还没有索引：${root}。先跑 /${COMMAND_NAME} index${lastFailure}` }
   }
-  const result = await ctx.structgraph.query({ operation: 'status', projectRoot: root }, signal)
+  const result = await ctx.codegraph.query({ operation: 'status', projectRoot: root }, signal)
   const engine = readIndexStatus(root)?.engine
   const engineLine = engine === undefined ? '' : `\n${engineUsageText(engineValue(engine), 'zh')}`
   return { kind: 'success', text: `${statusLine(result)}${engineLine}${lastFailure}` }
@@ -211,7 +211,7 @@ async function statusCommand(ctx: Context, root: string, signal?: AbortSignal): 
  * @param result - the seam's status answer.
  * @returns the rendered line.
  */
-function statusLine(result: StructgraphStatusResult): string {
+function statusLine(result: CodegraphStatusResult): string {
   const built = result.indexedAt === null ? '尚未记录索引时间' : formatIndexedAt(result.indexedAt)
   return `已索引：${result.fileCount} 文件 / ${result.nodeCount} 声明 / ${result.edgeCount} 关系（${built}）`
 }
@@ -221,20 +221,20 @@ function statusLine(result: StructgraphStatusResult): string {
  *
  * Unlike the model-facing tool this never moves to a background job: a human ran a command and is
  * waiting for its answer, and the command plane has no `job_output` equivalent to read later.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param root - the session workspace root.
  * @param signal - stops the run.
  * @returns the completed run's summary line.
  */
 async function indexCommand(ctx: Context, root: string, signal?: AbortSignal): Promise<CommandResult> {
-  const report = await ctx.structgraph.index(root, signal)
+  const report = await ctx.codegraph.index(root, signal)
   const engine = report.engine === undefined ? '' : `\n${engineUsageText(engineValue(report.engine), 'zh')}`
   return { kind: 'success', text: `已重建：${report.filesIndexed} 文件 / ${report.nodeCount} 符号${engine}` }
 }
 
 /**
  * List indexed files matching a pattern, capped at one screenful.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param root - the session workspace root.
  * @param pattern - the caller's pattern; may be a substring or glob, as the store defines it.
  * @param signal - stops the query.
@@ -247,7 +247,7 @@ async function filesCommand(
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   if (pattern === '') return { kind: 'error', text: `files 需要一个 pattern。${COMMAND_USAGE}` }
-  const result = await ctx.structgraph.query(
+  const result = await ctx.codegraph.query(
     { operation: 'files', projectRoot: root, pattern, limit: MAX_COMMAND_FILES },
     signal,
   )

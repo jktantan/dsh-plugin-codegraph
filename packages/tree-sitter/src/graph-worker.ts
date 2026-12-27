@@ -3,12 +3,12 @@
  * synchronous CPU/disk work; on a large repository they used to freeze the host's event loop for
  * seconds after every watcher refresh. This worker owns that work for one job at a time, while the
  * main thread keeps answering status and searches for other workspaces.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/graph-worker
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/graph-worker
  */
 
 import { Worker } from 'node:worker_threads'
-import { rootGate } from '@jktantan/dsh-plugin-structgraph-service'
-import type { IndexEngineUsage, StructgraphFileIssue } from '@jktantan/dsh-plugin-structgraph-service'
+import { rootGate } from '@jktantan/dsh-plugin-codegraph-service'
+import type { IndexEngineUsage, CodegraphFileIssue } from '@jktantan/dsh-plugin-codegraph-service'
 import { resolveWorkspace } from './resolve.ts'
 import type { ExtractedFile } from './resolve.ts'
 import { writeGraph } from './schema.ts'
@@ -25,7 +25,7 @@ export interface GraphBuildJob {
   readonly indexedAt: number
   readonly filesMinified: number
   readonly engine: IndexEngineUsage
-  readonly issues: readonly StructgraphFileIssue[]
+  readonly issues: readonly CodegraphFileIssue[]
   /** Raw Java, MyBatis XML and SQL sources for the optional data layer. */
   readonly auxiliarySources?: readonly MyBatisSource[]
   /** SQL source routing rules shared by every MyBatis extraction phase. */

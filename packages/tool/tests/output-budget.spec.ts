@@ -5,8 +5,8 @@ import {
   OUTPUT_BUDGET_RENDER_CHARS,
   type OutputBudgetLimits,
 } from '../src/output-budget.ts'
-import { renderStructgraph } from '../src/render.ts'
-import type { StructgraphQueryValue } from '../src/schema.ts'
+import { renderCodegraph } from '../src/render.ts'
+import type { CodegraphQueryValue } from '../src/schema.ts'
 
 type Any = Record<string, any>
 
@@ -14,7 +14,7 @@ const TIGHT: OutputBudgetLimits = { renderChars: 1, jsonChars: 1 }
 const LONG = 'x'.repeat(80)
 
 function apply(value: Any, limits: OutputBudgetLimits = TIGHT): Any {
-  return applyOutputBudget(value as unknown as StructgraphQueryValue, limits) as Any
+  return applyOutputBudget(value as unknown as CodegraphQueryValue, limits) as Any
 }
 
 function sym(name: string, overrides: Any = {}) {
@@ -296,7 +296,7 @@ describe('output budget', () => {
       expect(result.budget_reason, operation).toBe('both')
       expect(result.budget_omitted, operation).toEqual(omitted)
       expect(result.budget_exceeded, operation).toBe(true)
-      const text = renderStructgraph(result as unknown as StructgraphQueryValue)
+      const text = renderCodegraph(result as unknown as CodegraphQueryValue)
       expect(text, operation).toContain('Output budget (both):')
       expect(text, operation).toContain('Trimmed: ' + omitted.join(', ') + '.')
       expect(text, operation).toContain('Budget exceeded:')
@@ -309,26 +309,26 @@ describe('output budget', () => {
     expect(renderOnly.budget_reason).toBe('render')
     expect(renderOnly.budget_omitted).toEqual(['signatures'])
     expect(renderOnly.budget_exceeded).toBe(true)
-    expect(renderStructgraph(renderOnly as unknown as StructgraphQueryValue)).toContain('Output budget (render):')
+    expect(renderCodegraph(renderOnly as unknown as CodegraphQueryValue)).toContain('Output budget (render):')
 
     const jsonOnly = apply(single, { renderChars: 1_000_000, jsonChars: 10 })
     expect(jsonOnly.budget_reason).toBe('json')
     expect(jsonOnly.budget_exceeded).toBe(true)
-    expect(renderStructgraph(jsonOnly as unknown as StructgraphQueryValue)).toContain('Output budget (json):')
+    expect(renderCodegraph(jsonOnly as unknown as CodegraphQueryValue)).toContain('Output budget (json):')
 
     const bare = { ...searchValue(1), symbols: [sym('only')] }
     const renderNoList = apply(bare, { renderChars: 10, jsonChars: 1_000_000 })
     expect(renderNoList.budget_omitted).toEqual([])
-    expect(renderStructgraph(renderNoList as unknown as StructgraphQueryValue)).not.toContain('Trimmed: ')
+    expect(renderCodegraph(renderNoList as unknown as CodegraphQueryValue)).not.toContain('Trimmed: ')
 
     const noReason = { ...bare, truncated_by: 'budget' }
-    const noReasonText = renderStructgraph(noReason as unknown as StructgraphQueryValue)
+    const noReasonText = renderCodegraph(noReason as unknown as CodegraphQueryValue)
     expect(noReasonText).toContain('Output budget (both):')
     expect(noReasonText).not.toContain('Trimmed: ')
     expect(noReasonText).not.toContain('Budget exceeded:')
 
     const noOmitted = { ...bare, truncated_by: 'budget', budget_reason: 'render' }
-    expect(renderStructgraph(noOmitted as unknown as StructgraphQueryValue)).toContain('Output budget (render):')
+    expect(renderCodegraph(noOmitted as unknown as CodegraphQueryValue)).toContain('Output budget (render):')
   })
 
   it('stops at the largest trimmed list that fits and preserves the total', () => {
@@ -349,7 +349,7 @@ describe('output budget', () => {
     expect(result.budget_reason).toBe('json')
     expect(result.budget_omitted).toEqual(['docstrings', 'symbols'])
     expect(result.budget_exceeded).toBeUndefined()
-    const text = renderStructgraph(result as unknown as StructgraphQueryValue)
+    const text = renderCodegraph(result as unknown as CodegraphQueryValue)
     expect(text).toContain('Declarations (2 of 5 shown):')
     expect(text).not.toContain('Budget exceeded:')
   })
@@ -369,7 +369,7 @@ describe('output budget', () => {
       budget_reason: 'json',
       budget_omitted: ['files[].source'],
     }
-    const limits = { renderChars: renderStructgraph(candidate as unknown as StructgraphQueryValue).length, jsonChars: JSON.stringify(candidate).length }
+    const limits = { renderChars: renderCodegraph(candidate as unknown as CodegraphQueryValue).length, jsonChars: JSON.stringify(candidate).length }
     const result = apply(source, limits)
     expect(result.files).toHaveLength(3)
     expect(result.files[0].code).toBe(huge)
@@ -379,7 +379,7 @@ describe('output budget', () => {
     expect(result.files[2].code_start_line).toBeUndefined()
     expect(result.files_truncated).toBe(false)
     expect(result.budget_omitted).toEqual(['files[].source'])
-    expect(renderStructgraph(result as unknown as StructgraphQueryValue)).toContain('source omitted by the output budget; pass full: true, raise the output budget, or narrow the query')
+    expect(renderCodegraph(result as unknown as CodegraphQueryValue)).toContain('source omitted by the output budget; pass full: true, raise the output budget, or narrow the query')
 
     const noSources = { ...exploreValue(1), files: [{ ...exploredFile(0, null), source_omitted: 'test' }] }
     const noSourcesResult = apply(noSources)
@@ -398,7 +398,7 @@ describe('output budget', () => {
     expect(tight.files[0].symbols_total).toBe(3)
     expect(tight.files[0].symbols_truncated).toBe(true)
     expect(tight.budget_omitted).toContain('files[].symbols')
-    const tightText = renderStructgraph(tight as unknown as StructgraphQueryValue)
+    const tightText = renderCodegraph(tight as unknown as CodegraphQueryValue)
     expect(tightText).toContain('showing 1 of 3 indexed declarations; the output budget trimmed this list; pass full: true and include_symbols: "full" to list all')
     expect(tightText).toContain('1 more changed files not shown; pass full: true, narrow with path, or raise the output budget')
 
@@ -442,7 +442,7 @@ describe('output budget', () => {
     expect(callers.relations[0].site_code).toBeUndefined()
     expect(callers.relations[0].site_code_truncated).toBeUndefined()
     expect(callers.relations[0].site_code_omitted).toBe('output_budget')
-    expect(renderStructgraph(callers as unknown as StructgraphQueryValue)).toContain('call site src/caller.ts:1: (source omitted by the output budget; pass full: true for call-site source)')
+    expect(renderCodegraph(callers as unknown as CodegraphQueryValue)).toContain('call site src/caller.ts:1: (source omitted by the output budget; pass full: true for call-site source)')
 
     const noSite = apply(callersValue(4, false))
     expect(noSite.budget_omitted).not.toContain('call-site source')
@@ -472,21 +472,21 @@ describe('output budget', () => {
       budget_reason: 'render',
       budget_omitted: ['files[].symbols'],
     }
-    const changedText = renderStructgraph(changed as unknown as StructgraphQueryValue)
+    const changedText = renderCodegraph(changed as unknown as CodegraphQueryValue)
     expect(changedText).toContain('2 indexed declarations omitted by the output budget; pass full: true and include_symbols: "full" to list them')
     expect(changedText).toContain('1 more changed files not shown; pass full: true, narrow with path, or raise the output budget')
     const changedWithoutTotal = { ...changed, files: [changed.files[0]], files_total: undefined }
-    expect(renderStructgraph(changedWithoutTotal as unknown as StructgraphQueryValue)).toContain('0 more changed files not shown; pass full: true, narrow with path, or raise the output budget')
+    expect(renderCodegraph(changedWithoutTotal as unknown as CodegraphQueryValue)).toContain('0 more changed files not shown; pass full: true, narrow with path, or raise the output budget')
 
     const exploreSingle = { ...exploreValue(1), files_total: 2, files_truncated: true, truncated: true, truncated_by: 'budget', budget_reason: 'render', budget_omitted: ['files'] }
-    const exploreSingleText = renderStructgraph(exploreSingle as unknown as StructgraphQueryValue)
+    const exploreSingleText = renderCodegraph(exploreSingle as unknown as CodegraphQueryValue)
     expect(exploreSingleText).toContain('Source for 1 file (of 2):')
     expect(exploreSingleText).toContain('1 more matching file not shown in this budget; pass full: true, narrow the query or path, or raise the output budget')
     const explorePlural = { ...exploreSingle, files_total: 3 }
-    expect(renderStructgraph(explorePlural as unknown as StructgraphQueryValue)).toContain('2 more matching files not shown in this budget; pass full: true, narrow the query or path, or raise the output budget')
+    expect(renderCodegraph(explorePlural as unknown as CodegraphQueryValue)).toContain('2 more matching files not shown in this budget; pass full: true, narrow the query or path, or raise the output budget')
 
     const context = apply(contextValue())
-    const contextText = renderStructgraph(context as unknown as StructgraphQueryValue)
+    const contextText = renderCodegraph(context as unknown as CodegraphQueryValue)
     expect(contextText).toContain('Entry points (1 of 5 shown):')
     expect(contextText).toContain('Related (1 of 4 shown; trimmed by the output budget):')
     expect(contextText).toContain('pass full: true or narrow with path for the complete related list')
@@ -495,7 +495,7 @@ describe('output budget', () => {
     expect(contextText).toContain('results may be incomplete')
 
     const overview = apply(overviewValue(4))
-    const overviewText = renderStructgraph(overview as unknown as StructgraphQueryValue)
+    const overviewText = renderCodegraph(overview as unknown as CodegraphQueryValue)
     expect(overviewText).toContain('Modules by symbols (1 of 4 shown)')
     expect(overviewText).toContain('Hubs by incoming edges (1 of 4 shown):')
     expect(overviewText).toContain('3 more modules not shown; raise limit for more, up to 200.')

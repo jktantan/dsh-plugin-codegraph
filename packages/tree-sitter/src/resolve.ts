@@ -25,7 +25,7 @@
  * imports (a known external origin the specifier just didn't resolve) — both real code that was never a
  * candidate for a workspace edge, as against a bare, undeclared name, which is the actual gap this
  * resolver's conservative rule leaves behind.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/resolve
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/resolve
  */
 
 import { posix } from 'node:path'
@@ -266,7 +266,7 @@ function pythonRelativeBase(fromDir: string, specifier: string): string | undefi
 function mustGet<K, V>(map: ReadonlyMap<K, V>, key: K): V {
   const value = map.get(key)
   /* v8 ignore next 2 -- every call site inserts `key` earlier in this same resolution pass. */
-  if (value === undefined) throw new Error(`structgraph-tree-sitter: resolve.ts expected a value for ${String(key)}`)
+  if (value === undefined) throw new Error(`codegraph-tree-sitter: resolve.ts expected a value for ${String(key)}`)
   return value
 }
 
@@ -490,7 +490,7 @@ export function resolveWorkspace(
           // plausible-looking edge is how a nesting bug survives unnoticed. Record it with the exact
           // position, which is what a reader needs to find the declaration.
           console.error(
-            `structgraph-tree-sitter: ${file.path}:${String(def.startLine)}:${String(def.startColumn)} `
+            `codegraph-tree-sitter: ${file.path}:${String(def.startLine)}:${String(def.startColumn)} `
               + `${def.name} names a parentKey (${String(def.parentKey)}) that is not open; `
               + 'falling back to the file node',
           )

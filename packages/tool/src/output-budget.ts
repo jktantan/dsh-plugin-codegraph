@@ -5,11 +5,11 @@
  * the configured caps. Every step preserves the existing totals and sets the matching truncated flags; the
  * metadata (`truncated_by`, `budget_reason`, `budget_omitted`) names what was shortened and how to recover it.
  * The graph query itself is never re-run and no query semantics or ordering change.
- * @module @jktantan/dsh-plugin-structgraph-tool/output-budget
+ * @module @jktantan/dsh-plugin-codegraph-tool/output-budget
  */
 
-import { renderStructgraph } from './render.ts'
-import type { StructgraphQueryValue } from './schema.ts'
+import { renderCodegraph } from './render.ts'
+import type { CodegraphQueryValue } from './schema.ts'
 
 /** Default rendered-character cap for a budgeted answer. */
 export const OUTPUT_BUDGET_RENDER_CHARS = 12000
@@ -26,12 +26,12 @@ export interface OutputBudgetLimits {
 export type OutputBudgetReason = 'render' | 'json' | 'both'
 
 type BudgetedOperation = 'search' | 'callers' | 'callees' | 'impact' | 'changed' | 'tests' | 'files' | 'outline' | 'unresolved' | 'explore' | 'context' | 'overview'
-type BudgetedValue = Extract<StructgraphQueryValue, { operation: BudgetedOperation }>
+type BudgetedValue = Extract<CodegraphQueryValue, { operation: BudgetedOperation }>
 type AnyRecord = Record<string, any>
 type Step = (value: BudgetedValue, omitted: Set<string>) => BudgetedValue | undefined
 
 function overBudget(value: BudgetedValue, limits: OutputBudgetLimits): OutputBudgetReason | undefined {
-  const renderOver = renderStructgraph(value).length > limits.renderChars
+  const renderOver = renderCodegraph(value).length > limits.renderChars
   const jsonOver = JSON.stringify(value).length > limits.jsonChars
   if (renderOver && jsonOver) return 'both'
   if (renderOver) return 'render'
@@ -356,7 +356,7 @@ function makeSteps(value: BudgetedValue, limits: OutputBudgetLimits, reason: Out
   return steps
 }
 
-function isBudgeted(value: StructgraphQueryValue): value is BudgetedValue {
+function isBudgeted(value: CodegraphQueryValue): value is BudgetedValue {
   switch (value.operation) {
     case 'search':
     case 'callers':
@@ -383,7 +383,7 @@ function isBudgeted(value: StructgraphQueryValue): value is BudgetedValue {
  * @param limits - render and JSON character caps.
  * @returns the original value or the reduced answer with budget metadata.
  */
-export function applyOutputBudget(value: StructgraphQueryValue, limits: OutputBudgetLimits): StructgraphQueryValue {
+export function applyOutputBudget(value: CodegraphQueryValue, limits: OutputBudgetLimits): CodegraphQueryValue {
   if (!isBudgeted(value)) return value
   const reason = overBudget(value, limits)
   if (reason === undefined) return value

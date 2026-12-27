@@ -4,12 +4,12 @@
  * Every line leads with `path:line` so a location can be acted on directly, and a truncated answer
  * always says so — a capped list that reads as complete is worse than a short one, because the model
  * concludes it has seen everything.
- * @module @jktantan/dsh-plugin-structgraph-tool/render
+ * @module @jktantan/dsh-plugin-codegraph-tool/render
  */
 
-import { assertNever } from '@jktantan/dsh-plugin-structgraph-service'
+import { assertNever } from '@jktantan/dsh-plugin-codegraph-service'
 import { engineUsageText } from './engine-usage.ts'
-import type { StructgraphToolValue } from './schema.ts'
+import type { CodegraphToolValue } from './schema.ts'
 
 /** The fields one rendered declaration needs; the wider tool values remain structurally assignable. */
 interface RenderSymbol {
@@ -112,7 +112,7 @@ interface FreshnessView {
  * Lines that qualify a whole answer when the graph behind it is moving or out of date.
  *
  * The graph was already read by the time these appear, so the lines explain the risk rather than
- * invalidating the answer: after `structgraph_index` finishes the model should re-run the query to get
+ * invalidating the answer: after `codegraph_index` finishes the model should re-run the query to get
  * current line numbers and edges.
  * @param freshness - the state attached by the tool after a best-effort status read.
  * @returns zero or more warning lines to put before the body.
@@ -126,10 +126,10 @@ function freshnessLines(freshness: FreshnessView): string[] {
     const amount = freshness.stale_files_truncated ? `at least ${freshness.stale_files}` : `${freshness.stale_files}`
     const noun = freshness.stale_files === 1 && !freshness.stale_files_truncated ? 'file' : 'files'
     const cap = freshness.stale_files_truncated ? ' (the check was capped)' : ''
-    lines.push(`[graph freshness] ${amount} indexed ${noun} changed on disk or went missing since indexing${cap}. Line numbers and edges may be out of date: call structgraph_index, then re-run this query.`)
+    lines.push(`[graph freshness] ${amount} indexed ${noun} changed on disk or went missing since indexing${cap}. Line numbers and edges may be out of date: call codegraph_index, then re-run this query.`)
   }
   if (!freshness.live_rebuild) {
-    lines.push('[graph freshness] Live rebuilding is NOT running because watching degraded (the status operation names the code). Edits will not refresh the graph on their own — call structgraph_index after changes, then re-run this query.')
+    lines.push('[graph freshness] Live rebuilding is NOT running because watching degraded (the status operation names the code). Edits will not refresh the graph on their own — call codegraph_index after changes, then re-run this query.')
   }
   return lines
 }
@@ -183,7 +183,7 @@ function failureLine(failure: { message: string; source: string }): string {
   const message = failure.message.length > MAX_FAILURE_MESSAGE_CHARS
     ? `${failure.message.slice(0, MAX_FAILURE_MESSAGE_CHARS)}…`
     : failure.message
-  return `The last indexing attempt (${failure.source}) failed: ${message}. Run structgraph_index to retry.`
+  return `The last indexing attempt (${failure.source}) failed: ${message}. Run codegraph_index to retry.`
 }
 
 /**
@@ -199,7 +199,7 @@ function watchLine(watch: { readonly code?: string; readonly at: number }): stri
   const reason = watch.code === undefined ? '' : ` (${watch.code})`
   const at = new Date(watch.at).toISOString()
   return `Live rebuilding is NOT running${reason}: watching degraded at ${at}. Edits will not refresh `
-    + 'the graph on their own — run structgraph_index after changes.'
+    + 'the graph on their own — run codegraph_index after changes.'
 }
 
 /** One impacted declaration entry; wider schema values stay structurally assignable. */
@@ -536,7 +536,7 @@ function issueLines(
 }
 
 /** Render the operation-specific body without the freshness qualifier. */
-function renderBody(value: StructgraphToolValue): string {
+function renderBody(value: CodegraphToolValue): string {
   switch (value.operation) {
     case 'search': {
       if (value.symbols.length === 0) return [noMatchLine(value.project_path), TEXT_SEARCH_HINT].join('\n')
@@ -865,7 +865,7 @@ function renderBody(value: StructgraphToolValue): string {
     }
     case 'outline': {
       if (value.symbols.length === 0) {
-        return `No declarations in the index for ${value.file}. The file may be ignored or its language unsupported, or the graph may be stale — check "status", call structgraph_index, or read the file directly.`
+        return `No declarations in the index for ${value.file}. The file may be ignored or its language unsupported, or the graph may be stale — check "status", call codegraph_index, or read the file directly.`
       }
       const header = `Outline of ${value.file}${counted(value.symbols.length, value.total, value.truncated)}:`
       return [header, ...value.symbols.map(symbol => `  ${symbolLine(symbol)}`)].join('\n')
@@ -900,7 +900,7 @@ function renderBody(value: StructgraphToolValue): string {
         }
       }
       if (value.likely_internal_total > 0) {
-        lines.push(`${value.likely_internal_total} unresolved call site${value.likely_internal_total === 1 ? ' looks' : 's look'} like a genuine gap: callers, callees, impact and trace may be missing edges into it. Fall back to a text search (grep/read) for ${value.likely_internal_total === 1 ? 'that callee' : 'those callees'}, then consider structgraph_index or a resolver fix.`)
+        lines.push(`${value.likely_internal_total} unresolved call site${value.likely_internal_total === 1 ? ' looks' : 's look'} like a genuine gap: callers, callees, impact and trace may be missing edges into it. Fall back to a text search (grep/read) for ${value.likely_internal_total === 1 ? 'that callee' : 'those callees'}, then consider codegraph_index or a resolver fix.`)
       } else if (value.total > 0) {
         lines.push('All listed sites look external or member-called rather than missing workspace edges; the rest of the graph is more trustworthy, but text search (grep/read) remains the fallback for names this index cannot see.')
       }
@@ -1020,7 +1020,7 @@ function renderBody(value: StructgraphToolValue): string {
       const failure = value.last_failure === undefined ? undefined : failureLine(value.last_failure)
       const watch = value.watch === undefined ? undefined : watchLine(value.watch)
       if (!value.indexed) {
-        const missing = `No index for \`${value.project_path}\`. Run structgraph_index to build one.`
+        const missing = `No index for \`${value.project_path}\`. Run codegraph_index to build one.`
         return [missing, failure, watch].filter(line => line !== undefined).join('\n')
       }
       const languages = (value.languages ?? []).map(entry => `${entry.language} ${entry.file_count}`).join(', ')
@@ -1045,7 +1045,7 @@ function renderBody(value: StructgraphToolValue): string {
         const truncated = value.stale_file_count_truncated === true
         const amount = truncated ? `at least ${stale}` : `${stale}`
         const noun = stale === 1 && !truncated ? 'file' : 'files'
-        lines.push(`${amount} indexed ${noun} changed on disk or went missing since indexing. Call structgraph_index to refresh.`)
+        lines.push(`${amount} indexed ${noun} changed on disk or went missing since indexing. Call codegraph_index to refresh.`)
       }
       const fileIssueCount = value.file_issue_count
       if (fileIssueCount !== undefined && fileIssueCount > 0) {
@@ -1134,7 +1134,7 @@ function renderBody(value: StructgraphToolValue): string {
     }
     /* v8 ignore next -- exhaustive over the output schema's closed union; unreachable. */
     default:
-      return assertNever(value, 'tool-structgraph output')
+      return assertNever(value, 'tool-codegraph output')
   }
 }
 
@@ -1143,7 +1143,7 @@ function renderBody(value: StructgraphToolValue): string {
  * @param value - the canonical value the operation returned.
  * @returns the rendered text.
  */
-export function renderStructgraph(value: StructgraphToolValue): string {
+export function renderCodegraph(value: CodegraphToolValue): string {
   const body = renderBody(value)
   const budget = budgetLines(value as Parameters<typeof budgetLines>[0])
   const rendered = budget.length === 0 ? body : `${body}\n${budget.join('\n')}`

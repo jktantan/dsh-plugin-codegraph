@@ -2,58 +2,58 @@
  * The seam operations against one open graph database. Their SQLite work is synchronous:
  * `node:sqlite` is a synchronous binding. `status` splits its filesystem freshness check into an
  * async phase so the caller can close the connection before awaiting the filesystem.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/queries
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/queries
  */
 
 import { statSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
+import { CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
 import type {
-  StructgraphCalleesRequest,
-  StructgraphCallersRequest,
-  StructgraphChangedFile,
-  StructgraphChangedRequest,
-  StructgraphChangedResult,
-  StructgraphExplainRequest,
-  StructgraphExplainResult,
-  StructgraphFileIssue,
-  StructgraphFileIssueReason,
-  StructgraphFilesRequest,
-  StructgraphFilesResult,
-  StructgraphImpactEntry,
-  StructgraphImpactRequest,
-  StructgraphImpactResult,
-  StructgraphNode,
-  StructgraphNodeId,
-  StructgraphNodeRequest,
-  StructgraphNodeResult,
-  StructgraphOutlineRequest,
-  StructgraphOutlineResult,
-  StructgraphOverviewModule,
-  StructgraphOverviewRequest,
-  StructgraphOverviewResult,
-  StructgraphRelation,
-  StructgraphRelationsResult,
-  StructgraphReviewFileResult,
-  StructgraphReviewRequest,
-  StructgraphReviewResult,
-  StructgraphRisk,
-  StructgraphSearchRequest,
-  StructgraphSearchResult,
-  StructgraphStatusResult,
-  StructgraphSymbolAtRequest,
-  StructgraphSymbolAtResult,
-  StructgraphTestsRequest,
-  StructgraphTestsResult,
-  StructgraphTraceHop,
-  StructgraphTraceRequest,
-  StructgraphTraceResult,
-  StructgraphUnresolvedRequest,
-  StructgraphUnresolvedResult,
-  StructgraphUnresolvedSite,
-} from '@jktantan/dsh-plugin-structgraph-service'
+  CodegraphCalleesRequest,
+  CodegraphCallersRequest,
+  CodegraphChangedFile,
+  CodegraphChangedRequest,
+  CodegraphChangedResult,
+  CodegraphExplainRequest,
+  CodegraphExplainResult,
+  CodegraphFileIssue,
+  CodegraphFileIssueReason,
+  CodegraphFilesRequest,
+  CodegraphFilesResult,
+  CodegraphImpactEntry,
+  CodegraphImpactRequest,
+  CodegraphImpactResult,
+  CodegraphNode,
+  CodegraphNodeId,
+  CodegraphNodeRequest,
+  CodegraphNodeResult,
+  CodegraphOutlineRequest,
+  CodegraphOutlineResult,
+  CodegraphOverviewModule,
+  CodegraphOverviewRequest,
+  CodegraphOverviewResult,
+  CodegraphRelation,
+  CodegraphRelationsResult,
+  CodegraphReviewFileResult,
+  CodegraphReviewRequest,
+  CodegraphReviewResult,
+  CodegraphRisk,
+  CodegraphSearchRequest,
+  CodegraphSearchResult,
+  CodegraphStatusResult,
+  CodegraphSymbolAtRequest,
+  CodegraphSymbolAtResult,
+  CodegraphTestsRequest,
+  CodegraphTestsResult,
+  CodegraphTraceHop,
+  CodegraphTraceRequest,
+  CodegraphTraceResult,
+  CodegraphUnresolvedRequest,
+  CodegraphUnresolvedResult,
+  CodegraphUnresolvedSite,
+} from '@jktantan/dsh-plugin-codegraph-service'
 import { SUPPORTED_FORMAT_VERSION } from './database.ts'
 import type { ImpactHit, ImpactWalk, TraceWalk } from './traverse.ts'
 import { toEdge, toFile, toNode } from './rows.ts'
@@ -182,18 +182,18 @@ function nodeColumns(db: DatabaseSync): string {
  */
 interface SymbolResolution {
   /** The unique best declaration, or `null` when nothing matched or the top score ties. */
-  readonly node: StructgraphNode | null
+  readonly node: CodegraphNode | null
   /** Whether the highest-scoring candidates tie, so none of them was chosen. */
   readonly ambiguous: boolean
   /** The tied highest-scoring declarations when {@link ambiguous}; empty otherwise. */
-  readonly candidates: StructgraphNode[]
+  readonly candidates: CodegraphNode[]
   /** Same-name declarations ranked below the chosen node, in relevance order. */
-  readonly alternatives: StructgraphNode[]
+  readonly alternatives: CodegraphNode[]
 }
 
 /** One candidate paired with the score components that decide whether it ties another candidate. */
 interface ScoredCandidate {
-  readonly node: StructgraphNode
+  readonly node: CodegraphNode
   /** Match exactness: 0 qualified name, 1 exact simple name, 2 case-insensitive, 3 other. */
   readonly tier: number
   /** Declaration relevance from {@link KIND_RANK_CASE}; lower outranks higher. */
@@ -252,7 +252,7 @@ function resolveSymbol(db: DatabaseSync, symbol: string, path?: string): SymbolR
  * @param request - the search query with its resolved bounds.
  * @returns the matching declarations, most relevant first, with the pre-limit total.
  */
-export function search(db: DatabaseSync, request: StructgraphSearchRequest): StructgraphSearchResult {
+export function search(db: DatabaseSync, request: CodegraphSearchRequest): CodegraphSearchResult {
   const like = likeAnywhere(request.query)
   const kind = request.kind ?? null
   const language = request.language ?? null
@@ -315,12 +315,12 @@ export function search(db: DatabaseSync, request: StructgraphSearchRequest): Str
 /** Read every edge on one side of a node, with the node at the far end. */
 function relationsOf(
   db: DatabaseSync,
-  id: StructgraphNodeId,
+  id: CodegraphNodeId,
   direction: 'incoming' | 'outgoing',
   edgeKind: string | null,
   limit: number,
   testFilter: 'production' | 'test' | null = null,
-): { relations: StructgraphRelation[]; total: number } {
+): { relations: CodegraphRelation[]; total: number } {
   const anchor = direction === 'incoming' ? 'target' : 'source'
   const far = direction === 'incoming' ? 'source' : 'target'
   const testClause = testFilter === null
@@ -365,7 +365,7 @@ function relationsOf(
  * @returns the resolved declaration with its one-hop relations, or a null subject when the name
  * matches nothing.
  */
-export function node(db: DatabaseSync, request: StructgraphNodeRequest): StructgraphNodeResult {
+export function node(db: DatabaseSync, request: CodegraphNodeRequest): CodegraphNodeResult {
   const resolution = resolveSymbol(db, request.symbol, request.path)
   // When nothing was chosen every same-name candidate is an alternative; when one was chosen the
   // rest are. The report stays bounded by the caller's limit, unlike `candidates`, which must
@@ -404,8 +404,8 @@ export function node(db: DatabaseSync, request: StructgraphNodeRequest): Structg
  */
 export function relations(
   db: DatabaseSync,
-  request: StructgraphCallersRequest | StructgraphCalleesRequest,
-): StructgraphRelationsResult {
+  request: CodegraphCallersRequest | CodegraphCalleesRequest,
+): CodegraphRelationsResult {
   const kind = request.operation === 'callers' ? 'callers' as const : 'callees' as const
   const resolution = resolveSymbol(db, request.symbol, request.path)
   const subject = resolution.node
@@ -434,9 +434,9 @@ export function relations(
 }
 
 /** Read many nodes by id, preserving the caller's order. */
-function nodesByIds(db: DatabaseSync, ids: readonly StructgraphNodeId[]): Map<string, StructgraphNode> {
+function nodesByIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Map<string, CodegraphNode> {
   if (ids.length === 0) return new Map()
-  const found: StructgraphNode[] = []
+  const found: CodegraphNode[] = []
   // Batched because a walk over a large repository can reach more ids than SQLite accepts as
   // bound parameters in one statement.
   for (let offset = 0; offset < ids.length; offset += 500) {
@@ -451,8 +451,8 @@ function nodesByIds(db: DatabaseSync, ids: readonly StructgraphNodeId[]): Map<st
 }
 
 /** Every node id a set of hits needs to describe its affected nodes and complete routes. */
-function idsForHits(hits: readonly ImpactHit[]): StructgraphNodeId[] {
-  const ids = new Set<StructgraphNodeId>()
+function idsForHits(hits: readonly ImpactHit[]): CodegraphNodeId[] {
+  const ids = new Set<CodegraphNodeId>()
   for (const hit of hits) {
     ids.add(hit.node)
     for (const step of hit.path) ids.add(step.node)
@@ -466,13 +466,13 @@ function idsForHits(hits: readonly ImpactHit[]): StructgraphNodeId[] {
  * hole in it.
  */
 function impactEntryOf(
-  subject: StructgraphNode,
+  subject: CodegraphNode,
   hit: ImpactHit,
-  byId: ReadonlyMap<string, StructgraphNode>,
-): StructgraphImpactEntry | null {
+  byId: ReadonlyMap<string, CodegraphNode>,
+): CodegraphImpactEntry | null {
   const affected = byId.get(hit.node)
   if (affected === undefined) return null
-  const hops: StructgraphTraceHop[] = [{ node: subject }]
+  const hops: CodegraphTraceHop[] = [{ node: subject }]
   for (const step of hit.path) {
     const reached = byId.get(step.node)
     if (reached === undefined) return null
@@ -494,9 +494,9 @@ function impactEntryOf(
 }
 
 /** Build the entries for one origin's hits, nearest-first as the walk produced them. */
-function impactEntries(db: DatabaseSync, subject: StructgraphNode, hits: readonly ImpactHit[]): StructgraphImpactEntry[] {
+function impactEntries(db: DatabaseSync, subject: CodegraphNode, hits: readonly ImpactHit[]): CodegraphImpactEntry[] {
   const byId = nodesByIds(db, idsForHits(hits))
-  const entries: StructgraphImpactEntry[] = []
+  const entries: CodegraphImpactEntry[] = []
   for (const hit of hits) {
     const entry = impactEntryOf(subject, hit, byId)
     if (entry !== null) entries.push(entry)
@@ -514,9 +514,9 @@ function impactEntries(db: DatabaseSync, subject: StructgraphNode, hits: readonl
  */
 export function impact(
   db: DatabaseSync,
-  request: StructgraphImpactRequest,
+  request: CodegraphImpactRequest,
   walk: ImpactWalk,
-): StructgraphImpactResult {
+): CodegraphImpactResult {
   const resolution = resolveSymbol(db, request.symbol, request.path)
   const subject = resolution.node
   if (subject === null) {
@@ -556,9 +556,9 @@ export function impact(
  */
 export function trace(
   db: DatabaseSync,
-  request: StructgraphTraceRequest,
+  request: CodegraphTraceRequest,
   walk: TraceWalk,
-): StructgraphTraceResult {
+): CodegraphTraceResult {
   // Each end is resolved independently: `fromPath`/`toPath` override the shared `path` for that end
   // only, so a flow between two same-named declarations in different files can name both files.
   const fromResolution = resolveSymbol(db, request.from, request.fromPath ?? request.path)
@@ -572,11 +572,11 @@ export function trace(
     return { kind: 'trace', from, to, paths: [], ambiguous, fromCandidates, toCandidates }
   }
   const walked = walk(from.id, to.id, request.maxDepth, request.maxPaths)
-  const reached = [...new Set(walked.flatMap(path => path.map(step => step.node)))] as StructgraphNodeId[]
+  const reached = [...new Set(walked.flatMap(path => path.map(step => step.node)))] as CodegraphNodeId[]
   const byId = nodesByIds(db, reached)
-  const paths: (readonly StructgraphTraceHop[])[] = []
+  const paths: (readonly CodegraphTraceHop[])[] = []
   for (const path of walked) {
-    const hops: StructgraphTraceHop[] = [{ node: from }]
+    const hops: CodegraphTraceHop[] = [{ node: from }]
     let complete = true
     for (const step of path) {
       const reachedNode = byId.get(step.node)
@@ -600,7 +600,7 @@ export function trace(
  * @param inner - the candidate that may be enclosed.
  * @returns true when `outer` covers `inner` and the ranges are not identical.
  */
-function strictlyContains(outer: StructgraphNode, inner: StructgraphNode): boolean {
+function strictlyContains(outer: CodegraphNode, inner: CodegraphNode): boolean {
   const startsNoLater = outer.startLine < inner.startLine
     || (outer.startLine === inner.startLine && outer.startColumn <= inner.startColumn)
   const endsNoEarlier = outer.endLine > inner.endLine
@@ -618,7 +618,7 @@ function strictlyContains(outer: StructgraphNode, inner: StructgraphNode): boole
  * @param request - the outline query with its resolved file and limit.
  * @returns the declarations with the pre-limit total; an unknown file yields an empty outline.
  */
-export function outline(db: DatabaseSync, request: StructgraphOutlineRequest): StructgraphOutlineResult {
+export function outline(db: DatabaseSync, request: CodegraphOutlineRequest): CodegraphOutlineResult {
   const file = normalizeScope(request.file) ?? ''
   const where = "WHERE n.file_path = ? AND n.kind <> 'file'"
   const total = scalar(db, `SELECT count(*) AS total FROM nodes n ${where}`, file)
@@ -645,7 +645,7 @@ export function outline(db: DatabaseSync, request: StructgraphOutlineRequest): S
  * @param request - the position query: a project-relative file, one-based line, optional zero-based column.
  * @returns the innermost declaration, or null with `ambiguous`/`candidates` when none or several tie.
  */
-export function symbolAt(db: DatabaseSync, request: StructgraphSymbolAtRequest): StructgraphSymbolAtResult {
+export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): CodegraphSymbolAtResult {
   const file = normalizeScope(request.file) ?? ''
   let where = "WHERE n.file_path = ? AND n.kind <> 'file' AND n.start_line <= ? AND n.end_line >= ?"
   const params: unknown[] = [file, request.line, request.line]
@@ -677,7 +677,7 @@ export function symbolAt(db: DatabaseSync, request: StructgraphSymbolAtRequest):
  * @param request - the files query with its resolved bounds.
  * @returns the matching files ordered by path, with the pre-limit total.
  */
-export function files(db: DatabaseSync, request: StructgraphFilesRequest): StructgraphFilesResult {
+export function files(db: DatabaseSync, request: CodegraphFilesRequest): CodegraphFilesResult {
   const prefix = request.path === undefined ? null : `${request.path.replace(/\/+$/, '')}/%`
   const pattern = request.pattern ?? null
   const where = 'WHERE (? IS NULL OR path LIKE ?) AND (? IS NULL OR path GLOB ?)'
@@ -692,7 +692,7 @@ export function files(db: DatabaseSync, request: StructgraphFilesRequest): Struc
     ...filters,
     request.limit,
   ).map(toFile)
-  const result: StructgraphFilesResult = { kind: 'files', files: found, total, truncated: total > found.length }
+  const result: CodegraphFilesResult = { kind: 'files', files: found, total, truncated: total > found.length }
   if (!hasTable(db, 'file_issues')) return result
   // Issues use the same path/glob filter and limit as the indexed file listing, but their own
   // pre-limit total so a capped answer still says how many paths were omitted and why.
@@ -711,16 +711,16 @@ export function files(db: DatabaseSync, request: StructgraphFilesRequest): Struc
  * @param row - the raw `file_issues` row.
  * @returns the validated issue record.
  */
-function toIssue(row: NodeRow): StructgraphFileIssue {
+function toIssue(row: NodeRow): CodegraphFileIssue {
   const path = row['path']
   const reason = row['reason']
   const detail = row['detail']
   const indexed = row['indexed']
   if (typeof path !== 'string' || typeof reason !== 'string'
     || (detail !== null && typeof detail !== 'string') || typeof indexed !== 'number') {
-    throw new StructgraphError('the file issue table has a malformed record', 'STRUCTGRAPH_MALFORMED_INDEX')
+    throw new CodegraphError('the file issue table has a malformed record', 'CODEGRAPH_MALFORMED_INDEX')
   }
-  return { path, reason: reason as StructgraphFileIssueReason, detail: detail ?? '', indexed: indexed !== 0 }
+  return { path, reason: reason as CodegraphFileIssueReason, detail: detail ?? '', indexed: indexed !== 0 }
 }
 
 /**
@@ -741,10 +741,10 @@ function stalenessCandidate(row: Record<string, unknown>): StalenessCandidate {
   const path = row['path']
   const modifiedAt = row['modified_at']
   if (typeof path !== 'string') {
-    throw new StructgraphError('the code graph has a malformed file path', 'STRUCTGRAPH_MALFORMED_INDEX')
+    throw new CodegraphError('the code graph has a malformed file path', 'CODEGRAPH_MALFORMED_INDEX')
   }
   if (typeof modifiedAt !== 'number') {
-    throw new StructgraphError('the code graph has a malformed file timestamp', 'STRUCTGRAPH_MALFORMED_INDEX')
+    throw new CodegraphError('the code graph has a malformed file timestamp', 'CODEGRAPH_MALFORMED_INDEX')
   }
   return { path, modifiedAt }
 }
@@ -760,7 +760,7 @@ interface StalenessCandidate {
 
 /** The SQLite-derived half of a status answer, before its filesystem freshness phase. */
 export interface StatusSnapshot {
-  readonly result: Omit<StructgraphStatusResult, 'staleFileCount' | 'staleFileCountTruncated'>
+  readonly result: Omit<CodegraphStatusResult, 'staleFileCount' | 'staleFileCountTruncated'>
   readonly candidates: readonly StalenessCandidate[]
   readonly truncated: boolean
 }
@@ -783,7 +783,7 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
     // in this very statement, so it is numeric by construction.
     const language = row['language']
     if (typeof language !== 'string') {
-      throw new StructgraphError('the code graph has a malformed language summary', 'STRUCTGRAPH_MALFORMED_INDEX')
+      throw new CodegraphError('the code graph has a malformed language summary', 'CODEGRAPH_MALFORMED_INDEX')
     }
     return { language, fileCount: Number(row['file_count']) }
   })
@@ -813,7 +813,7 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
       const reason = row['reason']
       const count = row['c']
       if (typeof reason !== 'string' || typeof count !== 'number') {
-        throw new StructgraphError('the file issue table has a malformed summary', 'STRUCTGRAPH_MALFORMED_INDEX')
+        throw new CodegraphError('the file issue table has a malformed summary', 'CODEGRAPH_MALFORMED_INDEX')
       }
       counts[reason] = count
       fileIssueCount += count
@@ -838,7 +838,7 @@ async function isStaleAsync(projectRoot: string, candidate: StalenessCandidate):
  * @param snapshot - the SQLite-derived fields and validated candidates from `prepareStatus`.
  * @returns the complete status answer.
  */
-export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot): Promise<StructgraphStatusResult> {
+export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot): Promise<CodegraphStatusResult> {
   let staleFileCount = 0
   for (let offset = 0; offset < snapshot.candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
     const batch = snapshot.candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
@@ -856,7 +856,7 @@ export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot
  * looking for drift, so a call against a very large index stays cheap.
  * @returns the index summary.
  */
-export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number): StructgraphStatusResult {
+export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number): CodegraphStatusResult {
   const snapshot = prepareStatus(db, projectRoot, maxStalenessChecks)
   let staleFileCount = 0
   for (const candidate of snapshot.candidates) {
@@ -874,7 +874,7 @@ export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks
  * @param request - the unresolved query with its optional path filter and limit.
  * @returns the sites, the pre-limit totals, and how many look like genuine gaps.
  */
-export function unresolved(db: DatabaseSync, request: StructgraphUnresolvedRequest): StructgraphUnresolvedResult {
+export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest): CodegraphUnresolvedResult {
   const hasTable = scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'unresolved_refs'")
   if (hasTable === 0) {
     return { kind: 'unresolved', sites: [], total: 0, truncated: false, likelyInternalTotal: 0 }
@@ -914,12 +914,12 @@ export function unresolved(db: DatabaseSync, request: StructgraphUnresolvedReque
       ORDER BY likely_external ASC, u.file_path, u.line, u.col, u.id
       LIMIT ?`,
   ).all(...scopeParams as never[], request.limit) as Array<Record<string, unknown>>
-  const sites: StructgraphUnresolvedSite[] = found.map((row) => {
+  const sites: CodegraphUnresolvedSite[] = found.map((row) => {
     const source = row['source']
     const file = row['file_path']
     const name = row['callee_name']
     if (typeof source !== 'string' || typeof file !== 'string' || typeof name !== 'string') {
-      throw new StructgraphError('the unresolved call table has a malformed record', 'STRUCTGRAPH_MALFORMED_INDEX')
+      throw new CodegraphError('the unresolved call table has a malformed record', 'CODEGRAPH_MALFORMED_INDEX')
     }
     const line = row['line']
     const column = row['col']
@@ -936,7 +936,7 @@ export function unresolved(db: DatabaseSync, request: StructgraphUnresolvedReque
 }
 
 /** Return the subset of walked node ids recorded as test code by this graph. */
-function testNodeIds(db: DatabaseSync, ids: readonly StructgraphNodeId[]): Set<string> {
+function testNodeIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Set<string> {
   const tests = new Set<string>()
   if (ids.length === 0 || !hasTable(db, 'test_nodes')) return tests
   const unique = [...new Set(ids)]
@@ -950,7 +950,7 @@ function testNodeIds(db: DatabaseSync, ids: readonly StructgraphNodeId[]): Set<s
     for (const row of found) {
       const id = row['node_id']
       if (typeof id !== 'string') {
-        throw new StructgraphError('the test node table has a malformed id', 'STRUCTGRAPH_MALFORMED_INDEX')
+        throw new CodegraphError('the test node table has a malformed id', 'CODEGRAPH_MALFORMED_INDEX')
       }
       tests.add(id)
     }
@@ -1014,7 +1014,7 @@ function riskHitCounts(hits: readonly ImpactHit[], testIds: ReadonlySet<string>)
  */
 function directCallerGap(
   db: DatabaseSync,
-  callerIds: readonly StructgraphNodeId[],
+  callerIds: readonly CodegraphNodeId[],
   depth: number,
   walk: ImpactWalk,
 ): { checked: number; withoutTest: number; exhausted: boolean } {
@@ -1039,12 +1039,12 @@ function directCallerGap(
 /** Risk facts shared by impact and tests: subject visibility plus graph-only fan-in/test counts. */
 function subjectRisk(
   db: DatabaseSync,
-  subject: StructgraphNode,
+  subject: CodegraphNode,
   hits: readonly ImpactHit[],
   depth: number,
   exhausted: boolean,
   walk: ImpactWalk,
-): StructgraphRisk {
+): CodegraphRisk {
   const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
   if (!hasTestMetadata(db)) {
     return {
@@ -1090,9 +1090,9 @@ function subjectRisk(
  */
 export function tests(
   db: DatabaseSync,
-  request: StructgraphTestsRequest,
+  request: CodegraphTestsRequest,
   walk: ImpactWalk,
-): StructgraphTestsResult {
+): CodegraphTestsResult {
   const resolution = resolveSymbol(db, request.symbol, request.path)
   const subject = resolution.node
   if (subject === null) {
@@ -1134,9 +1134,9 @@ export function tests(
  */
 export function explain(
   db: DatabaseSync,
-  request: StructgraphExplainRequest,
+  request: CodegraphExplainRequest,
   walk: ImpactWalk,
-): StructgraphExplainResult {
+): CodegraphExplainResult {
   const testMetadata = hasTestMetadata(db)
   const resolution = resolveSymbol(db, request.symbol, request.path)
   const subject = resolution.node
@@ -1193,7 +1193,7 @@ export function explain(
  * Map one changed file to its indexed declarations. A file absent from the index still appears in
  * the answer with `indexed: false` so a new or excluded path is not silently treated as unchanged.
  */
-function changedFileOf(db: DatabaseSync, path: string): StructgraphChangedFile {
+function changedFileOf(db: DatabaseSync, path: string): CodegraphChangedFile {
   const symbols = rows(
     db,
     `SELECT ${nodeColumns(db)} FROM nodes n
@@ -1256,14 +1256,14 @@ function inPathScope(path: string | undefined, scope: string): boolean {
  */
 function changedRiskFor(
   db: DatabaseSync,
-  symbols: readonly StructgraphNode[],
-  symbolHitIds: Map<string, StructgraphNodeId[]>,
-  filtered: readonly { readonly subject: StructgraphNode; readonly hit: ImpactHit }[],
+  symbols: readonly CodegraphNode[],
+  symbolHitIds: Map<string, CodegraphNodeId[]>,
+  filtered: readonly { readonly subject: CodegraphNode; readonly hit: ImpactHit }[],
   depth: number,
   walk: ImpactWalk,
   metadata: boolean,
   exhaustedWalk: boolean,
-): StructgraphRisk {
+): CodegraphRisk {
   const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
   const exported = symbols.filter(symbol => symbol.isExported).length
   if (!metadata) {
@@ -1284,7 +1284,7 @@ function changedRiskFor(
       symbolsWithoutIndexedTest: null,
     }
   }
-  const allHitIds = new Set<StructgraphNodeId>()
+  const allHitIds = new Set<CodegraphNodeId>()
   for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
   const testIds = testNodeIds(db, [...allHitIds])
   const counts = riskHitCounts(filtered.map(candidate => candidate.hit), testIds)
@@ -1331,9 +1331,9 @@ function changedRiskFor(
  */
 export function changed(
   db: DatabaseSync,
-  request: StructgraphChangedRequest,
+  request: CodegraphChangedRequest,
   walk: ImpactWalk,
-): StructgraphChangedResult {
+): CodegraphChangedResult {
   if (request.files !== undefined) {
     const explicit = explicitChangedPaths(request)
     return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
@@ -1347,9 +1347,9 @@ export function changed(
  */
 export async function changedAsync(
   db: DatabaseSync,
-  request: StructgraphChangedRequest,
+  request: CodegraphChangedRequest,
   walk: ImpactWalk,
-): Promise<StructgraphChangedResult> {
+): Promise<CodegraphChangedResult> {
   if (request.files !== undefined) {
     const explicit = explicitChangedPaths(request)
     return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
@@ -1359,9 +1359,9 @@ export async function changedAsync(
 }
 
 /** Normalize and deduplicate caller-supplied changed paths. */
-function explicitChangedPaths(request: StructgraphChangedRequest): {
+function explicitChangedPaths(request: CodegraphChangedRequest): {
   readonly paths: string[]
-  readonly source: StructgraphChangedResult['source']
+  readonly source: CodegraphChangedResult['source']
 } {
   const paths: string[] = []
   const seen = new Set<string>()
@@ -1377,16 +1377,16 @@ function explicitChangedPaths(request: StructgraphChangedRequest): {
 /** Map already-resolved changed paths to declarations and their reverse-reachability surface. */
 function changedFromPaths(
   db: DatabaseSync,
-  request: StructgraphChangedRequest,
+  request: CodegraphChangedRequest,
   walk: ImpactWalk,
   paths: string[],
-  source: StructgraphChangedResult['source'],
-): StructgraphChangedResult {
+  source: CodegraphChangedResult['source'],
+): CodegraphChangedResult {
   const changedFiles = paths.map(path => changedFileOf(db, path))
   const metadata = hasTestMetadata(db)
   const changedSymbols = changedFiles.flatMap(file => file.symbols)
-  const symbolHitIds = new Map<string, StructgraphNodeId[]>()
-  const nearest = new Map<string, { readonly subject: StructgraphNode; readonly hit: ImpactHit }>()
+  const symbolHitIds = new Map<string, CodegraphNodeId[]>()
+  const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
   let exhaustedWalk = false
   for (const file of changedFiles) {
     for (const symbol of file.symbols) {
@@ -1411,7 +1411,7 @@ function changedFromPaths(
   }
   const kept = filtered.slice(0, request.limit)
   const byId = nodesByIds(db, idsForHits(kept.map(candidate => candidate.hit)))
-  const entries: StructgraphImpactEntry[] = []
+  const entries: CodegraphImpactEntry[] = []
   for (const candidate of kept) {
     const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
     if (entry !== null) entries.push(entry)
@@ -1448,11 +1448,11 @@ function changedFromPaths(
  */
 export function review(
   db: DatabaseSync,
-  request: StructgraphReviewRequest,
+  request: CodegraphReviewRequest,
   walk: ImpactWalk,
-): StructgraphReviewResult {
+): CodegraphReviewResult {
   const scope = normalizeScope(request.path)
-  const files: StructgraphReviewFileResult[] = []
+  const files: CodegraphReviewFileResult[] = []
   const seen = new Set<string>()
   for (const requested of request.files) {
     const path = normalizeScope(requested.path)
@@ -1473,8 +1473,8 @@ export function review(
   }
   const metadata = hasTestMetadata(db)
   const changedSymbols = files.flatMap(file => file.symbols)
-  const symbolHitIds = new Map<string, StructgraphNodeId[]>()
-  const nearest = new Map<string, { readonly subject: StructgraphNode; readonly hit: ImpactHit }>()
+  const symbolHitIds = new Map<string, CodegraphNodeId[]>()
+  const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
   let exhaustedWalk = false
   for (const symbol of changedSymbols) {
     const { hits, exhausted } = walk(symbol.id, request.depth)
@@ -1493,7 +1493,7 @@ export function review(
     const affected = nodesByIds(db, candidates.map(candidate => candidate.hit.node))
     filtered = candidates.filter(candidate => inPathScope(affected.get(candidate.hit.node)?.filePath, scope))
   }
-  const allHitIds = new Set<StructgraphNodeId>()
+  const allHitIds = new Set<CodegraphNodeId>()
   for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
   const testIds = testNodeIds(db, [...allHitIds])
   const directCallersAll = filtered.filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
@@ -1501,12 +1501,12 @@ export function review(
   const reachableTests = filtered.filter(candidate => testIds.has(candidate.hit.node))
   const keptTests = reachableTests.slice(0, request.limit)
   const byId = nodesByIds(db, idsForHits([...directCallers, ...keptTests].map(candidate => candidate.hit)))
-  const entries: StructgraphImpactEntry[] = []
+  const entries: CodegraphImpactEntry[] = []
   for (const candidate of directCallers) {
     const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
     if (entry !== null) entries.push(entry)
   }
-  const tests: StructgraphImpactEntry[] = []
+  const tests: CodegraphImpactEntry[] = []
   for (const candidate of keptTests) {
     const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
     if (entry !== null) tests.push(entry)
@@ -1561,7 +1561,7 @@ type OverviewEdgeKey = 'outCalls' | 'outImports' | 'outReferences' | 'outTypeOf'
   | 'inCalls' | 'inImports' | 'inReferences' | 'inTypeOf' | 'inOther'
 
 /** One mutable accumulator for a module while the SQL aggregates are folded together. */
-type OverviewModuleAccumulator = { -readonly [K in keyof StructgraphOverviewModule]: StructgraphOverviewModule[K] }
+type OverviewModuleAccumulator = { -readonly [K in keyof CodegraphOverviewModule]: CodegraphOverviewModule[K] }
 
 /** The edge family a resolved relationship kind belongs to in the overview. */
 function overviewEdgeFamily(kind: string): 'Calls' | 'Imports' | 'References' | 'TypeOf' | 'Other' {
@@ -1589,7 +1589,7 @@ function compareCodeUnits(left: string, right: string): number {
  * @param request - the overview query with its test-scope and list-size bounds.
  * @returns graph and scope totals, modules, hubs, test-presence clues, unresolved counts and truncation flags.
  */
-export function overview(db: DatabaseSync, request: StructgraphOverviewRequest): StructgraphOverviewResult {
+export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): CodegraphOverviewResult {
   const testMetadata = hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
   const scope: 'production' | 'all' = testMetadata && request.includeTests !== true ? 'production' : 'all'
   const nodeScope = scope === 'production'
@@ -1730,7 +1730,7 @@ export function overview(db: DatabaseSync, request: StructgraphOverviewRequest):
   }))
   const hubTotal = symbols
 
-  let tests: StructgraphOverviewResult['tests'] = null
+  let tests: CodegraphOverviewResult['tests'] = null
   if (testMetadata) {
     const testFiles = scalar(db, 'SELECT count(*) AS c FROM files f WHERE EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = f.path)')
     const testSymbols = scalar(

@@ -7,8 +7,8 @@ and loads them from this directory, so users do not install the full grammar set
 - Package version: `2.0.5`
 - License: MIT, Copyright (c) 2026 Crysthamus — full text in `tree-sitter-wasm.LICENSE.md`
 - The package compiles each grammar from its upstream project; see its README and repository for pinned commits and signing.
-- Regenerate with `pnpm --filter @jktantan/dsh-plugin-structgraph-tree-sitter run vendor:grammars`.
-- Verify without writing with `pnpm --filter @jktantan/dsh-plugin-structgraph-tree-sitter run check:grammars`.
+- Regenerate with `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run vendor:grammars`.
+- Verify without writing with `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars`.
 
 | Grammar | File | Bytes | SHA-256 |
 |---|---|---:|---|

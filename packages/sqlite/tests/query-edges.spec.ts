@@ -3,7 +3,7 @@
 import { rm } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
+import { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
 import { databasePath, openGraph } from '../src/database.ts'
 import { changed, files, impact, outline, status, symbolAt, tests as testsQuery, unresolved } from '../src/queries.ts'
 import { walkImpact } from '../src/traverse.ts'
@@ -232,12 +232,12 @@ describe('malformed and legacy durable rows', () => {
     write.exec("INSERT INTO test_nodes (node_id) VALUES (x'07')")
     write.close()
     const db = openGraph(root)
-    const blob = new Uint8Array([7]) as unknown as StructgraphNodeId
+    const blob = new Uint8Array([7]) as unknown as CodegraphNodeId
     const hit = {
       node: blob,
       distance: 1,
       via: 'calls',
-      edge: { source: blob, target: StructgraphNodeId('fn:target'), kind: 'calls' },
+      edge: { source: blob, target: CodegraphNodeId('fn:target'), kind: 'calls' },
       path: [],
     }
     expect(() => testsQuery(db, {
@@ -262,10 +262,10 @@ describe('changed-file and impact edge cases', () => {
     const root = await project(TARGET_SEED)
     const db = openGraph(root)
     const hit = {
-      node: StructgraphNodeId('fn:prodCaller'),
+      node: CodegraphNodeId('fn:prodCaller'),
       distance: 1,
       via: 'calls',
-      edge: { source: StructgraphNodeId('fn:ghost'), target: StructgraphNodeId('fn:target'), kind: 'calls' },
+      edge: { source: CodegraphNodeId('fn:ghost'), target: CodegraphNodeId('fn:target'), kind: 'calls' },
       path: [],
     }
     const result = impact(db, {
@@ -408,7 +408,7 @@ describe('traversal guards', () => {
         all: () => [{ edge_source: 'fn:orphan', edge_target: 'fn:elsewhere', edge_kind: 'calls' }],
       }),
     } as unknown as DatabaseSync
-    const result = walkImpact(fake, StructgraphNodeId('fn:origin'), 1, 10)
+    const result = walkImpact(fake, CodegraphNodeId('fn:origin'), 1, 10)
     expect(result).toEqual({ hits: [], exhausted: false })
   })
 })

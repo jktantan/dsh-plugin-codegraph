@@ -1,6 +1,6 @@
 /**
- * Structgraph seam vocabulary: the graph records, the normalized request and result unions, and the
- * store-provider contract. Types only — the {@link StructgraphError} taxonomy, the branded-id
+ * Codegraph seam vocabulary: the graph records, the normalized request and result unions, and the
+ * store-provider contract. Types only — the {@link CodegraphError} taxonomy, the branded-id
  * factories, and the `NODE_KINDS` / `EDGE_KINDS` / `LANGUAGES` vocabulary arrays are runtime and
  * live in `index.ts`.
  *
@@ -10,10 +10,10 @@
  * an independently versioned indexer: a record whose kind this build does not know must still reach
  * the model as data, not fail the query. `NODE_KINDS`, `EDGE_KINDS`, and `LANGUAGES` document the
  * values that format defines today.
- * @module @jktantan/dsh-plugin-structgraph-service/types
+ * @module @jktantan/dsh-plugin-codegraph-service/types
  */
 
-import type { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from './brand.ts'
+import type { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from './brand.ts'
 import type { IndexEngineUsage } from './status.ts'
 
 /**
@@ -21,9 +21,9 @@ import type { IndexEngineUsage } from './status.ts'
  * field except the optional ones is present for every node the store returns; a store normalizes a
  * missing durable value to the empty array or `false` rather than surfacing null.
  */
-export interface StructgraphNode {
+export interface CodegraphNode {
   /** Opaque store-assigned identity; pass it back verbatim to follow an edge. */
-  readonly id: StructgraphNodeId
+  readonly id: CodegraphNodeId
   /** Declaration category, e.g. `function`, `class`, `interface`. See `NODE_KINDS`. */
   readonly kind: string
   /** Simple declared name, e.g. `calculateTotal`. */
@@ -74,11 +74,11 @@ export interface StructgraphNode {
  * One directed relationship between two nodes. `line` and `column` locate the relationship's site
  * (the call site for a `calls` edge), which differs from either endpoint's declaration position.
  */
-export interface StructgraphEdge {
+export interface CodegraphEdge {
   /** Node the relationship originates from. */
-  readonly source: StructgraphNodeId
+  readonly source: CodegraphNodeId
   /** Node the relationship points at. */
-  readonly target: StructgraphNodeId
+  readonly target: CodegraphNodeId
   /** Relationship category, e.g. `calls`, `contains`, `imports`. See `EDGE_KINDS`. */
   readonly kind: string
   /** One-based line of the relationship's site, when the indexer recorded one. */
@@ -100,17 +100,17 @@ export interface StructgraphEdge {
  * is the question these operations answer, and counting sites instead would let one repetitive
  * caller consume the whole result limit while other callers went unreported.
  */
-export interface StructgraphRelation {
+export interface CodegraphRelation {
   /** The node at the far end of {@link edge}. */
-  readonly node: StructgraphNode
+  readonly node: CodegraphNode
   /** The earliest-positioned relationship of its kind reaching {@link node}. */
-  readonly edge: StructgraphEdge
+  readonly edge: CodegraphEdge
   /** How many relationships of this kind connect the two nodes; at least 1. */
   readonly siteCount: number
 }
 
 /** One indexed file and the extraction outcome recorded for it. */
-export interface StructgraphFile {
+export interface CodegraphFile {
   /** File path relative to the project root. */
   readonly path: string
   /** Detected source language. See `LANGUAGES`. */
@@ -128,7 +128,7 @@ export interface StructgraphFile {
 }
 
 /** Why the indexer left a path out, or indexed it with a recorded defect. */
-export type StructgraphFileIssueReason =
+export type CodegraphFileIssueReason =
   | 'excluded'
   | 'unsupported_language'
   | 'too_large'
@@ -138,10 +138,10 @@ export type StructgraphFileIssueReason =
   | 'parse_error'
 
 /** One path the last indexing run skipped, excluded, or parsed with errors. */
-export interface StructgraphFileIssue {
+export interface CodegraphFileIssue {
   /** Project-relative file path; directory exclusions end with `/`. */
   readonly path: string
-  readonly reason: StructgraphFileIssueReason
+  readonly reason: CodegraphFileIssueReason
   /** Human-readable detail, e.g. which limit or exclude rule applied. */
   readonly detail: string
   /** Whether a graph node exists for this path (true for `parse_error`). */
@@ -149,21 +149,21 @@ export interface StructgraphFileIssue {
 }
 
 /**
- * One hop of a {@link StructgraphTraceResult} path: the node reached and the edge that reached it. The
+ * One hop of a {@link CodegraphTraceResult} path: the node reached and the edge that reached it. The
  * first hop of every path carries the path's origin node and no edge.
  */
-export interface StructgraphTraceHop {
+export interface CodegraphTraceHop {
   /** The node this hop reaches. */
-  readonly node: StructgraphNode
+  readonly node: CodegraphNode
   /** The edge traversed to reach {@link node}; absent on a path's first hop. */
-  readonly edge?: StructgraphEdge
+  readonly edge?: CodegraphEdge
 }
 
 /**
  * Where an impact edge's site sits in the source: the file that declares the edge's source (the
  * dependent that was reached), plus the edge's recorded line and column when the indexer captured them.
  */
-export interface StructgraphImpactSite {
+export interface CodegraphImpactSite {
   /** Project-relative file of the edge's source declaration — the dependent that was reached. */
   readonly file: string
   /** One-based line of the relationship's site, when the indexer recorded one. */
@@ -178,7 +178,7 @@ export interface StructgraphImpactSite {
  * task-level aggregation are deliberately absent — they compose these primitives with a filesystem
  * read, which a graph store neither owns nor can perform for a remote workspace.
  */
-export type StructgraphOperation =
+export type CodegraphOperation =
   | 'search'
   | 'node'
   | 'callers'
@@ -201,7 +201,7 @@ export type StructgraphOperation =
  * Fields every request carries. `projectRoot` selects which indexed project the query runs against
  * and is always caller-supplied: a store never falls back to a process working directory.
  */
-export interface StructgraphRequestBase {
+export interface CodegraphRequestBase {
   /** Absolute path of the indexed project root to query. */
   readonly projectRoot: string
 }
@@ -213,13 +213,13 @@ export interface StructgraphRequestBase {
  * file whose declaration shares its name with another file's picks that declaration instead of
  * reporting ambiguity. Omit it to search the whole index.
  */
-export interface StructgraphSymbolScope {
+export interface CodegraphSymbolScope {
   /** Project-relative file, or directory prefix, to restrict the lookup to. */
   readonly path?: string
 }
 
 /** Find declarations whose name, qualified name, documentation, or signature matches `query`. */
-export interface StructgraphSearchRequest extends StructgraphRequestBase {
+export interface CodegraphSearchRequest extends CodegraphRequestBase {
   readonly operation: 'search'
   /** The symbol name or partial name to match. */
   readonly query: string
@@ -234,7 +234,7 @@ export interface StructgraphSearchRequest extends StructgraphRequestBase {
 }
 
 /** Resolve one symbol by name and return it with its immediate incoming and outgoing edges. */
-export interface StructgraphNodeRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphNodeRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'node'
   /** Simple or qualified name to resolve. */
   readonly symbol: string
@@ -243,7 +243,7 @@ export interface StructgraphNodeRequest extends StructgraphRequestBase, Structgr
 }
 
 /** Find the declarations that call `symbol`. */
-export interface StructgraphCallersRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphCallersRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'callers'
   /** Simple or qualified name of the called symbol. */
   readonly symbol: string
@@ -252,7 +252,7 @@ export interface StructgraphCallersRequest extends StructgraphRequestBase, Struc
 }
 
 /** Find the declarations `symbol` calls. */
-export interface StructgraphCalleesRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphCalleesRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'callees'
   /** Simple or qualified name of the calling symbol. */
   readonly symbol: string
@@ -261,7 +261,7 @@ export interface StructgraphCalleesRequest extends StructgraphRequestBase, Struc
 }
 
 /** Walk incoming edges transitively to enumerate what a change to `symbol` can reach. */
-export interface StructgraphImpactRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphImpactRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'impact'
   /** Simple or qualified name of the symbol being changed. */
   readonly symbol: string
@@ -272,7 +272,7 @@ export interface StructgraphImpactRequest extends StructgraphRequestBase, Struct
 }
 
 /** Find directed paths from one symbol to another through the call and containment graph. */
-export interface StructgraphTraceRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphTraceRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'trace'
   /** Simple or qualified name the flow starts at. */
   readonly from: string
@@ -289,7 +289,7 @@ export interface StructgraphTraceRequest extends StructgraphRequestBase, Structg
 }
 
 /** List every declaration in one file, in source order. */
-export interface StructgraphOutlineRequest extends StructgraphRequestBase {
+export interface CodegraphOutlineRequest extends CodegraphRequestBase {
   readonly operation: 'outline'
   /** Project-relative path of the file to outline. */
   readonly file: string
@@ -298,7 +298,7 @@ export interface StructgraphOutlineRequest extends StructgraphRequestBase {
 }
 
 /** Resolve the innermost declaration whose source range contains a file position. */
-export interface StructgraphSymbolAtRequest extends StructgraphRequestBase {
+export interface CodegraphSymbolAtRequest extends CodegraphRequestBase {
   readonly operation: 'symbol_at'
   /** Project-relative path of the file containing the position. */
   readonly file: string
@@ -309,7 +309,7 @@ export interface StructgraphSymbolAtRequest extends StructgraphRequestBase {
 }
 
 /** List call sites the indexer could not resolve to a declaration, with the gap classification. */
-export interface StructgraphUnresolvedRequest extends StructgraphRequestBase {
+export interface CodegraphUnresolvedRequest extends CodegraphRequestBase {
   readonly operation: 'unresolved'
   /** Restrict sites to this project-relative file or to files under this directory when set. */
   readonly path?: string
@@ -318,7 +318,7 @@ export interface StructgraphUnresolvedRequest extends StructgraphRequestBase {
 }
 
 /** List indexed files, optionally restricted to a subtree or glob pattern. */
-export interface StructgraphFilesRequest extends StructgraphRequestBase {
+export interface CodegraphFilesRequest extends CodegraphRequestBase {
   readonly operation: 'files'
   /** Restrict results to files under this project-relative directory when set. */
   readonly path?: string
@@ -332,7 +332,7 @@ export interface StructgraphFilesRequest extends StructgraphRequestBase {
  * Impact surface for the current workspace changes. With git, changed paths come from the diff;
  * without it, callers supply changed files (or use the index's staleness fallback).
  */
-export interface StructgraphChangedRequest extends StructgraphRequestBase {
+export interface CodegraphChangedRequest extends CodegraphRequestBase {
   readonly operation: 'changed'
   /** Explicit changed paths; when omitted the store derives them (git diff or stale indexed files). */
   readonly files?: readonly string[]
@@ -345,15 +345,15 @@ export interface StructgraphChangedRequest extends StructgraphRequestBase {
 }
 
 /** One inclusive, one-based new-side line span from a zero-context unified-diff hunk. */
-export interface StructgraphReviewSpan {
+export interface CodegraphReviewSpan {
   readonly start: number
   readonly end: number
 }
 
 /** One changed file and the new-side line spans whose declarations the review should inspect. */
-export interface StructgraphReviewFile {
+export interface CodegraphReviewFile {
   readonly path: string
-  readonly spans: readonly StructgraphReviewSpan[]
+  readonly spans: readonly CodegraphReviewSpan[]
 }
 
 /**
@@ -361,10 +361,10 @@ export interface StructgraphReviewFile {
  * their direct production callers, reachable indexed tests and a compact risk summary. The diff
  * parser and its fallback live in the tool; this request is the precise hunk-derived path.
  */
-export interface StructgraphReviewRequest extends StructgraphRequestBase {
+export interface CodegraphReviewRequest extends CodegraphRequestBase {
   readonly operation: 'review'
   /** Changed files with their hunk-derived new-side spans; files with no spans match no symbols. */
-  readonly files: readonly StructgraphReviewFile[]
+  readonly files: readonly CodegraphReviewFile[]
   /** Optional path filter for files and affected declarations. */
   readonly path?: string
   readonly depth: number
@@ -373,7 +373,7 @@ export interface StructgraphReviewRequest extends StructgraphRequestBase {
 }
 
 /** Find tests that depend on a declaration by walking incoming edges from it. */
-export interface StructgraphTestsRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphTestsRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'tests'
   readonly symbol: string
   readonly depth: number
@@ -385,7 +385,7 @@ export interface StructgraphTestsRequest extends StructgraphRequestBase, Structg
  * callers/callees (each capped independently), indexed reachable tests and the same graph-only risk
  * summary as impact/tests. A store computes every part from one resolution and one reverse walk.
  */
-export interface StructgraphExplainRequest extends StructgraphRequestBase, StructgraphSymbolScope {
+export interface CodegraphExplainRequest extends CodegraphRequestBase, CodegraphSymbolScope {
   readonly operation: 'explain'
   /** Simple or qualified name to resolve. */
   readonly symbol: string
@@ -405,7 +405,7 @@ export type SqlDialect = 'mysql' | 'postgres' | 'generic'
  * Read-only MyBatis data mapping report: tables and their SQL columns joined to mapped entity
  * fields, plus diagnostic issues and recorded extraction gaps. It never modifies a source file.
  */
-export interface StructgraphMappingRequest extends StructgraphRequestBase {
+export interface CodegraphMappingRequest extends CodegraphRequestBase {
   readonly operation: 'mapping'
   /** Optional table, column, or entity name to narrow the report; omitted reports every table. */
   readonly symbol?: string
@@ -420,7 +420,7 @@ export interface StructgraphMappingRequest extends StructgraphRequestBase {
  * groupings, not architectural boundaries; every dependency count is a count of resolved edges and
  * a missing edge is never evidence that no dependency exists.
  */
-export interface StructgraphOverviewRequest extends StructgraphRequestBase {
+export interface CodegraphOverviewRequest extends CodegraphRequestBase {
   readonly operation: 'overview'
   /** Include test files and declarations in the module and hub figures. Defaults to production only. */
   readonly includeTests?: boolean
@@ -429,35 +429,35 @@ export interface StructgraphOverviewRequest extends StructgraphRequestBase {
 }
 
 /** Report index size, coverage, and freshness. */
-export interface StructgraphStatusRequest extends StructgraphRequestBase {
+export interface CodegraphStatusRequest extends CodegraphRequestBase {
   readonly operation: 'status'
 }
 
-/** A caller's normalized query: one member per {@link StructgraphOperation}. */
-export type StructgraphRequest =
-  | StructgraphSearchRequest
-  | StructgraphNodeRequest
-  | StructgraphCallersRequest
-  | StructgraphCalleesRequest
-  | StructgraphImpactRequest
-  | StructgraphTraceRequest
-  | StructgraphFilesRequest
-  | StructgraphStatusRequest
-  | StructgraphOutlineRequest
-  | StructgraphSymbolAtRequest
-  | StructgraphUnresolvedRequest
-  | StructgraphChangedRequest
-  | StructgraphTestsRequest
-  | StructgraphOverviewRequest
-  | StructgraphReviewRequest
-  | StructgraphExplainRequest
-  | StructgraphMappingRequest
+/** A caller's normalized query: one member per {@link CodegraphOperation}. */
+export type CodegraphRequest =
+  | CodegraphSearchRequest
+  | CodegraphNodeRequest
+  | CodegraphCallersRequest
+  | CodegraphCalleesRequest
+  | CodegraphImpactRequest
+  | CodegraphTraceRequest
+  | CodegraphFilesRequest
+  | CodegraphStatusRequest
+  | CodegraphOutlineRequest
+  | CodegraphSymbolAtRequest
+  | CodegraphUnresolvedRequest
+  | CodegraphChangedRequest
+  | CodegraphTestsRequest
+  | CodegraphOverviewRequest
+  | CodegraphReviewRequest
+  | CodegraphExplainRequest
+  | CodegraphMappingRequest
 
 /** Matching declarations, ordered by the store's relevance ranking. */
-export interface StructgraphSearchResult {
+export interface CodegraphSearchResult {
   readonly kind: 'search'
   /** Matching nodes, most relevant first. */
-  readonly nodes: readonly StructgraphNode[]
+  readonly nodes: readonly CodegraphNode[]
   /** Matches the store found before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
@@ -470,29 +470,29 @@ export interface StructgraphSearchResult {
  * ordinary answer rather than a failure, and `ambiguous`/`candidates` tell the two apart. A store
  * never breaks a tie by file path: that would send the caller to edit an arbitrary file.
  */
-export interface StructgraphNodeResult {
+export interface CodegraphNodeResult {
   readonly kind: 'node'
   /** The resolved declaration, or `null` when the name matches nothing or is ambiguous. */
-  readonly node: StructgraphNode | null
+  readonly node: CodegraphNode | null
   /** Declarations that reach {@link node} by one edge. */
-  readonly incoming: readonly StructgraphRelation[]
+  readonly incoming: readonly CodegraphRelation[]
   /** Declarations {@link node} reaches by one edge. */
-  readonly outgoing: readonly StructgraphRelation[]
+  readonly outgoing: readonly CodegraphRelation[]
   /** Other declarations sharing the requested name, when the name was ambiguous. */
-  readonly alternatives: readonly StructgraphNode[]
+  readonly alternatives: readonly CodegraphNode[]
   /** Whether the highest-ranked declarations tie, so none of them was chosen. */
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations when {@link ambiguous}; empty otherwise. */
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
 }
 
 /** Callers or callees of one symbol, discriminated by which direction was queried. */
-export interface StructgraphRelationsResult {
+export interface CodegraphRelationsResult {
   readonly kind: 'callers' | 'callees'
   /** The symbol the relations were resolved against, or `null` when nothing matched or the name is ambiguous. */
-  readonly subject: StructgraphNode | null
+  readonly subject: CodegraphNode | null
   /** The related declarations with their call sites. */
-  readonly relations: readonly StructgraphRelation[]
+  readonly relations: readonly CodegraphRelation[]
   /** Relations the store found before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
@@ -500,27 +500,27 @@ export interface StructgraphRelationsResult {
   /** Whether the subject name is ambiguous; {@link subject} is then `null` and no relations are returned. */
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations when {@link ambiguous}; empty otherwise. */
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
 }
 
 /** One node reached by an impact walk, with the hop distance, edge, call site, and route that reached it. */
-export interface StructgraphImpactEntry {
+export interface CodegraphImpactEntry {
   /** The affected declaration. */
-  readonly node: StructgraphNode
+  readonly node: CodegraphNode
   /** Number of hops from the queried symbol; `1` is a direct dependent. */
   readonly distance: number
   /** The relationship kind that reached this node on the shortest walk found. */
   readonly via: string
   /** The edge that reached {@link node} on the shortest walk found. */
-  readonly edge: StructgraphEdge
+  readonly edge: CodegraphEdge
   /** Where {@link edge}'s site sits in the source. */
-  readonly site: StructgraphImpactSite
+  readonly site: CodegraphImpactSite
   /**
    * The route from the queried symbol outward to {@link node}: the first hop is the subject and has
    * no edge, every later hop is a declaration that reaches the previous hop, carrying the edge that
    * does so. Hop order is the walk order (subject first), so `path[path.length - 1].node` is {@link node}.
    */
-  readonly path: readonly StructgraphTraceHop[]
+  readonly path: readonly CodegraphTraceHop[]
   /** Whether the affected declaration is test code. Omitted when false. */
   readonly isTest?: boolean
 }
@@ -530,7 +530,7 @@ export interface StructgraphImpactEntry {
  * a lower bound on the indexed graph: dynamic calls and unresolved sites can hide edges. Test
  * fields are `null` when the graph lacks both test metadata tables, never a fabricated zero.
  */
-export interface StructgraphRisk {
+export interface CodegraphRisk {
   /** Whether the graph carries both test_files and test_nodes metadata. */
   readonly testMetadata: boolean
   /** Whether the subject declaration is exported; present on impact and tests answers. */
@@ -564,12 +564,12 @@ export interface StructgraphRisk {
 }
 
 /** Everything a change to one symbol can reach, ordered by increasing hop distance. */
-export interface StructgraphImpactResult {
+export interface CodegraphImpactResult {
   readonly kind: 'impact'
   /** The symbol the walk started from, or `null` when nothing matched or the name is ambiguous. */
-  readonly subject: StructgraphNode | null
+  readonly subject: CodegraphNode | null
   /** Affected declarations, nearest first. */
-  readonly entries: readonly StructgraphImpactEntry[]
+  readonly entries: readonly CodegraphImpactEntry[]
   /** Affected declarations found before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
@@ -577,82 +577,82 @@ export interface StructgraphImpactResult {
   /** Whether the subject name is ambiguous; {@link subject} is then `null` and no entries are returned. */
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations when {@link ambiguous}; empty otherwise. */
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
   /** Production affectors among the returned entries (or all found when unambiguous). */
   readonly productionCount?: number
   /** Test affectors among the returned entries. */
   readonly testCount?: number
   /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
-  readonly risk?: StructgraphRisk
+  readonly risk?: CodegraphRisk
 }
 
 /** One changed file mapped to indexed declarations. */
-export interface StructgraphChangedFile {
+export interface CodegraphChangedFile {
   readonly path: string
   /** Whether the file exists in this index; false distinguishes new/untracked/excluded paths. */
   readonly indexed: boolean
   readonly isTest?: boolean
-  readonly symbols: readonly StructgraphNode[]
+  readonly symbols: readonly CodegraphNode[]
 }
 
 /** Impact of the current workspace changes, grouped by test and production entries. */
-export interface StructgraphChangedResult {
+export interface CodegraphChangedResult {
   readonly kind: 'changed'
   readonly source: 'git' | 'files' | 'staleness'
   /** Changed files in the order supplied or discovered. */
-  readonly files: readonly StructgraphChangedFile[]
+  readonly files: readonly CodegraphChangedFile[]
   /** Affected declarations reached from all changed symbols, nearest first. */
-  readonly entries: readonly StructgraphImpactEntry[]
+  readonly entries: readonly CodegraphImpactEntry[]
   /** Affected declarations found before applying the request's limit. */
   readonly total: number
   readonly truncated: boolean
   readonly ambiguous: false
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
   readonly productionCount: number
   readonly testCount: number
   /** Compact graph-only risk facts, computed before the request limit and after any path filter. */
-  readonly risk?: StructgraphRisk
+  readonly risk?: CodegraphRisk
 }
 
 /** One changed file with only the declarations that intersect its changed hunks. */
-export interface StructgraphReviewFileResult {
+export interface CodegraphReviewFileResult {
   readonly path: string
   readonly indexed: boolean
   readonly isTest?: boolean
   /** Declarations whose line range intersects at least one supplied span. */
-  readonly symbols: readonly StructgraphNode[]
-  readonly spans: readonly StructgraphReviewSpan[]
+  readonly symbols: readonly CodegraphNode[]
+  readonly spans: readonly CodegraphReviewSpan[]
 }
 
 /** Diff-aware review facts. `entries` are direct production callers; `tests` are reachable tests. */
-export interface StructgraphReviewResult {
+export interface CodegraphReviewResult {
   readonly kind: 'review'
-  readonly files: readonly StructgraphReviewFileResult[]
+  readonly files: readonly CodegraphReviewFileResult[]
   /** Direct production callers (distance 1), capped by the request limit. */
-  readonly entries: readonly StructgraphImpactEntry[]
+  readonly entries: readonly CodegraphImpactEntry[]
   readonly total: number
   readonly truncated: boolean
   /** Indexed tests reachable from any matched declaration within the searched depth. */
-  readonly tests: readonly StructgraphImpactEntry[]
+  readonly tests: readonly CodegraphImpactEntry[]
   readonly testsTotal: number
   readonly testsTruncated: boolean
   readonly productionCount: number
   readonly testCount: number
   /** Risk across all matched declarations, computed after any path filter and before limits. */
-  readonly risk: StructgraphRisk
+  readonly risk: CodegraphRisk
 }
 
 /** Tests that depend on one declaration, walking the same incoming edges as `impact`. */
-export interface StructgraphTestsResult {
+export interface CodegraphTestsResult {
   readonly kind: 'tests'
-  readonly subject: StructgraphNode | null
-  readonly tests: readonly StructgraphImpactEntry[]
+  readonly subject: CodegraphNode | null
+  readonly tests: readonly CodegraphImpactEntry[]
   readonly total: number
   readonly truncated: boolean
   readonly ambiguous: boolean
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
   /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
-  readonly risk?: StructgraphRisk
+  readonly risk?: CodegraphRisk
 }
 
 /**
@@ -661,36 +661,36 @@ export interface StructgraphTestsResult {
  * and `testCallers`/`testCallees` are `null` (unknown), never an empty list that claims there are none.
  * `tests` is likewise `null` when the graph lacks test metadata. No source bytes are read here.
  */
-export interface StructgraphExplainResult {
+export interface CodegraphExplainResult {
   readonly kind: 'explain'
-  readonly subject: StructgraphNode | null
+  readonly subject: CodegraphNode | null
   readonly ambiguous: boolean
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
   /** Whether test_nodes and test_files are both present; false makes every test-derived field unknown. */
   readonly testMetadata: boolean
   /** Direct production callers (all callers when test metadata is absent), capped by the limit. */
-  readonly callers: readonly StructgraphRelation[]
+  readonly callers: readonly CodegraphRelation[]
   readonly callersTotal: number
   /** Direct test callers; `null` when test metadata is absent. */
-  readonly testCallers: readonly StructgraphRelation[] | null
+  readonly testCallers: readonly CodegraphRelation[] | null
   readonly testCallersTotal: number | null
   /** Direct production callees (all callees when test metadata is absent), capped by the limit. */
-  readonly callees: readonly StructgraphRelation[]
+  readonly callees: readonly CodegraphRelation[]
   readonly calleesTotal: number
   /** Direct test callees; `null` when test metadata is absent. */
-  readonly testCallees: readonly StructgraphRelation[] | null
+  readonly testCallees: readonly CodegraphRelation[] | null
   readonly testCalleesTotal: number | null
   /** Indexed tests reachable within the searched depth; `null` when test metadata is absent. */
-  readonly tests: readonly StructgraphImpactEntry[] | null
+  readonly tests: readonly CodegraphImpactEntry[] | null
   readonly testsTotal: number | null
   readonly testsTruncated: boolean | null
   /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
-  readonly risk?: StructgraphRisk
+  readonly risk?: CodegraphRisk
 }
 
 /** One entity field mapped to a SQL column. */
-export interface StructgraphColumnFieldMapping {
-  readonly fieldId: StructgraphNodeId
+export interface CodegraphColumnFieldMapping {
+  readonly fieldId: CodegraphNodeId
   readonly fieldName: string
   readonly qualifiedName: string
   readonly filePath: string
@@ -700,17 +700,17 @@ export interface StructgraphColumnFieldMapping {
 }
 
 /** One SQL column and every mapped entity field. */
-export interface StructgraphColumnMapping {
+export interface CodegraphColumnMapping {
   readonly column: string
-  readonly columnId: StructgraphNodeId
+  readonly columnId: CodegraphNodeId
   /** Whether standalone SQL DDL or migration declared the column. */
   readonly hasDdl: boolean
-  readonly fields: readonly StructgraphColumnFieldMapping[]
+  readonly fields: readonly CodegraphColumnFieldMapping[]
 }
 
 /** One entity class mapped to a SQL table. */
-export interface StructgraphTableEntityMapping {
-  readonly entityId: StructgraphNodeId
+export interface CodegraphTableEntityMapping {
+  readonly entityId: CodegraphNodeId
   readonly entityName: string
   readonly qualifiedName: string
   readonly filePath: string
@@ -720,17 +720,17 @@ export interface StructgraphTableEntityMapping {
 }
 
 /** One SQL table with its mapped entities and columns. */
-export interface StructgraphTableMapping {
-  readonly tableId: StructgraphNodeId
+export interface CodegraphTableMapping {
+  readonly tableId: CodegraphNodeId
   /** Logical database group parsed from the namespaced table node id. */
   readonly database: string
   readonly table: string
-  readonly entities: readonly StructgraphTableEntityMapping[]
-  readonly columns: readonly StructgraphColumnMapping[]
+  readonly entities: readonly CodegraphTableEntityMapping[]
+  readonly columns: readonly CodegraphColumnMapping[]
 }
 
 /** One mapping diagnostic or recorded MyBatis extraction gap. */
-export interface StructgraphMappingGap {
+export interface CodegraphMappingGap {
   readonly kind: string
   /** Logical database group the gap belongs to, when known. */
   readonly database?: string
@@ -749,46 +749,46 @@ export interface StructgraphMappingGap {
 }
 
 /** The mapping report; read-only and bounded in table count. */
-export interface StructgraphMappingResult {
+export interface CodegraphMappingResult {
   readonly kind: 'mapping'
   /** Normalized symbol filter, or omitted when reporting every table. */
   readonly symbol?: string
   /** Normalized database filter echoed from the request, or omitted when reporting every group. */
   readonly database?: string
-  readonly tables: readonly StructgraphTableMapping[]
+  readonly tables: readonly CodegraphTableMapping[]
   /** Matching tables before applying the limit. */
   readonly totalTables: number
   readonly truncated: boolean
   /** Mapping diagnostics: SQL columns lacking an entity field, entity columns lacking DDL. */
-  readonly issues: readonly StructgraphMappingGap[]
+  readonly issues: readonly CodegraphMappingGap[]
   /** Extraction gaps recorded by the MyBatis indexer (dynamic tables, constants, unknown fragments). */
-  readonly gaps: readonly StructgraphMappingGap[]
+  readonly gaps: readonly CodegraphMappingGap[]
 }
 
 /** Directed paths between two symbols; an empty `paths` means no static path was found. */
-export interface StructgraphTraceResult {
+export interface CodegraphTraceResult {
   readonly kind: 'trace'
   /** The origin declaration, or `null` when nothing matched or the origin name is ambiguous. */
-  readonly from: StructgraphNode | null
+  readonly from: CodegraphNode | null
   /** The destination declaration, or `null` when nothing matched or the destination name is ambiguous. */
-  readonly to: StructgraphNode | null
+  readonly to: CodegraphNode | null
   /** Each path from origin to destination, shortest first. */
-  readonly paths: readonly (readonly StructgraphTraceHop[])[]
+  readonly paths: readonly (readonly CodegraphTraceHop[])[]
   /** Whether either end's name is ambiguous; no paths are returned when either is. */
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations for the origin when its name is ambiguous; empty otherwise. */
-  readonly fromCandidates: readonly StructgraphNode[]
+  readonly fromCandidates: readonly CodegraphNode[]
   /** The tied highest-ranked declarations for the destination when its name is ambiguous; empty otherwise. */
-  readonly toCandidates: readonly StructgraphNode[]
+  readonly toCandidates: readonly CodegraphNode[]
 }
 
 /** Every declaration in one file, in source order. */
-export interface StructgraphOutlineResult {
+export interface CodegraphOutlineResult {
   readonly kind: 'outline'
   /** Normalized project-relative path that was outlined. */
   readonly file: string
   /** Declarations in the file (file nodes excluded), ordered by start position, outermost first. */
-  readonly nodes: readonly StructgraphNode[]
+  readonly nodes: readonly CodegraphNode[]
   /** Declarations the file contains before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
@@ -800,18 +800,18 @@ export interface StructgraphOutlineResult {
  * the position or when several equally tight declarations tie for innermost; `ambiguous` and
  * `candidates` tell the two apart.
  */
-export interface StructgraphSymbolAtResult {
+export interface CodegraphSymbolAtResult {
   readonly kind: 'symbol_at'
   /** The innermost declaration containing the position, or `null` when none or ambiguous. */
-  readonly symbol: StructgraphNode | null
+  readonly symbol: CodegraphNode | null
   /** Whether several declarations tie for innermost at the position. */
   readonly ambiguous: boolean
   /** The tied innermost declarations when {@link ambiguous}; empty otherwise. */
-  readonly candidates: readonly StructgraphNode[]
+  readonly candidates: readonly CodegraphNode[]
 }
 
 /** One call site the indexer recorded as unresolved. */
-export interface StructgraphUnresolvedSite {
+export interface CodegraphUnresolvedSite {
   /** Project-relative file containing the unresolved call. */
   readonly file: string
   /** Name the indexer tried and failed to resolve. */
@@ -836,10 +836,10 @@ export interface StructgraphUnresolvedSite {
  * the read side of the indexer's "favor a missing edge over a wrong one" rule: an empty relation
  * answer is not proof no call exists when sites remain unresolved.
  */
-export interface StructgraphUnresolvedResult {
+export interface CodegraphUnresolvedResult {
   readonly kind: 'unresolved'
   /** Sites matching the filter, likely-internal gaps first. */
-  readonly sites: readonly StructgraphUnresolvedSite[]
+  readonly sites: readonly CodegraphUnresolvedSite[]
   /** Sites matching the filter before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
@@ -849,16 +849,16 @@ export interface StructgraphUnresolvedResult {
 }
 
 /** Indexed files matching the request's filters. */
-export interface StructgraphFilesResult {
+export interface CodegraphFilesResult {
   readonly kind: 'files'
   /** Matching files, ordered by path. */
-  readonly files: readonly StructgraphFile[]
+  readonly files: readonly CodegraphFile[]
   /** Matching files found before applying the request's limit. */
   readonly total: number
   /** Whether {@link total} exceeded the request's limit. */
   readonly truncated: boolean
   /** Paths skipped, excluded, or parsed with errors, filtered by the same path/pattern. */
-  readonly issues?: readonly StructgraphFileIssue[]
+  readonly issues?: readonly CodegraphFileIssue[]
   /** Number of matching issues before applying the request's limit. */
   readonly issueTotal?: number
   /** Whether {@link issueTotal} exceeded the request's limit. */
@@ -866,7 +866,7 @@ export interface StructgraphFilesResult {
 }
 
 /** Index size, language coverage, and the format version the store read. */
-export interface StructgraphStatusResult {
+export interface CodegraphStatusResult {
   readonly kind: 'status'
   /** Absolute path of the indexed project root. */
   readonly projectRoot: string
@@ -903,7 +903,7 @@ export interface StructgraphStatusResult {
 }
 
 /** One directory-grouped module in the overview, with resolved cross-module edge counts. */
-export interface StructgraphOverviewModule {
+export interface CodegraphOverviewModule {
   /** Directory grouping derived from file paths (for example `packages/tool`); `.` is the repository root. */
   readonly module: string
   /** Indexed files in the module within the chosen scope. */
@@ -935,7 +935,7 @@ export interface StructgraphOverviewModule {
 }
 
 /** One non-file declaration ranked by resolved incoming edges within the chosen scope. */
-export interface StructgraphOverviewHub {
+export interface CodegraphOverviewHub {
   readonly name: string
   readonly qualifiedName: string
   readonly kind: string
@@ -954,7 +954,7 @@ export interface StructgraphOverviewHub {
 }
 
 /** Test presence clues from the graph's own test metadata, never a coverage measurement. */
-export interface StructgraphOverviewTests {
+export interface CodegraphOverviewTests {
   /** Indexed test files (test_files paths present in files). */
   readonly files: number
   /** Indexed test declarations (test_nodes joined to nodes, excluding file nodes). */
@@ -971,7 +971,7 @@ export interface StructgraphOverviewTests {
  * Every dependency figure counts resolved edges only: missing edges, dynamic calls and unparsed files
  * are not evidence of absent dependencies, dead code, or absent tests.
  */
-export interface StructgraphOverviewResult {
+export interface CodegraphOverviewResult {
   readonly kind: 'overview'
   /** Whether the graph carries both test_files and test_nodes metadata. */
   readonly testMetadata: boolean
@@ -990,13 +990,13 @@ export interface StructgraphOverviewResult {
   /** Declarations in scope marked exported by the indexer. */
   readonly exported: number
   /** Modules in scope, ordered by symbol count descending then module ascending, capped at {@link limit}. */
-  readonly modules: readonly StructgraphOverviewModule[]
+  readonly modules: readonly CodegraphOverviewModule[]
   /** Number of modules in scope before applying {@link limit}. */
   readonly moduleTotal: number
   /** Whether {@link moduleTotal} exceeded the returned modules. */
   readonly modulesTruncated: boolean
   /** Hubs in scope, ordered by incoming descending, incomingCalls descending, qualifiedName ascending. */
-  readonly hubs: readonly StructgraphOverviewHub[]
+  readonly hubs: readonly CodegraphOverviewHub[]
   /** Number of non-file declarations in scope before applying {@link limit}. */
   readonly hubTotal: number
   /** Whether {@link hubTotal} exceeded the returned hubs. */
@@ -1008,49 +1008,49 @@ export interface StructgraphOverviewResult {
   /** Unresolved sites that look like genuine internal gaps; `null` when the table is absent. */
   readonly unresolvedLikelyInternal: number | null
   /** Test presence clues; `null` when the graph lacks test metadata. */
-  readonly tests: StructgraphOverviewTests | null
+  readonly tests: CodegraphOverviewTests | null
 }
 
 /**
  * A store's answer: a CLOSED discriminated union whose `kind` matches the requested operation, so
  * consumers `switch` to exhaustiveness and a new operation breaks compilation until handled.
  */
-export type StructgraphResult =
-  | StructgraphSearchResult
-  | StructgraphNodeResult
-  | StructgraphRelationsResult
-  | StructgraphImpactResult
-  | StructgraphTraceResult
-  | StructgraphFilesResult
-  | StructgraphStatusResult
-  | StructgraphOutlineResult
-  | StructgraphSymbolAtResult
-  | StructgraphUnresolvedResult
-  | StructgraphChangedResult
-  | StructgraphTestsResult
-  | StructgraphOverviewResult
-  | StructgraphReviewResult
-  | StructgraphExplainResult
-  | StructgraphMappingResult
+export type CodegraphResult =
+  | CodegraphSearchResult
+  | CodegraphNodeResult
+  | CodegraphRelationsResult
+  | CodegraphImpactResult
+  | CodegraphTraceResult
+  | CodegraphFilesResult
+  | CodegraphStatusResult
+  | CodegraphOutlineResult
+  | CodegraphSymbolAtResult
+  | CodegraphUnresolvedResult
+  | CodegraphChangedResult
+  | CodegraphTestsResult
+  | CodegraphOverviewResult
+  | CodegraphReviewResult
+  | CodegraphExplainResult
+  | CodegraphMappingResult
 
 /** The result member a given request produces, so `query()` narrows without a caller-side cast. */
-export type StructgraphResultFor<R extends StructgraphRequest> =
-  R extends StructgraphSearchRequest ? StructgraphSearchResult
-    : R extends StructgraphNodeRequest ? StructgraphNodeResult
-      : R extends StructgraphCallersRequest | StructgraphCalleesRequest ? StructgraphRelationsResult
-        : R extends StructgraphImpactRequest ? StructgraphImpactResult
-          : R extends StructgraphTraceRequest ? StructgraphTraceResult
-            : R extends StructgraphFilesRequest ? StructgraphFilesResult
-              : R extends StructgraphOutlineRequest ? StructgraphOutlineResult
-                : R extends StructgraphSymbolAtRequest ? StructgraphSymbolAtResult
-                  : R extends StructgraphUnresolvedRequest ? StructgraphUnresolvedResult
-                    : R extends StructgraphChangedRequest ? StructgraphChangedResult
-                      : R extends StructgraphTestsRequest ? StructgraphTestsResult
-                        : R extends StructgraphOverviewRequest ? StructgraphOverviewResult
-                          : R extends StructgraphReviewRequest ? StructgraphReviewResult
-                            : R extends StructgraphExplainRequest ? StructgraphExplainResult
-                              : R extends StructgraphMappingRequest ? StructgraphMappingResult
-                              : StructgraphStatusResult
+export type CodegraphResultFor<R extends CodegraphRequest> =
+  R extends CodegraphSearchRequest ? CodegraphSearchResult
+    : R extends CodegraphNodeRequest ? CodegraphNodeResult
+      : R extends CodegraphCallersRequest | CodegraphCalleesRequest ? CodegraphRelationsResult
+        : R extends CodegraphImpactRequest ? CodegraphImpactResult
+          : R extends CodegraphTraceRequest ? CodegraphTraceResult
+            : R extends CodegraphFilesRequest ? CodegraphFilesResult
+              : R extends CodegraphOutlineRequest ? CodegraphOutlineResult
+                : R extends CodegraphSymbolAtRequest ? CodegraphSymbolAtResult
+                  : R extends CodegraphUnresolvedRequest ? CodegraphUnresolvedResult
+                    : R extends CodegraphChangedRequest ? CodegraphChangedResult
+                      : R extends CodegraphTestsRequest ? CodegraphTestsResult
+                        : R extends CodegraphOverviewRequest ? CodegraphOverviewResult
+                          : R extends CodegraphReviewRequest ? CodegraphReviewResult
+                            : R extends CodegraphExplainRequest ? CodegraphExplainResult
+                              : R extends CodegraphMappingRequest ? CodegraphMappingResult
+                              : CodegraphStatusResult
 
 /**
  * A graph store: it owns one on-disk or in-memory index format and answers every operation over it.
@@ -1058,9 +1058,9 @@ export type StructgraphResultFor<R extends StructgraphRequest> =
  * whether a root is available WITHOUT opening the graph, so the seam can fail a query loudly instead
  * of routing it into a store that has nothing to read.
  */
-export interface StructgraphStoreProvider {
+export interface CodegraphStoreProvider {
   /** Opaque identity reserved at registration; releasing it is the disposer's job. */
-  readonly id: StructgraphStoreId
+  readonly id: CodegraphStoreId
   /**
    * Whether this store has an index for `projectRoot`.
    * @param projectRoot - absolute path of the project root to test.
@@ -1074,11 +1074,11 @@ export interface StructgraphStoreProvider {
    * @param signal - aborts the query.
    * @returns the result member matching `request.operation`.
    */
-  query<R extends StructgraphRequest>(request: R, signal?: AbortSignal): Promise<StructgraphResultFor<R>>
+  query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>>
 }
 
 /** What one indexing run produced, returned to the caller that requested it. */
-export interface StructgraphIndexReport {
+export interface CodegraphIndexReport {
   /** Absolute path of the project root that was indexed. */
   readonly projectRoot: string
   /** Files parsed and written to the graph. */
@@ -1129,12 +1129,12 @@ export interface StructgraphIndexReport {
 
 /**
  * A graph indexer: it builds or refreshes an on-disk graph for a project root. Indexing is explicit
- * and caller-initiated — a provider never runs itself from {@link StructgraphService.query}, because a
+ * and caller-initiated — a provider never runs itself from {@link CodegraphService.query}, because a
  * multi-minute build does not belong inside a call the model expects to return quickly.
  */
-export interface StructgraphIndexer {
+export interface CodegraphIndexer {
   /** Opaque identity reserved at registration; releasing it is the disposer's job. */
-  readonly id: StructgraphIndexerId
+  readonly id: CodegraphIndexerId
   /**
    * Whether this indexer can build a graph for `projectRoot`.
    * @param projectRoot - absolute path of the project root to test.
@@ -1148,23 +1148,23 @@ export interface StructgraphIndexer {
    * @param signal - aborts the run.
    * @returns a summary of what the run produced.
    */
-  index(projectRoot: string, signal?: AbortSignal): Promise<StructgraphIndexReport>
+  index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport>
 }
 
-/** `ctx.structgraph`: the store registry, the indexer registry, and the query entry point. */
-export interface StructgraphService {
+/** `ctx.codegraph`: the store registry, the indexer registry, and the query entry point. */
+export interface CodegraphService {
   /**
    * Register a graph store.
    * @param provider - the store to publish, carrying an unused branded id.
    * @returns a disposer releasing the reservation; disposed with the calling fiber.
    */
-  registerStore(provider: StructgraphStoreProvider): () => void
+  registerStore(provider: CodegraphStoreProvider): () => void
   /**
    * Register a graph indexer.
    * @param provider - the indexer to publish, carrying an unused branded id.
    * @returns a disposer releasing the reservation; disposed with the calling fiber.
    */
-  registerIndexer(provider: StructgraphIndexer): () => void
+  registerIndexer(provider: CodegraphIndexer): () => void
   /**
    * Whether any registered store already claims `projectRoot`, without opening it. Lets a caller
    * distinguish "not indexed" from "query failed" without catching {@link query}'s error.
@@ -1179,12 +1179,12 @@ export interface StructgraphService {
    * @param signal - aborts the run.
    * @returns the report the indexer produced.
    */
-  index(projectRoot: string, signal?: AbortSignal): Promise<StructgraphIndexReport>
+  index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport>
   /**
    * Route one query to the store that indexes `request.projectRoot`.
    * @param request - the normalized query.
    * @param signal - aborts store selection and the query.
    * @returns the result member matching `request.operation`.
    */
-  query<R extends StructgraphRequest>(request: R, signal?: AbortSignal): Promise<StructgraphResultFor<R>>
+  query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>>
 }

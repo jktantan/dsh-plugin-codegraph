@@ -5,14 +5,14 @@
  * the rendered text and its JSON fit. Nothing is dropped silently: every list keeps its original
  * total and gains a truncated flag, `brief_trimmed` names the lists cut by this budget, and the
  * renderer says how to narrow the query. Totals, subject, risk and freshness are never trimmed.
- * @module @jktantan/dsh-plugin-structgraph-tool/explain-brief
+ * @module @jktantan/dsh-plugin-codegraph-tool/explain-brief
  */
 
-import { renderStructgraph } from './render.ts'
-import type { StructgraphQueryValue } from './schema.ts'
+import { renderCodegraph } from './render.ts'
+import type { CodegraphQueryValue } from './schema.ts'
 
 /** The query value narrowed to the `explain` member. */
-export type ExplainValue = Extract<StructgraphQueryValue, { operation: 'explain' }>
+export type ExplainValue = Extract<CodegraphQueryValue, { operation: 'explain' }>
 
 /** Default rendered-text budget, in JavaScript string characters (UTF-16 code units). */
 export const EXPLAIN_BRIEF_RENDER_CHARS = 2500
@@ -45,7 +45,7 @@ interface ExplainListSource {
 }
 
 function fits(value: ExplainValue, limits: ExplainBriefLimits): boolean {
-  return renderStructgraph(value).length <= limits.renderChars && JSON.stringify(value).length <= limits.jsonChars
+  return renderCodegraph(value).length <= limits.renderChars && JSON.stringify(value).length <= limits.jsonChars
 }
 
 /** Keep every original total and flag; only the visible lists shrink. */

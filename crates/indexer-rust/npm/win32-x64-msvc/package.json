@@ -1,16 +1,16 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc",
+  "name": "@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc",
   "version": "0.6.5",
-  "description": "The native structgraph extraction engine for Windows x64. Installed automatically by @jktantan/dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
+  "description": "The native codegraph extraction engine for Windows x64. Installed automatically by @jktantan/dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
   "os": [
     "win32"
   ],
   "cpu": [
     "x64"
   ],
-  "main": "structgraph-indexer.win32-x64-msvc.node",
+  "main": "codegraph-indexer.win32-x64-msvc.node",
   "files": [
-    "structgraph-indexer.win32-x64-msvc.node",
+    "codegraph-indexer.win32-x64-msvc.node",
     "LICENSE",
     "THIRD-PARTY-NOTICES",
     "README.md"
@@ -19,6 +19,6 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git"
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git"
   }
 }

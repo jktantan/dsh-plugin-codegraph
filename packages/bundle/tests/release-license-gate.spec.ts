@@ -52,7 +52,7 @@ function writeFixtureFile(root: string, relativePath: string, text: string): voi
  * through argv, exactly as a release check would run.
  */
 function makeFixture(): string {
-  const root = mkdtempSync(join(tmpdir(), 'structgraph-release-gate-'))
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-release-gate-'))
   tempRoots.push(root)
 
   mkdirSync(join(root, 'scripts'), { recursive: true })
@@ -60,6 +60,7 @@ function makeFixture(): string {
   writeJson(root, 'package.json', { name: 'fixture-root', version: '0.0.0', private: true, license: 'MIT' })
   writeFileSync(join(root, 'pnpm-workspace.yaml'), 'minimumReleaseAgeExclude:\n  - demo-win32-x64-msvc@1.0.0\n  - demo-win32-x64-msvc\n')
   writeFixtureFile(root, 'LICENSE', rootLicense)
+  writeFixtureFile(root, 'CHANGELOG.md', '# Changelog\n\n## [1.0.0] - 2026-01-01\n\n- Fixture release.\n')
 
   writeJson(root, 'packages/demo/package.json', {
     name: 'demo',
@@ -276,5 +277,21 @@ describe('release license gate', () => {
     const result = runGate(fixture, '--require-binaries')
     expect(result.status).toBe(1)
     expectFailure(result.stderr, `${binaryPath}: required native binary is missing`)
+  })
+
+  it('fails when CHANGELOG.md has no dated section for the release version', () => {
+    const fixture = makeFixture()
+    writeFixtureFile(fixture, 'CHANGELOG.md', '# Changelog\n\n## [0.9.0] - 2026-01-01\n\n- Older release.\n')
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, 'CHANGELOG.md', '## [1.0.0] - YYYY-MM-DD')
+  })
+
+  it('fails when the release changelog section is empty', () => {
+    const fixture = makeFixture()
+    writeFixtureFile(fixture, 'CHANGELOG.md', '# Changelog\n\n## [1.0.0] - 2026-01-01\n\n## [0.9.0] - 2026-01-01\n\n- Older release.\n')
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, 'CHANGELOG.md', 'section is empty')
   })
 })

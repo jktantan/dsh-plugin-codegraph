@@ -27,6 +27,7 @@
  *   - any `packages/<name>/package.json` whose `optionalDependencies` pins one of
  *     those addons                            → the pin for each addon
  *   - `pnpm-workspace.yaml`'s `minimumReleaseAgeExclude` → one entry per addon
+ *   - `CHANGELOG.md` must already contain the date-stamped section for `<version>`
  *
  * A repo with no `crates/<crate>/npm` publishes only JS packages; the addon and
  * exclude steps then simply have nothing to do.
@@ -45,6 +46,7 @@ import { fileURLToPath } from 'node:url'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const WORKSPACE_FILE = 'pnpm-workspace.yaml'
 const EXCLUDE_KEY = 'minimumReleaseAgeExclude'
+const CHANGELOG_FILE = 'CHANGELOG.md'
 
 const problems = []
 const changes = []
@@ -95,6 +97,30 @@ function readManifest(relativePath) {
 }
 
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** The release's CHANGELOG.md section must exist and carry release notes before the bump. */
+function changelogProblem(version) {
+  const text = readText(CHANGELOG_FILE)
+  if (text === undefined) return undefined
+  const header = new RegExp(`^##\\s+\\[${escapeRegExp(version)}\\]\\s+-\\s+\\d{4}-\\d{2}-\\d{2}\\s*$`)
+  const lines = text.split(/\r?\n/)
+  const start = lines.findIndex(line => header.test(line))
+  if (start < 0) {
+    complain(`${CHANGELOG_FILE}: add a dated "## [${version}] - YYYY-MM-DD" section before running release:prepare`)
+    return
+  }
+  const body = []
+  for (let index = start + 1; index < lines.length && !/^##\s/.test(lines[index]); index += 1) {
+    body.push(lines[index])
+  }
+  if (body.join('\n').trim() === '') {
+    complain(`${CHANGELOG_FILE}: the "[${version}]" section is empty; describe the release changes`)
+  }
+}
 
 /**
  * Compare two plain `x.y.z` versions. A pre-release suffix is compared as text,
@@ -253,6 +279,8 @@ function main() {
     fail(`"${version}" is lower than the current "${current}"`)
     return
   }
+
+  changelogProblem(version)
 
   for (const entry of jsPackages) {
     changes.push({ path: entry.manifestPath, what: `version ${current} → ${version}` })

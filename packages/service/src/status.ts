@@ -2,14 +2,14 @@
  * The small sidecar file an indexing run leaves beside its graph, so a prompt-time reader can describe
  * the index without opening SQLite.
  *
- * A prompt section is assembled synchronously on every model request, which rules out a `ctx.structgraph`
+ * A prompt section is assembled synchronously on every model request, which rules out a `ctx.codegraph`
  * query (async) and makes opening the database on each step wasteful. One JSON file next to the graph
  * answers the only questions a prompt line needs — how large, how old, was anything skipped — in a
  * single small read.
  *
  * The graph itself stays the only source of truth: this file is a cache of one run's summary, and a
  * reader that finds it missing or stale falls back to "an index exists, ask `status` for details".
- * @module @jktantan/dsh-plugin-structgraph-service/status
+ * @module @jktantan/dsh-plugin-codegraph-service/status
  */
 
 /** Path of the status sidecar in the current layout. Use {@link graphPaths} for a real workspace. */

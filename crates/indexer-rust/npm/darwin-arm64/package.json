@@ -1,16 +1,16 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64",
+  "name": "@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64",
   "version": "0.6.5",
-  "description": "The native structgraph extraction engine for macOS on Apple Silicon. Installed automatically by @jktantan/dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
+  "description": "The native codegraph extraction engine for macOS on Apple Silicon. Installed automatically by @jktantan/dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
   "os": [
     "darwin"
   ],
   "cpu": [
     "arm64"
   ],
-  "main": "structgraph-indexer.darwin-arm64.node",
+  "main": "codegraph-indexer.darwin-arm64.node",
   "files": [
-    "structgraph-indexer.darwin-arm64.node",
+    "codegraph-indexer.darwin-arm64.node",
     "LICENSE",
     "THIRD-PARTY-NOTICES",
     "README.md"
@@ -19,6 +19,6 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git"
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git"
   }
 }

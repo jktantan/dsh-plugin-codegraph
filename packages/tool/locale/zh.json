@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "代码图谱工具",
-    "description": "提供面向模型的 structgraph 查询工具和 structgraph_index 构建工具，以及面板 API 路由与 /structgraph 命令。"
+    "description": "提供面向模型的 codegraph 查询工具和 codegraph_index 构建工具，以及面板 API 路由与 /codegraph 命令。"
   }
 }

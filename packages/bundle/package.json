@@ -1,7 +1,7 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph",
+  "name": "@jktantan/dsh-plugin-codegraph",
   "version": "0.6.5",
-  "description": "Structural code intelligence for DeepSeek Harness — gives the agent structgraph and structgraph_index tools to find where a symbol is declared, what calls it, what a change reaches, and how one symbol reaches another, from a tree-sitter index it builds itself",
+  "description": "Structural code intelligence for DeepSeek Harness — gives the agent codegraph and codegraph_index tools to find where a symbol is declared, what calls it, what a change reaches, and how one symbol reaches another, from a tree-sitter index it builds itself",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -9,7 +9,7 @@
     "deepseek",
     "cordis",
     "cordis-plugin",
-    "structgraph",
+    "codegraph",
     "code-graph",
     "call-graph",
     "tree-sitter",
@@ -23,11 +23,11 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",
     "directory": "packages/bundle"
   },
-  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
-  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-codegraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
   "type": "module",
   "main": "./lib/host.js",
   "exports": {
@@ -58,10 +58,10 @@
     "@deepseek-ai/cordis-plugin-loader": "~1.3.0"
   },
   "dependencies": {
-    "@jktantan/dsh-plugin-structgraph-panel": "workspace:^",
-    "@jktantan/dsh-plugin-structgraph-service": "workspace:^",
-    "@jktantan/dsh-plugin-structgraph-sqlite": "workspace:^",
-    "@jktantan/dsh-plugin-structgraph-tool": "workspace:^",
-    "@jktantan/dsh-plugin-structgraph-tree-sitter": "workspace:^"
+    "@jktantan/dsh-plugin-codegraph-panel": "workspace:^",
+    "@jktantan/dsh-plugin-codegraph-service": "workspace:^",
+    "@jktantan/dsh-plugin-codegraph-sqlite": "workspace:^",
+    "@jktantan/dsh-plugin-codegraph-tool": "workspace:^",
+    "@jktantan/dsh-plugin-codegraph-tree-sitter": "workspace:^"
   }
 }

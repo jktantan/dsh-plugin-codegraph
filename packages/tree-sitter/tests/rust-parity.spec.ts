@@ -7,7 +7,7 @@
  * pass its own tests. The fallback cases run everywhere regardless, because they are about what
  * happens when the addon is missing, broken, or declines a file — the behaviour every deployment
  * depends on, whether or not it has an artifact at all.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/tests/rust-parity
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/tests/rust-parity
  */
 
 import { readFile, writeFile } from 'node:fs/promises'
@@ -32,11 +32,11 @@ import { writeProject } from './fixture.ts'
 const addon = loadRustEngine()
 
 /** CI's native job sets this: a missing or unloadable addon must fail there instead of skipping. */
-const REQUIRE_NATIVE = process.env.STRUCTGRAPH_REQUIRE_NATIVE === '1'
+const REQUIRE_NATIVE = process.env.CODEGRAPH_REQUIRE_NATIVE === '1'
 
 describe('native addon requirement', () => {
   it.runIf(REQUIRE_NATIVE)('loads the addon the native job built', () => {
-    expect(addon, 'STRUCTGRAPH_REQUIRE_NATIVE=1 but no addon could be loaded').toBeDefined()
+    expect(addon, 'CODEGRAPH_REQUIRE_NATIVE=1 but no addon could be loaded').toBeDefined()
   })
 })
 
@@ -193,10 +193,10 @@ const STRICT_FILES = Object.keys(FIXTURE).filter(path => path !== 'src/broken.ts
 /**
  * An extra workspace to check `auto` against `js` over, when one is named in the environment. The
  * three-file divergence that motivated this check lives in a workspace this repository does not
- * contain, so a run against it has to be opt-in: `STRUCTGRAPH_PARITY_WORKSPACE=/path/to/repo pnpm test`.
+ * contain, so a run against it has to be opt-in: `CODEGRAPH_PARITY_WORKSPACE=/path/to/repo pnpm test`.
  * Unset (the default, and CI) skips the case instead of failing on a checkout that lacks the dir.
  */
-const PARITY_WORKSPACE = process.env['STRUCTGRAPH_PARITY_WORKSPACE']
+const PARITY_WORKSPACE = process.env['CODEGRAPH_PARITY_WORKSPACE']
 
 /**
  * Real files from this repository, one per package that ships TypeScript plus the one hand-written
@@ -252,7 +252,7 @@ function rustInputs(files: Record<string, string>): RustExtractInput[] {
  * @returns the module's absolute path.
  */
 async function writeModule(source: string): Promise<string> {
-  const path = join(tmpdir(), `structgraph-rust-engine-${process.pid}-${Math.random().toString(36).slice(2)}.cjs`)
+  const path = join(tmpdir(), `codegraph-rust-engine-${process.pid}-${Math.random().toString(36).slice(2)}.cjs`)
   await writeFile(path, source)
   return path
 }
@@ -273,7 +273,7 @@ describe('rust-engine availability', () => {
     vi.resetModules()
     const fresh = await import('../src/rust-engine.ts')
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const modulePath = join(tmpdir(), `structgraph-absent-${process.pid}`, 'structgraph-indexer.node')
+    const modulePath = join(tmpdir(), `codegraph-absent-${process.pid}`, 'codegraph-indexer.node')
     expect(fresh.loadRustEngine({ modulePath })).toBeUndefined()
     // Second call: a failed path is remembered, so no second `require` and no second log.
     expect(fresh.loadRustEngine({ modulePath })).toBeUndefined()
@@ -595,11 +595,11 @@ describe.skipIf(addon === undefined)('rust parity against extractFile', () => {
 
 describe('optional native package resolution', () => {
   it('names one package per published platform, and nothing for the rest', () => {
-    expect(nativePackageName('darwin', 'arm64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-darwin-arm64')
-    expect(nativePackageName('darwin', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-darwin-x64')
-    expect(nativePackageName('linux', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-linux-x64-gnu')
-    expect(nativePackageName('linux', 'arm64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu')
-    expect(nativePackageName('win32', 'x64')).toBe('@jktantan/dsh-plugin-structgraph-indexer-win32-x64-msvc')
+    expect(nativePackageName('darwin', 'arm64')).toBe('@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64')
+    expect(nativePackageName('darwin', 'x64')).toBe('@jktantan/dsh-plugin-codegraph-indexer-darwin-x64')
+    expect(nativePackageName('linux', 'x64')).toBe('@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu')
+    expect(nativePackageName('linux', 'arm64')).toBe('@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu')
+    expect(nativePackageName('win32', 'x64')).toBe('@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc')
     // A platform this project publishes no build for must answer nothing rather than guess a name.
     expect(nativePackageName('freebsd', 'x64')).toBeUndefined()
   })
@@ -612,12 +612,12 @@ describe('optional native package resolution', () => {
   })
 
   it('uses the published ABI suffix for local artifacts as well as packages', () => {
-    expect(nativeArtifactName('darwin', 'arm64')).toBe('structgraph-indexer.darwin-arm64.node')
-    expect(nativeArtifactName('darwin', 'x64')).toBe('structgraph-indexer.darwin-x64.node')
-    expect(nativeArtifactName('linux', 'x64')).toBe('structgraph-indexer.linux-x64-gnu.node')
-    expect(nativeArtifactName('linux', 'arm64')).toBe('structgraph-indexer.linux-arm64-gnu.node')
-    expect(nativeArtifactName('win32', 'x64')).toBe('structgraph-indexer.win32-x64-msvc.node')
-    expect(nativeArtifactName('freebsd', 'x64')).toBe('structgraph-indexer.freebsd-x64.node')
+    expect(nativeArtifactName('darwin', 'arm64')).toBe('codegraph-indexer.darwin-arm64.node')
+    expect(nativeArtifactName('darwin', 'x64')).toBe('codegraph-indexer.darwin-x64.node')
+    expect(nativeArtifactName('linux', 'x64')).toBe('codegraph-indexer.linux-x64-gnu.node')
+    expect(nativeArtifactName('linux', 'arm64')).toBe('codegraph-indexer.linux-arm64-gnu.node')
+    expect(nativeArtifactName('win32', 'x64')).toBe('codegraph-indexer.win32-x64-msvc.node')
+    expect(nativeArtifactName('freebsd', 'x64')).toBe('codegraph-indexer.freebsd-x64.node')
   })
 
   it('offers the package path last, after both local layouts', () => {

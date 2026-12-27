@@ -5,7 +5,7 @@
  * persisted counts use camelCase field names, while the model-facing output schema is snake_case.
  */
 
-import type { IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexEngineUsage } from '@jktantan/dsh-plugin-codegraph-service'
 
 /** Which localization of the rendered sentence to return. */
 export type EngineUsageLocale = 'en' | 'zh'
@@ -79,7 +79,7 @@ export function engineValue(usage: IndexEngineUsage): EngineUsageValue {
  * back to JavaScript. Only non-zero fallback classes are listed so a successful native run stays
  * short; when all are zero the parenthesised breakdown is omitted.
  * @param value - engine usage in wire shape.
- * @param locale - `en` for the model-facing outputs or `zh` for the `/structgraph` command.
+ * @param locale - `en` for the model-facing outputs or `zh` for the `/codegraph` command.
  * @returns the sentence, without a trailing newline.
  */
 export function engineUsageText(value: EngineUsageValue, locale: EngineUsageLocale = 'en'): string {

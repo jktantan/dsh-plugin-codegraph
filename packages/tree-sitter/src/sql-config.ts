@@ -1,4 +1,4 @@
-import type { SqlDialect } from '@jktantan/dsh-plugin-structgraph-service'
+import type { SqlDialect } from '@jktantan/dsh-plugin-codegraph-service'
 
 export type { SqlDialect }
 

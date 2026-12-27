@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Structgraph, { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
-import * as StructgraphSqlite from '../src/index.ts'
+import Codegraph, { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphSqlite from '../src/index.ts'
 import { DATABASE_RELATIVE_PATH, GraphPool, databasePath, openGraph } from '../src/database.ts'
 import { toEdge, toFile, toNode } from '../src/rows.ts'
 import { ftsPhrase, likeAnywhere, normalizeScope } from '../src/sql.ts'
@@ -62,14 +62,14 @@ describe('graph database', () => {
     const root = await project({})
     await rm(databasePath(root))
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_UNAVAILABLE' }),
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_UNAVAILABLE' }),
     )
   })
 
   it('refuses a graph written in another format version', async () => {
     const root = await project({ formatVersion: 3 })
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_UNSUPPORTED_FORMAT' }),
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_UNSUPPORTED_FORMAT' }),
     )
   })
 
@@ -79,7 +79,7 @@ describe('graph database', () => {
     db.exec('DELETE FROM schema_versions')
     db.close()
     expect(() => openGraph(root)).toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_MALFORMED_INDEX' }),
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_MALFORMED_INDEX' }),
     )
   })
 
@@ -97,7 +97,7 @@ describe('graph database', () => {
     pool.close()
     expect(() => b.prepare('SELECT 1')).toThrow(/not open/)
     expect(() => pool.acquire(first)).toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_DISPOSED' }),
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_DISPOSED' }),
     )
   })
 })
@@ -328,7 +328,7 @@ describe('graph queries', () => {
   it('stops a trace sweep at its visit budget', async () => {
     const root = await project(SEED)
     const db = openGraph(root)
-    const paths = walkTrace(db, StructgraphNodeId('fn:main'), StructgraphNodeId('fn:orphan'), 5, 3, 1)
+    const paths = walkTrace(db, CodegraphNodeId('fn:main'), CodegraphNodeId('fn:orphan'), 5, 3, 1)
     expect(paths).toEqual([])
     db.close()
   })
@@ -1249,62 +1249,62 @@ describe('the store plugin', () => {
   async function mount(config?: Record<string, unknown>): Promise<Context> {
     const ctx = new Context()
     context = ctx
-    await ctx.plugin(Structgraph)
-    await ctx.plugin(StructgraphSqlite, config)
+    await ctx.plugin(Codegraph)
+    await ctx.plugin(CodegraphSqlite, config)
     return ctx
   }
 
   it('serves every operation for a project it indexes', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root })).resolves
+    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root })).resolves
       .toMatchObject({ fileCount: 3 })
-    await expect(ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'search' })
-    await expect(ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'main', limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'node' })
-    await expect(ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 5 })).resolves
       .toMatchObject({ kind: 'callers' })
-    await expect(ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'main', limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'main', limit: 5 })).resolves
       .toMatchObject({ kind: 'callees' })
-    await expect(ctx.structgraph.query({ operation: 'impact', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'impact', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
       .resolves.toMatchObject({ kind: 'impact' })
-    await expect(ctx.structgraph.query({ operation: 'trace', projectRoot: root, from: 'main', to: 'helper', maxDepth: 3, maxPaths: 2 }))
+    await expect(ctx.codegraph.query({ operation: 'trace', projectRoot: root, from: 'main', to: 'helper', maxDepth: 3, maxPaths: 2 }))
       .resolves.toMatchObject({ kind: 'trace' })
-    await expect(ctx.structgraph.query({ operation: 'outline', projectRoot: root, file: 'src/app.ts', limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'outline', projectRoot: root, file: 'src/app.ts', limit: 5 }))
       .resolves.toMatchObject({ kind: 'outline' })
-    await expect(ctx.structgraph.query({ operation: 'symbol_at', projectRoot: root, file: 'src/app.ts', line: 2 }))
+    await expect(ctx.codegraph.query({ operation: 'symbol_at', projectRoot: root, file: 'src/app.ts', line: 2 }))
       .resolves.toMatchObject({ kind: 'symbol_at' })
-    await expect(ctx.structgraph.query({ operation: 'unresolved', projectRoot: root, limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'unresolved', projectRoot: root, limit: 5 }))
       .resolves.toMatchObject({ kind: 'unresolved' })
-    await expect(ctx.structgraph.query({ operation: 'changed', projectRoot: root, files: ['src/app.ts'], depth: 1, limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'changed', projectRoot: root, files: ['src/app.ts'], depth: 1, limit: 5 }))
       .resolves.toMatchObject({ kind: 'changed' })
-    await expect(ctx.structgraph.query({ operation: 'tests', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'tests', projectRoot: root, symbol: 'orphan', depth: 2, limit: 5 }))
       .resolves.toMatchObject({ kind: 'tests' })
-    await expect(ctx.structgraph.query({ operation: 'files', projectRoot: root, limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'files', projectRoot: root, limit: 5 })).resolves
       .toMatchObject({ kind: 'files' })
-    await expect(ctx.structgraph.query({ operation: 'overview', projectRoot: root, limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'overview', projectRoot: root, limit: 5 })).resolves
       .toMatchObject({ kind: 'overview' })
-    await expect(ctx.structgraph.query({ operation: 'review', projectRoot: root, files: [{ path: 'src/app.ts', spans: [{ start: 1, end: 5 }] }], depth: 1, limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'review', projectRoot: root, files: [{ path: 'src/app.ts', spans: [{ start: 1, end: 5 }] }], depth: 1, limit: 5 })).resolves
       .toMatchObject({ kind: 'review' })
-    await expect(ctx.structgraph.query({ operation: 'explain', projectRoot: root, symbol: 'main', depth: 1, limit: 5 })).resolves
+    await expect(ctx.codegraph.query({ operation: 'explain', projectRoot: root, symbol: 'main', depth: 1, limit: 5 })).resolves
       .toMatchObject({ kind: 'explain' })
   })
 
   it('claims only roots that carry a graph', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root })).resolves.toBeDefined()
-    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: join(root, 'nowhere') }))
+    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root })).resolves.toBeDefined()
+    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: join(root, 'nowhere') }))
       .rejects.toThrow(/no code-graph store indexes/)
   })
 
   it('takes its store id from configuration', async () => {
     const root = await project(SEED)
     const ctx = await mount({ storeId: 'first' })
-    await ctx.plugin(StructgraphSqlite, { storeId: 'second' })
+    await ctx.plugin(CodegraphSqlite, { storeId: 'second' })
     // Two stores now claim the same root, which the seam refuses to arbitrate.
-    await expect(ctx.structgraph.query({ operation: 'status', projectRoot: root }))
+    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root }))
       .rejects.toThrow(/first, second/)
   })
 
@@ -1319,11 +1319,11 @@ describe('the store plugin', () => {
   it('closes its connections when the plugin unloads', async () => {
     const root = await project(SEED)
     const ctx = await mount()
-    await ctx.structgraph.query({ operation: 'status', projectRoot: root })
+    await ctx.codegraph.query({ operation: 'status', projectRoot: root })
     await ctx.fiber.dispose()
     context = undefined
     // The graph file is no longer held open, so the project directory can be removed on Windows too.
-    await expect(writeFile(join(root, '.structgraph', 'probe'), 'ok')).resolves.toBeUndefined()
+    await expect(writeFile(join(root, '.codegraph', 'probe'), 'ok')).resolves.toBeUndefined()
   })
 })
 
@@ -1425,10 +1425,10 @@ describe('trace sweeps over branching graphs', () => {
   it('enumerates every shortest route and stops at maxPaths', async () => {
     const root = await project(BRANCHES)
     const db = openGraph(root)
-    const both = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:end'), 4, 5, 100)
+    const both = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:end'), 4, 5, 100)
     expect(both.map(path => path.map(step => step.node)))
       .toEqual([['fn:left', 'fn:end'], ['fn:right', 'fn:end']])
-    const capped = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:end'), 4, 1, 100)
+    const capped = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:end'), 4, 1, 100)
     expect(capped).toHaveLength(1)
     db.close()
   })
@@ -1436,7 +1436,7 @@ describe('trace sweeps over branching graphs', () => {
   it('returns the routes it already found when the budget runs out mid-sweep', async () => {
     const root = await project(BRANCHES)
     const db = openGraph(root)
-    const paths = walkTrace(db, StructgraphNodeId('fn:start'), StructgraphNodeId('fn:left'), 4, 5, 2)
+    const paths = walkTrace(db, CodegraphNodeId('fn:start'), CodegraphNodeId('fn:left'), 4, 5, 2)
     expect(paths.map(path => path.map(step => step.node))).toEqual([['fn:left']])
     db.close()
   })
@@ -1485,7 +1485,7 @@ describe('values at the edges of the durable format', () => {
       files: [{ path: 'a.ts', nodeCount: 2 }],
     })
     const db = openGraph(root)
-    const paths = walkTrace(db, StructgraphNodeId('file:a'), StructgraphNodeId('fn:inner'), 2, 2, 100)
+    const paths = walkTrace(db, CodegraphNodeId('file:a'), CodegraphNodeId('fn:inner'), 2, 2, 100)
     expect(paths[0]?.[0]?.edge.line).toBeUndefined()
     expect(paths[0]?.[0]?.edge.column).toBeUndefined()
     db.close()
@@ -1496,7 +1496,7 @@ describe('trace path budgets at their boundary', () => {
   it('enumerates nothing when asked for zero paths', async () => {
     const root = await project(SEED)
     const db = openGraph(root)
-    expect(walkTrace(db, StructgraphNodeId('fn:main'), StructgraphNodeId('fn:helper'), 3, 0, 100)).toEqual([])
+    expect(walkTrace(db, CodegraphNodeId('fn:main'), CodegraphNodeId('fn:helper'), 3, 0, 100)).toEqual([])
     db.close()
   })
 })

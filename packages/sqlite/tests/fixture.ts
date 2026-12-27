@@ -106,11 +106,11 @@ export interface Seed {
  * by {@link seedProject} for a fresh temp directory and directly by tests that need to replace the
  * graph at a root that already has one — e.g. to exercise a store's reaction to the file being swapped
  * out from under a connection it already opened.
- * @param root - an existing project root; `.structgraph/structgraph.db` there is replaced.
+ * @param root - an existing project root; `.codegraph/codegraph.db` there is replaced.
  * @param seed - the graph and files to write.
  */
 export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
-  await mkdir(join(root, '.structgraph'), { recursive: true })
+  await mkdir(join(root, '.codegraph'), { recursive: true })
   const path = join(root, DATABASE_RELATIVE_PATH)
   // A fresh file, distinct from whatever (if anything) was at this path before: this is the fixture's
   // stand-in for a real indexing run replacing the graph, which is what the tests using this on an
@@ -180,7 +180,7 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
  * @returns the absolute project root.
  */
 export async function seedProject(seed: Seed): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-'))
   await writeGraphAt(root, seed)
   return root
 }

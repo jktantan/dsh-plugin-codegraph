@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dsh_plugin_structgraph_indexer::{extract_file, parse_rules, LanguageSpec};
+use dsh_plugin_codegraph_indexer::{extract_file, parse_rules, LanguageSpec};
 use serde_json::Value;
 use tree_sitter::{Language, Parser};
 

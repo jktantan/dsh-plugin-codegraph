@@ -8,7 +8,7 @@
  * unstaged edits, and untracked files that are not ignored. Any failure (no port, git missing, not a
  * repository, an unborn HEAD, a timeout, a clipped output) returns `undefined` so the caller falls
  * back to the graph store's stat-based changed files instead of reporting a misleading empty diff.
- * @module @jktantan/dsh-plugin-structgraph-tool/changed-files
+ * @module @jktantan/dsh-plugin-codegraph-tool/changed-files
  */
 
 /** One command spec shaped like the host subprocess service's spawn input. */

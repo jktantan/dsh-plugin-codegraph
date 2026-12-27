@@ -1,28 +1,28 @@
 /**
  * One resolver for where a workspace's graph and its sidecars live.
  *
- * The plugin was previously published as codegraph and wrote `.codegraph/codegraph.db`.
- * A workspace that still has that directory keeps using the complete legacy layout, without
- * migration or dual writes. Any other workspace uses `.structgraph/structgraph.db`. The choice
- * is made per project root and shared by the store, indexer, prompt reader and panel so they
- * can never disagree about which graph they are describing.
- * @module @jktantan/dsh-plugin-structgraph-service/layout
+ * The canonical layout is `.codegraph/codegraph.db` with the usual sidecar files. A workspace that
+ * still has only the short-lived `.structgraph/` directory from the 0.6.x rename keeps using that
+ * complete legacy layout in place, without migration or dual writes. The choice is made per project
+ * root and shared by the store, indexer, prompt reader and panel so they can never disagree about
+ * which graph they are describing.
+ * @module @jktantan/dsh-plugin-codegraph-service/layout
  */
 
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** Directory used by indexes built before the rename. Its presence selects the legacy layout. */
-export const LEGACY_GRAPH_DIRECTORY = '.codegraph'
+/** Directory used by indexes built during the 0.6.x `.structgraph` rename. Its presence selects the legacy layout. */
+export const LEGACY_GRAPH_DIRECTORY = '.structgraph'
 
 /** Directory used for every new index. */
-export const GRAPH_DIRECTORY = '.structgraph'
+export const GRAPH_DIRECTORY = '.codegraph'
 
 /** Database filename in the legacy layout. */
-export const LEGACY_DATABASE_FILENAME = 'codegraph.db'
+export const LEGACY_DATABASE_FILENAME = 'structgraph.db'
 
 /** Database filename in the current layout. */
-export const DATABASE_FILENAME = 'structgraph.db'
+export const DATABASE_FILENAME = 'codegraph.db'
 
 /** Name of the status sidecar, in either layout. */
 export const INDEX_STATUS_FILENAME = 'status.json'
@@ -75,13 +75,14 @@ function isDirectory(path: string): boolean {
 /**
  * Resolve the graph layout for a project root.
  *
- * A `.codegraph` directory, even one without a database, selects the legacy layout as a
- * whole — never a mix of old and new files. If both directories exist, the legacy one wins.
+ * `.codegraph` is the canonical directory. A `.structgraph` directory written by 0.6.x is used only
+ * when no `.codegraph` directory exists; if both exist, `.codegraph` wins and no files are mixed.
  * @param projectRoot - absolute (or process-relative) workspace root.
  * @returns absolute paths plus their root-relative forms for diagnostics and reports.
  */
 export function graphPaths(projectRoot: string): GraphPaths {
-  const legacy = isDirectory(join(projectRoot, LEGACY_GRAPH_DIRECTORY))
+  const canonical = isDirectory(join(projectRoot, GRAPH_DIRECTORY))
+  const legacy = !canonical && isDirectory(join(projectRoot, LEGACY_GRAPH_DIRECTORY))
   const directoryName = legacy ? LEGACY_GRAPH_DIRECTORY : GRAPH_DIRECTORY
   const databaseName = legacy ? LEGACY_DATABASE_FILENAME : DATABASE_FILENAME
   const directory = join(projectRoot, directoryName)

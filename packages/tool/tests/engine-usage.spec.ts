@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexEngineUsage } from '@jktantan/dsh-plugin-codegraph-service'
 import { engineUsageText, engineValue } from '../src/engine-usage.ts'
 
 const usage: IndexEngineUsage = {

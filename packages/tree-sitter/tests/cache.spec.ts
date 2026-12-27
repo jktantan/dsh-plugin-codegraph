@@ -89,7 +89,7 @@ describe('readParseCache / writeParseCache', () => {
     })
     // The backend publishes atomically and cleans its staging directory, so the document is the only
     // thing under the cache directory — this module no longer stages a `.tmp` sibling of its own.
-    expect(await readdir(join(root, '.structgraph', 'cache'))).toEqual([basename(EXTRACTION_CACHE_RELATIVE_PATH)])
+    expect(await readdir(join(root, '.codegraph', 'cache'))).toEqual([basename(EXTRACTION_CACHE_RELATIVE_PATH)])
   })
 
   it('writes an empty cache for a run that extracted nothing', async () => {
@@ -175,9 +175,9 @@ describe('readParseCache / writeParseCache', () => {
   })
 
   it('swallows a write failure so a workspace it may not write to still indexes', async () => {
-    // `.structgraph` is a regular file here, so the cache's own path can never be resolved: the seam
+    // `.codegraph` is a regular file here, so the cache's own path can never be resolved: the seam
     // rejects it, which is the same answer to this module as a permission failure would be.
-    const root = await writeProject({ '.structgraph': 'not a directory', 'a.ts': 'export function a() {}\n' })
+    const root = await writeProject({ '.codegraph': 'not a directory', 'a.ts': 'export function a() {}\n' })
     await expect(writeParseCache(fs, root, [EXTRACTED_FILE])).resolves.toBeUndefined()
     await expect(readParseCache(fs, root)).resolves.toEqual(new Map())
   })

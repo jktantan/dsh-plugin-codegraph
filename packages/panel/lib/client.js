@@ -1,17 +1,17 @@
 /**
- * @jktantan/dsh-plugin-structgraph-panel · 浏览器端入口：会话底部输入区统计行的图谱状态胶囊
+ * @jktantan/dsh-plugin-codegraph-panel · 浏览器端入口：会话底部输入区统计行的图谱状态胶囊
  *
  * 本包没有构建步骤：宿主把客户端模块下发给浏览器，这里走 CJS factory 包装，靠宿主注入的
  * require 取 react / react-dom。入口挂在 conversation.composer.dock（与 token/命中率统计同一
  * 行），默认读取当前会话的 cwd，不再让用户手输目录，也不再注册设置页。
  *
- * 数据全走同源 /dsh-plugin-structgraph/api/*：打开弹层、切换工作区和点击刷新/建图时读取；
+ * 数据全走同源 /dsh-plugin-codegraph/api/*：打开弹层、切换工作区和点击刷新/建图时读取；
  * 不轮询，也不缓存状态。状态胶囊与弹层分离，弹层经 portal 挂到 document.body，避免被底部
  * 栏的 overflow 或层叠上下文裁掉。React 元素按显示所需的状态做记忆化，内容不变时不重复
  * 创建 portal；内容变化时重建，因此显示始终来自最新一次 /state 或 /reindex 的结果。
  */
 window.__ModuleLoader__.load({
-  id: "@jktantan/dsh-plugin-structgraph-panel",
+  id: "@jktantan/dsh-plugin-codegraph-panel",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const { useState, useRef, useEffect } = React;
 
     /** 宿主侧路由前缀；改这里要同步改 packages/tool/src/panel.ts */
-    const API = "/dsh-plugin-structgraph/api";
+    const API = "/dsh-plugin-codegraph/api";
     const MONO = "ui-monospace, SFMono-Regular, Menlo, monospace";
 
     /** 宿主主题变量优先，取不到就退中性色 */
@@ -38,11 +38,11 @@ window.__ModuleLoader__.load({
       shadow: "var(--dsw-elevation-prominent, 0 8px 24px rgba(15, 23, 42, 0.18))",
     };
 
-    /** 胶囊状态点颜色：与 data-structgraph-state 的 ok/warn/muted/danger 一一对应 */
+    /** 胶囊状态点颜色：与 data-codegraph-state 的 ok/warn/muted/danger 一一对应 */
     const STATE_COLOR = { ok: C.ok, warn: C.warn, muted: C.tertiary, danger: C.danger };
 
     /** 字典命名空间由本包独占；宿主按 UI 语言实时选择 zh 或 en。 */
-    const LOCALE_NAMESPACE = "dsh-plugin-structgraph.panel";
+    const LOCALE_NAMESPACE = "dsh-plugin-codegraph.panel";
 
     /** 抽取引擎回退原因的展示顺序与本地化键 */
     const FALLBACK_REASONS = [
@@ -114,9 +114,9 @@ window.__ModuleLoader__.load({
         "panel.unknownEndpoint": "未知的面板接口",
         "panel.requestFailed": "面板请求失败",
         "panel.invalidRoot": "root 必须是一个存在的绝对路径",
-        "panel.stateUnreadable": "索引状态文件无法解析，先跑一次 structgraph_index 重建",
-        "panel.stateLegacy": "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建",
-        "panel.stateMissing": "这个工作区还没有索引，先跑一次 structgraph_index",
+        "panel.stateUnreadable": "索引状态文件无法解析，先跑一次 codegraph_index 重建",
+        "panel.stateLegacy": "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建",
+        "panel.stateMissing": "这个工作区还没有索引，先跑一次 codegraph_index",
         "panel.reindexBusy": "这个工作区正在重建",
         "panel.reindexSuccess": "已重建：{files} 文件 / {nodes} 符号",
         "panel.reindexFailed": "索引重建失败",
@@ -124,15 +124,15 @@ window.__ModuleLoader__.load({
         "panel.bodyInvalidJson": "请求体不是合法 JSON",
       },
       en: {
-        "pill.notBuilt": "Structgraph: not built",
-        "pill.building": "Structgraph: building…",
-        "pill.loading": "Structgraph: loading…",
-        "pill.failed": "Structgraph: failed",
-        "pill.symbols.one": "Structgraph: {count} symbol",
-        "pill.symbols.other": "Structgraph: {count} symbols",
+        "pill.notBuilt": "Codegraph: not built",
+        "pill.building": "Codegraph: building…",
+        "pill.loading": "Codegraph: loading…",
+        "pill.failed": "Codegraph: failed",
+        "pill.symbols.one": "Codegraph: {count} symbol",
+        "pill.symbols.other": "Codegraph: {count} symbols",
         "pill.stale.one": " · {qualifier}{stale} file stale",
         "pill.stale.other": " · {qualifier}{stale} files stale",
-        "dialog.title": "Structgraph",
+        "dialog.title": "Codegraph",
         "dialog.caption": "Session workspace",
         "dialog.workspace": "Workspace",
         "dialog.noWorkspace": "No workspace",
@@ -142,7 +142,7 @@ window.__ModuleLoader__.load({
         "action.refresh": "Refresh index",
         "action.build": "Build graph",
         "action.building": "Building…",
-        "aria.viewStatus": "View Structgraph status",
+        "aria.viewStatus": "View Codegraph status",
         "stats.indexedAt": "Indexed at",
         "stats.files": "Files",
         "stats.symbols": "Symbols",
@@ -174,9 +174,9 @@ window.__ModuleLoader__.load({
         "panel.unknownEndpoint": "Unknown panel endpoint",
         "panel.requestFailed": "Panel request failed",
         "panel.invalidRoot": "root must be an existing absolute path",
-        "panel.stateUnreadable": "The index status file could not be read; run structgraph_index to rebuild it",
-        "panel.stateLegacy": "This workspace has a legacy index with no status summary; run structgraph_index to rebuild it",
-        "panel.stateMissing": "This workspace has no index yet; run structgraph_index first",
+        "panel.stateUnreadable": "The index status file could not be read; run codegraph_index to rebuild it",
+        "panel.stateLegacy": "This workspace has a legacy index with no status summary; run codegraph_index to rebuild it",
+        "panel.stateMissing": "This workspace has no index yet; run codegraph_index first",
         "panel.reindexBusy": "This workspace is already being rebuilt",
         "panel.reindexSuccess": "Rebuilt: {files} files / {nodes} symbols",
         "panel.reindexFailed": "Rebuild failed",
@@ -457,9 +457,9 @@ window.__ModuleLoader__.load({
     };
     /** 0.6.5 及更早的服务端只返回固定中文文案；精确匹配后仍可被新 UI 本地化。 */
     const LEGACY_ERROR_KEYS = {
-      "这个工作区还没有索引，先跑一次 structgraph_index": "panel.stateMissing",
-      "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建": "panel.stateLegacy",
-      "索引状态文件无法解析，先跑一次 structgraph_index 重建": "panel.stateUnreadable",
+      "这个工作区还没有索引，先跑一次 codegraph_index": "panel.stateMissing",
+      "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建": "panel.stateLegacy",
+      "索引状态文件无法解析，先跑一次 codegraph_index 重建": "panel.stateUnreadable",
       "这个工作区正在重建": "panel.reindexBusy",
       "请求体过大": "panel.bodyTooLarge",
       "请求体不是合法 JSON": "panel.bodyInvalidJson",
@@ -611,7 +611,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 会话底部统计行的图谱状态胶囊与弹层。 */
-    function StructgraphDockEntry(props) {
+    function CodegraphDockEntry(props) {
       var sessionId = props && props.sessionId;
       var useSessions = props && props.useSessions;
       var t = props && typeof props.t === "function" ? props.t : translateEnglish;
@@ -918,10 +918,10 @@ window.__ModuleLoader__.load({
       var dialogNode = h(
         "div",
         {
-          key: "structgraph-dialog",
+          key: "codegraph-dialog",
           ref: dialogRef,
           role: "dialog",
-          id: "structgraph-status-dialog",
+          id: "codegraph-status-dialog",
           "aria-label": t("dialog.title"),
           style: dialogStyle(),
         },
@@ -960,10 +960,10 @@ window.__ModuleLoader__.load({
       var anchor = h(
         "span",
         {
-          key: "structgraph-anchor",
+          key: "codegraph-anchor",
           ref: anchorRef,
-          "data-composer-stat": "structgraph",
-          "data-structgraph-state": tone,
+          "data-composer-stat": "codegraph",
+          "data-codegraph-state": tone,
           style: S.anchor,
         },
         h(
@@ -972,7 +972,7 @@ window.__ModuleLoader__.load({
             type: "button",
             "aria-haspopup": "dialog",
             "aria-expanded": open,
-            "aria-controls": "structgraph-status-dialog",
+            "aria-controls": "codegraph-status-dialog",
             title: t("aria.viewStatus"),
             style: S.pill,
             onClick: toggleOpen,
@@ -1029,11 +1029,11 @@ window.__ModuleLoader__.load({
           var installLocale = function () {
             return locale.register(LOCALE_NAMESPACE, DICTIONARIES);
           };
-          if (typeof ctx.effect === "function") ctx.effect(installLocale, "structgraph: panel locale");
+          if (typeof ctx.effect === "function") ctx.effect(installLocale, "codegraph: panel locale");
           else installLocale();
           localeReady = true;
         } catch (err) {
-          console.warn("[structgraph] 注册 panel 本地化字典失败：", err);
+          console.warn("[codegraph] 注册 panel 本地化字典失败：", err);
         }
       }
       try {
@@ -1041,25 +1041,25 @@ window.__ModuleLoader__.load({
           try {
             var params = {
               name: "conversation.composer.dock",
-              id: "structgraph",
+              id: "codegraph",
               order: 2,
             };
             if (localeReady) params.locale = LOCALE_NAMESPACE;
             return ctx.slots.register(
               params,
-              StructgraphDockEntry,
+              CodegraphDockEntry,
             );
           } catch (err) {
-            console.warn("[structgraph] 注册 conversation.composer.dock 失败：", err);
+            console.warn("[codegraph] 注册 conversation.composer.dock 失败：", err);
             return null;
           }
         });
       } catch (err) {
-        console.warn("[structgraph] 注入 conversation.composer.dock 失败：", err);
+        console.warn("[codegraph] 注入 conversation.composer.dock 失败：", err);
       }
     }
 
-    exports.name = "structgraph-panel-client";
+    exports.name = "codegraph-panel-client";
     exports.inject = ["slots", "locale"];
     exports.apply = apply;
     return module.exports;

@@ -1,5 +1,5 @@
 /**
- * Schema-v4 database writer: create the on-disk tables `@jktantan/dsh-plugin-structgraph-sqlite` reads —
+ * Schema-v4 database writer: create the on-disk tables `@jktantan/dsh-plugin-codegraph-sqlite` reads —
  * with the original v4 tables kept compatible, so the store and the external `codegraph` CLI stay able
  * to open what this package writes — and insert one indexing run's resolved graph. The additive
  * `sg_graph_stats` row and optional accelerators below leave the v4 core schema and version intact.
@@ -11,19 +11,19 @@
  * committed state until that transaction commits; a failed diff rolls back and a schema mismatch
  * falls back to the temp-file rebuild. Optional read accelerators (trigram index and stats row) are
  * additive and never required by the schema-v4 reader.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/schema
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/schema
  */
 
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
-import { INDEX_STATUS_FILENAME } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphFileIssue, IndexEngineUsage, IndexStatusFile } from '@jktantan/dsh-plugin-structgraph-service'
+import { INDEX_STATUS_FILENAME } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphFileIssue, IndexEngineUsage, IndexStatusFile } from '@jktantan/dsh-plugin-codegraph-service'
 import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from './resolve.ts'
 import type { MyBatisGap } from './mybatis.ts'
 
-/** The schema version this package writes, matching the format `dsh-structgraph-sqlite` reads. */
+/** The schema version this package writes, matching the format `dsh-codegraph-sqlite` reads. */
 export const SCHEMA_VERSION = 4
 
 /**
@@ -153,7 +153,7 @@ export interface WriteInput {
   /** Engine usage this run observed; omitted by callers that have no extraction telemetry. */
   readonly engine?: IndexEngineUsage
   /** Files this run skipped or excluded, with the reason and whether a graph entry exists. */
-  readonly issues?: readonly StructgraphFileIssue[]
+  readonly issues?: readonly CodegraphFileIssue[]
   /** MyBatis data-layer gaps: unresolved mappings, dynamic SQL fragments, unparsed statements. */
   readonly dataGaps?: readonly MyBatisGap[]
 }
@@ -201,7 +201,7 @@ async function lockHolderIsAlive(lockPath: string): Promise<boolean> {
  * Two runs used to be allowed to overlap (see writeStatusFile): each built its own
  * temporary file and the last rename won. That is safe for the file, but the loser's
  * status.json can then describe a graph the winner already replaced.
- * @param dir - the selected graph directory (`.structgraph`, or `.codegraph` in a legacy workspace), which must already exist.
+ * @param dir - the selected graph directory (`.codegraph`, or `.codegraph` in a legacy workspace), which must already exist.
  * @param work - the write to run while the lock is held.
  */
 async function withGraphLock(dir: string, work: () => Promise<void>): Promise<void> {
@@ -226,7 +226,7 @@ async function withGraphLock(dir: string, work: () => Promise<void>): Promise<vo
         continue
       }
       if (Date.now() - started > ACQUIRE_MS) {
-        throw new Error(`structgraph: another index run holds ${lockPath}`)
+        throw new Error(`codegraph: another index run holds ${lockPath}`)
       }
       await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
     }
@@ -307,7 +307,7 @@ async function writeGraphUnlocked(databasePath: string, input: WriteInput): Prom
       db.exec('BEGIN')
       db.exec(SCHEMA)
       db.prepare('INSERT INTO schema_versions (version, applied_at, description) VALUES (?, ?, ?)')
-        .run(SCHEMA_VERSION, input.indexedAt, 'dsh-structgraph-tree-sitter')
+        .run(SCHEMA_VERSION, input.indexedAt, 'dsh-codegraph-tree-sitter')
 
       const insertNode = db.prepare(`INSERT INTO nodes
         (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column,
@@ -477,7 +477,7 @@ function storedGap(row: RawRow): unknown[] {
 /** Record the counters and grouped summaries used by status/unresolved for this newly committed graph. */
 function writeGraphStats(db: DatabaseSync, input: WriteInput): void {
   const issueTotals: Record<string, number> = {}
-  const issueByKey = new Map<string, StructgraphFileIssue>()
+  const issueByKey = new Map<string, CodegraphFileIssue>()
   for (const issue of input.issues ?? []) issueByKey.set(JSON.stringify([issue.path, issue.reason]), issue)
   for (const issue of issueByKey.values()) issueTotals[issue.reason] = (issueTotals[issue.reason] ?? 0) + 1
   const sortedIssues: Record<string, number> = {}
@@ -586,7 +586,7 @@ async function tryIncrementalWrite(databasePath: string, input: WriteInput): Pro
     for (const node of input.nodes) {
       if (node.kind !== 'file') nodeCountByFile.set(node.filePath, (nodeCountByFile.get(node.filePath) ?? 0) + 1)
     }
-    const issueByKey = new Map<string, StructgraphFileIssue>()
+    const issueByKey = new Map<string, CodegraphFileIssue>()
     for (const issue of input.issues ?? []) issueByKey.set(JSON.stringify([issue.path, issue.reason]), issue)
     const newTestNodes = new Set(input.nodes.filter(node => node.isTest === true).map(node => node.id))
     const newTestFiles = new Set(input.nodes.filter(node => node.kind === 'file' && node.isTest === true).map(node => node.filePath))
@@ -647,7 +647,7 @@ async function tryIncrementalWrite(databasePath: string, input: WriteInput): Pro
 
     db.prepare('DELETE FROM schema_versions').run()
     db.prepare('INSERT INTO schema_versions (version, applied_at, description) VALUES (?, ?, ?)')
-      .run(SCHEMA_VERSION, input.indexedAt, 'dsh-structgraph-tree-sitter')
+      .run(SCHEMA_VERSION, input.indexedAt, 'dsh-codegraph-tree-sitter')
     writeGraphStats(db, input)
     db.exec('COMMIT')
     begun = false
@@ -669,7 +669,7 @@ async function tryIncrementalWrite(databasePath: string, input: WriteInput): Pro
  *
  * The staging name is unique (`pid` plus a random UUID) and lives in the target's own directory, for
  * two reasons. Two runs on one workspace are allowed to overlap — a session-start build and an
- * explicit `structgraph_index`, or a watcher rebuild — and a shared fixed-name `.tmp` makes the loser's
+ * explicit `codegraph_index`, or a watcher rebuild — and a shared fixed-name `.tmp` makes the loser's
  * `rename` fail with ENOENT after the winner moved it, turning a harmless duplicate run into a failed
  * call. Same-directory is what makes the `rename` atomic: it is a metadata operation on one
  * filesystem, so a reader sees either the previous document or the new one, never a half-written one.
@@ -688,7 +688,7 @@ export async function writeJsonAtomically(target: string, value: unknown): Promi
  * Deliberately after the graph's own rename: a reader that sees this file can trust that the graph it
  * summarizes is already in place, which is what lets a prompt line report "336 files, built 12s ago"
  * without opening SQLite on every model request.
- * @param directory - the selected graph directory (`.structgraph`, or `.codegraph` for legacy workspaces).
+ * @param directory - the selected graph directory (`.codegraph`, or `.codegraph` for legacy workspaces).
  * @param status - this run's summary.
  */
 async function writeStatusFile(directory: string, status: IndexStatusFile): Promise<void> {

@@ -279,20 +279,20 @@ git commit -m "feat(tree-sitter): 支持 MyBatis databaseId 语句级方言覆�
 
 **Files:**
 - Modify: `packages/tree-sitter/src/schema.ts`（`data_gaps` 建表加 `database TEXT, dialect TEXT`，INSERT 写入）
-- Modify: `packages/service/src/types.ts`（mapping request/result/gap 字段；`StructgraphMappingGap.database?/dialect?`；`StructgraphTableMapping.database`；`StructgraphMappingResult.database?`）
+- Modify: `packages/service/src/types.ts`（mapping request/result/gap 字段；`CodegraphMappingGap.database?/dialect?`；`CodegraphTableMapping.database`；`CodegraphMappingResult.database?`）
 - Modify: `packages/sqlite/src/mapping.ts`（表/列 id 解析库组、`database` 过滤、旧图缺列兼容、gaps/issues 过滤与 `database` 回显）
 - Modify: `packages/tool/src/schema.ts`、`packages/tool/src/index.ts`、`packages/tool/src/render.ts`（mapping `database` 参数、传递、渲染库组）
-- Test: `packages/sqlite/tests/mapping.spec.ts`、`packages/tool/tests/tool-structgraph.spec.ts`（及现有 schema/loader 测试按需更新）
+- Test: `packages/sqlite/tests/mapping.spec.ts`、`packages/tool/tests/tool-codegraph.spec.ts`（及现有 schema/loader 测试按需更新）
 
 **Interfaces:**
 - Consumes: Task 3/5 的节点 id、边 metadata、`MyBatisGap.database/dialect` 与 `data_gaps` 写入。
 - Produces:
 ```ts
 // service types
-readonly database?: string // StructgraphMappingRequest
-readonly database: string  // StructgraphTableMapping
-readonly database?: string; readonly dialect?: SqlDialect // StructgraphMappingGap
-readonly database?: string // StructgraphMappingResult (echo)
+readonly database?: string // CodegraphMappingRequest
+readonly database: string  // CodegraphTableMapping
+readonly database?: string; readonly dialect?: SqlDialect // CodegraphMappingGap
+readonly database?: string // CodegraphMappingResult (echo)
 ```
 `mapping` 默认按 `(database, table, id)` 排序返回所有库；传 `database` 只过滤该库的表，并同步把 `issues`/`gaps` 限制到该库；`symbol` 仍可匹配表/列/实体名/id。
 
@@ -301,9 +301,9 @@ readonly database?: string // StructgraphMappingResult (echo)
 - 不传 `database` 返回两条，`database` 字段分别为 `shop`/`report`，各自 columns/entities 不交叉，`totalTables=2`；
 - 传 `database: 'report'` 只返回 report 表，issues 不混入 shop，gaps 的 `database`/`dialect` 正确；`symbol: 'users'` 在无 filter 时两条都返回；
 - `data_gaps` 表无 `database`/`dialect` 列的旧 schema 图仍能查 mapping（不抛错，gap 无这两个字段）；
-- tool 层：`mapping` schema 接受 `database`，dispatch 将参数传给 `ctx.structgraph.query`，render 输出包含库组标识。
+- tool 层：`mapping` schema 接受 `database`，dispatch 将参数传给 `ctx.codegraph.query`，render 输出包含库组标识。
 
-- [ ] **Step 2: 运行确认失败**：`pnpm vitest run packages/sqlite/tests/mapping.spec.ts packages/tool/tests/tool-structgraph.spec.ts`。
+- [ ] **Step 2: 运行确认失败**：`pnpm vitest run packages/sqlite/tests/mapping.spec.ts packages/tool/tests/tool-codegraph.spec.ts`。
 
 - [ ] **Step 3: 实现**
 `schema.ts` 更新 `CREATE TABLE data_gaps` 与 `INSERT` 占位符（`database, dialect` 可空）；`mapping.ts` 添加 `tableDatabase(id)`（解析 `table:<db>:<name>`，旧 id 回退 `'default'`）、按 request.database 过滤表与 gaps，并用 `PRAGMA table_info(data_gaps)` 判断新列是否存在，旧图用 `SELECT kind, file_path, detail, line, symbol`；issues 仅遍历筛选后的表。service 类型加字段；tool schema 的 mapping member 增加 `database` 字符串参数，`index.ts` dispatch 透传，`render.ts` 在表标题/gap 行展示 `database`（无则保持旧输出）。

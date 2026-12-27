@@ -8,12 +8,12 @@
  *
  * Nothing here is authoritative: the file is a cache of one run's summary, the graph is the truth. A
  * missing file therefore means "describing it would take a query" — never "there is no index".
- * @module @jktantan/dsh-plugin-structgraph-tool/status-hint
+ * @module @jktantan/dsh-plugin-codegraph-tool/status-hint
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
-import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-structgraph-service'
+import { graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
 
 /**
  * Read an indexing run's persisted summary.
@@ -106,7 +106,7 @@ function isActualEngine(value: unknown): value is IndexEngineUsage['actual'] {
  *
  * A synchronous small read, unlike every other `status` input: the reason an index is missing is most
  * valuable exactly when no store can answer, and that is the one answer which must never fail.
- * Shared by the model-facing `status` operation and `/structgraph status`, which both owe the same
+ * Shared by the model-facing `status` operation and `/codegraph status`, which both owe the same
  * explanation for an absent — or newly stale — index.
  * @param projectRoot - absolute project root.
  * @returns the record as written, or undefined when there is none to report.
@@ -187,7 +187,7 @@ export function readWatchState(projectRoot: string): IndexWatchStateFile | undef
 /**
  * One sentence saying automatic rebuilding is off, or `''` when it is running (or never recorded).
  *
- * A prompt line, not an error: the model reads it before deciding whether a `structgraph_index` call is
+ * A prompt line, not an error: the model reads it before deciding whether a `codegraph_index` call is
  * needed, which is exactly the decision a silently degraded watcher used to hide.
  * @param projectRoot - absolute workspace root.
  * @returns the degradation sentence, or an empty string when there is nothing to warn about.
@@ -200,7 +200,7 @@ export function watchStateHint(projectRoot: string): string {
   // up. A record without a code still says the half that matters.
   const reason = state.code === undefined ? '' : ` Reasons code: ${state.code}.`
   return `Live rebuilding is NOT running for ${projectRoot}: watching stopped, so edits will not refresh the `
-    + `graph on their own — run structgraph_index after changes.${reason}`
+    + `graph on their own — run codegraph_index after changes.${reason}`
 }
 
 /**
@@ -216,7 +216,7 @@ export function watchStateHint(projectRoot: string): string {
  */
 export function indexStatusHint(projectRoot: string | undefined): string {
   if (projectRoot === undefined) {
-    return 'This session has no workspace bound, so structgraph needs an explicit project_path on every call.'
+    return 'This session has no workspace bound, so codegraph needs an explicit project_path on every call.'
   }
   const warning = watchStateHint(projectRoot)
   const summary = indexStatusSummary(projectRoot)
@@ -231,9 +231,9 @@ export function indexStatusHint(projectRoot: string | undefined): string {
 function indexStatusSummary(projectRoot: string): string {
   const status = readIndexStatus(projectRoot)
   if (status !== undefined || existsSync(graphPaths(projectRoot).database)) {
-    return `A code graph is available for ${projectRoot}. Call structgraph status for counts, freshness and engine details.`
+    return `A code graph is available for ${projectRoot}. Call codegraph status for counts, freshness and engine details.`
   }
-  return `No code graph exists for ${projectRoot} yet. Call structgraph_index once to build one; queries fail until then.`
+  return `No code graph exists for ${projectRoot} yet. Call codegraph_index once to build one; queries fail until then.`
 }
 
 /**

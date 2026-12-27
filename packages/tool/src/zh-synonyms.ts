@@ -10,7 +10,7 @@
  *
  * Entries match as substrings, because Chinese is written without spaces: `报表` has to be found
  * inside `修改报表页`, not as a token of its own.
- * @module @jktantan/dsh-plugin-structgraph-tool/zh-synonyms
+ * @module @jktantan/dsh-plugin-codegraph-tool/zh-synonyms
  */
 
 /**

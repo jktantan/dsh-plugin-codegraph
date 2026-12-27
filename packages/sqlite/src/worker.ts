@@ -3,12 +3,12 @@
  * one workspace's expensive overview or changed query cannot stall the host's event loop and every
  * other workspace's status/search. Small graphs stay inline: spawning a worker costs more than the
  * query itself.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/worker
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/worker
  */
 
 import { Worker } from 'node:worker_threads'
-import { rootGate, StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphRequest, StructgraphResultFor } from '@jktantan/dsh-plugin-structgraph-service'
+import { rootGate, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphRequest, CodegraphResultFor } from '@jktantan/dsh-plugin-codegraph-service'
 import { GraphPool } from './database.ts'
 import { runStoreQuery } from './run.ts'
 import type { StoreWorkerConfig } from './run.ts'
@@ -39,7 +39,7 @@ export class QueryWorkerUnavailableError extends Error {
 
 /** Whether a request should leave the main thread for a worker. */
 export function shouldOffloadQuery(
-  request: StructgraphRequest,
+  request: CodegraphRequest,
   databaseSize: number,
   thresholdBytes = DEFAULT_QUERY_WORKER_THRESHOLD_BYTES,
 ): boolean {
@@ -49,7 +49,7 @@ export function shouldOffloadQuery(
 interface WorkerRequest {
   readonly id: number
   readonly config: StoreWorkerConfig
-  readonly request: StructgraphRequest
+  readonly request: CodegraphRequest
 }
 
 interface WorkerResponse {
@@ -60,7 +60,7 @@ interface WorkerResponse {
 }
 
 interface PendingJob {
-  readonly request: StructgraphRequest
+  readonly request: CodegraphRequest
   readonly resolve: (value: unknown) => void
   readonly reject: (reason: unknown) => void
 }
@@ -87,13 +87,13 @@ function spawnQueryWorker(): QueryWorkerPort {
 
 /** Rebuild a structured error from a worker response. */
 function errorFromResponse(error: WorkerResponse['error']): Error {
-  if (error !== undefined && typeof error.code === 'string') return new StructgraphError(error.message, error.code)
+  if (error !== undefined && typeof error.code === 'string') return new CodegraphError(error.message, error.code)
   return new Error(error?.message ?? 'query worker failed')
 }
 
 /** Serialize an error for the worker-to-parent message boundary. */
 function serializeError(error: unknown): { message: string; code?: string } {
-  if (error instanceof StructgraphError) return { message: error.message, code: error.code }
+  if (error instanceof CodegraphError) return { message: error.message, code: error.code }
   return { message: error instanceof Error ? error.message : String(error) }
 }
 
@@ -140,7 +140,7 @@ export class QueryWorkerPool {
   }
 
   /** Run one query on a worker, waiting for a free slot when both are busy. */
-  query<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
+  query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
     if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
     return rootGate.read(request.projectRoot, () => {
       if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
@@ -148,8 +148,8 @@ export class QueryWorkerPool {
     })
   }
 
-  private enqueue<R extends StructgraphRequest>(request: R): Promise<StructgraphResultFor<R>> {
-    return new Promise<StructgraphResultFor<R>>((resolve, reject) => {
+  private enqueue<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
+    return new Promise<CodegraphResultFor<R>>((resolve, reject) => {
       this.queue.push({ request, resolve: resolve as (value: unknown) => void, reject })
       this.pump()
     })

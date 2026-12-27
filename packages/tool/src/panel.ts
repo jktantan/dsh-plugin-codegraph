@@ -3,7 +3,7 @@
  *
  * Why the tool package owns them: the entry shows the very state this package already reads for its
  * prompt section (the `status.json` sidecar, via `readIndexStatus`) and triggers the very indexer the
- * model-facing tool calls (`ctx.structgraph.index`). A separate host package would have to duplicate
+ * model-facing tool calls (`ctx.codegraph.index`). A separate host package would have to duplicate
  * that knowledge; here the routes add only a browser-facing entry point, never a second source of
  * truth.
  *
@@ -16,18 +16,18 @@
  * Both routes are registered through conditional injection (`ctx.inject(['webServer'], …)`): a host
  * profile without the web server is a normal deployment, not an error, and losing the composer
  * entry must not hide the model-facing tools that share this plugin's `apply`.
- * @module @jktantan/dsh-plugin-structgraph-tool/panel
+ * @module @jktantan/dsh-plugin-codegraph-tool/panel
  */
 
 import { existsSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
-import type { IndexFailureFile, IndexStatusFile } from '@jktantan/dsh-plugin-structgraph-service'
+import { graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { IndexFailureFile, IndexStatusFile } from '@jktantan/dsh-plugin-codegraph-service'
 import { readIndexFailureFile, readIndexStatus } from './status-hint.ts'
 
 /** Path prefix every panel route lives under. The browser client hardcodes the same string. */
-export const PANEL_ROUTE_PREFIX = '/dsh-plugin-structgraph/api'
+export const PANEL_ROUTE_PREFIX = '/dsh-plugin-codegraph/api'
 
 /**
  * Largest request body accepted by `reindex`, in bytes.
@@ -221,7 +221,7 @@ const activeReindexes = new Set<string>()
  * and a profile without the service simply never runs the callback. The try/catch is defence for an
  * exotic context whose `inject` rejects synchronously; the panel is optional, so it must never fail
  * plugin startup.
- * @param ctx - the plugin context (must carry `structgraph`; `webServer` is optional).
+ * @param ctx - the plugin context (must carry `codegraph`; `webServer` is optional).
  * @param config - the resolved plugin configuration.
  */
 export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
@@ -235,11 +235,11 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
           path: PANEL_ROUTE_PREFIX,
           handler: (req, res) => handleRequest(ctx, req, res),
         }),
-        'structgraph: composer status api',
+        'codegraph: composer status api',
       )
     })
   } catch (error) {
-    console.warn('[structgraph] webServer service unavailable; the composer status entry cannot load its data:', error)
+    console.warn('[codegraph] webServer service unavailable; the composer status entry cannot load its data:', error)
   }
 }
 
@@ -250,7 +250,7 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
  * every failure this module can foresee is turned into its own JSON answer here; the catch-all only
  * covers a malformed request target or a defect, and exists so the client still gets the `ok:false`
  * shape it knows how to display.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param req - the incoming request.
  * @param res - the response to write.
  * @returns settles once the response is written.
@@ -289,10 +289,10 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
  *
  * The sidecar stays the source of the displayed counts: it is what this installation's indexer last
  * wrote, engine telemetry included. Freshness is the one field the sidecar lacks — only a store can
- * compare the indexed mtimes with the filesystem — so `ctx.structgraph.query` supplies it. A store
+ * compare the indexed mtimes with the filesystem — so `ctx.codegraph.query` supplies it. A store
  * that cannot answer leaves the count as `null`, never as zero, while the rest of the summary stays
  * useful.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param root - an already validated absolute workspace root.
  * @returns the status answer, or the failure that explains why there is none.
  */
@@ -303,7 +303,7 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
     let staleFileCount: number | null = null
     let staleFileCountTruncated = false
     try {
-      const current = await ctx.structgraph.query({ operation: 'status', projectRoot: root })
+      const current = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
       staleFileCount = current.staleFileCount
       staleFileCountTruncated = current.staleFileCountTruncated
     } catch {
@@ -322,7 +322,7 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
     return {
       code: 400,
       body: {
-        ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 structgraph_index 重建',
+        ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 codegraph_index 重建',
         messageKey: 'panel.stateUnreadable', failure,
       },
     }
@@ -335,8 +335,8 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
       root,
       reason: legacy ? 'legacy' : 'missing',
       message: legacy
-        ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建'
-        : '这个工作区还没有索引，先跑一次 structgraph_index',
+        ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建'
+        : '这个工作区还没有索引，先跑一次 codegraph_index',
       messageKey: legacy ? 'panel.stateLegacy' : 'panel.stateMissing',
       failure,
     },
@@ -349,7 +349,7 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
  * The in-flight set is process-wide and keyed by the resolved root: two browser tabs, or one
  * double-clicked button, must not start two runs over the same files. The entry is dropped in a
  * `finally` so a failed run does not lock the workspace until restart.
- * @param ctx - the plugin context carrying `structgraph`.
+ * @param ctx - the plugin context carrying `codegraph`.
  * @param req - the request whose body names the workspace.
  * @returns the reindex answer.
  */
@@ -363,7 +363,7 @@ async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResu
   }
   activeReindexes.add(root)
   try {
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     return {
       code: 200,
       body: {

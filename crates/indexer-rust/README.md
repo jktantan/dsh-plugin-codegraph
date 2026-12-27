@@ -46,7 +46,7 @@ declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): Pr
 ```sh
 cd crates/indexer-rust
 npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
-# => artifacts/structgraph-indexer.<suffix>.node (+ generated index.js/index.d.ts)
+# => artifacts/codegraph-indexer.<suffix>.node (+ generated index.js/index.d.ts)
 ```
 
 The suffix is the published platform suffix: `darwin-arm64`, `darwin-x64`,
@@ -124,7 +124,7 @@ fixtures and the real-addon parity suite pin field-for-field equality, including
 visibility, export, import, and heritage semantics. Matching grammars do not make the compiled
 and WASM runtimes identical: the addon still omits any file whose root tree has a parse error,
 and the walk extracts that file with JS. The native parity suite (including
-`STRUCTGRAPH_PARITY_WORKSPACE`) remains the end-to-end equality gate.
+`CODEGRAPH_PARITY_WORKSPACE`) remains the end-to-end equality gate.
 
 ## Historical measured parity against `/Users/admin/www/adx-admin-backend` (Apple-silicon development host)
 

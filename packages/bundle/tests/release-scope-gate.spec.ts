@@ -43,7 +43,7 @@ const WORKSPACE = [
 
 /** A scoped workspace fixture: one JS package and two native platform addons. */
 function makeFixture(): string {
-  const root = mkdtempSync(join(tmpdir(), 'structgraph-release-prepare-'))
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-release-prepare-'))
   tempRoots.push(root)
   mkdirSync(join(root, 'scripts'), { recursive: true })
   copyFileSync(scriptPath, join(root, 'scripts', 'release-prepare.mjs'))
@@ -58,6 +58,7 @@ function makeFixture(): string {
   })
   writePackage(root, 'crates/indexer/npm/darwin/package.json', '@jktantan/demo-indexer-darwin', '1.0.0')
   writePackage(root, 'crates/indexer/npm/linux/package.json', '@jktantan/demo-indexer-linux', '1.0.0')
+  writeFile(root, 'CHANGELOG.md', '# Changelog\n\n## [1.0.1] - 2026-01-02\n\n- Next release.\n\n## [1.0.0] - 2026-01-01\n\n- Initial release.\n')
   return root
 }
 
@@ -98,5 +99,16 @@ describe('release-prepare scoped workspaces', () => {
     expect(result.stderr).toContain('@jktantan/demo-indexer-solaris')
     expect(result.stderr).toContain('has no addon manifest')
     expect(JSON.parse(readFileSync(manifestPath, 'utf8')).version).toBe('1.0.0')
+  })
+
+  it('rejects a bump when CHANGELOG.md has no dated section for the target version', () => {
+    const root = makeFixture()
+    writeFile(root, 'CHANGELOG.md', '# Changelog\n\n## [1.0.0] - 2026-01-01\n\n- Initial release.\n')
+
+    const result = runPrepare(root)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('CHANGELOG.md')
+    expect(result.stderr).toContain('## [1.0.1] - YYYY-MM-DD')
+    expect(JSON.parse(readFileSync(join(root, 'packages/demo/package.json'), 'utf8')).version).toBe('1.0.0')
   })
 })

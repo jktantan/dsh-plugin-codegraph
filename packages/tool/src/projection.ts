@@ -3,15 +3,15 @@
  * describes a graph while the model's describes code: `filePath`/`startLine` become `path`/`line`,
  * an edge's kind becomes `via`, and the fields a model cannot act on — opaque node ids, index
  * timestamps, provenance — are dropped rather than spent as tokens.
- * @module @jktantan/dsh-plugin-structgraph-tool/projection
+ * @module @jktantan/dsh-plugin-codegraph-tool/projection
  */
 
 import type {
-  StructgraphImpactEntry,
-  StructgraphNode,
-  StructgraphRelation,
-  StructgraphTraceHop,
-} from '@jktantan/dsh-plugin-structgraph-service'
+  CodegraphImpactEntry,
+  CodegraphNode,
+  CodegraphRelation,
+  CodegraphTraceHop,
+} from '@jktantan/dsh-plugin-codegraph-service'
 
 /** Caps applied while projecting, so one enormous doc comment cannot dominate a result. */
 export interface ProjectionLimits {
@@ -49,7 +49,7 @@ export interface SymbolView {
  * @param limits - the caps to apply to free text.
  * @returns the model-facing symbol.
  */
-export function toSymbol(node: StructgraphNode, limits: ProjectionLimits): SymbolView {
+export function toSymbol(node: CodegraphNode, limits: ProjectionLimits): SymbolView {
   return {
     name: node.name,
     qualified_name: node.qualifiedName,
@@ -99,7 +99,7 @@ export interface ImpactSiteView {
  * @returns the model-facing relation.
  */
 export function toRelation(
-  relation: StructgraphRelation,
+  relation: CodegraphRelation,
   limits: ProjectionLimits,
   snippet?: SiteSnippet,
 ): RelationView {
@@ -132,7 +132,7 @@ export interface AffectedView extends SymbolView {
  * @returns the model-facing affected symbol.
  */
 export function toAffected(
-  entry: StructgraphImpactEntry,
+  entry: CodegraphImpactEntry,
   limits: ProjectionLimits,
   snippet?: SiteSnippet,
 ): AffectedView {
@@ -173,7 +173,7 @@ export interface HopView extends SymbolView {
  * @param snippet - the call-site path and source the tool chose to attach.
  * @returns the model-facing hop.
  */
-export function toHop(hop: StructgraphTraceHop, limits: ProjectionLimits, snippet?: SiteSnippet): HopView {
+export function toHop(hop: CodegraphTraceHop, limits: ProjectionLimits, snippet?: SiteSnippet): HopView {
   return {
     ...toSymbol(hop.node, limits),
     ...hop.edge === undefined ? {} : { via: hop.edge.kind },

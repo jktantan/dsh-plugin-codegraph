@@ -58,6 +58,6 @@ jobs:
 
       - name: Native parity is mandatory
         env:
-          STRUCTGRAPH_REQUIRE_NATIVE: '1'
-          STRUCTGRAPH_PARITY_WORKSPACE: ${{ github.workspace }}
+          CODEGRAPH_REQUIRE_NATIVE: '1'
+          CODEGRAPH_PARITY_WORKSPACE: ${{ github.workspace }}
         run: pnpm vitest run packages/tree-sitter/tests/rust-parity.spec.ts

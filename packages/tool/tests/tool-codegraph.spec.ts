@@ -15,9 +15,9 @@ import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Structgraph, { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphIndexReport, StructgraphNode, StructgraphRequest, StructgraphStoreProvider } from '@jktantan/dsh-plugin-structgraph-service'
-import * as ToolStructgraph from '../src/index.ts'
+import Codegraph, { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphIndexReport, CodegraphNode, CodegraphRequest, CodegraphStoreProvider } from '@jktantan/dsh-plugin-codegraph-service'
+import * as ToolCodegraph from '../src/index.ts'
 import { callTitle, projectRoot } from '../src/index.ts'
 import {
   COMMAND_DEFINITION_ID,
@@ -34,9 +34,9 @@ import type { PanelConfig, PanelRequest, PanelRoute } from '../src/panel.ts'
 import { expandTerms, ZH_SYNONYMS } from '../src/zh-synonyms.ts'
 import { toAffected, toHop, toRelation, toSymbol } from '../src/projection.ts'
 import { clearCommandRuns, commandRunHint, recordCommandRun } from '../src/command-log.ts'
-import { renderStructgraph } from '../src/render.ts'
-import { STRUCTGRAPH_PARAMETERS } from '../src/schema.ts'
-import type { StructgraphToolValue } from '../src/schema.ts'
+import { renderCodegraph } from '../src/render.ts'
+import { CODEGRAPH_PARAMETERS } from '../src/schema.ts'
+import type { CodegraphToolValue } from '../src/schema.ts'
 import { readSlice } from '../src/source.ts'
 import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from '../src/changed-files.ts'
 import type { GitSpawnPort, GitSpawnSpec } from '../src/changed-files.ts'
@@ -74,7 +74,7 @@ afterEach(async () => {
 })
 
 async function workspace(files: Record<string, string> = {}): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-tool-structgraph-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-tool-codegraph-'))
   roots.push(root)
   for (const [path, text] of Object.entries(files)) {
     await mkdir(join(root, path, '..'), { recursive: true })
@@ -116,9 +116,9 @@ function fakeSession(id: SessionId, cwd: string): Session {
     eventAt: () => undefined,
   } as unknown as Session
 }
-function graphNode(overrides: Partial<StructgraphNode> = {}): StructgraphNode {
+function graphNode(overrides: Partial<CodegraphNode> = {}): CodegraphNode {
   return {
-    id: StructgraphNodeId('fn:main'),
+    id: CodegraphNodeId('fn:main'),
     kind: 'function',
     name: 'main',
     qualifiedName: 'main',
@@ -157,10 +157,10 @@ describe('model-facing projection', () => {
   })
 
   it('carries the reaching edge on relations, affected nodes, and hops', () => {
-    const edge = { source: StructgraphNodeId('a'), target: StructgraphNodeId('b'), kind: 'calls', line: 9 }
+    const edge = { source: CodegraphNodeId('a'), target: CodegraphNodeId('b'), kind: 'calls', line: 9 }
     expect(toRelation({ node: graphNode(), edge, siteCount: 3 }, LIMITS))
       .toMatchObject({ via: 'calls', site_line: 9, site_count: 3 })
-    const placeless = { source: StructgraphNodeId('a'), target: StructgraphNodeId('b'), kind: 'contains' }
+    const placeless = { source: CodegraphNodeId('a'), target: CodegraphNodeId('b'), kind: 'contains' }
     expect(toRelation({ node: graphNode(), edge: placeless, siteCount: 1 }, LIMITS).site_line).toBeUndefined()
     expect(toAffected({ node: graphNode(), distance: 2, via: 'references' }, LIMITS))
       .toMatchObject({ distance: 2, via: 'references' })
@@ -169,7 +169,7 @@ describe('model-facing projection', () => {
   })
 
   it('passes an explicitly known snippet truncation flag through every projection', () => {
-    const edge = { source: StructgraphNodeId('a'), target: StructgraphNodeId('b'), kind: 'calls', line: 9 }
+    const edge = { source: CodegraphNodeId('a'), target: CodegraphNodeId('b'), kind: 'calls', line: 9 }
     const snippet = { site_path: 'a.ts', site_code: 'x', site_code_truncated: true }
     expect(toRelation({ node: graphNode(), edge, siteCount: 1 }, LIMITS, snippet).site_code_truncated).toBe(true)
     expect(toRelation({ node: graphNode(), edge, siteCount: 1 }, LIMITS, { ...snippet, site_code_truncated: false }).site_code_truncated).toBe(false)
@@ -267,7 +267,7 @@ describe('task decomposition and merging', () => {
   })
 
   it('keeps each related declaration once and stops at the limit', () => {
-    const edge = { source: StructgraphNodeId('a'), target: StructgraphNodeId('b'), kind: 'calls' }
+    const edge = { source: CodegraphNodeId('a'), target: CodegraphNodeId('b'), kind: 'calls' }
     const one = { node: graphNode({ name: 'one', filePath: 'a.ts' }), edge, siteCount: 1 }
     const two = { node: graphNode({ name: 'two', filePath: 'b.ts' }), edge, siteCount: 1 }
     expect(mergeRelations([[one, one], [two]], 10).map(relation => relation.node.name)).toEqual(['one', 'two'])
@@ -343,7 +343,7 @@ describe('result rendering', () => {
   const relation = { ...symbol, via: 'calls', site_line: 4, site_count: 2 }
   const base = { project_path: '/repo' }
 
-  it.each<[string, StructgraphToolValue, RegExp]>([
+  it.each<[string, CodegraphToolValue, RegExp]>([
     ['an empty search', { ...base, operation: 'search', symbols: [], total: 0, truncated: false }, /No declaration matches/],
     ['a capped search', { ...base, operation: 'search', symbols: [symbol], total: 4, truncated: true }, /\(1 of 4 shown\)/],
     ['an uncapped search', { ...base, operation: 'search', symbols: [symbol], total: 1, truncated: false }, /\(1\)/],
@@ -359,11 +359,11 @@ describe('result rendering', () => {
     ['an empty explore', { ...base, operation: 'explore', files: [], total: 0, truncated: false }, /No declaration matches/],
     ['an empty context', { ...base, operation: 'context', task: 'ship it', entry_points: [], related: [], files: [] }, /Nothing in the index matches "ship it"/],
   ])('renders %s', (_label, value, pattern) => {
-    expect(renderStructgraph(value)).toMatch(pattern)
+    expect(renderCodegraph(value)).toMatch(pattern)
   })
 
   it('renders a node with alternatives, both edge directions, and its source', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base,
       operation: 'node',
       symbol: { ...symbol, docstring: 'Does\nthings.' },
@@ -380,7 +380,7 @@ describe('result rendering', () => {
   })
 
   it('marks repeat call sites and singular counts', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base,
       operation: 'callers',
       symbol,
@@ -394,12 +394,12 @@ describe('result rendering', () => {
   })
 
   it('renders hop counts and path steps in singular and plural', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'impact', symbol,
       affected: [{ ...symbol, via: 'calls', distance: 1 }, { ...symbol, via: 'calls', distance: 2 }],
       total: 2, truncated: false,
     })).toMatch(/1 hop,.*\n.*2 hops,/s)
-    const traced = renderStructgraph({
+    const traced = renderCodegraph({
       ...base, operation: 'trace', from: symbol, to: local,
       paths: [[{ ...symbol }, { ...local, via: 'calls', site_line: 7 }]],
     })
@@ -408,21 +408,21 @@ describe('result rendering', () => {
   })
 
   it('qualifies query answers with stale, rebuilding and degraded-watcher warnings, but not fresh ones', () => {
-    const fresh = renderStructgraph({
+    const fresh = renderCodegraph({
       ...base, operation: 'search', symbols: [symbol], total: 1, truncated: false,
       freshness: { indexed_at: 1, stale_files: 0, stale_files_truncated: false, rebuilding: false, live_rebuild: true },
     })
     expect(fresh).not.toContain('[graph freshness]')
 
-    const stale = renderStructgraph({
+    const stale = renderCodegraph({
       ...base, operation: 'search', symbols: [symbol], total: 1, truncated: false,
       freshness: { indexed_at: 1, stale_files: 2, stale_files_truncated: true, rebuilding: false, live_rebuild: true },
     })
     expect(stale).toContain('[graph freshness] at least 2 indexed files changed on disk or went missing since indexing (the check was capped).')
-    expect(stale).toContain('call structgraph_index, then re-run this query.')
+    expect(stale).toContain('call codegraph_index, then re-run this query.')
     expect(stale.indexOf('[graph freshness]')).toBeLessThan(stale.indexOf('Declarations'))
 
-    const rebuilding = renderStructgraph({
+    const rebuilding = renderCodegraph({
       ...base, operation: 'node', symbol, incoming: [], outgoing: [], alternatives: [], code: null,
       freshness: { indexed_at: null, stale_files: 0, stale_files_truncated: false, rebuilding: true, live_rebuild: false },
     })
@@ -433,7 +433,7 @@ describe('result rendering', () => {
 
   it('renders ambiguous subjects with candidates and path guidance instead of claiming no match', () => {
     const other = { ...symbol, path: 'src/other.ts', line: 9 }
-    const nodeText = renderStructgraph({
+    const nodeText = renderCodegraph({
       ...base, operation: 'node', symbol: null, incoming: [], outgoing: [], alternatives: [], code: null,
       ambiguous: true, candidates: [symbol, other],
     })
@@ -443,7 +443,7 @@ describe('result rendering', () => {
     expect(nodeText).toContain('Re-run with "path"')
     expect(nodeText).toContain('"outline"')
 
-    const traceText = renderStructgraph({
+    const traceText = renderCodegraph({
       ...base, operation: 'trace', from: null, to: symbol, paths: [], ambiguous: true,
       from_candidates: [symbol, other], to_candidates: [],
     })
@@ -452,7 +452,7 @@ describe('result rendering', () => {
   })
 
   it('renders outlines, position lookups and unresolved sites with their counts', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'outline', file: 'src/a.ts', symbols: [symbol, local], total: 3, truncated: true,
     })).toBe([
       'Outline of src/a.ts (2 of 3 shown):',
@@ -460,16 +460,16 @@ describe('result rendering', () => {
       '  app.ts:1  function inner (local)  a b',
     ].join('\n'))
 
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'symbol_at', file: 'src/a.ts', line: 4, symbol: null, ambiguous: true,
       candidates: [symbol, { ...symbol, path: 'src/other.ts', line: 5 }],
     })).toContain('Ambiguous position: 2 declarations match equally in the index:')
-    expect(renderStructgraph({ ...base, operation: 'symbol_at', file: 'src/a.ts', line: 9, symbol: null, ambiguous: false, candidates: [] }))
+    expect(renderCodegraph({ ...base, operation: 'symbol_at', file: 'src/a.ts', line: 9, symbol: null, ambiguous: false, candidates: [] }))
       .toContain('No declaration covers src/a.ts:9 in the index.')
-    expect(renderStructgraph({ ...base, operation: 'symbol_at', file: 'src/a.ts', line: 1, symbol, ambiguous: false, candidates: [] }))
+    expect(renderCodegraph({ ...base, operation: 'symbol_at', file: 'src/a.ts', line: 1, symbol, ambiguous: false, candidates: [] }))
       .toContain('Symbol at src/a.ts:1:\n  app.ts:1  function main')
 
-    const unresolved = renderStructgraph({
+    const unresolved = renderCodegraph({
       ...base, operation: 'unresolved', total: 3, truncated: true, likely_internal_total: 1,
       sites: [
         { file: 'caller.ts', line: 4, column: 2, name: 'helper', source: 'fn:main', likely_external: false },
@@ -480,7 +480,7 @@ describe('result rendering', () => {
     expect(unresolved).toContain('caller.ts:4:2  [possible missing edge]  calls helper  (source: fn:main)')
     expect(unresolved).toContain('vendor/x.ts:9  [likely external (not a workspace declaration)]  calls log  (source: fn:main)')
     expect(unresolved).toContain('1 unresolved call site looks like a genuine gap')
-    expect(renderStructgraph({ ...base, operation: 'unresolved', sites: [], total: 0, truncated: false, likely_internal_total: 0 }))
+    expect(renderCodegraph({ ...base, operation: 'unresolved', sites: [], total: 0, truncated: false, likely_internal_total: 0 }))
       .toContain('No unresolved call sites are recorded')
   })
 
@@ -488,19 +488,19 @@ describe('result rendering', () => {
     const withSite = {
       ...relation, site_path: 'caller.ts', site_code: '  return helper()', site_code_truncated: false,
     }
-    const callers = renderStructgraph({
+    const callers = renderCodegraph({
       ...base, operation: 'callers', symbol, relations: [withSite], total: 1, truncated: false,
     })
     expect(callers).toContain('app.ts:1  function main at line 4 ×2\n  call site caller.ts:4: return helper()')
 
-    const exhausted = renderStructgraph({
+    const exhausted = renderCodegraph({
       ...base, operation: 'callers', symbol,
       relations: [withSite, { ...withSite, name: 'second', site_path: 'other.ts', site_code: undefined }],
       total: 2, truncated: false,
     })
     expect(exhausted).toContain('call site other.ts:4: (source not included — the call-site source budget is spent or the file could not be read)')
 
-    const impact = renderStructgraph({
+    const impact = renderCodegraph({
       ...base, operation: 'impact', symbol, total: 1, truncated: false,
       affected: [{
         ...symbol, name: 'dependent', via: 'calls', distance: 2,
@@ -511,35 +511,35 @@ describe('result rendering', () => {
     expect(impact).toContain('call site caller.ts:4:2: helper()')
     expect(impact).toContain('  route: main → middle → dependent')
 
-    const context = renderStructgraph({
+    const context = renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], total: 3, truncated: true,
       related: [], files: [],
     })
     expect(context).toContain('Entry points (1 of 3 shown):')
     expect(context).toContain('results may be incomplete')
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], total: 3, truncated: true, related: [], files: [],
     })).toContain('(1 of 3 shown)')
   })
 
   it('renders index status, including an index that has never run', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 2, symbol_count: 5, edge_count: 3,
       format_version: 4, indexed_at: 0, languages: [{ language: 'typescript', file_count: 2 }],
     })).toContain('Languages: typescript 2.')
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 0, symbol_count: 0, edge_count: 0,
       format_version: 4, indexed_at: null, languages: [],
     })).toMatch(/Languages: none\.\nLast indexed: never\./)
   })
 
   it('tells the model how to build a missing index rather than failing', () => {
-    expect(renderStructgraph({ ...base, operation: 'status', indexed: false }))
-      .toBe('No index for `/repo`. Run structgraph_index to build one.')
+    expect(renderCodegraph({ ...base, operation: 'status', indexed: false }))
+      .toBe('No index for `/repo`. Run codegraph_index to build one.')
   })
 
   it('renders engine usage after the status facts and before any failure', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 2, symbol_count: 5, edge_count: 3,
       format_version: 4, indexed_at: 0, languages: [{ language: 'typescript', file_count: 2 }], engine: ENGINE,
       last_failure: { failed_at: 1, message: 'disk full', source: 'tool' },
@@ -549,7 +549,7 @@ describe('result rendering', () => {
       + 'Extraction engine: requested auto, actual mixed; Rust extracted 4 files, JavaScript fallback 3 files (native unavailable 1, declined 2).\n'
       + 'The last indexing attempt (tool) failed: disk full.',
     )
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 2, symbol_count: 5, edge_count: 3,
       format_version: 4, indexed_at: 0, languages: [],
     })).not.toContain('Extraction engine:')
@@ -559,38 +559,38 @@ describe('result rendering', () => {
     const watch = { degraded: true as const, code: 'WATCH_COST_EXCEEDED', at: Date.UTC(2026, 10, 3, 2, 5) }
     // A graph that exists and nothing refreshing it is one more fact about the answer, not a
     // replacement for the size and freshness lines the caller asked for.
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 1, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], watch,
     })).toContain('Live rebuilding is NOT running (WATCH_COST_EXCEEDED): watching degraded at 2026-11-03T02:05:00.000Z.')
 
     // "No index" and "no watcher" can both be true; the caller needs both sentences.
-    expect(renderStructgraph({ ...base, operation: 'status', indexed: false, watch }))
+    expect(renderCodegraph({ ...base, operation: 'status', indexed: false, watch }))
       .toContain('Live rebuilding is NOT running (WATCH_COST_EXCEEDED)')
 
     // A record without a code still says the half that matters.
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: false, watch: { degraded: true as const, at: 0 },
     })).toContain('Live rebuilding is NOT running: watching degraded')
   })
 
   it('names the last failure in both status shapes, clipping a long reason', () => {
     const failure = { failed_at: 1, message: 'UNIQUE constraint failed: nodes.id', source: 'auto' }
-    expect(renderStructgraph({ ...base, operation: 'status', indexed: false, last_failure: failure }))
+    expect(renderCodegraph({ ...base, operation: 'status', indexed: false, last_failure: failure }))
       .toBe(
-        'No index for `/repo`. Run structgraph_index to build one.\n' +
-        'The last indexing attempt (auto) failed: UNIQUE constraint failed: nodes.id. Run structgraph_index to retry.',
+        'No index for `/repo`. Run codegraph_index to build one.\n' +
+        'The last indexing attempt (auto) failed: UNIQUE constraint failed: nodes.id. Run codegraph_index to retry.',
       )
     // A usable graph plus a failed refresh is its own state: the failure line is added, and the rest
     // of the answer keeps describing the graph that exists.
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 1, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], last_failure: failure,
     })).toContain('The last indexing attempt (auto) failed: UNIQUE constraint failed: nodes.id.')
 
     // A run's message is often an entire SQLite complaint; one status line keeps the opening, which
     // is where the diagnosis is.
-    const clipped = renderStructgraph({
+    const clipped = renderCodegraph({
       ...base, operation: 'status', indexed: false,
       last_failure: { failed_at: 1, message: 'x'.repeat(240), source: 'watch' },
     })
@@ -599,7 +599,7 @@ describe('result rendering', () => {
   })
 
   it('treats a status answer with no languages array the same as an empty one', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 0, symbol_count: 0, edge_count: 0,
       format_version: 4, indexed_at: null,
     })
@@ -607,27 +607,27 @@ describe('result rendering', () => {
   })
 
   it('says nothing extra about staleness when nothing is stale', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 1, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], stale_file_count: 0, stale_file_count_truncated: false,
     })
-    expect(text).not.toContain('structgraph_index to refresh')
+    expect(text).not.toContain('codegraph_index to refresh')
   })
 
-  it('names structgraph_index when the index has drifted from disk', () => {
-    const one = renderStructgraph({
+  it('names codegraph_index when the index has drifted from disk', () => {
+    const one = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 1, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], stale_file_count: 1, stale_file_count_truncated: false,
     })
-    expect(one).toContain('1 indexed file changed on disk or went missing since indexing. Call structgraph_index to refresh.')
+    expect(one).toContain('1 indexed file changed on disk or went missing since indexing. Call codegraph_index to refresh.')
 
-    const many = renderStructgraph({
+    const many = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 3, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], stale_file_count: 3, stale_file_count_truncated: false,
     })
     expect(many).toContain('3 indexed files changed on disk or went missing since indexing.')
 
-    const capped = renderStructgraph({
+    const capped = renderCodegraph({
       ...base, operation: 'status', indexed: true, file_count: 1, symbol_count: 1, edge_count: 0,
       format_version: 4, indexed_at: 0, languages: [], stale_file_count: 1, stale_file_count_truncated: true,
     })
@@ -635,7 +635,7 @@ describe('result rendering', () => {
   })
 
   it('renders an index report in plain-fact style, distinguishing genuine gaps from likely-external noise', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'index', files_indexed: 12, files_skipped: 1, files_minified: 3,
       symbol_count: 40, edge_count: 30, unresolved_count: 5, unresolved_likely_internal_count: 2,
       languages: [{ language: 'typescript', file_count: 12 }],
@@ -648,7 +648,7 @@ describe('result rendering', () => {
   })
 
   it('reports every call site resolved when none are left unresolved', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'index', files_indexed: 0, files_skipped: 0, files_minified: 0, symbol_count: 0,
       edge_count: 0, unresolved_count: 0, unresolved_likely_internal_count: 0, languages: [],
     })
@@ -657,41 +657,41 @@ describe('result rendering', () => {
   })
 
   it('appends engine usage to an index report and leaves an unreported run unadorned', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'index', files_indexed: 2, files_skipped: 0, files_minified: 0, symbol_count: 5,
       edge_count: 3, unresolved_count: 0, unresolved_likely_internal_count: 0, languages: [], engine: ENGINE,
     })
     expect(text).toContain(
       'Languages: none.\nExtraction engine: requested auto, actual mixed; Rust extracted 4 files, JavaScript fallback 3 files (native unavailable 1, declined 2).',
     )
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'index', status: 'started', job_id: 'job-7',
     })).not.toContain('Extraction engine:')
   })
 
   it('says a background run has no report yet and how to fetch it', () => {
-    const text = renderStructgraph({ ...base, operation: 'index', status: 'started', job_id: 'job-7' })
+    const text = renderCodegraph({ ...base, operation: 'index', status: 'started', job_id: 'job-7' })
     expect(text).toBe(
       'Indexing /repo in the background as job job-7. The run outlives this call — read its report with job_output job-7, or stop it with job_kill.',
     )
   })
 
   it('renders explored and contextual files, including unreadable ones', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'explore', total: 2, truncated: true,
       files: [
         { path: 'a.ts', symbols: [symbol], code: 'code', code_start_line: 1, truncated: true },
         { path: 'b.ts', symbols: [], code: null, truncated: false },
       ],
     })).toMatch(/source truncated[\s\S]*source unavailable for b\.ts/)
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], related: [relation],
       files: [{ path: 'a.ts', symbols: [], code: 'x', truncated: false }],
     })).toContain('Related:')
   })
 
   it('renders a single indexed file listing', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'files', total: 1, truncated: false,
       files: [{ path: 'a.ts', language: 'typescript', size: 10, symbol_count: 2 }],
     })).toContain('a.ts  typescript  2 symbols')
@@ -699,14 +699,14 @@ describe('result rendering', () => {
 
   it('renders ambiguous callers, callees and impact with candidates', () => {
     for (const operation of ['callers', 'callees'] as const) {
-      const text = renderStructgraph({
+      const text = renderCodegraph({
         ...base, operation, symbol: null, relations: [], ambiguous: true,
         candidates: [symbol], total: 0, truncated: false,
       })
       expect(text).toContain('Ambiguous name: 1 declarations match equally in the index:')
       expect(text).not.toContain('No declaration matches')
     }
-    const impact = renderStructgraph({
+    const impact = renderCodegraph({
       ...base, operation: 'impact', symbol: null, affected: [], ambiguous: true,
       candidates: [symbol], total: 0, truncated: false, production_count: 0, test_count: 0,
     })
@@ -715,27 +715,27 @@ describe('result rendering', () => {
   })
 
   it('renders the tests operation for ambiguous, missing and present subjects', () => {
-    const ambiguous = renderStructgraph({
+    const ambiguous = renderCodegraph({
       ...base, operation: 'tests', symbol: null, tests: [], ambiguous: true,
       candidates: [symbol], total: 0, truncated: false,
     })
     expect(ambiguous).toContain('Ambiguous name: 1 declarations match equally in the index:')
-    const legacy = renderStructgraph({
+    const legacy = renderCodegraph({
       ...base, operation: 'tests', symbol: null, tests: [], ambiguous: false,
       total: 0, truncated: false,
-    } as unknown as StructgraphToolValue)
+    } as unknown as CodegraphToolValue)
     expect(legacy).toContain('No declaration matches')
-    const missing = renderStructgraph({
+    const missing = renderCodegraph({
       ...base, operation: 'tests', symbol: null, tests: [], ambiguous: false,
       candidates: [], total: 0, truncated: false,
     })
     expect(missing).toContain('No declaration matches')
-    const none = renderStructgraph({
+    const none = renderCodegraph({
       ...base, operation: 'tests', symbol, tests: [], ambiguous: false,
       candidates: [], total: 0, truncated: false,
     })
     expect(none).toContain('No indexed tests depend on main')
-    const found = renderStructgraph({
+    const found = renderCodegraph({
       ...base, operation: 'tests', symbol, ambiguous: false, candidates: [],
       total: 1, truncated: false,
       tests: [{
@@ -748,7 +748,7 @@ describe('result rendering', () => {
   })
 
   it('renders every trace ambiguity combination', () => {
-    const both = renderStructgraph({
+    const both = renderCodegraph({
       ...base, operation: 'trace', from: null, to: null, paths: [], ambiguous: false,
       from_candidates: [], to_candidates: [symbol],
     })
@@ -756,7 +756,7 @@ describe('result rendering', () => {
     expect(both).toContain('Ambiguous to declaration: 1 declarations match equally in the index:')
     expect(both).not.toContain('Ambiguous from declaration')
 
-    const fromOnly = renderStructgraph({
+    const fromOnly = renderCodegraph({
       ...base, operation: 'trace', from: null, to: symbol, paths: [], ambiguous: true,
       from_candidates: [symbol], to_candidates: [],
     })
@@ -764,7 +764,7 @@ describe('result rendering', () => {
     expect(fromOnly).not.toContain('Ambiguous to declaration')
     expect(fromOnly).not.toContain('No declaration matches')
 
-    const toMissing = renderStructgraph({
+    const toMissing = renderCodegraph({
       ...base, operation: 'trace', from: symbol, to: null, paths: [], ambiguous: false,
       from_candidates: [], to_candidates: [symbol],
     })
@@ -772,7 +772,7 @@ describe('result rendering', () => {
     expect(toMissing).not.toContain('Ambiguous from declaration')
     expect(toMissing).not.toContain('No declaration matches')
 
-    const toNull = renderStructgraph({
+    const toNull = renderCodegraph({
       ...base, operation: 'trace', from: null, to: null, paths: [], ambiguous: true,
       from_candidates: [symbol], to_candidates: [],
     })
@@ -781,7 +781,7 @@ describe('result rendering', () => {
   })
 
   it('renders file issues when no file matches, clipping details and omitting empty ones', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'files', files: [], total: 0, truncated: false,
       issues: [
         { path: 'big.ts', reason: 'too_large', detail: 'x'.repeat(240), indexed: false },
@@ -796,17 +796,17 @@ describe('result rendering', () => {
   })
 
   it('renders an empty outline, a documented position lookup and a legacy null lookup', () => {
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       ...base, operation: 'outline', file: 'src/none.ts', symbols: [], total: 0, truncated: false,
     })).toContain('No declarations in the index for src/none.ts.')
-    const documented = renderStructgraph({
+    const documented = renderCodegraph({
       ...base, operation: 'symbol_at', file: 'app.ts', line: 1,
       symbol: { ...symbol, docstring: 'Does\nthings.' }, ambiguous: false, candidates: [],
     })
     expect(documented).toContain('Symbol at app.ts:1:\n  app.ts:1  function main\n  Does\n  things.')
-    const legacy = renderStructgraph({
+    const legacy = renderCodegraph({
       ...base, operation: 'symbol_at', file: 'app.ts', line: 2, symbol: null, ambiguous: false,
-    } as unknown as StructgraphToolValue)
+    } as unknown as CodegraphToolValue)
     expect(legacy).toContain('No declaration covers app.ts:2 in the index.')
   })
 
@@ -815,13 +815,13 @@ describe('result rendering', () => {
       { file: 'a.ts', line: 1, name: 'log', source: 'fn:main', likely_external: true },
       { file: 'b.ts', name: 'map', source: 'fn:main', likely_external: true },
     ]
-    const external = renderStructgraph({
+    const external = renderCodegraph({
       ...base, operation: 'unresolved', sites, total: 2, truncated: false, likely_internal_total: 0,
     })
     expect(external).toContain('All listed sites look external or member-called rather than missing workspace edges')
     expect(external).toContain('a.ts:1  [likely external (not a workspace declaration)]')
     expect(external).toContain('b.ts  [likely external (not a workspace declaration)]')
-    const plural = renderStructgraph({
+    const plural = renderCodegraph({
       ...base, operation: 'unresolved', sites, total: 2, truncated: false, likely_internal_total: 2,
     })
     expect(plural).toContain('2 unresolved call sites look like a genuine gap')
@@ -829,7 +829,7 @@ describe('result rendering', () => {
   })
 
   it('renders an impact whose callers are all tests without a production section', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'impact', symbol, total: 1, truncated: false, ambiguous: false, candidates: [],
       production_count: 0, test_count: 1,
       affected: [{ ...symbol, name: 'coversMain', path: 'tests/app.spec.ts', is_test: true, via: 'calls', distance: 1, route: [] }],
@@ -840,7 +840,7 @@ describe('result rendering', () => {
   })
 
   it('renders blank and truncated call-site snippets, both changed sources and context truncation', () => {
-    const blank = renderStructgraph({
+    const blank = renderCodegraph({
       ...base, operation: 'callers', symbol, total: 2, truncated: false,
       relations: [
         { ...relation, site_path: 'caller.ts', site_code: '   ' },
@@ -857,10 +857,10 @@ describe('result rendering', () => {
         ...base, operation: 'changed', files: [], affected: [], ambiguous: false,
         production_count: 0, test_count: 0, total: 0, truncated: false,
         ...source === undefined ? {} : { source },
-      } as unknown as StructgraphToolValue
-      expect(renderStructgraph(value)).toContain(phrase)
+      } as unknown as CodegraphToolValue
+      expect(renderCodegraph(value)).toContain(phrase)
     }
-    const context = renderStructgraph({
+    const context = renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], total: 1, truncated: true,
       related: [], files: [],
     })
@@ -877,7 +877,7 @@ describe('result rendering', () => {
       symbols_total: 0, symbols_truncated: false, production_count: 0, test_count: 0,
       total: 0, truncated: false,
     }
-    const empty = renderStructgraph(fallback as unknown as StructgraphToolValue)
+    const empty = renderCodegraph(fallback as unknown as CodegraphToolValue)
     expect(empty).toContain('Review fallback (unspecified):')
     expect(empty).toContain('Changed files from files changed since indexing (git diff unavailable):')
     expect(empty).toContain('No indexed declarations depend on these changed files')
@@ -885,7 +885,7 @@ describe('result rendering', () => {
     expect(empty).toContain('Untracked files: unknown (git could not be queried).')
 
     const affected = { ...symbol, via: 'calls', distance: 1, site: { path: 'app.ts', line: 1 }, route: [] }
-    const withCallers = renderStructgraph({ ...fallback, affected: [affected], total: 1 } as unknown as StructgraphToolValue)
+    const withCallers = renderCodegraph({ ...fallback, affected: [affected], total: 1 } as unknown as CodegraphToolValue)
     expect(withCallers).toContain('Affected by these changes (1):')
     expect(withCallers).toContain('app.ts:1')
   })
@@ -906,7 +906,7 @@ describe('result rendering', () => {
       symbols_total: 0, symbols_truncated: false, production_count: 0, test_count: 0,
       total: 0, truncated: false, risk,
     }
-    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    const text = renderCodegraph(value as unknown as CodegraphToolValue)
     expect(text).toContain('  (no hunks matched this path filter)')
     expect(text).toContain('  (no files with hunks matched this path filter)')
     expect(text).toContain('No direct caller in the index reaches these matched declarations')
@@ -916,7 +916,7 @@ describe('result rendering', () => {
     expect(text).toContain('Hunk matching uses indexed line ranges')
 
     const affected = { ...symbol, via: 'calls', distance: 1, site: { path: 'app.ts', line: 1 }, route: [] }
-    const withCallers = renderStructgraph({ ...value, affected: [affected], total: 1 } as unknown as StructgraphToolValue)
+    const withCallers = renderCodegraph({ ...value, affected: [affected], total: 1 } as unknown as CodegraphToolValue)
     expect(withCallers).toContain('Direct callers (test metadata absent; production/test cannot be separated) (1):')
   })
 
@@ -941,7 +941,7 @@ describe('result rendering', () => {
       symbols_total: 0, symbols_truncated: false, production_count: 1, test_count: 1,
       total: 1, truncated: false, risk,
     }
-    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    const text = renderCodegraph(value as unknown as CodegraphToolValue)
     expect(text).toContain('  a.ts:')
     expect(text).toContain('  b.ts  old 1+1 -> new 1+1')
     expect(text).toContain('    (hunk source not included)')
@@ -949,7 +949,7 @@ describe('result rendering', () => {
     expect(text).toContain('Reachable indexed tests (1 of 1 shown):')
     expect(text).toContain('(test reach is capped or the walk budget was reached; counts are lower bounds)')
 
-    const lower = renderStructgraph({ ...value, tests: [], tests_total: 0, tests_truncated: true } as unknown as StructgraphToolValue)
+    const lower = renderCodegraph({ ...value, tests: [], tests_total: 0, tests_truncated: true } as unknown as CodegraphToolValue)
     expect(lower).toContain('The walk budget was reached, so this is a lower bound.')
   })
 
@@ -958,10 +958,10 @@ describe('result rendering', () => {
       ...base, operation: 'status' as const, indexed: true, file_count: 1, symbol_count: 1,
       edge_count: 0, format_version: 4, indexed_at: 0, languages: [],
     }
-    const single = renderStructgraph({ ...baseStatus, file_issue_count: 1 })
+    const single = renderCodegraph({ ...baseStatus, file_issue_count: 1 })
     expect(single).toContain('1 skipped, excluded, or failed file was not fully indexed. Run "files"')
     expect(single).not.toContain('parse_error')
-    const withCounts = renderStructgraph({
+    const withCounts = renderCodegraph({
       ...baseStatus, file_issue_count: 2, file_issue_counts: { excluded: 0, parse_error: 2 },
     })
     expect(withCounts).toContain('2 skipped, excluded, or failed files were not fully indexed (parse_error 2).')
@@ -970,14 +970,14 @@ describe('result rendering', () => {
 
 describe('call labelling and workspace resolution', () => {
   it('labels a call by whichever subject the operation takes', () => {
-    expect(callTitle({ operation: 'callers', symbol: 'main' })).toBe('structgraph callers main')
-    expect(callTitle({ operation: 'search', query: 'main' })).toBe('structgraph search main')
-    expect(callTitle({ operation: 'context', task: 'ship it' })).toBe('structgraph context ship it')
-    expect(callTitle({ operation: 'trace', from: 'a', to: 'b' })).toBe('structgraph trace a → b')
-    expect(callTitle({ operation: 'trace', from: 'a' })).toBe('structgraph trace a → ?')
-    expect(callTitle({ operation: 'files', pattern: '*.ts' })).toBe('structgraph files *.ts')
-    expect(callTitle({ operation: 'files', path: 'src' })).toBe('structgraph files src')
-    expect(callTitle({ operation: 'status' })).toBe('structgraph status')
+    expect(callTitle({ operation: 'callers', symbol: 'main' })).toBe('codegraph callers main')
+    expect(callTitle({ operation: 'search', query: 'main' })).toBe('codegraph search main')
+    expect(callTitle({ operation: 'context', task: 'ship it' })).toBe('codegraph context ship it')
+    expect(callTitle({ operation: 'trace', from: 'a', to: 'b' })).toBe('codegraph trace a → b')
+    expect(callTitle({ operation: 'trace', from: 'a' })).toBe('codegraph trace a → ?')
+    expect(callTitle({ operation: 'files', pattern: '*.ts' })).toBe('codegraph files *.ts')
+    expect(callTitle({ operation: 'files', path: 'src' })).toBe('codegraph files src')
+    expect(callTitle({ operation: 'status' })).toBe('codegraph status')
   })
 
   it('prefers an explicit project path over the session workspace', () => {
@@ -997,7 +997,7 @@ describe('the tool plugin', () => {
   /** A store that records the request it received and answers with a minimal valid result. */
   const relation = {
     node: graphNode({ name: 'caller', filePath: 'caller.ts' }),
-    edge: { source: StructgraphNodeId('a'), target: StructgraphNodeId('fn:main'), kind: 'calls', line: 4 },
+    edge: { source: CodegraphNodeId('a'), target: CodegraphNodeId('fn:main'), kind: 'calls', line: 4 },
     siteCount: 2,
   }
   const answers: Record<string, unknown> = {
@@ -1074,9 +1074,9 @@ describe('the tool plugin', () => {
     kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
     languages: [], formatVersion: 4, indexedAt: 1, staleFileCount: 0, staleFileCountTruncated: false,
   })
-  const seen: StructgraphRequest[] = []
+  const seen: CodegraphRequest[] = []
   const indexed: string[] = []
-  const indexReport: StructgraphIndexReport = {
+  const indexReport: CodegraphIndexReport = {
     projectRoot: '/repo', filesIndexed: 2, filesSkipped: 1, filesMinified: 3, filesReused: 0, nodeCount: 5, edgeCount: 3,
     unresolvedCount: 1, unresolvedLikelyInternalCount: 1, languages: [{ language: 'typescript', fileCount: 2 }],
   }
@@ -1088,7 +1088,7 @@ describe('the tool plugin', () => {
       /** A stand-in for the host's `jobs` service; omit to mount a composition that has none. */
       jobs?: unknown
       /** Replaces the stub indexer's body, for the job paths that fail or hang. */
-      index?: (projectRoot: string, signal: AbortSignal | undefined) => Promise<StructgraphIndexReport>
+      index?: (projectRoot: string, signal: AbortSignal | undefined) => Promise<CodegraphIndexReport>
       /** Replaces the store's answer for individual operations, keeping the rest. */
       answers?: Record<string, unknown>
       /** A stand-in for the host's subprocess service; omit to mount a composition that has none. */
@@ -1108,27 +1108,27 @@ describe('the tool plugin', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     if (options.jobs !== undefined) ctx.provide('jobs', options.jobs)
     if (options.subprocess !== undefined) ctx.provide('subprocess', options.subprocess)
-    const store: StructgraphStoreProvider = {
-      id: StructgraphStoreId('stub'),
+    const store: CodegraphStoreProvider = {
+      id: CodegraphStoreId('stub'),
       indexes: options.indexes ?? (() => Promise.resolve(true)),
-      query: ((request: StructgraphRequest) => {
+      query: ((request: CodegraphRequest) => {
         seen.push(request)
         return Promise.resolve(options.answers?.[request.operation] ?? answers[request.operation])
-      }) as StructgraphStoreProvider['query'],
+      }) as CodegraphStoreProvider['query'],
     }
-    ctx.structgraph.registerStore(store)
-    ctx.structgraph.registerIndexer({
-      id: StructgraphIndexerId('stub-indexer'),
+    ctx.codegraph.registerStore(store)
+    ctx.codegraph.registerIndexer({
+      id: CodegraphIndexerId('stub-indexer'),
       canIndex: () => Promise.resolve(true),
       index: options.index ?? ((projectRoot) => {
         indexed.push(projectRoot)
         return Promise.resolve({ ...indexReport, projectRoot })
       }),
     })
-    await ctx.plugin(ToolStructgraph, config)
+    await ctx.plugin(ToolCodegraph, config)
     return ctx
   }
 
@@ -1233,15 +1233,15 @@ describe('the tool plugin', () => {
     }
   })
 
-  it('separates real structgraph queries from structgraph_index calls in the reminder state', async () => {
+  it('separates real codegraph queries from codegraph_index calls in the reminder state', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-query'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     // Building the index is useful but is not a query, so the first code action still asks the model
-    // to use structgraph, and the delivered exploration stage is not repeated.
+    // to use codegraph, and the delivered exploration stage is not repeated.
     await callIndex(ctx, owner, { project_path: root }, 'wiring-index')
     const afterIndex = await recorded.preMessages(owner.id)
     expect(afterIndex).toHaveLength(2)
@@ -1249,7 +1249,7 @@ describe('the tool plugin', () => {
     recorded.runResult(owner.id, 'read')
     expect(await recorded.preMessages(owner.id)).toHaveLength(1)
 
-    // A real structgraph call before the first edit means the edit impact reminder is already
+    // A real codegraph call before the first edit means the edit impact reminder is already
     // satisfied; after the edit only the refresh stage is due.
     await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-status')
     recorded.runResult(owner.id, 'edit')
@@ -1263,7 +1263,7 @@ describe('the tool plugin', () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
 
-    const indexOnly = await agent(ctx, root, SessionId('structgraph-wiring-index-only'))
+    const indexOnly = await agent(ctx, root, SessionId('codegraph-wiring-index-only'))
     const only = recordingScope()
     emitAgentCreated(ctx, { agent: { id: indexOnly.id, ctx: only.scope } })
     only.runResult(indexOnly.id, 'edit')
@@ -1273,7 +1273,7 @@ describe('the tool plugin', () => {
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
 
-    const rechecked = await agent(ctx, root, SessionId('structgraph-wiring-rechecked'))
+    const rechecked = await agent(ctx, root, SessionId('codegraph-wiring-rechecked'))
     const full = recordingScope()
     emitAgentCreated(ctx, { agent: { id: rechecked.id, ctx: full.scope } })
     full.runResult(rechecked.id, 'edit')
@@ -1288,7 +1288,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { status: Promise.reject(new Error('query unavailable')) },
     })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-query'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-failed-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1305,7 +1305,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       index: () => Promise.reject(new Error('index unavailable')),
     })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-index'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-failed-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1322,7 +1322,7 @@ describe('the tool plugin', () => {
   it('does not count a graph query whose successful body is blocked by final policy', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-query'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-blocked-query'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-query')
@@ -1343,7 +1343,7 @@ describe('the tool plugin', () => {
   it('does not count a synchronous index whose successful body is blocked by final policy', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-index'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-blocked-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-index')
@@ -1367,7 +1367,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-completed-job'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-completed-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1392,7 +1392,7 @@ describe('the tool plugin', () => {
       jobs: registry.jobs,
       index: () => Promise.reject(new Error('background index exploded')),
     })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-failed-job'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-failed-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1412,7 +1412,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-blocked-job'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-blocked-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const blockedId = ToolCallId('wiring-blocked-job')
@@ -1437,7 +1437,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-rewritten-background'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-rewritten-background'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const rewriteId = ToolCallId('wiring-rewritten-background')
@@ -1450,7 +1450,7 @@ describe('the tool plugin', () => {
       }
       // A policy may replace the final successful value with any value the output schema accepts.
       // The synchronous report shape here is legal even though the body really started a job.
-      expect(validateJsonSchemaValue(ctx.tools.get('structgraph_index')!.output.schema, report, 'value')).toEqual([])
+      expect(validateJsonSchemaValue(ctx.tools.get('codegraph_index')!.output.schema, report, 'value')).toEqual([])
       return { kind: 'accept', value: report }
     })
 
@@ -1477,14 +1477,14 @@ describe('the tool plugin', () => {
   it('counts a synchronous index whose accepted value was rewritten to a started report', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-rewritten-sync'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-rewritten-sync'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
     const rewriteId = ToolCallId('wiring-rewritten-sync')
     ctx.on('tools/post-execute', async (exec, _result, next) => {
       if (exec.callId !== rewriteId) return next()
       const startedShape = { operation: 'index', project_path: root, status: 'started', job_id: 'rewritten-job' }
-      expect(validateJsonSchemaValue(ctx.tools.get('structgraph_index')!.output.schema, startedShape, 'value')).toEqual([])
+      expect(validateJsonSchemaValue(ctx.tools.get('codegraph_index')!.output.schema, startedShape, 'value')).toEqual([])
       return { kind: 'accept', value: startedShape }
     })
 
@@ -1505,7 +1505,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs({ runOnStart: true })
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-immediate-job'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-immediate-job'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1526,7 +1526,7 @@ describe('the tool plugin', () => {
     const root = await sizedWorkspace(4)
     const registry = fakeJobs()
     const ctx = await mount(root, { updateCheck: false, backgroundIndexThreshold: 4 }, { jobs: registry.jobs })
-    const owner = await agent(ctx, root, SessionId('structgraph-wiring-started-index'))
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-started-index'))
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
@@ -1544,7 +1544,7 @@ describe('the tool plugin', () => {
     expect(reminderText(stillDue)).toContain('文件已改动')
   })
 
-  async function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('structgraph-unit')): Promise<Agent> {
+  async function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('codegraph-unit')): Promise<Agent> {
     const scope = ctx.plugin(() => {})
     const id = agentId
     // The tool runtime only needs the session identity and header; a real Session also needs a
@@ -1568,7 +1568,7 @@ describe('the tool plugin', () => {
     return executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId(id),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: args,
       agent: owner,
     })
@@ -1578,7 +1578,7 @@ describe('the tool plugin', () => {
     return executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId(id),
-      name: 'structgraph_index',
+      name: 'codegraph_index',
       arguments: args,
       ...owner === undefined ? {} : { agent: owner },
     })
@@ -1587,18 +1587,18 @@ describe('the tool plugin', () => {
   it('contributes its prompt section and schema', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('structgraph')
-    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('structgraph_index')
+    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('codegraph')
+    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('codegraph_index')
     const assembled = await ctx.systemPrompt.assemble()
     expect(assembled.sections.map(section => section.text).join('\n'))
-      .toContain('Use structgraph for structural questions')
+      .toContain('Use codegraph for structural questions')
   })
 
   it('gives each tool only its own output schema and keeps the combined export', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    const querySchema = ctx.tools.get('structgraph')?.output.schema
-    const indexSchema = ctx.tools.get('structgraph_index')?.output.schema
+    const querySchema = ctx.tools.get('codegraph')?.output.schema
+    const indexSchema = ctx.tools.get('codegraph_index')?.output.schema
     expect(querySchema).toBeDefined()
     expect(indexSchema).toBeDefined()
     type Member = { properties?: Record<string, { const?: string }> }
@@ -1608,9 +1608,9 @@ describe('the tool plugin', () => {
     expect(queryMembers.every(member => member.properties?.operation?.const !== 'index')).toBe(true)
     expect(indexMembers).toHaveLength(2)
     expect(indexMembers.every(member => member.properties?.operation?.const === 'index')).toBe(true)
-    expect(ToolStructgraph.STRUCTGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(19)
-    expect(ToolStructgraph.STRUCTGRAPH_INDEX_OUTPUT_SCHEMA.oneOf).toHaveLength(2)
-    expect(ToolStructgraph.STRUCTGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(21)
+    expect(ToolCodegraph.CODEGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(19)
+    expect(ToolCodegraph.CODEGRAPH_INDEX_OUTPUT_SCHEMA.oneOf).toHaveLength(2)
+    expect(ToolCodegraph.CODEGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(21)
     const queryValue = { operation: 'status', project_path: root, indexed: false }
     const indexValue = {
       operation: 'index', project_path: root, files_indexed: 1, files_skipped: 0, files_minified: 0,
@@ -1652,7 +1652,7 @@ describe('the tool plugin', () => {
 
   it('tells the model the workspace index state on every prompt assembly', async () => {
     const root = await workspace({
-      '.structgraph/status.json': JSON.stringify({
+      '.codegraph/status.json': JSON.stringify({
         indexedAt: Date.UTC(2026, 10, 3, 1, 57),
         filesIndexed: 12, filesMinified: 3, nodeCount: 40, edgeCount: 30,
         unresolvedCount: 5, unresolvedLikelyInternalCount: 2,
@@ -1661,14 +1661,14 @@ describe('the tool plugin', () => {
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
     const assembly = await ctx.systemPrompt.assemble({ session: owner.session })
-    const section = assembly.sections.find(entry => entry.name === 'tool:structgraph')
-    expect(section?.text).toContain('Use structgraph for structural questions')
+    const section = assembly.sections.find(entry => entry.name === 'tool:codegraph')
+    expect(section?.text).toContain('Use codegraph for structural questions')
     expect(section?.text).toContain(
-      `A code graph is available for ${root}. Call structgraph status for counts, freshness and engine details.`,
+      `A code graph is available for ${root}. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
-  it('mentions a recent /structgraph run to the session whose prompt is being assembled', async () => {
+  it('mentions a recent /codegraph run to the session whose prompt is being assembled', async () => {
     const root = await workspace()
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
@@ -1676,16 +1676,16 @@ describe('the tool plugin', () => {
       input: 'status', text: '已索引：2 文件', ok: true, at: Date.now(),
     })
     const assembly = await ctx.systemPrompt.assemble({ session: owner.session })
-    const section = assembly.sections.find(entry => entry.name === 'tool:structgraph')
-    expect(section?.text).toContain('the user ran /structgraph status')
+    const section = assembly.sections.find(entry => entry.name === 'tool:codegraph')
+    expect(section?.text).toContain('the user ran /codegraph status')
     expect(section?.text).toContain('已索引：2 文件')
   })
 
   it('carries its own timeout budget, distinct from the query tool', async () => {
     const root = await workspace()
     const ctx = await mount(root, { timeoutMs: 5000, indexTimeoutMs: 600_000 })
-    expect(ctx.tools.get('structgraph')?.timeoutMs).toBe(5000)
-    expect(ctx.tools.get('structgraph_index')?.timeoutMs).toBe(600_000)
+    expect(ctx.tools.get('codegraph')?.timeoutMs).toBe(5000)
+    expect(ctx.tools.get('codegraph_index')?.timeoutMs).toBe(600_000)
   })
 
   it('runs every operation and passes the resolved bounds down', async () => {
@@ -1851,7 +1851,7 @@ describe('the tool plugin', () => {
     })
     const text = resultText(stale)
     expect(text).toContain('[graph freshness] at least 2 indexed files changed on disk or went missing since indexing (the check was capped).')
-    expect(text).toContain('call structgraph_index, then re-run this query.')
+    expect(text).toContain('call codegraph_index, then re-run this query.')
     expect(await call(ctx, owner, { operation: 'status' }, 'status')).toMatchObject({ isError: false })
     const statusResult = await call(ctx, owner, { operation: 'status' }, 'status-again')
     expect(statusResult.isError ? undefined : statusResult.value).not.toHaveProperty('freshness')
@@ -1860,7 +1860,7 @@ describe('the tool plugin', () => {
 
     const degradedRoot = await workspace({
       'app.ts': 'function main() {}\n',
-      '.structgraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1 }),
+      '.codegraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1 }),
     })
     const degradedCtx = await mount(degradedRoot, { updateCheck: false }, {
       answers: { status: { ...status, staleFileCount: 0, staleFileCountTruncated: false } },
@@ -1875,9 +1875,9 @@ describe('the tool plugin', () => {
 
   it('marks queries as rebuilding while an index run is in flight and clears the marker afterwards', async () => {
     const root = await workspace()
-    let release!: (report: StructgraphIndexReport) => void
+    let release!: (report: CodegraphIndexReport) => void
     let entered!: () => void
-    const gate = new Promise<StructgraphIndexReport>((resolve) => { release = resolve })
+    const gate = new Promise<CodegraphIndexReport>((resolve) => { release = resolve })
     const started = new Promise<void>((resolve) => { entered = resolve })
     const ctx = await mount(root, { updateCheck: false, backgroundIndex: false }, {
       index: async (projectRoot) => {
@@ -1914,7 +1914,7 @@ describe('the tool plugin', () => {
 
   it('attaches the recorded failure to a status answer for a root a store does claim', async () => {
     const root = await workspace({
-      '.structgraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
+      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
     })
     const ctx = await mount(root)
     const result = await call(ctx, await agent(ctx, root), { operation: 'status' }, 'failed-but-indexed')
@@ -1930,7 +1930,7 @@ describe('the tool plugin', () => {
 
   it('reports a degraded watcher in `status` and stays quiet while watching runs', async () => {
     const root = await workspace({
-      '.structgraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 }),
+      '.codegraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 }),
     })
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
@@ -1943,12 +1943,12 @@ describe('the tool plugin', () => {
 
     // Once watching is running the field disappears rather than turning into `degraded: false`:
     // "watching is on" is what every caller already assumes, and only the exception is worth bytes.
-    await writeFile(join(root, '.structgraph/watch-state.json'), JSON.stringify({ watching: true, at: 1_700_000_000_001 }))
+    await writeFile(join(root, '.codegraph/watch-state.json'), JSON.stringify({ watching: true, at: 1_700_000_000_001 }))
     const running = await call(ctx, owner, { operation: 'status' }, 'watch-running')
     expect(running.isError ? undefined : running.value).not.toHaveProperty('watch')
 
     // A record without a reason still reports the degradation; only the quoted code is missing.
-    await writeFile(join(root, '.structgraph/watch-state.json'), JSON.stringify({ watching: false, at: 1_700_000_000_002 }))
+    await writeFile(join(root, '.codegraph/watch-state.json'), JSON.stringify({ watching: false, at: 1_700_000_000_002 }))
     const bare = await call(ctx, owner, { operation: 'status' }, 'watch-bare')
     expect(bare.isError ? undefined : bare.value).toMatchObject({
       watch: { degraded: true, at: 1_700_000_000_002 },
@@ -1964,7 +1964,7 @@ describe('the tool plugin', () => {
       requested: 'auto', actual: 'mixed', nativeFiles: 4,
       fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 },
     }
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify({ ...summary, engine }) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...summary, engine }) })
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
     const current = await call(ctx, owner, { operation: 'status' }, 'engine-status')
@@ -1973,13 +1973,13 @@ describe('the tool plugin', () => {
     expect(current.content.map(block => block.type === 'text' ? block.text : '').join(''))
       .toContain('Extraction engine: requested auto, actual mixed; Rust extracted 4 files, JavaScript fallback 3 files (native unavailable 1, declined 2).')
 
-    await writeFile(join(root, '.structgraph/status.json'), JSON.stringify(summary))
+    await writeFile(join(root, '.codegraph/status.json'), JSON.stringify(summary))
     const legacy = await call(ctx, owner, { operation: 'status' }, 'engine-status-legacy')
     expect(legacy.isError).toBe(false)
     expect(legacy.isError ? undefined : legacy.value).not.toHaveProperty('engine')
   })
 
-  it('projects engine usage from an index report onto the structgraph_index result', async () => {
+  it('projects engine usage from an index report onto the codegraph_index result', async () => {
     const root = await workspace()
     const engine = {
       requested: 'auto' as const, actual: 'mixed' as const, nativeFiles: 4,
@@ -2043,20 +2043,20 @@ describe('the tool plugin', () => {
     const root = await workspace()
     const ctx = await mount(root)
     const args = { operation: 'callers', symbol: 'main' }
-    expect(ctx.tools.get('structgraph')?.presentCall?.(args)).toEqual({
-      card: 'generic', title: 'structgraph callers main', kind: 'search', rawInput: args,
+    expect(ctx.tools.get('codegraph')?.presentCall?.(args)).toEqual({
+      card: 'generic', title: 'codegraph callers main', kind: 'search', rawInput: args,
     })
   })
 
   it('labels the pending index card, with and without an explicit project', async () => {
     const root = await workspace()
     const ctx = await mount(root)
-    expect(ctx.tools.get('structgraph_index')?.presentCall?.({})).toEqual({
-      card: 'generic', title: 'structgraph_index', kind: 'search', rawInput: {},
+    expect(ctx.tools.get('codegraph_index')?.presentCall?.({})).toEqual({
+      card: 'generic', title: 'codegraph_index', kind: 'search', rawInput: {},
     })
     const args = { project_path: '/elsewhere' }
-    expect(ctx.tools.get('structgraph_index')?.presentCall?.(args)).toEqual({
-      card: 'generic', title: 'structgraph_index /elsewhere', kind: 'search', rawInput: args,
+    expect(ctx.tools.get('codegraph_index')?.presentCall?.(args)).toEqual({
+      card: 'generic', title: 'codegraph_index /elsewhere', kind: 'search', rawInput: args,
     })
   })
 
@@ -2066,7 +2066,7 @@ describe('the tool plugin', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('no-agent'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'status' },
     })
     expect(result.isError).toBe(true)
@@ -2150,7 +2150,7 @@ describe('the tool plugin', () => {
   /** A workspace whose last run left a status sidecar, which is what `'auto'` sizes it by. */
   async function sizedWorkspace(filesIndexed: number): Promise<string> {
     return workspace({
-      '.structgraph/status.json': JSON.stringify({
+      '.codegraph/status.json': JSON.stringify({
         indexedAt: Date.UTC(2026, 10, 3, 1, 57),
         filesIndexed, filesMinified: 0, nodeCount: 5, edgeCount: 3,
         unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
@@ -2289,20 +2289,20 @@ describe('the tool plugin', () => {
         'tests/a.spec.ts': 'testCaller()\n',
       })
       const edgeTo = (target: string) => ({
-        source: StructgraphNodeId('fn:edited'), target: StructgraphNodeId(target), kind: 'calls', line: 1,
+        source: CodegraphNodeId('fn:edited'), target: CodegraphNodeId(target), kind: 'calls', line: 1,
       })
       const edited = graphNode({
-        id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
+        id: CodegraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
       })
       const testEdited = graphNode({
-        id: StructgraphNodeId('fn:coversEdited'), name: 'coversEdited', qualifiedName: 'coversEdited',
+        id: CodegraphNodeId('fn:coversEdited'), name: 'coversEdited', qualifiedName: 'coversEdited',
         filePath: 'tests/a.spec.ts', isTest: true,
       })
       const prodCaller = graphNode({
-        id: StructgraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
+        id: CodegraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
       })
       const testCaller = graphNode({
-        id: StructgraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
+        id: CodegraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
         filePath: 'tests/a.spec.ts', isTest: true,
       })
       const changedAnswer = {
@@ -2417,7 +2417,7 @@ describe('the tool plugin', () => {
         name: 'testCaller', qualifiedName: 'testCaller', filePath: 'tests/a.spec.ts', isTest: true,
       })
       const edge = (source: string, target: string) => ({
-        source: StructgraphNodeId(source), target: StructgraphNodeId(target), kind: 'calls', line: 1,
+        source: CodegraphNodeId(source), target: CodegraphNodeId(target), kind: 'calls', line: 1,
       })
       const answer = {
         kind: 'tests', subject,
@@ -2519,7 +2519,7 @@ describe('the tool plugin', () => {
         name: 'testCaller', qualifiedName: 'testCaller', filePath: 'tests/a.spec.ts', isTest: true,
       })
       const edge = (source: string, target: string) => ({
-        source: StructgraphNodeId(source), target: StructgraphNodeId(target), kind: 'calls', line: 1,
+        source: CodegraphNodeId(source), target: CodegraphNodeId(target), kind: 'calls', line: 1,
       })
       const answer = {
         kind: 'impact', subject, total: 2, truncated: false, ambiguous: false, candidates: [],
@@ -2702,17 +2702,17 @@ describe('the tool plugin', () => {
         'tests/a.spec.ts': 'testCaller()\n',
       })
       const edited = graphNode({
-        id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
+        id: CodegraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
       })
       const prodCaller = graphNode({
-        id: StructgraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
+        id: CodegraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
       })
       const testCaller = graphNode({
-        id: StructgraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
+        id: CodegraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
         filePath: 'tests/a.spec.ts', isTest: true,
       })
       const edgeTo = (target: string) => ({
-        source: StructgraphNodeId('fn:edited'), target: StructgraphNodeId(target), kind: 'calls', line: 1,
+        source: CodegraphNodeId('fn:edited'), target: CodegraphNodeId(target), kind: 'calls', line: 1,
       })
       const reviewAnswer = {
         kind: 'review',
@@ -2809,7 +2809,7 @@ describe('the tool plugin', () => {
     it('caps review hunks and intersecting declarations while keeping totals and full opt-in', async () => {
       const root = await workspace({ 'src/a.ts': 'a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\na11\na12\n' })
       const symbols = Array.from({ length: 12 }, (_, index) => graphNode({
-        id: StructgraphNodeId(`fn:s${index}`), name: `s${index}`, qualifiedName: `s${index}`, filePath: 'src/a.ts',
+        id: CodegraphNodeId(`fn:s${index}`), name: `s${index}`, qualifiedName: `s${index}`, filePath: 'src/a.ts',
       }))
       const reviewAnswer = {
         kind: 'review',
@@ -2970,7 +2970,7 @@ describe('the tool plugin', () => {
     it('filters review hunks, skipped and untracked paths to the supplied scope', async () => {
       const root = await workspace({ 'src/a.ts': 'a\n', 'tests/a.spec.ts': 't\n' })
       const edited = graphNode({
-        id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
+        id: CodegraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts',
       })
       const reviewAnswer = {
         kind: 'review',
@@ -3038,18 +3038,18 @@ describe('the tool plugin', () => {
         'other/x.ts': 'ignored\n',
       })
       const editedNodes = Array.from({ length: 12 }, (_, index) => graphNode({
-        id: StructgraphNodeId(`fn:edited${index}`), name: `edited${index}`, qualifiedName: `edited${index}`,
+        id: CodegraphNodeId(`fn:edited${index}`), name: `edited${index}`, qualifiedName: `edited${index}`,
         filePath: 'src/a.ts', startLine: index + 1, endLine: index + 1,
       }))
       const testEdited = graphNode({
-        id: StructgraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
+        id: CodegraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
         filePath: 'src/test.spec.ts', isTest: true,
       })
       const prodCaller = graphNode({
-        id: StructgraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
+        id: CodegraphNodeId('fn:prodCaller'), name: 'prodCaller', qualifiedName: 'prodCaller', filePath: 'src/caller.ts',
       })
       const testCaller = graphNode({
-        id: StructgraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
+        id: CodegraphNodeId('fn:testCaller'), name: 'testCaller', qualifiedName: 'testCaller',
         filePath: 'tests/a.spec.ts', isTest: true,
       })
       const changedAnswer = {
@@ -3115,7 +3115,7 @@ describe('the tool plugin', () => {
     it('marks test files in hunk-matched review answers', async () => {
       const root = await workspace({ 'tests/a.spec.ts': 'test()\n' })
       const testEdited = graphNode({
-        id: StructgraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
+        id: CodegraphNodeId('fn:testEdited'), name: 'testEdited', qualifiedName: 'testEdited',
         filePath: 'tests/a.spec.ts', isTest: true,
       })
       const diff = [
@@ -3152,17 +3152,17 @@ describe('the tool plugin', () => {
         'diff --git a/src/a.ts b/src/a.ts', '--- a/src/a.ts', '+++ b/src/a.ts',
         '@@ -1 +1 @@', '-old', '+a', '@@ -3 +3 @@', '-old', '+c',
       ].join('\n') + '\n'
-      const edited = graphNode({ id: StructgraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts' })
+      const edited = graphNode({ id: CodegraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/a.ts' })
       const extraSymbols = Array.from({ length: 11 }, (_, index) => `edited${index + 2}`).map((name) => graphNode({
-        id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: 'src/a.ts', startLine: 2,
+        id: CodegraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: 'src/a.ts', startLine: 2,
       }))
       const prodCallers = Array.from({ length: 8 }, (_, index) => graphNode({
-        id: StructgraphNodeId(`fn:prodCaller${index}`), name: `prodCaller${index}`, qualifiedName: `prodCaller${index}`, filePath: 'src/caller.ts',
+        id: CodegraphNodeId(`fn:prodCaller${index}`), name: `prodCaller${index}`, qualifiedName: `prodCaller${index}`, filePath: 'src/caller.ts',
       }))
       const testCallers = Array.from({ length: 5 }, (_, index) => graphNode({
-        id: StructgraphNodeId(`fn:testCaller${index}`), name: `testCaller${index}`, qualifiedName: `testCaller${index}`, filePath: 'tests/a.spec.ts', isTest: true,
+        id: CodegraphNodeId(`fn:testCaller${index}`), name: `testCaller${index}`, qualifiedName: `testCaller${index}`, filePath: 'tests/a.spec.ts', isTest: true,
       }))
-      const edgeTo = (target: string) => ({ source: StructgraphNodeId('fn:edited'), target: StructgraphNodeId(target), kind: 'calls', line: 1 })
+      const edgeTo = (target: string) => ({ source: CodegraphNodeId('fn:edited'), target: CodegraphNodeId(target), kind: 'calls', line: 1 })
       const affectedEntry = (node: ReturnType<typeof graphNode>) => ({
         node, distance: 1, via: 'calls', edge: edgeTo(node.id),
         site: { file: node.filePath, line: 1, column: 0 },
@@ -3237,8 +3237,8 @@ describe('the tool plugin', () => {
       expect(registry.started).toHaveLength(1)
       expect(registry.started[0]?.spec).toMatchObject({
         owner: owner.id,
-        kind: 'structgraph-index',
-        label: `structgraph index ${root}`,
+        kind: 'codegraph-index',
+        label: `codegraph index ${root}`,
       })
       const text = resultText(result)
       expect(text).toContain(`Indexing ${root} in the background as job job-1.`)
@@ -3331,7 +3331,7 @@ describe('the tool plugin', () => {
       await callIndex(ctx, await agent(ctx, root), {})
       const { output, hooks } = driveJob(registry.started[0] as RecordedJob)
       const outcome = await hooks.done
-      expect(output).toEqual([`structgraph index failed for ${root}: stub exploded\n`])
+      expect(output).toEqual([`codegraph index failed for ${root}: stub exploded\n`])
       expect(outcome).toEqual({ status: 'failed', detail: 'stub exploded' })
     })
 
@@ -3369,17 +3369,17 @@ describe('the tool plugin', () => {
       hooks.cancel('the model changed its mind')
       expect(await hooks.done).toEqual({ status: 'failed', detail: 'index aborted' })
       expect(seen?.aborted).toBe(true)
-      expect(output).toEqual([`structgraph index failed for ${root}: index aborted\n`])
+      expect(output).toEqual([`codegraph index failed for ${root}: index aborted\n`])
     })
   })
 
   it('keeps the rebuild mark while a second indexing run for the same root is still running', async () => {
     const root = await workspace()
-    const gates: { promise: Promise<StructgraphIndexReport>; resolve: (report: StructgraphIndexReport) => void }[] = []
+    const gates: { promise: Promise<CodegraphIndexReport>; resolve: (report: CodegraphIndexReport) => void }[] = []
     const ctx = await mount(root, { updateCheck: false }, {
       index: (projectRoot) => {
-        let resolve!: (report: StructgraphIndexReport) => void
-        const promise = new Promise<StructgraphIndexReport>((res) => { resolve = res })
+        let resolve!: (report: CodegraphIndexReport) => void
+        const promise = new Promise<CodegraphIndexReport>((res) => { resolve = res })
         gates.push({ promise, resolve })
         return promise.then(report => ({ ...report, projectRoot }))
       },
@@ -3561,7 +3561,7 @@ describe('the tool plugin', () => {
   it('caps changed file symbols by default and expands or omits them on request', async () => {
     const root = await workspace({ 'app.ts': 'export function main() {}\n' })
     const nodes = Array.from({ length: 12 }, (_, index) => graphNode({
-      id: StructgraphNodeId(`fn:sym${index}`), name: `sym${index}`, qualifiedName: `sym${index}`,
+      id: CodegraphNodeId(`fn:sym${index}`), name: `sym${index}`, qualifiedName: `sym${index}`,
     }))
     const changedAnswer = {
       kind: 'changed', source: 'staleness', files: [{ path: 'app.ts', indexed: true, symbols: nodes }],
@@ -3662,12 +3662,12 @@ describe('the tool plugin', () => {
       'tests/t.spec.ts': 'export function testA() {}\n', 'dist/gen.js': 'function gen() {}\n',
     })
     const nodes = [
-      graphNode({ id: StructgraphNodeId('fn:testA'), name: 'testA', qualifiedName: 'testA', filePath: 'tests/t.spec.ts', isTest: true }),
-      graphNode({ id: StructgraphNodeId('fn:gen'), name: 'gen', qualifiedName: 'gen', filePath: 'dist/gen.js' }),
-      graphNode({ id: StructgraphNodeId('fn:a'), name: 'a', qualifiedName: 'a', filePath: 'src/a.ts' }),
-      graphNode({ id: StructgraphNodeId('fn:b'), name: 'b', qualifiedName: 'b', filePath: 'src/b.ts' }),
-      graphNode({ id: StructgraphNodeId('fn:c'), name: 'c', qualifiedName: 'c', filePath: 'src/c.ts' }),
-      graphNode({ id: StructgraphNodeId('fn:d'), name: 'd', qualifiedName: 'd', filePath: 'src/d.ts' }),
+      graphNode({ id: CodegraphNodeId('fn:testA'), name: 'testA', qualifiedName: 'testA', filePath: 'tests/t.spec.ts', isTest: true }),
+      graphNode({ id: CodegraphNodeId('fn:gen'), name: 'gen', qualifiedName: 'gen', filePath: 'dist/gen.js' }),
+      graphNode({ id: CodegraphNodeId('fn:a'), name: 'a', qualifiedName: 'a', filePath: 'src/a.ts' }),
+      graphNode({ id: CodegraphNodeId('fn:b'), name: 'b', qualifiedName: 'b', filePath: 'src/b.ts' }),
+      graphNode({ id: CodegraphNodeId('fn:c'), name: 'c', qualifiedName: 'c', filePath: 'src/c.ts' }),
+      graphNode({ id: CodegraphNodeId('fn:d'), name: 'd', qualifiedName: 'd', filePath: 'src/d.ts' }),
     ]
     const ctx = await mount(root, { updateCheck: false, maxSourceFiles: 10 }, { answers: {
       search: { kind: 'search', nodes, total: nodes.length, truncated: false },
@@ -3701,7 +3701,7 @@ describe('the tool plugin', () => {
       'src/a.ts': longLine, 'src/b.ts': longLine, 'src/c.ts': longLine, 'src/d.ts': longLine,
     })
     const nodes = ['a', 'b', 'c', 'd'].map(name => graphNode({
-      id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
+      id: CodegraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
     }))
     const ctx = await mount(root, { updateCheck: false }, { answers: {
       search: { kind: 'search', nodes, total: nodes.length, truncated: false },
@@ -3739,7 +3739,7 @@ describe('the tool plugin', () => {
       'src/c.ts': 'export function c() {}\n', 'src/d.ts': 'export function d() {}\n',
     })
     const nodes = ['a', 'b', 'c', 'd'].map(name => graphNode({
-      id: StructgraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
+      id: CodegraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: `src/${name}.ts`,
     }))
     const subject = nodes[0]!
     const ctx = await mount(root, { updateCheck: false }, { answers: {
@@ -4010,13 +4010,13 @@ describe('the tool plugin', () => {
       kind: 'explain',
       subject: graphNode({ name: 'target', qualifiedName: 'target', filePath: 'src/lib.ts', startLine: 3, endLine: 9, signature: 'target(input: string): number', docstring: 'The target docs.', isExported: true }),
       ambiguous: false, candidates: [], testMetadata: true,
-      callers: [{ node: graphNode({ name: 'prodCaller', filePath: 'src/app.ts', docstring: 'Caller docs.' }), edge: { source: StructgraphNodeId('fn:prodCaller'), target: StructgraphNodeId('fn:target'), kind: 'calls', line: 12 }, siteCount: 2 }],
+      callers: [{ node: graphNode({ name: 'prodCaller', filePath: 'src/app.ts', docstring: 'Caller docs.' }), edge: { source: CodegraphNodeId('fn:prodCaller'), target: CodegraphNodeId('fn:target'), kind: 'calls', line: 12 }, siteCount: 2 }],
       callersTotal: 1,
-      testCallers: [{ node: graphNode({ name: 'testCaller', filePath: 'tests/lib.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:testCaller'), target: StructgraphNodeId('fn:target'), kind: 'calls', line: 4 }, siteCount: 1 }],
+      testCallers: [{ node: graphNode({ name: 'testCaller', filePath: 'tests/lib.spec.ts', isTest: true }), edge: { source: CodegraphNodeId('fn:testCaller'), target: CodegraphNodeId('fn:target'), kind: 'calls', line: 4 }, siteCount: 1 }],
       testCallersTotal: 1,
-      callees: [{ node: graphNode({ name: 'prodCallee', filePath: 'src/helper.ts' }), edge: { source: StructgraphNodeId('fn:target'), target: StructgraphNodeId('fn:prodCallee'), kind: 'calls', line: 20 }, siteCount: 1 }],
+      callees: [{ node: graphNode({ name: 'prodCallee', filePath: 'src/helper.ts' }), edge: { source: CodegraphNodeId('fn:target'), target: CodegraphNodeId('fn:prodCallee'), kind: 'calls', line: 20 }, siteCount: 1 }],
       calleesTotal: 1,
-      testCallees: [{ node: graphNode({ name: 'testCallee', filePath: 'tests/helper.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:target'), target: StructgraphNodeId('fn:testCallee'), kind: 'calls', line: 8 }, siteCount: 1 }],
+      testCallees: [{ node: graphNode({ name: 'testCallee', filePath: 'tests/helper.spec.ts', isTest: true }), edge: { source: CodegraphNodeId('fn:target'), target: CodegraphNodeId('fn:testCallee'), kind: 'calls', line: 8 }, siteCount: 1 }],
       testCalleesTotal: 1,
       tests: [{ node: graphNode({ name: 'coversTarget', filePath: 'tests/lib.spec.ts', isTest: true }), distance: 1, via: 'calls' }],
       testsTotal: 1, testsTruncated: false,
@@ -4073,8 +4073,8 @@ describe('the tool plugin', () => {
 
   it('lists ambiguous explain candidates without guessing and forwards path', async () => {
     const root = await workspace()
-    const runA = graphNode({ id: StructgraphNodeId('fn:runA'), name: 'run', qualifiedName: 'src/a.ts:run', filePath: 'src/a.ts' })
-    const runB = graphNode({ id: StructgraphNodeId('fn:runB'), name: 'run', qualifiedName: 'src/b.ts:run', filePath: 'src/b.ts' })
+    const runA = graphNode({ id: CodegraphNodeId('fn:runA'), name: 'run', qualifiedName: 'src/a.ts:run', filePath: 'src/a.ts' })
+    const runB = graphNode({ id: CodegraphNodeId('fn:runB'), name: 'run', qualifiedName: 'src/b.ts:run', filePath: 'src/b.ts' })
     const ctx = await mount(root, { updateCheck: false }, { answers: {
       explain: {
         kind: 'explain', subject: null, ambiguous: true, candidates: [runA, runB], testMetadata: true,
@@ -4110,7 +4110,7 @@ describe('the tool plugin', () => {
       directCallersWithoutIndexedTest: null, directCallersChecked: 0,
       walkExhausted: false, unresolvedLikelyInternal: null,
     }
-    const testCallerRelation = { node: graphNode({ name: 'testCaller', filePath: 'tests/app.spec.ts', isTest: true }), edge: { source: StructgraphNodeId('fn:testCaller'), target: StructgraphNodeId('fn:main'), kind: 'calls', line: 8 }, siteCount: 1 }
+    const testCallerRelation = { node: graphNode({ name: 'testCaller', filePath: 'tests/app.spec.ts', isTest: true }), edge: { source: CodegraphNodeId('fn:testCaller'), target: CodegraphNodeId('fn:main'), kind: 'calls', line: 8 }, siteCount: 1 }
     const ctx = await mount(root, { updateCheck: false }, { answers: {
       explain: {
         kind: 'explain', subject: graphNode({ isExported: false }), ambiguous: false, candidates: [], testMetadata: false,
@@ -4146,7 +4146,7 @@ describe('the tool plugin', () => {
     const long = 'VeryLongProductionCallerNameThatConsumesTheCharacterBudget'
     const callers = Array.from({ length: 30 }, (_, index) => ({
       node: graphNode({ name: `${long}${index}`, qualifiedName: `${long}${index}`, filePath: `src/callers/file${index}.ts` }),
-      edge: { source: StructgraphNodeId(`fn:c${index}`), target: StructgraphNodeId('fn:main'), kind: 'calls', line: index + 1 },
+      edge: { source: CodegraphNodeId(`fn:c${index}`), target: CodegraphNodeId('fn:main'), kind: 'calls', line: index + 1 },
       siteCount: 1,
     }))
     const tests = Array.from({ length: 12 }, (_, index) => ({
@@ -4215,7 +4215,7 @@ describe('the tool plugin', () => {
     const bigSearch = {
       kind: 'search', total: 8, truncated: false,
       nodes: Array.from({ length: 8 }, (_, index) => graphNode({
-        id: StructgraphNodeId(`fn:main${index}`), name: `main${index}`, qualifiedName: `main${index}`, filePath: `src/f${index}.ts`,
+        id: CodegraphNodeId(`fn:main${index}`), name: `main${index}`, qualifiedName: `main${index}`, filePath: `src/f${index}.ts`,
       })),
     }
     const bigChanged = {
@@ -4223,11 +4223,11 @@ describe('the tool plugin', () => {
       files: Array.from({ length: 4 }, (_, index) => ({
         path: `src/f${index}.ts`, indexed: true,
         symbols: Array.from({ length: 12 }, (_, inner) => graphNode({
-          id: StructgraphNodeId(`fn:ch${index}_${inner}`), name: `ch${index}_${inner}`, qualifiedName: `ch${index}_${inner}`, filePath: `src/f${index}.ts`,
+          id: CodegraphNodeId(`fn:ch${index}_${inner}`), name: `ch${index}_${inner}`, qualifiedName: `ch${index}_${inner}`, filePath: `src/f${index}.ts`,
         })),
       })),
       entries: Array.from({ length: 4 }, (_, index) => ({
-        node: graphNode({ id: StructgraphNodeId(`fn:dep${index}`), name: `dep${index}`, qualifiedName: `dep${index}` }), distance: 1, via: 'calls',
+        node: graphNode({ id: CodegraphNodeId(`fn:dep${index}`), name: `dep${index}`, qualifiedName: `dep${index}` }), distance: 1, via: 'calls',
       })),
     }
     const ctx = await mount(root, { updateCheck: false, outputBudgetRenderChars: 300, outputBudgetJsonChars: 600 }, {
@@ -4330,7 +4330,7 @@ describe('the tool plugin', () => {
 
   it('forwards database, projects group metadata and renders database labels in mapping groups', async () => {
     const root = await workspace()
-    expect(STRUCTGRAPH_PARAMETERS.database).toMatchObject({ type: 'string' })
+    expect(CODEGRAPH_PARAMETERS.database).toMatchObject({ type: 'string' })
     const mappingAnswer = {
       kind: 'mapping', symbol: 'users', database: 'report', totalTables: 1, truncated: false,
       tables: [{
@@ -4370,7 +4370,7 @@ describe('the tool plugin', () => {
     })
     // Internal table/column ids stay out of both the structured value and rendered text.
     expect(JSON.stringify(value)).not.toContain('table:report:users')
-    expect(validateJsonSchemaValue(ctx.tools.get('structgraph')!.output.schema, value)).toEqual([])
+    expect(validateJsonSchemaValue(ctx.tools.get('codegraph')!.output.schema, value)).toEqual([])
     const untaggedGap = (value.gaps as Record<string, unknown>[])[1]!
     expect(untaggedGap).not.toHaveProperty('database')
     expect(untaggedGap).not.toHaveProperty('dialect')
@@ -4442,14 +4442,14 @@ describe('status against a root no store claims', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(Structgraph)
-    await ctx.plugin(ToolStructgraph)
+    await ctx.plugin(Codegraph)
+    await ctx.plugin(ToolCodegraph)
     return ctx
   }
 
   function owner(ctx: Context, cwd: string): Agent {
     const scope = ctx.plugin(() => {})
-    const id = SessionId('structgraph-unindexed')
+    const id = SessionId('codegraph-unindexed')
     const session = fakeSession(id, cwd)
     const value: Agent = {
       id, options: {}, session,
@@ -4470,18 +4470,18 @@ describe('status against a root no store claims', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('unindexed-status'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'status' },
       agent: owner(ctx, root),
     })
     expect(result.isError).toBe(false)
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
-    expect(text).toBe(`No index for \`${root}\`. Run structgraph_index to build one.`)
+    expect(text).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
   })
 
   it('explains a workspace with no index by the failure recorded beside it', async () => {
     const root = await workspace({
-      '.structgraph/last-error.json': JSON.stringify({
+      '.codegraph/last-error.json': JSON.stringify({
         failedAt: 1_793_842_027_787, message: 'UNIQUE constraint failed: nodes.id', source: 'tool',
       }),
     })
@@ -4489,7 +4489,7 @@ describe('status against a root no store claims', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('failed-status'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'status' },
       agent: owner(ctx, root),
     })
@@ -4514,12 +4514,12 @@ describe('status against a root no store claims', () => {
     ['whose message is not text', JSON.stringify({ failedAt: 1, message: 2, source: 'auto' })],
     ['naming an unknown source', JSON.stringify({ failedAt: 1, message: 'boom', source: 'manual' })],
   ])('ignores a failure record that is %s', async (_label, content) => {
-    const root = await workspace({ '.structgraph/last-error.json': content })
+    const root = await workspace({ '.codegraph/last-error.json': content })
     const ctx = await mountWithoutStore(root)
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('damaged-failure-status'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'status' },
       agent: owner(ctx, root),
     })
@@ -4527,7 +4527,7 @@ describe('status against a root no store claims', () => {
     expect(result.isError).toBe(false)
     expect(result.isError ? undefined : result.value).not.toHaveProperty('last_failure')
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
-    expect(text).toBe(`No index for \`${root}\`. Run structgraph_index to build one.`)
+    expect(text).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
   })
 })
 
@@ -4538,7 +4538,7 @@ describe('remaining display and parsing paths', () => {
 
   it('renders a traced hop whose edge site the indexer never recorded', () => {
     const symbol = toSymbol(graphNode(), { maxDocstringChars: 100, maxSignatureChars: 100 })
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       project_path: '/repo',
       operation: 'trace',
       from: symbol,
@@ -4572,20 +4572,20 @@ describe('answers a store returns when nothing resolves', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(Structgraph)
-    ctx.structgraph.registerStore({
-      id: StructgraphStoreId('empty'),
+    await ctx.plugin(Codegraph)
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('empty'),
       indexes: () => Promise.resolve(true),
-      query: ((request: StructgraphRequest) =>
-        Promise.resolve(EMPTY[request.operation])) as StructgraphStoreProvider['query'],
+      query: ((request: CodegraphRequest) =>
+        Promise.resolve(EMPTY[request.operation])) as CodegraphStoreProvider['query'],
     })
-    await ctx.plugin(ToolStructgraph)
+    await ctx.plugin(ToolCodegraph)
     return ctx
   }
 
   function owner(ctx: Context, cwd: string): Agent {
     const scope = ctx.plugin(() => {})
-    const id = SessionId('structgraph-empty')
+    const id = SessionId('codegraph-empty')
     const session = fakeSession(id, cwd)
     const value: Agent = {
       id, options: {}, session,
@@ -4612,7 +4612,7 @@ describe('answers a store returns when nothing resolves', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId(`empty-${label}`),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: args,
       agent: owner(ctx, root),
     })
@@ -4627,7 +4627,7 @@ describe('answers a store returns when nothing resolves', () => {
       const result = await executeTool(ctx, {
         signal: new AbortController().signal,
         callId: ToolCallId(`bare-${args.operation}`),
-        name: 'structgraph',
+        name: 'codegraph',
         arguments: args,
         agent: agentValue,
       })
@@ -4641,7 +4641,7 @@ describe('answers a store returns when nothing resolves', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('explore-missing'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'explore', query: 'gone' },
       agent: owner(ctx, root),
     })
@@ -4655,7 +4655,7 @@ describe('the last shapes a trace answer can take', () => {
   it('renders several routes in the plural', () => {
     const symbol = toSymbol(graphNode(), { maxDocstringChars: 100, maxSignatureChars: 100 })
     const hop = { ...symbol, via: 'calls', site_line: 2 }
-    expect(renderStructgraph({
+    expect(renderCodegraph({
       project_path: '/repo', operation: 'trace', from: symbol, to: symbol,
       paths: [[{ ...symbol }, hop], [{ ...symbol }, hop]],
     })).toContain('2 paths from main to main')
@@ -4672,16 +4672,16 @@ describe('the last shapes a trace answer can take', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(Structgraph)
-    ctx.structgraph.registerStore({
-      id: StructgraphStoreId('no-origin'),
+    await ctx.plugin(Codegraph)
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('no-origin'),
       indexes: () => Promise.resolve(true),
       query: (() =>
-        Promise.resolve({ kind: 'trace', from: null, to: graphNode(), paths: [] })) as StructgraphStoreProvider['query'],
+        Promise.resolve({ kind: 'trace', from: null, to: graphNode(), paths: [] })) as CodegraphStoreProvider['query'],
     })
-    await ctx.plugin(ToolStructgraph)
+    await ctx.plugin(ToolCodegraph)
     const scope = ctx.plugin(() => {})
-    const id = SessionId('structgraph-no-origin')
+    const id = SessionId('codegraph-no-origin')
     const session = fakeSession(id, root)
     const value: Agent = {
       id, options: {}, session,
@@ -4696,7 +4696,7 @@ describe('the last shapes a trace answer can take', () => {
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId('trace-no-origin'),
-      name: 'structgraph',
+      name: 'codegraph',
       arguments: { operation: 'trace', from: 'gone', to: 'main' },
       agent: value,
     })
@@ -4712,7 +4712,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
   const base = { project_path: '/repo' }
 
   it('omits the sections a node answer has nothing for', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'node', symbol, incoming: [], outgoing: [], alternatives: [], code: null,
     })
     expect(text).not.toContain('Also named this')
@@ -4722,14 +4722,14 @@ describe('rendering permutations of an otherwise identical answer', () => {
   })
 
   it('omits the related section when a task matched no neighbours', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], related: [], files: [],
     })
     expect(text).not.toContain('Related:')
   })
 
   it('renders explored source that carries no start line', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'explore', total: 1, truncated: false,
       files: [{ path: 'a.ts', symbols: [symbol], code: 'x', truncated: false }],
     })
@@ -4738,7 +4738,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
   })
 
   it('renders callers whose sites the index placed and counted differently', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'callers', symbol,
       relations: [{ ...relation, site_count: 1 }],
       total: 1, truncated: false,
@@ -4748,7 +4748,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
   })
 
   it('renders a caller the index could not place', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'callers', symbol,
       relations: [{ ...symbol, via: 'calls', site_count: 1 }],
       total: 1, truncated: false,
@@ -4757,7 +4757,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
   })
 
   it('marks truncated source in a task context too', () => {
-    const text = renderStructgraph({
+    const text = renderCodegraph({
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], related: [],
       files: [{ path: 'a.ts', symbols: [], code: 'x', truncated: true }],
     })
@@ -4772,12 +4772,12 @@ describe('rendering permutations of an otherwise identical answer', () => {
       direct_callers_without_indexed_test: 0, direct_callers_checked: 0,
       walk_exhausted: false, unresolved_likely_internal: 0,
     }
-    const impactText = renderStructgraph({
+    const impactText = renderCodegraph({
       ...base, operation: 'impact', symbol, affected: [], total: 0, truncated: false,
       production_count: 0, test_count: 0, risk,
     })
     expect(impactText).toContain('Risk (within searched depth): exported symbol;')
-    const testsText = renderStructgraph({
+    const testsText = renderCodegraph({
       ...base, operation: 'tests', symbol, tests: [], total: 0, truncated: false, risk,
     })
     expect(testsText).toContain('Risk (within searched depth): exported symbol;')
@@ -4792,13 +4792,13 @@ describe('rendering permutations of an otherwise identical answer', () => {
       test_callees: [], test_callees_total: 0, test_callees_truncated: false,
       tests: [], tests_total: 0, tests_truncated: false,
     }
-    const none = renderStructgraph(empty as unknown as StructgraphToolValue)
+    const none = renderCodegraph(empty as unknown as CodegraphToolValue)
     expect(none).toContain('No declaration matches in /repo.')
     expect(none).toContain('An empty graph answer is not proof the code is absent')
     expect(none).not.toContain('Graph-only briefing')
-    const tied = renderStructgraph({ ...empty, ambiguous: true } as unknown as StructgraphToolValue)
+    const tied = renderCodegraph({ ...empty, ambiguous: true } as unknown as CodegraphToolValue)
     expect(tied).toContain('No declaration matches in /repo.')
-    const omitted = renderStructgraph({ ...empty, ambiguous: true, candidates_total: 3, brief: true } as unknown as StructgraphToolValue)
+    const omitted = renderCodegraph({ ...empty, ambiguous: true, candidates_total: 3, brief: true } as unknown as CodegraphToolValue)
     expect(omitted).toContain('Ambiguous name: 3 declarations match equally in the index, but the candidate list is omitted from this brief; pass path to narrow the lookup.')
     expect(omitted).toContain('Explain brief:')
   })
@@ -4813,7 +4813,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
       test_callees: [], test_callees_total: 0, test_callees_truncated: false,
       tests: [], tests_total: 4, tests_truncated: false,
     }
-    const text = renderStructgraph(value as unknown as StructgraphToolValue)
+    const text = renderCodegraph(value as unknown as CodegraphToolValue)
     expect(text).toContain('  app.ts:1  function main  [call at src/site.ts:4]  ×2 calls')
     expect(text).toContain('  (capped by limit; raise limit or narrow with path)')
     expect(text).toContain('Direct test callers: 2 exist but are not listed here; raise limit or narrow with path.')
@@ -4831,13 +4831,13 @@ describe('rendering permutations of an otherwise identical answer', () => {
       test_callees: [], test_callees_total: 0, test_callees_truncated: false,
       tests: [], tests_total: 0, tests_truncated: false,
     }
-    const none = renderStructgraph(value as unknown as StructgraphToolValue)
+    const none = renderCodegraph(value as unknown as CodegraphToolValue)
     expect(none).toContain('No indexed test reaches main within the searched depth. This is not proof it is untested')
     expect(none).not.toContain('The walk budget was reached')
-    const lower = renderStructgraph({ ...value, tests_truncated: true } as unknown as StructgraphToolValue)
+    const lower = renderCodegraph({ ...value, tests_truncated: true } as unknown as CodegraphToolValue)
     expect(lower).toContain('The walk budget was reached, so this is a lower bound.')
     const cover = { ...symbol, name: 'coversMain', path: 'tests/app.spec.ts', is_test: true, via: 'calls', distance: 1, site: { path: 'tests/app.spec.ts', line: 1 }, route: [] }
-    const many = renderStructgraph({ ...value, tests: [cover], tests_total: 5, tests_truncated: true } as unknown as StructgraphToolValue)
+    const many = renderCodegraph({ ...value, tests: [cover], tests_total: 5, tests_truncated: true } as unknown as CodegraphToolValue)
     expect(many).toContain('Reachable indexed tests (1 of 5 shown):')
     expect(many).toContain('  (test reach is capped by limit or the walk budget; counts are lower bounds)')
   })
@@ -4846,7 +4846,7 @@ describe('rendering permutations of an otherwise identical answer', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Session-composer routes and the /structgraph command.
+// Session-composer routes and the /codegraph command.
 //
 // Both surfaces attach through conditional injection, so these tests drive them through a minimal
 // stand-in host instead of a full Cordis composition: `inject` runs the callback synchronously with
@@ -4950,13 +4950,13 @@ function panelBody(answer: { body: string }): Record<string, unknown> {
 }
 
 /** Register the panel routes over a fake host and hand back the recorded registration. */
-function panelSubject(structgraph: Record<string, unknown>, config: PanelConfig = { panel: true }): {
+function panelSubject(codegraph: Record<string, unknown>, config: PanelConfig = { panel: true }): {
   host: ReturnType<typeof stubHost>
   webServer: ReturnType<typeof fakeWebServer>
   route: PanelRoute | undefined
 } {
   const webServer = fakeWebServer()
-  const host = stubHost({ webServer, structgraph })
+  const host = stubHost({ webServer, codegraph })
   registerPanelRoutes(host.ctx, config)
   return { host, webServer, route: webServer.routes[0] }
 }
@@ -4969,7 +4969,7 @@ function stateUrl(root: string): string {
 describe('the composer status routes', () => {
   it('registers one prefix route under the panel prefix and drops it on disposal', () => {
     const webServer = fakeWebServer()
-    const host = stubHost({ webServer, structgraph: {} })
+    const host = stubHost({ webServer, codegraph: {} })
     registerPanelRoutes(host.ctx, { panel: true })
     expect(host.injections).toEqual([['webServer']])
     expect(webServer.routes).toHaveLength(1)
@@ -4980,7 +4980,7 @@ describe('the composer status routes', () => {
 
   it('registers nothing when the panel is turned off in config', () => {
     const webServer = fakeWebServer()
-    const host = stubHost({ webServer, structgraph: {} })
+    const host = stubHost({ webServer, codegraph: {} })
     registerPanelRoutes(host.ctx, { panel: false })
     expect(host.injections).toEqual([])
     expect(webServer.routes).toEqual([])
@@ -4998,11 +4998,11 @@ describe('the composer status routes', () => {
   })
 
   it('requires an explicit root even when the host still knows an agent workspace', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
     const webServer = fakeWebServer()
     const host = stubHost({
       webServer,
-      structgraph: {},
+      codegraph: {},
       agents: {
         list: () => [
           { session: { header: { cwd: '/somewhere/else' } } },
@@ -5019,8 +5019,8 @@ describe('the composer status routes', () => {
   it('answers a workspace with its summary, freshness, and recorded failure', async () => {
     const failure = { failedAt: PANEL_STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
     const root = await workspace({
-      '.structgraph/status.json': JSON.stringify(PANEL_STATUS),
-      '.structgraph/last-error.json': JSON.stringify(failure),
+      '.codegraph/status.json': JSON.stringify(PANEL_STATUS),
+      '.codegraph/last-error.json': JSON.stringify(failure),
     })
     const calls: unknown[] = []
     const { route } = panelSubject({
@@ -5045,7 +5045,7 @@ describe('the composer status routes', () => {
   })
 
   it('keeps the summary usable when the store cannot answer freshness', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
     const { route } = panelSubject({
       async query() {
         throw new Error('store unavailable')
@@ -5064,7 +5064,7 @@ describe('the composer status routes', () => {
   })
 
   it('tolerates a trailing slash on the route', async () => {
-    const root = await workspace({ '.structgraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(`${PANEL_ROUTE_PREFIX}/state/?root=${encodeURIComponent(root)}`))
     expect(answer.statusCode).toBe(200)
@@ -5105,7 +5105,7 @@ describe('the composer status routes', () => {
       ok: false,
       root,
       reason: 'missing',
-      message: '这个工作区还没有索引，先跑一次 structgraph_index',
+      message: '这个工作区还没有索引，先跑一次 codegraph_index',
       messageKey: 'panel.stateMissing',
       failure: null,
     })
@@ -5113,7 +5113,7 @@ describe('the composer status routes', () => {
 
   it('passes the recorded failure along with an absent index', async () => {
     const failure = { failedAt: PANEL_STATUS.indexedAt, message: 'Error: no permission', source: 'tool' }
-    const root = await workspace({ '.structgraph/last-error.json': JSON.stringify(failure) })
+    const root = await workspace({ '.codegraph/last-error.json': JSON.stringify(failure) })
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
     expect(answer.statusCode).toBe(404)
@@ -5121,14 +5121,14 @@ describe('the composer status routes', () => {
       ok: false,
       root,
       reason: 'missing',
-      message: '这个工作区还没有索引，先跑一次 structgraph_index',
+      message: '这个工作区还没有索引，先跑一次 codegraph_index',
       messageKey: 'panel.stateMissing',
       failure,
     })
   })
 
   it('distinguishes an index built before the summary sidecar existed', async () => {
-    const root = await workspace({ '.structgraph/structgraph.db': '' })
+    const root = await workspace({ '.codegraph/codegraph.db': '' })
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
     expect(answer.statusCode).toBe(404)
@@ -5136,14 +5136,14 @@ describe('the composer status routes', () => {
       ok: false,
       root,
       reason: 'legacy',
-      message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建',
+      message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建',
       messageKey: 'panel.stateLegacy',
       failure: null,
     })
   })
 
   it('answers 400 for a summary file it cannot parse', async () => {
-    const root = await workspace({ '.structgraph/status.json': '{ not json' })
+    const root = await workspace({ '.codegraph/status.json': '{ not json' })
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
     expect(answer.statusCode).toBe(400)
@@ -5151,7 +5151,7 @@ describe('the composer status routes', () => {
       ok: false,
       root,
       reason: 'unreadable',
-      message: '索引状态文件无法解析，先跑一次 structgraph_index 重建',
+      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建',
       messageKey: 'panel.stateUnreadable',
       failure: null,
     })
@@ -5297,7 +5297,7 @@ describe('the composer status routes', () => {
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     const routes: PanelRoute[] = []
     ctx.provide('webServer', {
       register(route: PanelRoute) {
@@ -5318,7 +5318,7 @@ describe('the composer status routes', () => {
         }
       },
     })
-    await ctx.plugin(ToolStructgraph, {})
+    await ctx.plugin(ToolCodegraph, {})
     await vi.waitFor(() => {
       expect(routes.map(route => route.path)).toEqual([PANEL_ROUTE_PREFIX])
       expect(definitions.map(definition => definition.name)).toEqual([COMMAND_NAME])
@@ -5346,13 +5346,13 @@ function fakeCommands(): { definitions: CommandDefinition[]; register(definition
 }
 
 /** Register the command over a fake host and expose the recorded definition. */
-function commandSubject(structgraph: Record<string, unknown>): {
+function commandSubject(codegraph: Record<string, unknown>): {
   host: ReturnType<typeof stubHost>
   commands: ReturnType<typeof fakeCommands>
   definition(): CommandDefinition
 } {
   const commands = fakeCommands()
-  const host = stubHost({ commands, structgraph })
+  const host = stubHost({ commands, codegraph })
   registerCommands(host.ctx)
   return {
     host,
@@ -5386,7 +5386,7 @@ async function runCommand(
   })
 }
 
-describe('the /structgraph command', () => {
+describe('the /codegraph command', () => {
   it('surfaces the run to the next prompt assembly, which the command plane never reaches', async () => {
     const root = await workspace()
     const subject = commandSubject({ available: () => Promise.resolve(true), query: () => Promise.resolve({
@@ -5398,7 +5398,7 @@ describe('the /structgraph command', () => {
     const result = await runCommand(subject.definition(), 'status', { agent: owner })
     expect(result.kind).toBe('success')
     const hint = commandRunHint('session-command')
-    expect(hint).toContain('the user ran /structgraph status')
+    expect(hint).toContain('the user ran /codegraph status')
     expect(hint).toContain('已索引：2 文件')
     expect(commandRunHint('agent-command')).toBe('')
   })
@@ -5450,7 +5450,7 @@ describe('the /structgraph command', () => {
 
   it('adds engine usage to status before any recorded failure', async () => {
     const root = await workspace({
-      '.structgraph/status.json': JSON.stringify({
+      '.codegraph/status.json': JSON.stringify({
         indexedAt: Date.UTC(2026, 10, 3, 1, 57), filesIndexed: 3, filesMinified: 0, nodeCount: 9, edgeCount: 4,
         unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
         engine: {
@@ -5458,7 +5458,7 @@ describe('the /structgraph command', () => {
           fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 },
         },
       }),
-      '.structgraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
+      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
     })
     const subject = commandSubject({
       async available() { return true },
@@ -5474,7 +5474,7 @@ describe('the /structgraph command', () => {
       kind: 'success',
       text: '已索引：3 文件 / 9 声明 / 4 关系（2026-11-03T01:57Z）'
         + '\n抽取引擎：请求 auto，实际 mixed；Rust 抽取 4 个文件，JavaScript 回退 3 个文件（原生不可用 1、解析拒绝 2）。'
-        + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /structgraph index 重试。',
+        + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /codegraph index 重试。',
     })
   })
 
@@ -5518,7 +5518,7 @@ describe('the /structgraph command', () => {
 
   it('names the recorded failure when there is no index to describe', async () => {
     const root = await workspace({
-      '.structgraph/last-error.json': JSON.stringify({
+      '.codegraph/last-error.json': JSON.stringify({
         failedAt: 1_793_842_027_787, message: 'UNIQUE constraint failed: nodes.id', source: 'auto',
       }),
     })
@@ -5529,13 +5529,13 @@ describe('the /structgraph command', () => {
     expect(result).toEqual({
       kind: 'success',
       text: `这个工作区还没有索引：${root}。先跑 /${COMMAND_NAME} index`
-        + '\n上次索引尝试（auto）失败：UNIQUE constraint failed: nodes.id。可以跑 /structgraph index 重试。',
+        + '\n上次索引尝试（auto）失败：UNIQUE constraint failed: nodes.id。可以跑 /codegraph index 重试。',
     })
   })
 
   it('adds the recorded failure to a workspace whose newest refresh broke', async () => {
     const root = await workspace({
-      '.structgraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
+      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
     })
     const subject = commandSubject({
       async available() {
@@ -5553,7 +5553,7 @@ describe('the /structgraph command', () => {
     expect(result).toEqual({
       kind: 'success',
       text: '已索引：2 文件 / 5 声明 / 3 关系（2026-11-03T03:00Z）'
-        + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /structgraph index 重试。',
+        + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /codegraph index 重试。',
     })
   })
 

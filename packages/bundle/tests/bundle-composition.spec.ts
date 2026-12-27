@@ -4,29 +4,29 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import * as BundleHost from '../lib/host.js'
 
-const BUNDLE = '@jktantan/dsh-plugin-structgraph'
-const TREE_SITTER = '@jktantan/dsh-plugin-structgraph-tree-sitter'
+const BUNDLE = '@jktantan/dsh-plugin-codegraph'
+const TREE_SITTER = '@jktantan/dsh-plugin-codegraph-tree-sitter'
 const CHILDREN = [
-  '@jktantan/dsh-plugin-structgraph-service',
-  '@jktantan/dsh-plugin-structgraph-sqlite',
+  '@jktantan/dsh-plugin-codegraph-service',
+  '@jktantan/dsh-plugin-codegraph-sqlite',
   TREE_SITTER,
-  '@jktantan/dsh-plugin-structgraph-tool',
-  '@jktantan/dsh-plugin-structgraph-panel',
+  '@jktantan/dsh-plugin-codegraph-tool',
+  '@jktantan/dsh-plugin-codegraph-panel',
 ]
 const ROWS = [
-  { id: 'structgraph-root', name: BUNDLE },
-  { id: 'structgraph', name: CHILDREN[0] },
-  { id: 'structgraph-sqlite', name: CHILDREN[1] },
-  { id: 'structgraph-tree-sitter', name: CHILDREN[2] },
-  { id: 'structgraph-tool', name: CHILDREN[3] },
-  { id: 'structgraph-panel', name: CHILDREN[4] },
+  { id: 'codegraph-root', name: BUNDLE },
+  { id: 'codegraph', name: CHILDREN[0] },
+  { id: 'codegraph-sqlite', name: CHILDREN[1] },
+  { id: 'codegraph-tree-sitter', name: CHILDREN[2] },
+  { id: 'codegraph-tool', name: CHILDREN[3] },
+  { id: 'codegraph-panel', name: CHILDREN[4] },
 ]
 const CHILD_META = [
-  { name: CHILDREN[0], dir: 'service', titles: { en: 'Structgraph Service', zh: '代码图谱服务' } },
-  { name: CHILDREN[1], dir: 'sqlite', titles: { en: 'Structgraph SQLite Store', zh: '代码图谱 SQLite 存储' } },
-  { name: CHILDREN[2], dir: 'tree-sitter', titles: { en: 'Structgraph Tree-sitter Indexer', zh: '代码图谱 Tree-sitter 索引器' } },
-  { name: CHILDREN[3], dir: 'tool', titles: { en: 'Structgraph Tools', zh: '代码图谱工具' } },
-  { name: CHILDREN[4], dir: 'panel', titles: { en: 'Structgraph Panel', zh: '代码图谱面板' } },
+  { name: CHILDREN[0], dir: 'service', titles: { en: 'Codegraph Service', zh: '代码图谱服务' } },
+  { name: CHILDREN[1], dir: 'sqlite', titles: { en: 'Codegraph SQLite Store', zh: '代码图谱 SQLite 存储' } },
+  { name: CHILDREN[2], dir: 'tree-sitter', titles: { en: 'Codegraph Tree-sitter Indexer', zh: '代码图谱 Tree-sitter 索引器' } },
+  { name: CHILDREN[3], dir: 'tool', titles: { en: 'Codegraph Tools', zh: '代码图谱工具' } },
+  { name: CHILDREN[4], dir: 'panel', titles: { en: 'Codegraph Panel', zh: '代码图谱面板' } },
 ]
 
 function readPatchRows() {
@@ -41,7 +41,7 @@ afterEach(async () => {
   context = undefined
 })
 
-describe('structgraph bundle composition', () => {
+describe('codegraph bundle composition', () => {
   it('mounts every patch row as a real plugin while the root anchor stays loaded', async () => {
     const rows = readPatchRows()
     expect(rows).toEqual(ROWS)
@@ -74,7 +74,7 @@ describe('structgraph bundle composition', () => {
 
     // The no-op root anchor is what DSH Plugin Hub matches by bundle name.
     // It must not own a Group: the five plugins are the patch rows themselves.
-    const root = context.loader.resolve('structgraph-root')
+    const root = context.loader.resolve('codegraph-root')
     expect(root.options.name).toBe(BUNDLE)
     expect(root.subgroup).toBeUndefined()
     expect(root.fiber?.state).toBe(2)
@@ -82,16 +82,16 @@ describe('structgraph bundle composition', () => {
     // Toggle one child by its row id, the way the profile/Hub does. Its fiber
     // is disposed, the other five entries stay active, and the root entry still
     // carries the bundle name Hub looks for.
-    const treeSitter = context.loader.resolve('structgraph-tree-sitter')
+    const treeSitter = context.loader.resolve('codegraph-tree-sitter')
     const ranBeforeDisable = [...ran]
     await treeSitter.update({ disabled: true }, false, true)
     await context.loader.await()
     expect(treeSitter.disabled).toBe(true)
     expect(treeSitter.fiber?.state).toBe(4)
     expect(ran).toEqual(ranBeforeDisable)
-    expect(context.loader.resolve('structgraph-root').fiber?.state).toBe(2)
-    expect(context.loader.resolve('structgraph-root').options.name).toBe(BUNDLE)
-    for (const id of ['structgraph', 'structgraph-sqlite', 'structgraph-tool', 'structgraph-panel']) {
+    expect(context.loader.resolve('codegraph-root').fiber?.state).toBe(2)
+    expect(context.loader.resolve('codegraph-root').options.name).toBe(BUNDLE)
+    for (const id of ['codegraph', 'codegraph-sqlite', 'codegraph-tool', 'codegraph-panel']) {
       expect(context.loader.resolve(id).fiber?.state).toBe(2)
     }
 
@@ -101,7 +101,7 @@ describe('structgraph bundle composition', () => {
     expect(treeSitter.disabled).toBe(false)
     expect(treeSitter.fiber?.state).toBe(2)
     expect(ran).toEqual([...ranBeforeDisable, TREE_SITTER])
-    expect(context.loader.resolve('structgraph-root').fiber?.state).toBe(2)
+    expect(context.loader.resolve('codegraph-root').fiber?.state).toBe(2)
   })
 
   it('ships the root anchor and five independent scoped plugin rows', () => {
@@ -136,7 +136,7 @@ describe('structgraph bundle composition', () => {
   })
 
   it.each([
-    ['en', 'Structgraph', 'docs/DETAIL.md'],
+    ['en', 'Codegraph', 'docs/DETAIL.md'],
     ['zh', '代码图谱', 'docs/DETAIL.zh.md'],
   ])('ships valid %s locale metadata and its relative detail document', (locale, title, detailPath) => {
     const entry = JSON.parse(readFileSync(new URL(`../locale/${locale}.json`, import.meta.url), 'utf8'))
@@ -156,8 +156,8 @@ describe('structgraph bundle composition', () => {
       expect(segment).not.toBe('..')
     }
     const markdown = readFileSync(new URL(`../${entry.meta.detail}`, import.meta.url), 'utf8')
-    expect(markdown).toContain('structgraph_index')
-    expect(markdown).toContain('.structgraph/')
-    expect(markdown).toContain('`structgraph`')
+    expect(markdown).toContain('codegraph_index')
+    expect(markdown).toContain('.codegraph/')
+    expect(markdown).toContain('`codegraph`')
   })
 })

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
+import type { IndexEngineUsage } from '@jktantan/dsh-plugin-codegraph-service'
 import {
   attachGraphWorker,
   buildGraphJob,
@@ -104,7 +104,7 @@ async function tempRoot(): Promise<string> {
 function jobFor(root: string, overrides: Partial<GraphBuildJob> = {}): GraphBuildJob {
   return {
     projectRoot: root,
-    databasePath: join(root, '.structgraph', 'structgraph.db'),
+    databasePath: join(root, '.codegraph', 'codegraph.db'),
     files: [FILE],
     indexedAt: 123,
     filesMinified: 0,

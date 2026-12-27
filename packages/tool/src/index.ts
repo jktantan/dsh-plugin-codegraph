@@ -1,31 +1,31 @@
 /**
- * Model-facing `structgraph` tool family over `ctx.structgraph` and `ctx.fs`. The `structgraph` tool is
+ * Model-facing `codegraph` tool family over `ctx.codegraph` and `ctx.fs`. The `codegraph` tool is
  * read-only, with nineteen operations: those the seam answers directly (including `mapping`
  * for the MyBatis table/entity data layer, `explain` for a one-call symbol briefing, `overview` for a module/hub map, `review` for hunk-matched change context, `changed` and `tests` for
  * change/test-aware impact and `unresolved` for missing edges), plus `explore` and `context`,
  * which compose graph queries with source reads because a graph store returns positions
- * and cannot reach a workspace's bytes. A second tool, `structgraph_index`, builds or refreshes the graph on
+ * and cannot reach a workspace's bytes. A second tool, `codegraph_index`, builds or refreshes the graph on
  * explicit request; it is separate so it can carry its own, much larger timeout budget than a query
  * — `defineTool`'s `timeoutMs` is fixed per registration, not per call, so one operation cannot borrow
  * a bigger budget from within a shared tool.
  *
  * The tools own every default the seam refuses to guess — result limits, traversal depth, source
  * caps — so the seam's requests stay fully specified and a deployment can retune the model's answer
- * size without touching a store. They runtime-inject only `tools`, `structgraph`, `fs`, and
+ * size without touching a store. They runtime-inject only `tools`, `codegraph`, `fs`, and
  * `systemPrompt`, and import no store. The Settings panel's HTTP routes (`./panel.ts`) and the human
- * `/structgraph` command (`./command.ts`) attach through conditional injection instead, so a host
+ * `/codegraph` command (`./command.ts`) attach through conditional injection instead, so a host
  * without a web server or a command registry still gets the whole tool family.
  *
  * Namespace plugin (named exports, no default export).
- * @module @jktantan/dsh-plugin-structgraph-tool
+ * @module @jktantan/dsh-plugin-codegraph-tool
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import { assertNever, StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphIndexReport, StructgraphNode, StructgraphRelation, StructgraphRisk } from '@jktantan/dsh-plugin-structgraph-service'
+import { assertNever, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphIndexReport, CodegraphNode, CodegraphRelation, CodegraphRisk } from '@jktantan/dsh-plugin-codegraph-service'
 import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -38,12 +38,12 @@ import type { FileGroup } from './compose.ts'
 import { registerPanelRoutes } from './panel.ts'
 import { toAffected, toHop, toRelation, toSymbol } from './projection.ts'
 import type { AffectedView, HopView, ProjectionLimits, RelationView, SiteSnippet, SymbolView } from './projection.ts'
-import { renderStructgraph } from './render.ts'
+import { renderCodegraph } from './render.ts'
 import { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from './explain-brief.ts'
 import { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from './review-brief.ts'
 import { applyOutputBudget, OUTPUT_BUDGET_JSON_CHARS, OUTPUT_BUDGET_RENDER_CHARS } from './output-budget.ts'
-import { STRUCTGRAPH_INDEX_OUTPUT_SCHEMA, STRUCTGRAPH_INDEX_PARAMETERS, STRUCTGRAPH_PARAMETERS, STRUCTGRAPH_QUERY_OUTPUT_SCHEMA } from './schema.ts'
-import type { StructgraphIndexToolArgs, StructgraphIndexValue, StructgraphQueryValue, StructgraphToolArgs, StructgraphValueFor } from './schema.ts'
+import { CODEGRAPH_INDEX_OUTPUT_SCHEMA, CODEGRAPH_INDEX_PARAMETERS, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from './schema.ts'
+import type { CodegraphIndexToolArgs, CodegraphIndexValue, CodegraphQueryValue, CodegraphToolArgs, CodegraphValueFor } from './schema.ts'
 import { readSlice } from './source.ts'
 import type { SourceLimits } from './source.ts'
 import { agentIdOf, indexStatusHint, readIndexFailureFile, readIndexStatus, readWatchState, sessionIdOf, workspaceOf } from './status-hint.ts'
@@ -54,19 +54,19 @@ import { createUpdateChecker, defaultStateFile, DEFAULT_UPDATE_CHECK_INTERVAL_MS
 import type { UpdateChecker } from './version-check.ts'
 
 export {
-  STRUCTGRAPH_INDEX_OUTPUT_SCHEMA,
-  STRUCTGRAPH_INDEX_PARAMETERS,
-  STRUCTGRAPH_OPERATIONS,
-  STRUCTGRAPH_OUTPUT_SCHEMA,
-  STRUCTGRAPH_PARAMETERS,
-  STRUCTGRAPH_QUERY_OUTPUT_SCHEMA,
-  type StructgraphIndexToolArgs,
-  type StructgraphIndexValue,
-  type StructgraphQueryValue,
-  type StructgraphToolArgs,
-  type StructgraphToolOperation,
-  type StructgraphToolValue,
-  type StructgraphValueFor,
+  CODEGRAPH_INDEX_OUTPUT_SCHEMA,
+  CODEGRAPH_INDEX_PARAMETERS,
+  CODEGRAPH_OPERATIONS,
+  CODEGRAPH_OUTPUT_SCHEMA,
+  CODEGRAPH_PARAMETERS,
+  CODEGRAPH_QUERY_OUTPUT_SCHEMA,
+  type CodegraphIndexToolArgs,
+  type CodegraphIndexValue,
+  type CodegraphQueryValue,
+  type CodegraphToolArgs,
+  type CodegraphToolOperation,
+  type CodegraphToolValue,
+  type CodegraphValueFor,
 } from './schema.ts'
 export { COMMAND_DEFINITION_ID, COMMAND_DESCRIPTION, COMMAND_INPUT_HINT, COMMAND_NAME, COMMAND_USAGE, registerCommands } from './command.ts'
 export type { CommandDefinition, CommandDefinitionId, CommandInvocation, CommandRegistry, CommandResult } from './command.ts'
@@ -87,7 +87,7 @@ export type {
 export { toAffected, toHop, toRelation, toSymbol } from './projection.ts'
 export { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from './changed-files.ts'
 export type { GitReviewChange, GitReviewFile, GitReviewHunk, GitReviewSkip, GitSpawnHandle, GitSpawnPort, GitSpawnSpec } from './changed-files.ts'
-export { renderStructgraph } from './render.ts'
+export { renderCodegraph } from './render.ts'
 export { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from './explain-brief.ts'
 export type { ExplainBriefLimits, ExplainValue } from './explain-brief.ts'
 export { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from './review-brief.ts'
@@ -96,19 +96,19 @@ export { formatIndexedAt, indexStatusHint, readIndexStatus, readWatchState, sess
 export { clearCommandRuns, commandRunHint, COMMAND_LOG_WINDOW_MS, recentCommandRun, recordCommandRun } from './command-log.ts'
 
 /** Cordis plugin name for loader diagnostics. */
-export const name = 'tool-structgraph'
+export const name = 'tool-codegraph'
 
 /** The npm package this code ships as; the registry is asked about this name's own releases. */
-export const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph'
+export const PACKAGE_NAME = '@jktantan/dsh-plugin-codegraph'
 
 /** Services required by this plugin. */
-export const inject = ['tools', 'structgraph', 'fs', 'systemPrompt']
+export const inject = ['tools', 'codegraph', 'fs', 'systemPrompt']
 
-/** Default tool-call timeout budget (ms) for the query-side `structgraph` tool. */
-export const DEFAULT_STRUCTGRAPH_TOOL_TIMEOUT_MS = 30_000
+/** Default tool-call timeout budget (ms) for the query-side `codegraph` tool. */
+export const DEFAULT_CODEGRAPH_TOOL_TIMEOUT_MS = 30_000
 
-/** Default timeout budget (ms) for the `structgraph_index` tool. Indexing a monorepo is a different order of work than a query. */
-export const DEFAULT_STRUCTGRAPH_INDEX_TIMEOUT_MS = 300_000
+/** Default timeout budget (ms) for the `codegraph_index` tool. Indexing a monorepo is a different order of work than a query. */
+export const DEFAULT_CODEGRAPH_INDEX_TIMEOUT_MS = 300_000
 
 /**
  * Files a workspace's last index must have covered before `backgroundIndex: 'auto'` hands the next run
@@ -136,8 +136,8 @@ export const REVIEW_LIST_CAP = 10
 type ReviewFallbackReason = 'git_unavailable' | 'empty_diff' | 'no_hunks'
 
 /** The stable system-prompt guidance positioning the code graph against search and read. */
-export const STRUCTGRAPH_PROMPT_TEXT =
-  'Use structgraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when structgraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true to return the complete pre-brief detail, or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. List-heavy queries (search, callers, callees, impact, changed, tests, files, outline, unresolved, explore, context, overview) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists say how many exist. Pass full: true to skip this trim, raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. When status reports no index, call structgraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run structgraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.'
+export const CODEGRAPH_PROMPT_TEXT =
+  'Use codegraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when codegraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true to return the complete pre-brief detail, or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. List-heavy queries (search, callers, callees, impact, changed, tests, files, outline, unresolved, explore, context, overview) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists say how many exist. Pass full: true to skip this trim, raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. When status reports no index, call codegraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run codegraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.'
 
 /** Plugin configuration: the defaults and caps the seam requires the consumer to own. */
 export interface Config {
@@ -190,9 +190,9 @@ export interface Config {
    * task matches (default empty).
    */
   contextSynonyms?: Record<string, readonly string[]>
-  /** Tool-call timeout budget in ms for the query-side `structgraph` tool (default 30000). */
+  /** Tool-call timeout budget in ms for the query-side `codegraph` tool (default 30000). */
   timeoutMs?: number
-  /** Tool-call timeout budget in ms for the `structgraph_index` tool (default 300000). */
+  /** Tool-call timeout budget in ms for the `codegraph_index` tool (default 300000). */
   indexTimeoutMs?: number
   /**
    * Whether an indexing run moves to the host's background-job registry: `'auto'` (default) decides by
@@ -203,7 +203,7 @@ export interface Config {
   /** Files the last index must have covered before `'auto'` uses a job (default 1000). */
   backgroundIndexThreshold?: number
   /**
-   * Whether to register the Settings panel's HTTP routes and the `/structgraph` command (default true).
+   * Whether to register the Settings panel's HTTP routes and the `/codegraph` command (default true).
    * Both are optional host surfaces: a composition without a web server or a command registry skips
    * them whatever this says, and turning this off is for deployments that want the model-facing tools
    * only.
@@ -225,7 +225,7 @@ export interface Config {
   /**
    * Nudge the model toward the graph once a task uses a coding or graph tool (default true). Three
    * stages at most once per task, reset by a new genuine user prompt: explore on the first read/search
-   * (a successful structgraph_index also arms this stage, but does not count as a query), edit on the
+   * (a successful codegraph_index also arms this stage, but does not count as a query), edit on the
    * first edit if the graph has not been queried, and refresh after an edit until the graph is both
    * re-indexed and re-queried. Only finally successful calls count; a background index also has to
    * finish its job successfully. The system prompt already says the graph is more precise than text
@@ -257,8 +257,8 @@ export const Config: z<Config> = z.object({
   // `dict` types its *input* as mutable arrays while the `Config` field it backs accepts read-only
   // ones; the two differ in a modifier only, so the runtime shape — and the validation — is unchanged.
   contextSynonyms: z.dict(z.array(z.string())).default({}) as z<Record<string, readonly string[]>>,
-  timeoutMs: z.number().max(MAX_TIMER_DELAY_MS).default(DEFAULT_STRUCTGRAPH_TOOL_TIMEOUT_MS),
-  indexTimeoutMs: z.number().max(MAX_TIMER_DELAY_MS).default(DEFAULT_STRUCTGRAPH_INDEX_TIMEOUT_MS),
+  timeoutMs: z.number().max(MAX_TIMER_DELAY_MS).default(DEFAULT_CODEGRAPH_TOOL_TIMEOUT_MS),
+  indexTimeoutMs: z.number().max(MAX_TIMER_DELAY_MS).default(DEFAULT_CODEGRAPH_INDEX_TIMEOUT_MS),
   backgroundIndex: z.union([z.const('auto'), z.boolean()]).default('auto'),
   backgroundIndexThreshold: z.number().default(DEFAULT_BACKGROUND_INDEX_THRESHOLD),
   panel: z.boolean().default(true),
@@ -278,7 +278,7 @@ type ResolvedConfig = Required<Config>
  * @param exec - the tool-execution context; only its optional `agent` is read.
  * @returns the absolute project root.
  */
-export function projectRoot(args: StructgraphToolArgs, exec: ToolExecution): string {
+export function projectRoot(args: CodegraphToolArgs, exec: ToolExecution): string {
   return resolvedProjectRoot(args.project_path, exec)
 }
 
@@ -292,21 +292,21 @@ function resolvedProjectRoot(explicit: string | undefined, exec: ToolExecution):
   if (explicit !== undefined && explicit.trim() !== '') return explicit
   const sessionCwd = exec.agent?.session.header.cwd
   if (sessionCwd === undefined) {
-    throw new StructgraphError(
-      'the structgraph tool requires a session workspace or an explicit project_path',
-      'STRUCTGRAPH_WORKSPACE_REQUIRED',
+    throw new CodegraphError(
+      'the codegraph tool requires a session workspace or an explicit project_path',
+      'CODEGRAPH_WORKSPACE_REQUIRED',
     )
   }
   return sessionCwd
 }
 
 /** Read a required string argument, rejecting an absent or blank value. */
-function required(args: StructgraphToolArgs, field: 'symbol' | 'query' | 'task' | 'from' | 'to' | 'file'): string {
+function required(args: CodegraphToolArgs, field: 'symbol' | 'query' | 'task' | 'from' | 'to' | 'file'): string {
   const value = args[field]
   if (value === undefined || value.trim() === '') {
-    throw new StructgraphError(
-      `the structgraph "${args.operation}" operation requires a non-empty "${field}"`,
-      'STRUCTGRAPH_INVALID_REQUEST',
+    throw new CodegraphError(
+      `the codegraph "${args.operation}" operation requires a non-empty "${field}"`,
+      'CODEGRAPH_INVALID_REQUEST',
     )
   }
   return value
@@ -319,7 +319,7 @@ function bounded(value: number | undefined, fallback: number, max: number): numb
 }
 
 /** Project the store's risk summary into the tool's snake_case value. */
-function toRiskView(risk: StructgraphRisk) {
+function toRiskView(risk: CodegraphRisk) {
   return {
     test_metadata: risk.testMetadata,
     ...risk.exported === undefined ? {} : { exported: risk.exported },
@@ -340,8 +340,8 @@ function toRiskView(risk: StructgraphRisk) {
 }
 
 /**
- * Register the `structgraph` tool and its system-prompt guidance.
- * @param ctx - the plugin context (must inject `tools`, `structgraph`, `fs`, `systemPrompt`).
+ * Register the `codegraph` tool and its system-prompt guidance.
+ * @param ctx - the plugin context (must inject `tools`, `codegraph`, `fs`, `systemPrompt`).
  * @param config - the resolved plugin configuration.
  */
 export function apply(ctx: Context, config: Config): void {
@@ -379,26 +379,26 @@ export function apply(ctx: Context, config: Config): void {
   // A function, not a string: the host re-evaluates it on every assembly, which is what lets the model
   // learn the workspace's index size and freshness for free instead of spending a `status` round-trip.
   ctx.systemPrompt.section({
-    name: 'tool:structgraph',
+    name: 'tool:codegraph',
     order: 111,
     // Three parts, each optional except the guidance itself: the static copy, the workspace's index
-    // state, and — when the user just ran `/structgraph` — what they asked and what came back. The
+    // state, and — when the user just ran `/codegraph` — what they asked and what came back. The
     // command plane never reaches the model's messages, so this is the only place it can surface.
     text: assemblyContext => [
-      STRUCTGRAPH_PROMPT_TEXT,
+      CODEGRAPH_PROMPT_TEXT,
       indexStatusHint(workspaceOf(assemblyContext)),
       commandRunHint(sessionIdOf(assemblyContext)),
     ].filter(part => part !== '').join('\n\n'),
   })
 
   ctx.tools.register(defineTool({
-    name: 'structgraph',
+    name: 'codegraph',
     description:
       'Query a pre-built index of the workspace\'s declarations and relationships: where a symbol is declared, what calls it, what it calls, what a change can affect, and how symbols reach each other. Matches declarations, not comments or strings. Answers reflect the last index.',
-    parameters: STRUCTGRAPH_PARAMETERS,
+    parameters: CODEGRAPH_PARAMETERS,
     output: {
-      schema: STRUCTGRAPH_QUERY_OUTPUT_SCHEMA,
-      render: (_args, value) => [{ type: 'text', text: renderStructgraph(value) }],
+      schema: CODEGRAPH_QUERY_OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: renderCodegraph(value) }],
     },
     timeoutMs: resolved.timeoutMs,
     async execute(args, exec) {
@@ -415,13 +415,13 @@ export function apply(ctx: Context, config: Config): void {
   }))
 
   ctx.tools.register(defineTool({
-    name: 'structgraph_index',
+    name: 'codegraph_index',
     description:
-      'Build or refresh the structgraph index for a workspace so structgraph can answer. A large run may return a background job id; read its report with job_output.',
-    parameters: STRUCTGRAPH_INDEX_PARAMETERS,
+      'Build or refresh the codegraph index for a workspace so codegraph can answer. A large run may return a background job id; read its report with job_output.',
+    parameters: CODEGRAPH_INDEX_PARAMETERS,
     output: {
-      schema: STRUCTGRAPH_INDEX_OUTPUT_SCHEMA,
-      render: (_args, value) => [{ type: 'text', text: renderStructgraph(value) }],
+      schema: CODEGRAPH_INDEX_OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: 'text', text: renderCodegraph(value) }],
     },
     timeoutMs: resolved.indexTimeoutMs,
     async execute(args, exec) {
@@ -430,7 +430,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     presentCall: args => ({
       card: 'generic' as const,
-      title: args.project_path === undefined ? 'structgraph_index' : `structgraph_index ${args.project_path}`,
+      title: args.project_path === undefined ? 'codegraph_index' : `codegraph_index ${args.project_path}`,
       kind: 'search' as const,
       rawInput: args,
     }),
@@ -538,11 +538,11 @@ export function registerUpdateNotice(ctx: Context, checker: UpdateChecker): void
  * @param args - the validated tool arguments.
  * @returns the card title naming the operation and whichever subject the operation takes.
  */
-export function callTitle(args: StructgraphToolArgs): string {
+export function callTitle(args: CodegraphToolArgs): string {
   const subject = args.symbol ?? args.query ?? args.task
     ?? (args.from === undefined ? undefined : `${args.from} → ${args.to ?? '?'}`)
     ?? args.pattern ?? args.path
-  return subject === undefined ? `structgraph ${args.operation}` : `structgraph ${args.operation} ${subject}`
+  return subject === undefined ? `codegraph ${args.operation}` : `codegraph ${args.operation} ${subject}`
 }
 
 /**
@@ -565,10 +565,10 @@ export function callTitle(args: StructgraphToolArgs): string {
 async function runIndex(
   ctx: Context,
   config: ResolvedConfig,
-  args: StructgraphIndexToolArgs,
+  args: CodegraphIndexToolArgs,
   exec: ToolExecution,
   hintState: StructureHintState | undefined,
-): Promise<StructgraphIndexValue> {
+): Promise<CodegraphIndexValue> {
   const root = resolvedProjectRoot(args.project_path, exec)
   const jobId = startBackgroundIndex(ctx, config, root, exec, hintState)
   if (jobId !== undefined) {
@@ -576,7 +576,7 @@ async function runIndex(
   }
   const endRebuild = beginRebuild(root)
   try {
-    const report = await ctx.structgraph.index(root, exec.signal)
+    const report = await ctx.codegraph.index(root, exec.signal)
     return indexReportValue(root, report)
   } finally {
     endRebuild()
@@ -620,8 +620,8 @@ function startBackgroundIndex(
       // The registry keys a job by its owning *session id*, not the agent object: it resolves the live
       // agent from that id and hangs the job's teardown (and therefore its cancellation) off it.
       owner: owner.id,
-      kind: 'structgraph-index',
-      label: `structgraph index ${root}`,
+      kind: 'codegraph-index',
+      label: `codegraph index ${root}`,
       run: handle => {
         const hooks = runIndexJob(ctx, root, handle)
         // The registry calls run synchronously while starting, so read the id only when the job
@@ -684,12 +684,12 @@ function runIndexJob(ctx: Context, root: string, handle: BackgroundJobHandle): B
   const done = (async (): Promise<BackgroundJobOutcome> => {
     const endRebuild = beginRebuild(root)
     try {
-      const report = await ctx.structgraph.index(root, controller.signal)
+      const report = await ctx.codegraph.index(root, controller.signal)
       handle.append(`${indexSummaryLine(root, report)}\n`)
-      return { status: 'completed', result: renderStructgraph(indexReportValue(root, report)) }
+      return { status: 'completed', result: renderCodegraph(indexReportValue(root, report)) }
     } catch (error) {
       const message = failureMessage(error)
-      handle.append(`structgraph index failed for ${root}: ${message}\n`)
+      handle.append(`codegraph index failed for ${root}: ${message}\n`)
       return { status: 'failed', detail: message }
     } finally {
       endRebuild()
@@ -701,12 +701,12 @@ function runIndexJob(ctx: Context, root: string, handle: BackgroundJobHandle): B
 /**
  * The last indexing failure, converted to the `status` answer's snake_case shape.
  *
- * The reader lives in `status-hint.ts` because `/structgraph status` owes the same explanation; only
+ * The reader lives in `status-hint.ts` because `/codegraph status` owes the same explanation; only
  * the wire shape is this boundary's business.
  * @param root - absolute project root.
  * @returns the record in the tool's shape, or undefined when there is none to report.
  */
-function readIndexFailure(root: string): StructgraphValueFor<'status'>['last_failure'] {
+function readIndexFailure(root: string): CodegraphValueFor<'status'>['last_failure'] {
   const record = readIndexFailureFile(root)
   return record === undefined
     ? undefined
@@ -723,7 +723,7 @@ function readIndexFailure(root: string): StructgraphValueFor<'status'>['last_fai
  * @param root - absolute project root.
  * @returns the degradation in the tool's shape, or undefined when nothing degraded.
  */
-function readWatchStateField(root: string): StructgraphValueFor<'status'>['watch'] {
+function readWatchStateField(root: string): CodegraphValueFor<'status'>['watch'] {
   const record = readWatchState(root)
   if (record === undefined || record.watching) return undefined
   return record.code === undefined
@@ -737,7 +737,7 @@ function readWatchStateField(root: string): StructgraphValueFor<'status'>['watch
  * @param report - the indexer's report.
  * @returns the `index` operation's completed-report value.
  */
-function indexReportValue(root: string, report: StructgraphIndexReport): StructgraphValueFor<'index'> {
+function indexReportValue(root: string, report: CodegraphIndexReport): CodegraphValueFor<'index'> {
   return {
     operation: 'index',
     project_path: root,
@@ -759,7 +759,7 @@ function indexReportValue(root: string, report: StructgraphIndexReport): Structg
  * @param report - the indexer's report.
  * @returns the summary line.
  */
-function indexSummaryLine(root: string, report: StructgraphIndexReport): string {
+function indexSummaryLine(root: string, report: CodegraphIndexReport): string {
   return `Indexed ${root}: ${report.filesIndexed} files, ${report.nodeCount} symbols, ${report.edgeCount} relationships.`
 }
 
@@ -793,7 +793,7 @@ interface BackgroundJobRegistry {
 interface BackgroundJobSpec {
   /** Session id of the agent that owns the job; its disposal cancels the work. */
   owner?: string
-  /** Stable kind, used for retention and diagnostics (`structgraph-index`). */
+  /** Stable kind, used for retention and diagnostics (`codegraph-index`). */
   kind: string
   /** Human-readable label shown in job listings and completion notices. */
   label: string
@@ -847,9 +847,9 @@ interface BackgroundJobOutcome {
 async function run(
   ctx: Context,
   config: ResolvedConfig,
-  args: StructgraphToolArgs,
+  args: CodegraphToolArgs,
   exec: ToolExecution,
-): Promise<StructgraphQueryValue> {
+): Promise<CodegraphQueryValue> {
   const root = projectRoot(args, exec)
   const value = await dispatch(ctx, config, args, exec, root)
   // `status` already IS the freshness report; every other answer
@@ -893,10 +893,10 @@ async function run(
 async function dispatch(
   ctx: Context,
   config: ResolvedConfig,
-  args: StructgraphToolArgs,
+  args: CodegraphToolArgs,
   exec: ToolExecution,
   root: string,
-): Promise<StructgraphQueryValue> {
+): Promise<CodegraphQueryValue> {
   const limit = bounded(args.limit, config.defaultLimit, config.maxLimit)
   const depth = bounded(args.depth, config.defaultDepth, config.maxDepth)
   const maxSourceFiles = bounded(args.max_source_files, Math.min(DEFAULT_SOURCE_FILES, config.maxSourceFiles), config.maxSourceFiles)
@@ -914,7 +914,7 @@ async function dispatch(
 
   switch (args.operation) {
     case 'search': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'search',
         projectRoot: root,
         query: required(args, 'query'),
@@ -932,7 +932,7 @@ async function dispatch(
       }
     }
     case 'node': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'node',
         projectRoot: root,
         symbol: required(args, 'symbol'),
@@ -957,7 +957,7 @@ async function dispatch(
     }
     case 'callers':
     case 'callees': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: args.operation,
         projectRoot: root,
         symbol: required(args, 'symbol'),
@@ -986,7 +986,7 @@ async function dispatch(
       }
     }
     case 'impact': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'impact',
         projectRoot: root,
         symbol: required(args, 'symbol'),
@@ -1018,7 +1018,7 @@ async function dispatch(
     }
     case 'changed': {
       const gitFiles = await readGitChangedPaths(ctx.get('subprocess'), root, signal)
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'changed',
         projectRoot: root,
         ...gitFiles === undefined ? {} : { files: gitFiles, source: 'git' as const },
@@ -1061,7 +1061,7 @@ async function dispatch(
       }
     }
     case 'tests': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'tests',
         projectRoot: root,
         symbol: required(args, 'symbol'),
@@ -1089,7 +1089,7 @@ async function dispatch(
     }
     case 'explain': {
       const explainLimit = bounded(args.limit, DEFAULT_EXPLAIN_LIMIT, config.maxLimit)
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'explain',
         projectRoot: root,
         symbol: required(args, 'symbol'),
@@ -1134,7 +1134,7 @@ async function dispatch(
     case 'trace': {
       const fromPath = args.from_path ?? args.path
       const toPath = args.to_path ?? args.path
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'trace',
         projectRoot: root,
         from: required(args, 'from'),
@@ -1169,7 +1169,7 @@ async function dispatch(
       }
     }
     case 'files': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'files',
         projectRoot: root,
         ...args.path === undefined ? {} : { path: args.path },
@@ -1201,7 +1201,7 @@ async function dispatch(
       }
     }
     case 'status': {
-      const available = await ctx.structgraph.available(root, signal)
+      const available = await ctx.codegraph.available(root, signal)
       // Read before branching, so the answer explains itself in both states: no index at all, and an
       // index whose newest refresh failed. The watcher's state is read here for the same reason — a
       // graph can be present and still never refresh, and that is exactly the case a caller cannot
@@ -1213,7 +1213,7 @@ async function dispatch(
       if (!available) {
         return { operation: 'status', project_path: root, indexed: false, ...lastFailure, ...watchState }
       }
-      const result = await ctx.structgraph.query({ operation: 'status', projectRoot: root }, signal)
+      const result = await ctx.codegraph.query({ operation: 'status', projectRoot: root }, signal)
       const engine = readIndexStatus(root)?.engine
       return {
         operation: 'status',
@@ -1240,7 +1240,7 @@ async function dispatch(
       }
     }
     case 'outline': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'outline',
         projectRoot: root,
         file: required(args, 'file'),
@@ -1258,20 +1258,20 @@ async function dispatch(
     case 'symbol_at': {
       const line = args.line
       if (line === undefined || !Number.isInteger(line) || line < 1) {
-        throw new StructgraphError(
-          'the structgraph "symbol_at" operation requires a positive integer "line"',
-          'STRUCTGRAPH_INVALID_REQUEST',
+        throw new CodegraphError(
+          'the codegraph "symbol_at" operation requires a positive integer "line"',
+          'CODEGRAPH_INVALID_REQUEST',
         )
       }
       const column = args.column
       if (column !== undefined && (!Number.isInteger(column) || column < 0)) {
-        throw new StructgraphError(
-          'the structgraph "symbol_at" operation requires a non-negative integer "column"',
-          'STRUCTGRAPH_INVALID_REQUEST',
+        throw new CodegraphError(
+          'the codegraph "symbol_at" operation requires a non-negative integer "column"',
+          'CODEGRAPH_INVALID_REQUEST',
         )
       }
       const file = required(args, 'file')
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'symbol_at',
         projectRoot: root,
         file,
@@ -1289,7 +1289,7 @@ async function dispatch(
       }
     }
     case 'unresolved': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'unresolved',
         projectRoot: root,
         ...args.path === undefined ? {} : { path: args.path },
@@ -1312,7 +1312,7 @@ async function dispatch(
       }
     }
     case 'overview': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'overview',
         projectRoot: root,
         ...args.include_tests === true ? { includeTests: true } : {},
@@ -1373,7 +1373,7 @@ async function dispatch(
       }
     }
     case 'mapping': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'mapping',
         projectRoot: root,
         ...args.symbol === undefined ? {} : { symbol: args.symbol },
@@ -1497,7 +1497,7 @@ async function dispatch(
       const requestFiles = diff.files
         .filter(file => inReviewPath(file.path, args.path))
         .map(file => ({ path: file.path, spans: file.spans.map(span => ({ start: span.start, end: span.end })) }))
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'review',
         projectRoot: root,
         files: requestFiles,
@@ -1561,7 +1561,7 @@ async function dispatch(
       }
     }
     case 'explore': {
-      const result = await ctx.structgraph.query({
+      const result = await ctx.codegraph.query({
         operation: 'search',
         projectRoot: root,
         query: required(args, 'query'),
@@ -1594,7 +1594,7 @@ async function dispatch(
     case 'context': {
       const task = required(args, 'task')
       const terms = taskTerms(task, config.maxContextTerms, config.contextSynonyms)
-      const searched = await Promise.all(terms.map(term => ctx.structgraph.query({
+      const searched = await Promise.all(terms.map(term => ctx.codegraph.query({
         operation: 'search',
         projectRoot: root,
         query: term,
@@ -1633,7 +1633,7 @@ async function dispatch(
     }
     /* v8 ignore next -- exhaustive over the parameter schema's closed operation enum; unreachable. */
     default:
-      return assertNever(args.operation, 'tool-structgraph operation')
+      return assertNever(args.operation, 'tool-codegraph operation')
   }
 }
 
@@ -1734,13 +1734,13 @@ function beginRebuild(root: string): () => void {
 async function withFreshness(
   ctx: Context,
   root: string,
-  value: StructgraphQueryValue,
+  value: CodegraphQueryValue,
   signal?: AbortSignal,
-): Promise<StructgraphQueryValue> {
+): Promise<CodegraphQueryValue> {
   let state: { indexedAt: number | null; staleFileCount: number; staleFileCountTruncated: boolean } | undefined
   try {
-    if (await ctx.structgraph.available(root, signal)) {
-      const result = await ctx.structgraph.query({ operation: 'status', projectRoot: root }, signal)
+    if (await ctx.codegraph.available(root, signal)) {
+      const result = await ctx.codegraph.query({ operation: 'status', projectRoot: root }, signal)
       state = {
         indexedAt: result.indexedAt,
         staleFileCount: result.staleFileCount,
@@ -1767,11 +1767,11 @@ async function withFreshness(
     rebuilding,
     live_rebuild: liveRebuild,
   }
-  return { ...value, freshness } as StructgraphQueryValue
+  return { ...value, freshness } as CodegraphQueryValue
 }
 
 /** How many distinct files a ranked result set spans. */
-function countFiles(nodes: readonly StructgraphNode[]): number {
+function countFiles(nodes: readonly CodegraphNode[]): number {
   return new Set(nodes.map(node => node.filePath)).size
 }
 
@@ -1798,7 +1798,7 @@ interface ReviewFallbackKnown {
 async function reviewFallback(
   ctx: Context,
   config: ResolvedConfig,
-  args: StructgraphToolArgs,
+  args: CodegraphToolArgs,
   root: string,
   projection: ProjectionLimits,
   depth: number,
@@ -1806,11 +1806,11 @@ async function reviewFallback(
   signal: AbortSignal | undefined,
   reason: ReviewFallbackReason,
   known: ReviewFallbackKnown | undefined,
-): Promise<StructgraphQueryValue> {
+): Promise<CodegraphQueryValue> {
   const gitFiles = known === undefined
     ? await readGitChangedPaths(ctx.get('subprocess'), root, signal)
     : known.paths
-  const result = await ctx.structgraph.query({
+  const result = await ctx.codegraph.query({
     operation: 'changed',
     projectRoot: root,
     ...gitFiles === undefined ? {} : { files: gitFiles, source: 'git' as const },
@@ -1932,14 +1932,14 @@ async function explored(
 async function relatedTo(
   ctx: Context,
   root: string,
-  ranked: readonly StructgraphNode[],
+  ranked: readonly CodegraphNode[],
   config: ResolvedConfig,
   maxSourceFiles: number,
   signal?: AbortSignal,
-): Promise<StructgraphRelation[]> {
+): Promise<CodegraphRelation[]> {
   const seeds = ranked.slice(0, maxSourceFiles)
   const batches = await Promise.all(seeds.flatMap(node => (['callers', 'callees'] as const).map(
-    async operation => (await ctx.structgraph.query({
+    async operation => (await ctx.codegraph.query({
       operation,
       projectRoot: root,
       symbol: node.qualifiedName,
@@ -1952,13 +1952,13 @@ async function relatedTo(
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
 function assertPositiveInteger(field: string, value: number): void {
   if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`tool-structgraph: ${field} must be a positive integer`)
+    throw new Error(`tool-codegraph: ${field} must be a positive integer`)
   }
 }
 
 /** Reject a timer value Node would clamp instead of scheduling as configured. */
 function assertTimer(field: string, value: number): void {
   if (!Number.isInteger(value) || value < 1 || value > MAX_TIMER_DELAY_MS) {
-    throw new Error(`tool-structgraph: ${field} must be a positive integer no greater than ${MAX_TIMER_DELAY_MS}`)
+    throw new Error(`tool-codegraph: ${field} must be a positive integer no greater than ${MAX_TIMER_DELAY_MS}`)
   }
 }

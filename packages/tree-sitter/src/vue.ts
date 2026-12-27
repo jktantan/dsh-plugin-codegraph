@@ -8,7 +8,7 @@
  * inside a closing tag; malformed markup is reported through `parseError` without throwing away
  * scripts that were already complete. Every position is converted back with the block's own
  * start line and column, so an inline single-line SFC maps columns too.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/vue
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/vue
  */
 
 import { extractFile } from './extract.ts'

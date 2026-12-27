@@ -5,11 +5,11 @@
  * Both walks are breadth-first and bounded by a visit budget, because a request's `depth`, `limit`,
  * and `maxPaths` bound the ANSWER while the graph decides the WORK — an unbounded walk on a large
  * monorepo would run long before it had anything to truncate.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/traverse
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/traverse
  */
 
 import type { DatabaseSync } from 'node:sqlite'
-import type { StructgraphNodeId } from '@jktantan/dsh-plugin-structgraph-service'
+import type { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
 import { toEdge } from './rows.ts'
 
 /**
@@ -49,11 +49,11 @@ const TRACE_EDGE_KINDS = [
 /** One traversal step: the node reached and the edge that reached it. */
 export interface Step {
   /** The node this step reaches. */
-  readonly node: StructgraphNodeId
+  readonly node: CodegraphNodeId
   /** The edge traversed, as its endpoint ids, kind, and site. */
   readonly edge: {
-    readonly source: StructgraphNodeId
-    readonly target: StructgraphNodeId
+    readonly source: CodegraphNodeId
+    readonly target: CodegraphNodeId
     readonly kind: string
     readonly line?: number
     readonly column?: number
@@ -65,7 +65,7 @@ export interface Step {
 /** One node reached by {@link walkImpact}, with how far, by what relationship, and the route taken. */
 export interface ImpactHit {
   /** The affected node. */
-  readonly node: StructgraphNodeId
+  readonly node: CodegraphNodeId
   /** Hops from the origin; `1` is a direct dependent. */
   readonly distance: number
   /** The relationship kind on the shortest walk that reached it. */
@@ -85,15 +85,15 @@ export interface ImpactHit {
  * The reverse-reachability walk as `impact` receives it. Injected rather than called directly so the
  * traversal budget stays with the plugin that configures it.
  */
-export type ImpactWalk = (origin: StructgraphNodeId, depth: number, budget?: number) => {
+export type ImpactWalk = (origin: CodegraphNodeId, depth: number, budget?: number) => {
   hits: ImpactHit[]
   exhausted: boolean
 }
 
 /** The shortest-path sweep as `trace` receives it, injected for the same reason. */
 export type TraceWalk = (
-  from: StructgraphNodeId,
-  to: StructgraphNodeId,
+  from: CodegraphNodeId,
+  to: CodegraphNodeId,
   maxDepth: number,
   maxPaths: number,
 ) => Step[][]
@@ -107,7 +107,7 @@ export type TraceWalk = (
  * @param node - the node whose arrivals are wanted.
  * @returns the node's arrival list, owned by the map.
  */
-function arrivalsAt(arrivals: Map<string, Step[]>, node: StructgraphNodeId): Step[] {
+function arrivalsAt(arrivals: Map<string, Step[]>, node: CodegraphNodeId): Step[] {
   const existing = arrivals.get(node)
   if (existing !== undefined) return existing
   const created: Step[] = []
@@ -130,7 +130,7 @@ function placeholders(count: number): string {
  */
 function neighbours(
   db: DatabaseSync,
-  ids: readonly StructgraphNodeId[],
+  ids: readonly CodegraphNodeId[],
   kinds: readonly string[],
   reverse: boolean,
 ): Step[] {
@@ -165,7 +165,7 @@ function neighbours(
  */
 export function walkImpact(
   db: DatabaseSync,
-  origin: StructgraphNodeId,
+  origin: CodegraphNodeId,
   depth: number,
   budget: number,
 ): { hits: ImpactHit[]; exhausted: boolean } {
@@ -173,9 +173,9 @@ export function walkImpact(
   const hits: ImpactHit[] = []
   /** The route that first reached each visited node; the origin's is empty. */
   const routes = new Map<string, Step[]>([[origin, []]])
-  let frontier: StructgraphNodeId[] = [origin]
+  let frontier: CodegraphNodeId[] = [origin]
   for (let distance = 1; distance <= depth && frontier.length > 0; distance += 1) {
-    const next: StructgraphNodeId[] = []
+    const next: CodegraphNodeId[] = []
     for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true)) {
       if (seen.has(step.node)) continue
       seen.add(step.node)
@@ -211,8 +211,8 @@ export function walkImpact(
  */
 export function walkTrace(
   db: DatabaseSync,
-  from: StructgraphNodeId,
-  to: StructgraphNodeId,
+  from: CodegraphNodeId,
+  to: CodegraphNodeId,
   maxDepth: number,
   maxPaths: number,
   budget: number,
@@ -221,10 +221,10 @@ export function walkTrace(
   /** For every discovered node, the steps that reached it at its own shortest depth. */
   const arrivals = new Map<string, Step[]>()
   const depthOf = new Map<string, number>([[from, 0]])
-  let frontier: StructgraphNodeId[] = [from]
+  let frontier: CodegraphNodeId[] = [from]
   let found = false
   for (let distance = 1; distance <= maxDepth && frontier.length > 0 && !found; distance += 1) {
-    const next: StructgraphNodeId[] = []
+    const next: CodegraphNodeId[] = []
     for (const step of neighbours(db, frontier, TRACE_EDGE_KINDS, false)) {
       const known = depthOf.get(step.node)
       if (known !== undefined && known < distance) continue
@@ -251,8 +251,8 @@ export function walkTrace(
  */
 function enumeratePaths(
   arrivals: Map<string, Step[]>,
-  from: StructgraphNodeId,
-  to: StructgraphNodeId,
+  from: CodegraphNodeId,
+  to: CodegraphNodeId,
   maxPaths: number,
 ): Step[][] {
   const paths: Step[][] = []
@@ -260,7 +260,7 @@ function enumeratePaths(
   // would otherwise enumerate as several paths that render identically. A path is identified by the
   // nodes it visits, so the first edge found for each route is the one reported.
   const routes = new Set<string>()
-  const expand = (node: StructgraphNodeId, tail: Step[]): void => {
+  const expand = (node: CodegraphNodeId, tail: Step[]): void => {
     if (paths.length >= maxPaths) return
     if (node === from) {
       const route = tail.map(step => step.node).join(' ')

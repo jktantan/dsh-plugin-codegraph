@@ -1,35 +1,35 @@
 /**
- * Service Definition for the code-graph capability seam (`ctx.structgraph`): a graph-store provider
+ * Service Definition for the code-graph capability seam (`ctx.codegraph`): a graph-store provider
  * registry and per-query, order-independent selection over the normalized graph queries —
  * search, node, callers, callees, impact, trace, outline, symbol_at, unresolved, changed, tests,
  * overview, files, and status — plus a separate graph-indexer
  * provider registry that builds or refreshes a graph on explicit request.
  *
  * A store reserves a branded id at registration and declares which project roots it can serve
- * through {@link StructgraphStoreProvider.indexes}. Selection asks every registered store per query
+ * through {@link CodegraphStoreProvider.indexes}. Selection asks every registered store per query
  * and requires exactly one claimant, so registration and hot-reload order never change routing;
  * zero claimants and several claimants are both loud failures rather than a silent pick. The seam
  * carries no source text and performs no filesystem access: retrieving a declaration's code composes
  * a graph query with a `ctx.fs` read in the consumer, which is the only role that can reach a remote
  * workspace's files.
  *
- * An indexer follows the same one-claimant reservation rule, but {@link StructgraphService.index} is
- * never called from {@link StructgraphService.query}: indexing is a caller-initiated, potentially
+ * An indexer follows the same one-claimant reservation rule, but {@link CodegraphService.index} is
+ * never called from {@link CodegraphService.query}: indexing is a caller-initiated, potentially
  * multi-minute operation, and `query` stays read-only so a store never hides a build behind a call the
  * model expects to return quickly.
- * @module @jktantan/dsh-plugin-structgraph-service
+ * @module @jktantan/dsh-plugin-codegraph-service
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { StructgraphIndexerId, StructgraphStoreId } from './brand.ts'
+import type { CodegraphIndexerId, CodegraphStoreId } from './brand.ts'
 import type {
-  StructgraphIndexer,
-  StructgraphIndexReport,
-  StructgraphRequest,
-  StructgraphResultFor,
-  StructgraphService,
-  StructgraphStoreProvider,
+  CodegraphIndexer,
+  CodegraphIndexReport,
+  CodegraphRequest,
+  CodegraphResultFor,
+  CodegraphService,
+  CodegraphStoreProvider,
 } from './types.ts'
 
 export { assertNever } from './assert.ts'
@@ -50,90 +50,90 @@ export {
 export type { GraphLayout, GraphPaths } from './layout.ts'
 export { INDEX_FAILURE_RELATIVE_PATH, INDEX_STATUS_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from './status.ts'
 export type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from './status.ts'
-export { StructgraphIndexerId, StructgraphNodeId, StructgraphStoreId } from './brand.ts'
+export { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from './brand.ts'
 export type {
   SqlDialect,
-  StructgraphCalleesRequest,
-  StructgraphCallersRequest,
-  StructgraphChangedFile,
-  StructgraphChangedRequest,
-  StructgraphReviewFile,
-  StructgraphReviewRequest,
-  StructgraphReviewResult,
-  StructgraphReviewSpan,
-  StructgraphReviewFileResult,
-  StructgraphChangedResult,
-  StructgraphEdge,
-  StructgraphExplainRequest,
-  StructgraphExplainResult,
-  StructgraphMappingRequest,
-  StructgraphMappingResult,
-  StructgraphMappingGap,
-  StructgraphTableMapping,
-  StructgraphColumnMapping,
-  StructgraphColumnFieldMapping,
-  StructgraphTableEntityMapping,
-  StructgraphFile,
-  StructgraphFileIssue,
-  StructgraphFileIssueReason,
-  StructgraphFilesRequest,
-  StructgraphFilesResult,
-  StructgraphImpactEntry,
-  StructgraphImpactRequest,
-  StructgraphImpactResult,
-  StructgraphImpactSite,
-  StructgraphIndexer,
-  StructgraphIndexReport,
-  StructgraphNode,
-  StructgraphNodeRequest,
-  StructgraphNodeResult,
-  StructgraphOperation,
-  StructgraphOutlineRequest,
-  StructgraphOutlineResult,
-  StructgraphOverviewHub,
-  StructgraphOverviewModule,
-  StructgraphOverviewRequest,
-  StructgraphOverviewResult,
-  StructgraphOverviewTests,
-  StructgraphRelation,
-  StructgraphRelationsResult,
-  StructgraphRequest,
-  StructgraphRequestBase,
-  StructgraphRisk,
-  StructgraphResult,
-  StructgraphResultFor,
-  StructgraphSearchRequest,
-  StructgraphSearchResult,
-  StructgraphService,
-  StructgraphStatusRequest,
-  StructgraphStatusResult,
-  StructgraphStoreProvider,
-  StructgraphSymbolAtRequest,
-  StructgraphSymbolAtResult,
-  StructgraphSymbolScope,
-  StructgraphTestsRequest,
-  StructgraphTestsResult,
-  StructgraphTraceHop,
-  StructgraphTraceRequest,
-  StructgraphTraceResult,
-  StructgraphUnresolvedRequest,
-  StructgraphUnresolvedResult,
-  StructgraphUnresolvedSite,
+  CodegraphCalleesRequest,
+  CodegraphCallersRequest,
+  CodegraphChangedFile,
+  CodegraphChangedRequest,
+  CodegraphReviewFile,
+  CodegraphReviewRequest,
+  CodegraphReviewResult,
+  CodegraphReviewSpan,
+  CodegraphReviewFileResult,
+  CodegraphChangedResult,
+  CodegraphEdge,
+  CodegraphExplainRequest,
+  CodegraphExplainResult,
+  CodegraphMappingRequest,
+  CodegraphMappingResult,
+  CodegraphMappingGap,
+  CodegraphTableMapping,
+  CodegraphColumnMapping,
+  CodegraphColumnFieldMapping,
+  CodegraphTableEntityMapping,
+  CodegraphFile,
+  CodegraphFileIssue,
+  CodegraphFileIssueReason,
+  CodegraphFilesRequest,
+  CodegraphFilesResult,
+  CodegraphImpactEntry,
+  CodegraphImpactRequest,
+  CodegraphImpactResult,
+  CodegraphImpactSite,
+  CodegraphIndexer,
+  CodegraphIndexReport,
+  CodegraphNode,
+  CodegraphNodeRequest,
+  CodegraphNodeResult,
+  CodegraphOperation,
+  CodegraphOutlineRequest,
+  CodegraphOutlineResult,
+  CodegraphOverviewHub,
+  CodegraphOverviewModule,
+  CodegraphOverviewRequest,
+  CodegraphOverviewResult,
+  CodegraphOverviewTests,
+  CodegraphRelation,
+  CodegraphRelationsResult,
+  CodegraphRequest,
+  CodegraphRequestBase,
+  CodegraphRisk,
+  CodegraphResult,
+  CodegraphResultFor,
+  CodegraphSearchRequest,
+  CodegraphSearchResult,
+  CodegraphService,
+  CodegraphStatusRequest,
+  CodegraphStatusResult,
+  CodegraphStoreProvider,
+  CodegraphSymbolAtRequest,
+  CodegraphSymbolAtResult,
+  CodegraphSymbolScope,
+  CodegraphTestsRequest,
+  CodegraphTestsResult,
+  CodegraphTraceHop,
+  CodegraphTraceRequest,
+  CodegraphTraceResult,
+  CodegraphUnresolvedRequest,
+  CodegraphUnresolvedResult,
+  CodegraphUnresolvedSite,
 } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    structgraph: StructgraphService
+    codegraph: CodegraphService
   }
 }
 
 /**
  * Structured code-graph failure. Extends {@link HarnessError} with a stable `code`
- * (`STRUCTGRAPH_INVALID_PROVIDER`, `STRUCTGRAPH_CONFLICT`, `STRUCTGRAPH_UNAVAILABLE`,
- * `STRUCTGRAPH_UNSUPPORTED_FORMAT`, `STRUCTGRAPH_MALFORMED_INDEX`, `STRUCTGRAPH_DISPOSED`,
- * `STRUCTGRAPH_NO_INDEXER`, …) that callers route on instead of parsing `message`.
+ * (`CODEGRAPH_INVALID_PROVIDER`, `CODEGRAPH_CONFLICT`, `CODEGRAPH_UNAVAILABLE`,
+ * `CODEGRAPH_UNSUPPORTED_FORMAT`, `CODEGRAPH_MALFORMED_INDEX`, `CODEGRAPH_DISPOSED`,
+ * `CODEGRAPH_NO_INDEXER`, …) that callers route on instead of parsing `message`.
  */
-export class StructgraphError extends HarnessError {}
+export class CodegraphError extends HarnessError {}
 
 /**
  * The declaration categories the on-disk graph format defines. A store may return a kind absent from
@@ -227,52 +227,52 @@ export const LANGUAGES = [
 ] as const
 
 /**
- * `ctx.structgraph`. Holds the store reservations; selection reads them per query so a store that
+ * `ctx.codegraph`. Holds the store reservations; selection reads them per query so a store that
  * unloads mid-session stops serving without leaving a stale route behind.
  */
-export class Structgraph extends Service implements StructgraphService {
-  private readonly stores = new Map<StructgraphStoreId, StructgraphStoreProvider>()
-  private readonly indexers = new Map<StructgraphIndexerId, StructgraphIndexer>()
+export class Codegraph extends Service implements CodegraphService {
+  private readonly stores = new Map<CodegraphStoreId, CodegraphStoreProvider>()
+  private readonly indexers = new Map<CodegraphIndexerId, CodegraphIndexer>()
 
   constructor(ctx: Context) {
-    super(ctx, 'structgraph')
+    super(ctx, 'codegraph')
   }
 
-  registerStore(provider: StructgraphStoreProvider): () => void {
+  registerStore(provider: CodegraphStoreProvider): () => void {
     const id = provider.id
     if (id.trim() === '') {
-      throw new StructgraphError('a code-graph store id must be a non-empty string', 'STRUCTGRAPH_INVALID_PROVIDER')
+      throw new CodegraphError('a code-graph store id must be a non-empty string', 'CODEGRAPH_INVALID_PROVIDER')
     }
     if (this.stores.has(id)) {
-      throw new StructgraphError(`a code-graph store with id "${id}" is already registered`, 'STRUCTGRAPH_CONFLICT')
+      throw new CodegraphError(`a code-graph store with id "${id}" is already registered`, 'CODEGRAPH_CONFLICT')
     }
 
-    const dispose = this.ctx.effect(function* (this: Structgraph) {
+    const dispose = this.ctx.effect(function* (this: Codegraph) {
       this.stores.set(id, provider)
       yield () => {
         this.stores.delete(id)
       }
-    }.bind(this), 'structgraph.registerStore()')
+    }.bind(this), 'codegraph.registerStore()')
     // ctx.effect's disposer returns Promise<void>; our disposer API is synchronous
     // fire-and-forget — discard the (always-resolved) promise.
     return () => void dispose()
   }
 
-  registerIndexer(provider: StructgraphIndexer): () => void {
+  registerIndexer(provider: CodegraphIndexer): () => void {
     const id = provider.id
     if (id.trim() === '') {
-      throw new StructgraphError('a code-graph indexer id must be a non-empty string', 'STRUCTGRAPH_INVALID_PROVIDER')
+      throw new CodegraphError('a code-graph indexer id must be a non-empty string', 'CODEGRAPH_INVALID_PROVIDER')
     }
     if (this.indexers.has(id)) {
-      throw new StructgraphError(`a code-graph indexer with id "${id}" is already registered`, 'STRUCTGRAPH_CONFLICT')
+      throw new CodegraphError(`a code-graph indexer with id "${id}" is already registered`, 'CODEGRAPH_CONFLICT')
     }
 
-    const dispose = this.ctx.effect(function* (this: Structgraph) {
+    const dispose = this.ctx.effect(function* (this: Codegraph) {
       this.indexers.set(id, provider)
       yield () => {
         this.indexers.delete(id)
       }
-    }.bind(this), 'structgraph.registerIndexer()')
+    }.bind(this), 'codegraph.registerIndexer()')
     return () => void dispose()
   }
 
@@ -282,12 +282,12 @@ export class Structgraph extends Service implements StructgraphService {
     return claims.some(Boolean)
   }
 
-  async index(projectRoot: string, signal?: AbortSignal): Promise<StructgraphIndexReport> {
+  async index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport> {
     const indexer = await this.selectIndexer(projectRoot, signal)
     return indexer.index(projectRoot, signal)
   }
 
-  async query<R extends StructgraphRequest>(request: R, signal?: AbortSignal): Promise<StructgraphResultFor<R>> {
+  async query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>> {
     return (await this.select(request.projectRoot, signal)).query(request, signal)
   }
 
@@ -298,17 +298,17 @@ export class Structgraph extends Service implements StructgraphService {
    * @param signal - aborts the availability checks.
    * @returns the single claiming store.
    */
-  private async select(projectRoot: string, signal?: AbortSignal): Promise<StructgraphStoreProvider> {
+  private async select(projectRoot: string, signal?: AbortSignal): Promise<CodegraphStoreProvider> {
     const candidates = [...this.stores.values()]
     const claims = await Promise.all(candidates.map(store => store.indexes(projectRoot, signal)))
     const claimants = candidates.filter((_, index) => claims[index])
     const [only, rival] = claimants
     if (only === undefined) {
-      throw new StructgraphError(`no code-graph store indexes "${projectRoot}"`, 'STRUCTGRAPH_UNAVAILABLE')
+      throw new CodegraphError(`no code-graph store indexes "${projectRoot}"`, 'CODEGRAPH_UNAVAILABLE')
     }
     if (rival !== undefined) {
       const ids = claimants.map(store => store.id).join(', ')
-      throw new StructgraphError(`several code-graph stores index "${projectRoot}": ${ids}`, 'STRUCTGRAPH_CONFLICT')
+      throw new CodegraphError(`several code-graph stores index "${projectRoot}": ${ids}`, 'CODEGRAPH_CONFLICT')
     }
     return only
   }
@@ -320,20 +320,20 @@ export class Structgraph extends Service implements StructgraphService {
    * @param signal - aborts the availability checks.
    * @returns the single claiming indexer.
    */
-  private async selectIndexer(projectRoot: string, signal?: AbortSignal): Promise<StructgraphIndexer> {
+  private async selectIndexer(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexer> {
     const candidates = [...this.indexers.values()]
     const claims = await Promise.all(candidates.map(indexer => indexer.canIndex(projectRoot, signal)))
     const claimants = candidates.filter((_, index) => claims[index])
     const [only, rival] = claimants
     if (only === undefined) {
-      throw new StructgraphError(`no code-graph indexer can index "${projectRoot}"`, 'STRUCTGRAPH_NO_INDEXER')
+      throw new CodegraphError(`no code-graph indexer can index "${projectRoot}"`, 'CODEGRAPH_NO_INDEXER')
     }
     if (rival !== undefined) {
       const ids = claimants.map(indexer => indexer.id).join(', ')
-      throw new StructgraphError(`several code-graph indexers can index "${projectRoot}": ${ids}`, 'STRUCTGRAPH_CONFLICT')
+      throw new CodegraphError(`several code-graph indexers can index "${projectRoot}": ${ids}`, 'CODEGRAPH_CONFLICT')
     }
     return only
   }
 }
 
-export default Structgraph
+export default Codegraph

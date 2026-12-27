@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Structgraph Service",
-    "description": "Defines the ctx.structgraph capability seam and routes each structural query to exactly one store and indexer provider."
+    "title": "Codegraph Service",
+    "description": "Defines the ctx.codegraph capability seam and routes each structural query to exactly one store and indexer provider."
   }
 }

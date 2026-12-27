@@ -1,11 +1,11 @@
 [package]
-name = "dsh-plugin-structgraph-indexer"
+name = "dsh-plugin-codegraph-indexer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 publish = false
 license = "MIT"
-description = "Native tree-sitter extraction engine for @jktantan/dsh-plugin-structgraph (TypeScript/TSX/JavaScript/JSX and Java)"
+description = "Native tree-sitter extraction engine for @jktantan/dsh-plugin-codegraph (TypeScript/TSX/JavaScript/JSX and Java)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

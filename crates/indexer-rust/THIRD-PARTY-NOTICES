@@ -1,13 +1,13 @@
 THIRD-PARTY NOTICES
 =====================
 
-@jktantan/dsh-plugin-structgraph native indexer
+@jktantan/dsh-plugin-codegraph native indexer
 -------------------------------------
 
 This file lists the third-party software used by or distributed with the compiled native
-Node.js addon (structgraph-indexer.<target>.node) shipped in this npm package. The same file is
+Node.js addon (codegraph-indexer.<target>.node) shipped in this npm package. The same file is
 kept at crates/indexer-rust/THIRD-PARTY-NOTICES and shipped in each of the five platform
-packages; the workspace's own crate, @jktantan/dsh-plugin-structgraph-indexer, is not third-party
+packages; the workspace's own crate, @jktantan/dsh-plugin-codegraph-indexer, is not third-party
 and is covered by the LICENSE file shipped alongside this notice.
 
 How this inventory was compiled and checked (audited 2026-12-22)

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Structgraph from '@jktantan/dsh-plugin-structgraph-service'
-import * as StructgraphTreeSitter from '../src/index.ts'
+import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphTreeSitter from '../src/index.ts'
 import { writeProject } from './fixture.ts'
 
 const ORDER_ENTITY = [
@@ -112,15 +112,15 @@ async function indexedProject() {
     'src/main/resources/mapper/OrderMapper.xml': MAPPER_XML,
   })
   const ctx = new Context()
-  await ctx.plugin(Structgraph)
+  await ctx.plugin(Codegraph)
   await ctx.plugin(LocalFileSystem, {})
-  await ctx.plugin(StructgraphTreeSitter, {
+  await ctx.plugin(CodegraphTreeSitter, {
     watch: false,
     sqlDatabases: [{ database: 'mysql', dialect: 'mysql', include: ['**'] }],
   })
-  const report = await ctx.structgraph.index(root)
-  const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-  await ctx.plugin(StructgraphSqlite)
+  const report = await ctx.codegraph.index(root)
+  const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+  await ctx.plugin(CodegraphSqlite)
   return { root, ctx, report }
 }
 
@@ -129,7 +129,7 @@ describe('MyBatis data graph end-to-end', () => {
     const { root, ctx, report } = await indexedProject()
     // Four Java files are parsed as code; the .sql and mapper .xml are auxiliary data sources.
     expect(report.filesIndexed).toBe(4)
-    const mapping = await ctx.structgraph.query({ operation: 'mapping', projectRoot: root, limit: 20 })
+    const mapping = await ctx.codegraph.query({ operation: 'mapping', projectRoot: root, limit: 20 })
     expect(mapping.totalTables).toBe(1)
     expect(mapping.truncated).toBe(false)
     expect(mapping.tables).toHaveLength(1)
@@ -162,15 +162,15 @@ describe('MyBatis data graph end-to-end', () => {
       expect.objectContaining({ kind: 'wrapper_raw_sql', symbol: 'OrderService.raw' }),
     ]))
     // Narrowing by a table or a column keeps the same table report.
-    const filtered = await ctx.structgraph.query({ operation: 'mapping', projectRoot: root, symbol: 'order_status', limit: 20 })
+    const filtered = await ctx.codegraph.query({ operation: 'mapping', projectRoot: root, symbol: 'order_status', limit: 20 })
     expect(filtered.tables.map(item => item.table)).toEqual(['t_order'])
-    const limited = await ctx.structgraph.query({ operation: 'mapping', projectRoot: root, limit: 0 })
+    const limited = await ctx.codegraph.query({ operation: 'mapping', projectRoot: root, limit: 0 })
     expect(limited).toMatchObject({ totalTables: 1, truncated: true, tables: [] })
   })
 
   it('answers column impact with XML, annotation and Wrapper statements plus mapper and service callers', async () => {
     const { root, ctx } = await indexedProject()
-    const impact = await ctx.structgraph.query({ operation: 'impact', projectRoot: root, symbol: 'order_status', depth: 8, limit: 300 })
+    const impact = await ctx.codegraph.query({ operation: 'impact', projectRoot: root, symbol: 'order_status', depth: 8, limit: 300 })
     expect(impact.subject).toMatchObject({ kind: 'column', name: 'order_status' })
     expect(impact.ambiguous).toBe(false)
     const reached = impact.entries.map(entry => `${entry.node.kind}:${entry.node.name}`)
@@ -198,7 +198,7 @@ describe('MyBatis data graph end-to-end', () => {
 
   it('maps entity fields back to columns bidirectionally', async () => {
     const { root, ctx } = await indexedProject()
-    const report = await ctx.structgraph.query({ operation: 'mapping', projectRoot: root, symbol: 'Order', limit: 20 })
+    const report = await ctx.codegraph.query({ operation: 'mapping', projectRoot: root, symbol: 'Order', limit: 20 })
     expect(report.tables).toHaveLength(1)
     const status = report.tables[0]!.columns.find(column => column.column === 'order_status')!
     expect(status.fields).toEqual(expect.arrayContaining([

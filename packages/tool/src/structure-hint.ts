@@ -6,8 +6,8 @@
  *
  * - **First code tool action, not user wording.** Grepping, reading, or editing is the concrete
  *   signal that a coding task is underway; injected context and keyword tables are not needed.
- * - **Separate query and index state.** Calling structgraph_index builds or refreshes the graph; it
- *   is not a structgraph query and must not silence the reminder to look at the graph.
+ * - **Separate query and index state.** Calling codegraph_index builds or refreshes the graph; it
+ *   is not a codegraph query and must not silence the reminder to look at the graph.
  * - **One reminder per stage, at most one per model request.** The exploration stage points at
  *   search/explain, the edit stage at callers/impact, and the refresh stage at re-indexing and then
  *   re-querying affected symbols. A new genuine user prompt resets the stages, including prompts from
@@ -23,7 +23,7 @@
  * the first edit therefore reaches the next model request, after that edit completed; if the model
  * explored first, the exploration reminder is already there before the edit. The edit reminder says
  * so explicitly and asks the model to check impact before further edits and refresh afterwards.
- * @module @jktantan/dsh-plugin-structgraph-tool/structure-hint
+ * @module @jktantan/dsh-plugin-codegraph-tool/structure-hint
  */
 
 import { randomUUID } from 'node:crypto'
@@ -31,7 +31,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { agentIdOf } from './status-hint.ts'
 
 /** Source kind on every reminder, so later steps and tests can tell them from typed user input. */
-export const STRUCTURE_HINT_SOURCE_KIND = 'structgraph-hint'
+export const STRUCTURE_HINT_SOURCE_KIND = 'codegraph-hint'
 
 /** The three nudges a task can receive, in the order they become relevant. */
 export type StructureHintStage = 'explore' | 'edit' | 'refresh'
@@ -145,37 +145,37 @@ export interface StructureHintMessage {
 
 /** Stage 1: which graph operations answer an exploration question, and the text-search fallback. */
 export const STRUCTURE_HINT_TEXT =
-  '[代码图谱提醒] 开始查代码前，先用 structgraph 查已有索引，而不是只靠 grep/read：'
+  '[代码图谱提醒] 开始查代码前，先用 codegraph 查已有索引，而不是只靠 grep/read：'
   + 'search/node 找声明与调用方，outline/symbol_at 定位文件某处，explain 看紧凑符号说明，trace 看调用链；'
   + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
-  + '工作区还没建索引时先调 structgraph_index；建索引不等于查询，之后仍要用 structgraph 查询。'
+  + '工作区还没建索引时先调 codegraph_index；建索引不等于查询，之后仍要用 codegraph 查询。'
   + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
 
 /** Stage 2: what to check before changing code, including what to do if the edit already happened. */
 export const STRUCTURE_EDIT_HINT_TEXT =
-  '[代码图谱提醒] 修改代码前先用 structgraph 看清调用方和影响面：'
+  '[代码图谱提醒] 修改代码前先用 codegraph 看清调用方和影响面：'
   + 'impact 看改动会到达哪些调用点与路径，callers/callees 看直接上下游，tests 看可达测试；'
   + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
   + '如果刚才已经改过文件而此前还没查过图谱，先补查影响面再继续修改；'
-  + '改完后先调 structgraph_index 刷新索引并重新查询受影响符号。'
+  + '改完后先调 codegraph_index 刷新索引并重新查询受影响符号。'
   + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
 
 /** Stage 3: refresh the graph after an edit, then re-query; an index alone is not a query. */
 export const STRUCTURE_REFRESH_HINT_TEXT =
-  '[代码图谱提醒] 文件已改动。查询前先调 structgraph_index 刷新索引，再重新查询受影响符号的调用方、影响面和测试；'
-  + '建索引不等于查询，刷新后仍要重新调用 structgraph。'
+  '[代码图谱提醒] 文件已改动。查询前先调 codegraph_index 刷新索引，再重新查询受影响符号的调用方、影响面和测试；'
+  + '建索引不等于查询，刷新后仍要重新调用 codegraph。'
   + '若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
   + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
 
 const HINT_COPY: Record<StructureHintStage, { readonly text: string; readonly summary: string }> = {
-  explore: { text: STRUCTURE_HINT_TEXT, summary: 'structgraph: 查代码前先查询代码图谱' },
-  edit: { text: STRUCTURE_EDIT_HINT_TEXT, summary: 'structgraph: 修改前先查调用方和影响面' },
-  refresh: { text: STRUCTURE_REFRESH_HINT_TEXT, summary: 'structgraph: 修改后刷新索引并重新查询' },
+  explore: { text: STRUCTURE_HINT_TEXT, summary: 'codegraph: 查代码前先查询代码图谱' },
+  edit: { text: STRUCTURE_EDIT_HINT_TEXT, summary: 'codegraph: 修改前先查调用方和影响面' },
+  refresh: { text: STRUCTURE_REFRESH_HINT_TEXT, summary: 'codegraph: 修改后刷新索引并重新查询' },
 }
 
 /** What one agent has done in its current user task. */
 export interface StructureHintAgentState {
-  /** A structgraph query ran; structgraph_index does not set this. */
+  /** A codegraph query ran; codegraph_index does not set this. */
   hasQueried: boolean
   /** An exploration/edit/index action ran; the initial reminder waits for this signal. */
   sawCodeTool: boolean
@@ -183,9 +183,9 @@ export interface StructureHintAgentState {
   hasEdited: boolean
   /** Whether a graph query had already happened when the first edit completed. */
   hadQueryBeforeFirstEdit: boolean
-  /** structgraph_index ran after the current edit. */
+  /** codegraph_index ran after the current edit. */
   hasIndexedSinceEdit: boolean
-  /** A structgraph query ran after the index refreshed the current edit. */
+  /** A codegraph query ran after the index refreshed the current edit. */
   hasQueriedSinceIndex: boolean
   /** Stages already delivered in this task; each is delivered at most once. */
   readonly hinted: Set<StructureHintStage>
@@ -280,7 +280,7 @@ export function noteStructureToolCompleted(state: StructureHintState, context: u
 }
 
 /**
- * Record a structgraph query. This is the only function that turns hasQueried on; a successful
+ * Record a codegraph query. This is the only function that turns hasQueried on; a successful
  * query after an edit and its re-index also completes the post-edit refresh.
  * @param state - the per-registration bookkeeping.
  * @param context - the tool execution carrying the agent id.
@@ -292,8 +292,8 @@ export function noteStructureQueryUse(state: StructureHintState, context: unknow
 }
 
 /**
- * Record a structgraph_index run. It builds state but never sets hasQueried; after an edit it starts
- * a new refresh cycle that requires a subsequent structgraph query to complete.
+ * Record a codegraph_index run. It builds state but never sets hasQueried; after an edit it starts
+ * a new refresh cycle that requires a subsequent codegraph query to complete.
  * @param state - the per-registration bookkeeping.
  * @param context - the tool execution carrying the agent id.
  */
@@ -371,11 +371,11 @@ export function noteStructureIndexJobSettled(
 export function observeStructureToolResult(state: StructureHintState, context: unknown, result: unknown): void {
   if (!isRecord(context) || !isRecord(result)) return
   const succeeded = result.isError === false
-  if (context.name === 'structgraph') {
+  if (context.name === 'codegraph') {
     if (succeeded) noteStructureQueryUse(state, context)
     return
   }
-  if (context.name === 'structgraph_index') {
+  if (context.name === 'codegraph_index') {
     const tracked = state.trackedIndexCalls.get(context)
     if (!succeeded) {
       if (tracked !== undefined) state.trackedIndexCalls.delete(context)

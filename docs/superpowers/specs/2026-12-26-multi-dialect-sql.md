@@ -72,11 +72,11 @@ defaultDatabase?: string           // 默认 'default'，同样的命名规则
 
 ### 5.3 查询与报告
 
-- `StructgraphMappingRequest` 新增可选 `database?: string`：只返回该库组的表、问题与 gaps；不传时按 `(database, table, id)` 排序返回全部库组。
-- `StructgraphTableMapping` 新增 `database: string`；`StructgraphMappingGap`（问题与提取 gap）新增可选 `database?: string`、`dialect?: SqlDialect`。`StructgraphMappingResult` 回显规范化后的 `database`（未传则省略）。
+- `CodegraphMappingRequest` 新增可选 `database?: string`：只返回该库组的表、问题与 gaps；不传时按 `(database, table, id)` 排序返回全部库组。
+- `CodegraphTableMapping` 新增 `database: string`；`CodegraphMappingGap`（问题与提取 gap）新增可选 `database?: string`、`dialect?: SqlDialect`。`CodegraphMappingResult` 回显规范化后的 `database`（未传则省略）。
 - `mapping` 的 `symbol` 匹配逻辑保持（表名/列名/实体名/id）；同名 symbol 命中多个库时全部列出，由 `database` 过滤区分。`mapping` 输出的 `tableId`/`columnId` 使用带库组的新 id。
 - `mapping` 的 `issues` 按库组独立计算（每个库只比较本库 DDL 列与映射字段），不得把 A 库列与 B 库列混合。
-- `StructgraphMappingRequest` 的工具 schema（`packages/tool/src/schema.ts`）、render、store 读取路径同步支持 `database`；README 中英同步。
+- `CodegraphMappingRequest` 的工具 schema（`packages/tool/src/schema.ts`）、render、store 读取路径同步支持 `database`；README 中英同步。
 - `data_gaps` 表新增可空 `database TEXT`、`dialect TEXT` 列；写入端写入，读取端对旧图缺列时容忍（返回不含这些字段）。表/列节点不需要 schema 变更（库组从 id 可解析）。
 
 ## 6. 方言适配架构与通用层

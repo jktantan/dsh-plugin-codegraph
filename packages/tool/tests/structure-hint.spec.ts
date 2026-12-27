@@ -189,10 +189,10 @@ function startedIndexResult(root: string, jobId: string): unknown {
   return { operation: 'index', project_path: root, status: 'started', job_id: jobId }
 }
 
-function successfulGraphResult(name: 'structgraph' | 'structgraph_index', value: unknown): { callId: string; value: unknown } {
+function successfulGraphResult(name: 'codegraph' | 'codegraph_index', value: unknown): { callId: string; value: unknown } {
   return {
-    callId: name === 'structgraph_index' ? 'call-background-index' : 'call-query',
-    value: name === 'structgraph_index'
+    callId: name === 'codegraph_index' ? 'call-background-index' : 'call-query',
+    value: name === 'codegraph_index'
       ? value
       : { operation: 'status', project_root: '/repo', indexed: true, symbols: 1, edges: 0 },
   }
@@ -230,7 +230,7 @@ describe('classifyCodeTool', () => {
   })
 
   it('does not treat non-code or graph-only tools as code edits or searches', () => {
-    for (const name of ['todo_write', 'ask_user_question', 'present', 'bash', 'subagent', 'structgraph', 'structgraph_index', 'write_todo', '', undefined, 42]) {
+    for (const name of ['todo_write', 'ask_user_question', 'present', 'bash', 'subagent', 'codegraph', 'codegraph_index', 'write_todo', '', undefined, 42]) {
       expect(classifyCodeTool(name), String(name)).toBeUndefined()
     }
   })
@@ -307,7 +307,7 @@ describe('stage reminders', () => {
     expect(hint.source.kind).toBe(STRUCTURE_HINT_SOURCE_KIND)
     expect(hint.source.form).toBe('notice')
     expect(messageText(hint)).toBe(STRUCTURE_REFRESH_HINT_TEXT)
-    for (const expected of ['structgraph_index', '建索引不等于查询', '重新查询', '[graph freshness]', '刷新后重跑', 'unresolved', '回退到文本搜索']) {
+    for (const expected of ['codegraph_index', '建索引不等于查询', '重新查询', '[graph freshness]', '刷新后重跑', 'unresolved', '回退到文本搜索']) {
       expect(STRUCTURE_REFRESH_HINT_TEXT).toContain(expected)
     }
   })
@@ -369,7 +369,7 @@ describe('the staged hook', () => {
     expect((await enter(scope)).messages).toHaveLength(1)
   })
 
-  it('does not count structgraph_index as a query', async () => {
+  it('does not count codegraph_index as a query', async () => {
     const { scope, state } = mountOneAgent()
     noteStructureIndexUse(state, { agent: { id: 'agent-1' } })
     expect(state.agents.get('agent-1')?.hasQueried).toBe(false)
@@ -443,7 +443,7 @@ describe('the staged hook', () => {
   it('counts a background index that completes before its starting call is finally accepted', async () => {
     const { scope, state } = mountOneAgent()
     const agent = { id: 'agent-1' }
-    const exec: TestToolExecution = { name: 'structgraph_index', agent, callId: 'call-background-index' }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent, callId: 'call-background-index' }
     noteStructureQueryUse(state, { agent })
     await execute(scope, 'edit')
 
@@ -454,7 +454,7 @@ describe('the staged hook', () => {
     expect(state.trackedIndexCalls.size).toBe(1)
     expect(state.trackedIndexCalls.get(exec)).toMatchObject({ jobId: 'job-early', accepted: false, completed: true })
 
-    await execute(scope, 'structgraph_index', {
+    await execute(scope, 'codegraph_index', {
       exec,
       value: startedIndexResult('/repo', 'job-early'),
     })
@@ -462,8 +462,8 @@ describe('the staged hook', () => {
     expect(state.agents.get('agent-1')?.sawCodeTool).toBe(true)
     expect(state.trackedIndexCalls.size).toBe(0)
 
-    await execute(scope, 'structgraph', {
-      ...successfulGraphResult('structgraph', undefined),
+    await execute(scope, 'codegraph', {
+      ...successfulGraphResult('codegraph', undefined),
       agentId: 'agent-1',
     })
     expect(state.agents.get('agent-1')?.hasQueried).toBe(true)
@@ -474,7 +474,7 @@ describe('the staged hook', () => {
   it('ignores a background start result that arrives after a new task reset', async () => {
     const { scope, state } = mountOneAgent()
     const agent = { id: 'agent-1' }
-    const exec: TestToolExecution = { name: 'structgraph_index', agent, callId: 'call-late-start' }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent, callId: 'call-late-start' }
     await execute(scope, 'edit')
     noteStructureIndexJobStarted(state, exec, 'job-late-start')
 
@@ -486,7 +486,7 @@ describe('the staged hook', () => {
 
     // The job belongs to the abandoned task: neither its starting call nor its eventual completion
     // may recreate the new task's state.
-    await execute(scope, 'structgraph_index', {
+    await execute(scope, 'codegraph_index', {
       exec,
       value: startedIndexResult('/repo', 'job-late-start'),
     })
@@ -499,7 +499,7 @@ describe('the staged hook', () => {
   it('ignores a background completion after the user starts a new task', async () => {
     const { scope, state } = mountOneAgent()
     const agent = { id: 'agent-1' }
-    const exec: TestToolExecution = { name: 'structgraph_index', agent, callId: 'call-background-index' }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent, callId: 'call-background-index' }
     await execute(scope, 'edit')
     noteStructureIndexJobStarted(state, exec, 'job-old-task')
     expect(state.trackedIndexCalls.size).toBe(1)
@@ -515,7 +515,7 @@ describe('the staged hook', () => {
     // tombstone must survive so that late outcome is swallowed rather than credited to the new task.
     expect(state.trackedIndexCalls.get(exec)).toMatchObject({ abandoned: true, completed: true, accepted: false })
 
-    await execute(scope, 'structgraph_index', { exec, value: startedIndexResult('/repo', 'job-old-task') })
+    await execute(scope, 'codegraph_index', { exec, value: startedIndexResult('/repo', 'job-old-task') })
     expect(state.agents.has('agent-1')).toBe(false)
     expect(state.trackedIndexCalls.size).toBe(0)
   })
@@ -524,8 +524,8 @@ describe('the staged hook', () => {
     const { scope, state } = mountOneAgent()
     const agent = { id: 'agent-1' }
     await execute(scope, 'edit')
-    const execA: TestToolExecution = { name: 'structgraph_index', agent, callId: 'call-shared' }
-    const execB: TestToolExecution = { name: 'structgraph_index', agent: { id: 'agent-2' }, callId: 'call-shared' }
+    const execA: TestToolExecution = { name: 'codegraph_index', agent, callId: 'call-shared' }
+    const execB: TestToolExecution = { name: 'codegraph_index', agent: { id: 'agent-2' }, callId: 'call-shared' }
     noteStructureIndexJobStarted(state, execA, 'job-a')
 
     // Another execution object with the same call id and an invented job id must not settle or
@@ -537,7 +537,7 @@ describe('the staged hook', () => {
 
     // An unregistered successful execution is a synchronous index for its own agent, not the start
     // of this background job, and must leave this job's pending credit untouched.
-    await execute(scope, 'structgraph_index', {
+    await execute(scope, 'codegraph_index', {
       exec: execB,
       value: startedIndexResult('/repo', 'job-a'),
     })
@@ -545,7 +545,7 @@ describe('the staged hook', () => {
     expect(state.agents.get('agent-1')?.hasIndexedSinceEdit).toBe(false)
     expect(state.agents.get('agent-2')?.hasIndexedSinceEdit ?? false).toBe(false)
 
-    await execute(scope, 'structgraph_index', { exec: execA, value: startedIndexResult('/repo', 'job-a') })
+    await execute(scope, 'codegraph_index', { exec: execA, value: startedIndexResult('/repo', 'job-a') })
     expect(state.agents.get('agent-1')?.hasIndexedSinceEdit).toBe(false)
     expect(state.trackedIndexCalls.get(execA)).toMatchObject({ accepted: true, completed: false })
     noteStructureIndexJobSettled(state, execA, 'job-a', true)
@@ -740,7 +740,7 @@ describe('the staged hook', () => {
     for (const listener of created) listener({ agent: { id: 'agent-1', ctx: scope } })
     await execute(scope, 'read')
     expect(state.agents.has('agent-1')).toBe(true)
-    const exec: TestToolExecution = { name: 'structgraph_index', agent: { id: 'agent-1' }, callId: 'call-disposed' }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent: { id: 'agent-1' }, callId: 'call-disposed' }
     noteStructureIndexJobStarted(state, exec, 'job-disposed')
     expect(state.trackedIndexCalls.size).toBe(1)
 
@@ -759,7 +759,7 @@ describe('the staged hook', () => {
     const scope = fakeAgentScope()
     for (const listener of created) listener({ agent: { id: 'agent-1', ctx: scope } })
     await execute(scope, 'read')
-    const exec: TestToolExecution = { name: 'structgraph_index', agent: { id: 'agent-1' }, callId: 'call-plugin-disposed' }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent: { id: 'agent-1' }, callId: 'call-plugin-disposed' }
     noteStructureIndexJobStarted(state, exec, 'job-plugin-disposed')
     expect(state.agents.size).toBe(1)
     expect(state.trackedIndexCalls.size).toBe(1)
@@ -774,20 +774,20 @@ describe('the staged hook', () => {
     const { state, a, b } = mountTwoAgents()
     await execute(a, 'edit', { agentId: 'agent-a' })
     await execute(b, 'edit', { agentId: 'agent-b' })
-    const execA: TestToolExecution = { callId: 'call-0', name: 'structgraph_index', agent: { id: 'agent-a' } }
-    const execB: TestToolExecution = { callId: 'call-0', name: 'structgraph_index', agent: { id: 'agent-b' } }
+    const execA: TestToolExecution = { callId: 'call-0', name: 'codegraph_index', agent: { id: 'agent-a' } }
+    const execB: TestToolExecution = { callId: 'call-0', name: 'codegraph_index', agent: { id: 'agent-b' } }
     noteStructureIndexJobStarted(state, execA, 'job-a')
     noteStructureIndexJobStarted(state, execB, 'job-b')
 
     // B's starting call is finally accepted first, then A's job completes while A's final is still
     // outstanding. Neither agent has both halves of its own refresh yet.
-    await execute(b, 'structgraph_index', { exec: execB, value: startedIndexResult('/repo', 'job-b') })
+    await execute(b, 'codegraph_index', { exec: execB, value: startedIndexResult('/repo', 'job-b') })
     noteStructureIndexJobSettled(state, execA, 'job-a', true)
     expect(state.agents.get('agent-a')?.hasIndexedSinceEdit).toBe(false)
     expect(state.agents.get('agent-b')?.hasIndexedSinceEdit).toBe(false)
 
     // A's final is blocked by policy. It must discard only A's background call, not B's credit.
-    await execute(a, 'structgraph_index', { exec: execA, isError: true })
+    await execute(a, 'codegraph_index', { exec: execA, isError: true })
     noteStructureIndexJobSettled(state, execB, 'job-b', true)
     expect(state.agents.get('agent-a')?.hasIndexedSinceEdit).toBe(false)
     expect(state.agents.get('agent-b')?.hasIndexedSinceEdit).toBe(true)
@@ -797,15 +797,15 @@ describe('the staged hook', () => {
     const { state, a, b } = mountTwoAgents()
     await execute(a, 'edit', { agentId: 'agent-a' })
     await execute(b, 'edit', { agentId: 'agent-b' })
-    const execA: TestToolExecution = { callId: 'call-0', name: 'structgraph_index', agent: { id: 'agent-a' } }
-    const execB: TestToolExecution = { callId: 'call-0', name: 'structgraph_index', agent: { id: 'agent-b' } }
+    const execA: TestToolExecution = { callId: 'call-0', name: 'codegraph_index', agent: { id: 'agent-a' } }
+    const execB: TestToolExecution = { callId: 'call-0', name: 'codegraph_index', agent: { id: 'agent-b' } }
     noteStructureIndexJobStarted(state, execA, 'job-a')
     noteStructureIndexJobStarted(state, execB, 'job-b')
 
     // Both starting calls finish successfully before either job settles. A shared id must not let B's
     // success look like a synchronous index or let A's provenance consume B's outcome.
-    await execute(b, 'structgraph_index', { exec: execB, value: startedIndexResult('/repo', 'job-b') })
-    await execute(a, 'structgraph_index', { exec: execA, value: startedIndexResult('/repo', 'job-a') })
+    await execute(b, 'codegraph_index', { exec: execB, value: startedIndexResult('/repo', 'job-b') })
+    await execute(a, 'codegraph_index', { exec: execA, value: startedIndexResult('/repo', 'job-a') })
     expect(state.agents.get('agent-a')?.hasIndexedSinceEdit).toBe(false)
     expect(state.agents.get('agent-b')?.hasIndexedSinceEdit).toBe(false)
 
@@ -820,12 +820,12 @@ describe('the staged hook', () => {
     const { scope, state } = mountOneAgent()
     const agent = { id: 'agent-1' }
     await execute(scope, 'edit')
-    const exec: TestToolExecution = { name: 'structgraph_index', agent }
+    const exec: TestToolExecution = { name: 'codegraph_index', agent }
     noteStructureIndexJobStarted(state, exec, 'job-failed-early')
     noteStructureIndexJobSettled(state, exec, 'job-failed-early', false)
     // The final success arrives later with a sync-looking value, but this execution is known to have
     // started a job and that job failed, so it must never be mistaken for a completed refresh.
-    await execute(scope, 'structgraph_index', {
+    await execute(scope, 'codegraph_index', {
       exec,
       value: { operation: 'index', project_root: '/repo', status: 'completed', summary: { files_indexed: 1 } },
     })

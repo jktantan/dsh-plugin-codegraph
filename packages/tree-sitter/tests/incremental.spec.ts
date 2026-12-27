@@ -17,9 +17,9 @@ afterEach(async () => {
 })
 
 async function graphPath(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-incremental-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-incremental-'))
   roots.push(root)
-  return join(root, '.structgraph', 'structgraph.db')
+  return join(root, '.codegraph', 'codegraph.db')
 }
 
 function makeFile(index: number, overrides: Partial<ExtractedFile> = {}): ExtractedFile {
@@ -165,7 +165,7 @@ describe('in-place large-graph writes', () => {
     await writeGraph(freshPath, changed)
     expect(inoAfter).toBe(inoBefore)
     expect(tableSnapshot(path)).toEqual(tableSnapshot(freshPath))
-    expect((await readdir(join(path, '..'))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(join(path, '..'))).sort()).toEqual(['codegraph.db', 'status.json'])
 
     const db = checkFts(path)
     try {
@@ -248,6 +248,6 @@ describe('in-place large-graph writes', () => {
     await writeGraph(secondFresh, second)
     const finalSnapshot = tableSnapshot(path)
     expect([tableSnapshot(firstFresh), tableSnapshot(secondFresh)]).toContainEqual(finalSnapshot)
-    expect((await readdir(join(path, '..'))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(join(path, '..'))).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 })

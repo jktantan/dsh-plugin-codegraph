@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "代码图谱服务",
-    "description": "定义 ctx.structgraph 能力接缝，并把每次结构查询路由到唯一的存储与索引器提供者。"
+    "description": "定义 ctx.codegraph 能力接缝，并把每次结构查询路由到唯一的存储与索引器提供者。"
   }
 }

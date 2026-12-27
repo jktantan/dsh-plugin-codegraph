@@ -1,8 +1,8 @@
-import { renderStructgraph } from './render.ts'
-import type { StructgraphQueryValue } from './schema.ts'
+import { renderCodegraph } from './render.ts'
+import type { CodegraphQueryValue } from './schema.ts'
 
 /** The review value after the brief projection has run. */
-export type ReviewValue = Extract<StructgraphQueryValue, { operation: 'review' }>
+export type ReviewValue = Extract<CodegraphQueryValue, { operation: 'review' }>
 
 type ReviewFile = ReviewValue['files'][number]
 type ReviewHunk = ReviewValue['hunks'][number]
@@ -52,7 +52,7 @@ interface BriefState {
 
 /** Whether a candidate satisfies both budgets. */
 function fits(value: ReviewValue, limits: ReviewBriefLimits): boolean {
-  return renderStructgraph(value).length <= limits.renderChars && JSON.stringify(value).length <= limits.jsonChars
+  return renderCodegraph(value).length <= limits.renderChars && JSON.stringify(value).length <= limits.jsonChars
 }
 
 /**

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Vendor the grammar wasm files structgraph ships from the pinned devDependency
+ * Vendor the grammar wasm files codegraph ships from the pinned devDependency
  * `tree-sitter-wasm`. The package is deliberately a devDependency: it carries
  * 110 grammars and unpacks to ~134 MB, which is fine on a development machine
  * and far too heavy for every user of the published plugin. This script copies
@@ -88,8 +88,8 @@ function provenance(files) {
     '- Package version: `' + SOURCE_VERSION + '`',
     '- License: MIT, Copyright (c) 2026 Crysthamus — full text in `tree-sitter-wasm.LICENSE.md`',
     '- The package compiles each grammar from its upstream project; see its README and repository for pinned commits and signing.',
-    '- Regenerate with `pnpm --filter @jktantan/dsh-plugin-structgraph-tree-sitter run vendor:grammars`.',
-    '- Verify without writing with `pnpm --filter @jktantan/dsh-plugin-structgraph-tree-sitter run check:grammars`.',
+    '- Regenerate with `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run vendor:grammars`.',
+    '- Verify without writing with `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars`.',
     '',
     '| Grammar | File | Bytes | SHA-256 |',
     '|---|---|---:|---|',

@@ -26,7 +26,7 @@
  * `@deepseek-ai/dsh-llm`: `dsh-llm` moves exports between minor releases (see this repo's CLAUDE.md),
  * and this module needs one shape the host documents as merge-extensible. A static import of a named
  * export that later moves takes the whole plugin out of the host; four lines of local typing do not.
- * @module @jktantan/dsh-plugin-structgraph-tool/version-check
+ * @module @jktantan/dsh-plugin-codegraph-tool/version-check
  */
 
 import { randomUUID } from 'node:crypto'
@@ -73,7 +73,7 @@ export interface UpdateNoticeMessage {
 
 /** Collaborators a {@link UpdateChecker} needs; every one is injectable so tests need no network. */
 export interface UpdateCheckerOptions {
-  /** The npm package this plugin ships as, e.g. `@jktantan/dsh-plugin-structgraph`. */
+  /** The npm package this plugin ships as, e.g. `@jktantan/dsh-plugin-codegraph`. */
   readonly packageName: string
   /**
    * Version of the running build. Read from the package's own `package.json` by the caller rather

@@ -1,5 +1,5 @@
 /**
- * @jktantan/dsh-plugin-structgraph-panel · 宿主端入口（空实现）
+ * @jktantan/dsh-plugin-codegraph-panel · 宿主端入口（空实现）
  *
  * 为什么需要它：cordis loader 按包的宿主入口加载一行插件，插件列表里那颗「运行中 / 未运行」
  * 的指示灯就是这一步的结论。本包只有浏览器半边——`lib/client.js` 是给
@@ -8,8 +8,8 @@
  *
  * 浏览器半边不靠这个入口：它由 package.json 的 `dsh.client` 声明发现，宿主把客户端模块
  * 下发给浏览器，和这里无关。宿主侧真正提供数据的是 `packages/tool/src/panel.ts` 注册的
- * `/dsh-plugin-structgraph/api/*` 路由。
- * @module @jktantan/dsh-plugin-structgraph-panel/host
+ * `/dsh-plugin-codegraph/api/*` 路由。
+ * @module @jktantan/dsh-plugin-codegraph-panel/host
  */
 
 /**

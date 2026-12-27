@@ -3,14 +3,14 @@ import { describe, expect, it } from 'vitest'
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Structgraph from '@jktantan/dsh-plugin-structgraph-service'
+import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
 import { createParser } from '../src/grammar.ts'
 import { extractFile } from '../src/extract.ts'
 import type { FileExtraction, RawDefinition } from '../src/extract.ts'
 import { languageFor } from '../src/languages.ts'
 import { resolveWorkspace } from '../src/resolve.ts'
 import type { ExtractedFile, ResolvedGraph } from '../src/resolve.ts'
-import * as StructgraphTreeSitter from '../src/index.ts'
+import * as CodegraphTreeSitter from '../src/index.ts'
 import { writeProject } from './fixture.ts'
 
 const NOW = 1700000000000
@@ -374,14 +374,14 @@ describe('stored contracts and impact', () => {
     })
     const ctx = new Context()
     try {
-      await ctx.plugin(Structgraph)
+      await ctx.plugin(Codegraph)
       await ctx.plugin(LocalFileSystem, {})
-      await ctx.plugin(StructgraphTreeSitter, { watch: false })
-      await ctx.structgraph.index(root)
-      const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-      await ctx.plugin(StructgraphSqlite)
+      await ctx.plugin(CodegraphTreeSitter, { watch: false })
+      await ctx.codegraph.index(root)
+      const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+      await ctx.plugin(CodegraphSqlite)
 
-      const found = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'Store', limit: 5 })
+      const found = await ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'Store', limit: 5 })
       expect(found.node).not.toBeNull()
       expect(found.node).toMatchObject({
         name: 'Store', kind: 'class', isAbstract: false,
@@ -389,22 +389,22 @@ describe('stored contracts and impact', () => {
         docstring: 'Stores one record.\nExposes a typed value.',
         typeParameters: ['T extends Widget'],
       })
-      const current = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'current', limit: 5 })
+      const current = await ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'current', limit: 5 })
       expect(found.node?.visibility).toBeUndefined()
       expect(current.node).toMatchObject({
         name: 'current', kind: 'field', visibility: 'protected',
         signature: 'protected current: Widget', docstring: 'Current widget.',
       })
 
-      const storeImpact = await ctx.structgraph.query({ operation: 'impact', projectRoot: root, symbol: 'Store', depth: 1, limit: 50 })
+      const storeImpact = await ctx.codegraph.query({ operation: 'impact', projectRoot: root, symbol: 'Store', depth: 1, limit: 50 })
       expect(storeImpact.entries.find(entry => entry.node.name === 'store')?.via).toBe('instantiates')
       expect(storeImpact.entries.find(entry => entry.node.name === 'install')?.via).toBe('references')
-      const widgetImpact = await ctx.structgraph.query({ operation: 'impact', projectRoot: root, symbol: 'Widget', depth: 1, limit: 50 })
+      const widgetImpact = await ctx.codegraph.query({ operation: 'impact', projectRoot: root, symbol: 'Widget', depth: 1, limit: 50 })
       expect(widgetImpact.entries.find(entry => entry.node.name === 'currentWidget')?.via).toBe('type_of')
       expect(widgetImpact.entries.find(entry => entry.node.name === 'install')?.via).toBe('references')
       expect(widgetImpact.entries.find(entry => entry.node.name === 'current')?.via).toBe('type_of')
 
-      const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'Exposes a typed value', limit: 10 })
+      const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'Exposes a typed value', limit: 10 })
       expect(search.nodes.some(node => node.name === 'Store')).toBe(true)
     } finally {
       await ctx.fiber.dispose()

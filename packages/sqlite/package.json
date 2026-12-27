@@ -1,14 +1,14 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph-sqlite",
+  "name": "@jktantan/dsh-plugin-codegraph-sqlite",
   "version": "0.6.5",
-  "description": "Read-only SQLite store for the DeepSeek Harness code-graph seam — serves structural queries from schema-v4 graphs at .structgraph/structgraph.db, or .codegraph/codegraph.db for legacy workspaces, the same on-disk format the codegraph CLI writes",
+  "description": "Read-only SQLite store for the DeepSeek Harness code-graph seam — serves structural queries from schema-v4 graphs at .codegraph/codegraph.db, or .structgraph/structgraph.db for pre-rename legacy workspaces, the same on-disk format the codegraph CLI writes",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "cordis",
     "cordis-plugin",
-    "structgraph",
+    "codegraph",
     "code-graph",
     "sqlite",
     "code-intelligence",
@@ -18,11 +18,11 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git",
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",
     "directory": "packages/sqlite"
   },
-  "homepage": "https://github.com/jktantan/dsh-plugin-structgraph#readme",
-  "bugs": "https://github.com/jktantan/dsh-plugin-structgraph/issues",
+  "homepage": "https://github.com/jktantan/dsh-plugin-codegraph#readme",
+  "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
   "type": "module",
   "engines": {
     "dsh": "^0.4.0-rc.1"
@@ -52,7 +52,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.21.0",
-    "@jktantan/dsh-plugin-structgraph-service": "workspace:^"
+    "@jktantan/dsh-plugin-codegraph-service": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.3.0",

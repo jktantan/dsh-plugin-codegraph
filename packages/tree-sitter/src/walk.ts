@@ -6,7 +6,7 @@
  * (not wildcard globs — the default set needs none), and every bound (`maxFileBytes`, `maxFiles`) is
  * a config field the deployment can retune rather than a constant, per the same-name entries this
  * package's `Config` exposes.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/walk
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/walk
  */
 
 import { createHash } from 'node:crypto'
@@ -26,7 +26,7 @@ import type { LanguageSpec } from './languages.ts'
 import { isMinifiedName, looksMinified, measureText } from './minified.ts'
 import type { ExtractedFile } from './resolve.ts'
 import type { MyBatisSource } from './mybatis.ts'
-import type { StructgraphFileIssue, IndexEngineUsage } from '@jktantan/dsh-plugin-structgraph-service'
+import type { CodegraphFileIssue, IndexEngineUsage } from '@jktantan/dsh-plugin-codegraph-service'
 import { extractWithRust, loadRustEngine, RUST_LANGUAGES } from './rust-engine.ts'
 import type { RustExtractInput, RustExtractionDiagnostics } from './rust-engine.ts'
 
@@ -97,7 +97,7 @@ export interface WalkConfig {
   readonly respectGitignore: boolean
   /**
    * Reuse the extraction a previous run cached for every file whose content is unchanged, instead of
- * reading and parsing it again. The cache lives under the selected layout's `cache/` directory (`.structgraph/cache` by default, `.codegraph/cache` in legacy workspaces), is read
+ * reading and parsing it again. The cache lives under the selected layout's `cache/` directory (`.codegraph/cache` by default, `.codegraph/cache` in legacy workspaces), is read
    * through the host's filesystem seam (the `fs` argument to {@link walkAndExtract}), and is written
    * by the indexer after a run succeeds; a missing or unusable cache simply means every file is
    * parsed.
@@ -143,7 +143,7 @@ export interface WalkResult {
    * Paths this run excluded, skipped, or indexed with parse errors, each carrying the reason. Issues
    * are ordered by path and reason so status/files answers are deterministic.
    */
-  readonly issues: StructgraphFileIssue[]
+  readonly issues: CodegraphFileIssue[]
   /** Raw Java, MyBatis XML and SQL sources fed to the data-layer extractor. */
   readonly auxiliarySources: MyBatisSource[]
 }
@@ -166,12 +166,12 @@ async function discover(
   projectRoot: string,
   config: WalkConfig,
   signal?: AbortSignal,
-): Promise<{ candidates: Candidate[]; overflow: number; issues: StructgraphFileIssue[] }> {
+): Promise<{ candidates: Candidate[]; overflow: number; issues: CodegraphFileIssue[] }> {
   const excluded = new Set(config.exclude)
   const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
   const candidates: Candidate[] = []
   let overflow = 0
-  const issues: StructgraphFileIssue[] = []
+  const issues: CodegraphFileIssue[] = []
 
   async function scan(relativeDir: string): Promise<void> {
     signal?.throwIfAborted()

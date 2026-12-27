@@ -11,9 +11,9 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
-import Structgraph, { StructgraphError, INDEX_FAILURE_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from '@jktantan/dsh-plugin-structgraph-service'
-import type { IndexFailureFile } from '@jktantan/dsh-plugin-structgraph-service'
-import * as StructgraphTreeSitter from '../src/index.ts'
+import Codegraph, { CodegraphError, INDEX_FAILURE_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from '@jktantan/dsh-plugin-codegraph-service'
+import type { IndexFailureFile } from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphTreeSitter from '../src/index.ts'
 import { installGraphWorkerConstructorForTests } from '../src/graph-worker.ts'
 import {
   DATABASE_RELATIVE_PATH,
@@ -170,14 +170,14 @@ function fsOf(ctx: Context): FakeFs {
 
 async function seam(config?: Record<string, unknown>): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(Structgraph)
+  await ctx.plugin(Codegraph)
   // The plugin requires an `fs` service and watches through it. Every test mounts this double so the
   // composition matches production, where an fs backend is always present, and so a watch test can
   // drive notifications without a real kernel watch.
   new FakeFs(ctx)
   // Tests that don't care about watching stay on the old no-watch behavior; the watch-specific tests
   // below override this back to `true` via their own explicit config.
-  await ctx.plugin(StructgraphTreeSitter, { watch: false, ...config })
+  await ctx.plugin(CodegraphTreeSitter, { watch: false, ...config })
   return ctx
 }
 
@@ -204,7 +204,7 @@ let agentSequence = 0
  * @returns the announced agent's session id, which owns any background job it starts.
  */
 async function registerAgent(ctx: Context, cwd?: string): Promise<string> {
-  const id = SessionId(`structgraph-auto-index-${agentSequence++}`)
+  const id = SessionId(`codegraph-auto-index-${agentSequence++}`)
   const session = {
     id,
     header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, ...cwd === undefined ? {} : { cwd } },
@@ -246,7 +246,7 @@ function emitAgentCreated(ctx: Context, payload: unknown): void {
 }
 
 /**
- * Let one `agent/created` dispatch reach the asynchronous fs walk that precedes `ctx.structgraph.index`.
+ * Let one `agent/created` dispatch reach the asynchronous fs walk that precedes `ctx.codegraph.index`.
  *
  * A listener that is gone can only be observed as a negative, so there is no event to await: this is
  * the same bounded window a live listener uses to get from the synchronous dispatch to the size-guard
@@ -302,43 +302,43 @@ function functionNames(databasePath: string): string[] {
   }
 }
 
-describe('structgraph-tree-sitter plugin', () => {
+describe('codegraph-tree-sitter plugin', () => {
   it('registers under the default indexer id', async () => {
     const ctx = await seam()
-    const report = await ctx.structgraph.index(await writeProject({ 'a.ts': 'export function foo() {}\n' }))
+    const report = await ctx.codegraph.index(await writeProject({ 'a.ts': 'export function foo() {}\n' }))
     expect(report.filesIndexed).toBe(1)
   })
 
   it('rejects a duplicate indexer id when mounted twice with the same id', async () => {
     const ctx = await seam()
-    await expect(ctx.plugin(StructgraphTreeSitter)).rejects.toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_CONFLICT' }),
+    await expect(ctx.plugin(CodegraphTreeSitter)).rejects.toThrow(
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_CONFLICT' }),
     )
   })
 
   it('reports it cannot index a path that does not exist', async () => {
     const ctx = await seam()
-    await expect(ctx.structgraph.index('/does/not/exist')).rejects.toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_NO_INDEXER' }),
+    await expect(ctx.codegraph.index('/does/not/exist')).rejects.toThrow(
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_NO_INDEXER' }),
     )
   })
 
   it('reports it cannot index a path that is a file, not a directory', async () => {
     const root = await writeProject({ 'a.ts': 'export function foo() {}\n' })
     const ctx = await seam()
-    await expect(ctx.structgraph.index(`${root}/a.ts`)).rejects.toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_NO_INDEXER' }),
+    await expect(ctx.codegraph.index(`${root}/a.ts`)).rejects.toThrow(
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_NO_INDEXER' }),
     )
   })
 
-  it('writes a graph that ctx.structgraph.available() reports once a store is registered over it', async () => {
+  it('writes a graph that ctx.codegraph.available() reports once a store is registered over it', async () => {
     const root = await writeProject({
       'src/a.ts': "import { b } from './b'\nexport function a() { return b() }\n",
       'src/b.ts': 'export function b() { return 1 }\n',
     })
     const ctx = await seam()
-    await expect(ctx.structgraph.available(root)).resolves.toBe(false)
-    const report = await ctx.structgraph.index(root)
+    await expect(ctx.codegraph.available(root)).resolves.toBe(false)
+    const report = await ctx.codegraph.index(root)
     expect(report).toMatchObject({
       projectRoot: root,
       filesIndexed: 2,
@@ -352,12 +352,12 @@ describe('structgraph-tree-sitter plugin', () => {
     expect(report.nodeCount).toBeGreaterThan(0)
     expect(report.edgeCount).toBeGreaterThan(0)
 
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    await expect(ctx.structgraph.available(root)).resolves.toBe(true)
-    const status = await ctx.structgraph.query({ operation: 'status', projectRoot: root })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    await expect(ctx.codegraph.available(root)).resolves.toBe(true)
+    const status = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
     expect(status).toMatchObject({ fileCount: 2, formatVersion: 4 })
-    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'a', limit: 10 })
+    const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'a', limit: 10 })
     expect(search.nodes.some(node => node.name === 'a')).toBe(true)
   })
 
@@ -383,19 +383,19 @@ describe('structgraph-tree-sitter plugin', () => {
       ].join('\n'),
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report).toMatchObject({
       filesIndexed: 1,
       filesSkipped: 0,
       languages: [{ language: 'lua', fileCount: 1 }],
     })
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
     expect(search.nodes.map(node => `${node.kind}:${node.name}`)).toContain('method:run')
-    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
+    const callers = await ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
     expect(callers.relations.map(relation => relation.node.name)).toEqual(['run'])
-    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    const callees = await ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
     expect(callees.relations.map(relation => relation.node.name)).toEqual(['helper'])
   })
 
@@ -447,23 +447,23 @@ describe('structgraph-tree-sitter plugin', () => {
       ].join('\n'),
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report).toMatchObject({
       filesIndexed: 5,
       filesSkipped: 0,
       languages: [{ language: 'solidity', fileCount: 5 }],
     })
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'Child', limit: 10 })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'Child', limit: 10 })
     expect(search.nodes.map(node => node.kind + ':' + node.name)).toContain('class:Child')
-    const child = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'Child', limit: 5 })
+    const child = await ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'Child', limit: 5 })
     expect(child.node).toMatchObject({ kind: 'class', name: 'Child' })
     expect(child.outgoing.filter(relation => relation.edge.kind === 'extends').map(relation => relation.node.name).sort())
       .toEqual(['Base', 'IThing'])
-    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'addOne', limit: 10 })
+    const callers = await ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'addOne', limit: 10 })
     expect(callers.relations.map(relation => relation.node.name)).toContain('run')
-    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    const callees = await ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
     expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['addOne', 'ping'])
     const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
     try {
@@ -503,21 +503,21 @@ describe('structgraph-tree-sitter plugin', () => {
       ].join('\n'),
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report).toMatchObject({
       filesIndexed: 2,
       filesSkipped: 0,
       languages: [{ language: 'bash', fileCount: 2 }],
     })
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    const search = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'build', limit: 10 })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'build', limit: 10 })
     expect(search.nodes.map(node => node.kind + ':' + node.name)).toContain('function:build')
-    const flag = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'LIB_FLAG', limit: 10 })
+    const flag = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'LIB_FLAG', limit: 10 })
     expect(flag.nodes.map(node => node.kind + ':' + node.name)).toContain('variable:LIB_FLAG')
-    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
+    const callers = await ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'helper', limit: 10 })
     expect(callers.relations.map(relation => relation.node.name)).toEqual(['build'])
-    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'build', limit: 10 })
+    const callees = await ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'build', limit: 10 })
     expect(callees.relations.map(relation => relation.node.name)).toEqual(['helper'])
     const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
     try {
@@ -584,30 +584,30 @@ describe('structgraph-tree-sitter plugin', () => {
       ].join('\n'),
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report.filesIndexed).toBe(4)
     expect(report.filesSkipped).toBe(0)
     expect(report.languages).toEqual(expect.arrayContaining([
       { language: 'vue', fileCount: 3 },
       { language: 'typescript', fileCount: 1 },
     ]))
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    const label = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'label', limit: 10 })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    const label = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'label', limit: 10 })
     expect(label.nodes).toContainEqual(expect.objectContaining({
       kind: 'variable', name: 'label', filePath: 'src/App.vue', language: 'vue', startLine: 6, endLine: 6,
     }))
-    const increment = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'increment', limit: 10 })
+    const increment = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'increment', limit: 10 })
     expect(increment.nodes.filter(node => node.name === 'increment')).toEqual([
       expect.objectContaining({ kind: 'function', filePath: 'src/Counter.vue', language: 'vue', startLine: 7, endLine: 9 }),
     ])
-    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'localHelper', limit: 10 })
+    const callers = await ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'localHelper', limit: 10 })
     expect(callers.relations.map(relation => relation.node.name)).toEqual(['computedLabel'])
-    const computedLabel = await ctx.structgraph.query({ operation: 'node', projectRoot: root, symbol: 'computedLabel', limit: 5 })
+    const computedLabel = await ctx.codegraph.query({ operation: 'node', projectRoot: root, symbol: 'computedLabel', limit: 5 })
     expect(computedLabel.node).toMatchObject({
       kind: 'function', name: 'computedLabel', filePath: 'src/App.vue', language: 'vue', startLine: 8, endLine: 10,
     })
-    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'computedLabel', limit: 10 })
+    const callees = await ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'computedLabel', limit: 10 })
     expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['formatLabel', 'localHelper'])
     const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
     try {
@@ -644,23 +644,23 @@ describe('structgraph-tree-sitter plugin', () => {
       ].join('\n'),
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report.filesIndexed).toBe(3)
     expect(report.filesSkipped).toBe(0)
     expect(report.languages).toEqual([{ language: 'rescript', fileCount: 3 }])
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
-    const run = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
+    const run = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'run', limit: 10 })
     expect(run.nodes.filter(node => node.name === 'run')).toEqual([
       expect.objectContaining({ kind: 'function', filePath: 'src/App.res', language: 'rescript', startLine: 4, endLine: 7 }),
     ])
-    const greet = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'greet', limit: 10 })
+    const greet = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'greet', limit: 10 })
     expect(greet.nodes).toContainEqual(expect.objectContaining({
       kind: 'function', name: 'greet', filePath: 'src/Helper.res', language: 'rescript', startLine: 1,
     }))
-    const callers = await ctx.structgraph.query({ operation: 'callers', projectRoot: root, symbol: 'greet', limit: 10 })
+    const callers = await ctx.codegraph.query({ operation: 'callers', projectRoot: root, symbol: 'greet', limit: 10 })
     expect(callers.relations.map(relation => relation.node.name).sort()).toEqual(['helper', 'run'])
-    const callees = await ctx.structgraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
+    const callees = await ctx.codegraph.query({ operation: 'callees', projectRoot: root, symbol: 'run', limit: 10 })
     expect(callees.relations.map(relation => relation.node.name).sort()).toEqual(['greet', 'helper'])
     const db = new DatabaseSync(join(root, DATABASE_RELATIVE_PATH), { readOnly: true })
     try {
@@ -681,7 +681,7 @@ describe('structgraph-tree-sitter plugin', () => {
       'a.ts': "import { expect } from 'vitest'\nexport function a() {\n  expect(1).toBe(1)\n  return nowhere()\n}\n",
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     // `expect` (imported, unresolved) and `toBe` (member call) are noise; `nowhere` is the one call
     // shaped like a genuine workspace-internal gap.
     expect(report.unresolvedCount).toBe(3)
@@ -691,21 +691,21 @@ describe('structgraph-tree-sitter plugin', () => {
   it('reflects a second, in-session index() in a store connection opened before it ran', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
-    const StructgraphSqlite = await import('../../sqlite/src/index.ts')
-    await ctx.plugin(StructgraphSqlite)
+    await ctx.codegraph.index(root)
+    const CodegraphSqlite = await import('../../sqlite/src/index.ts')
+    await ctx.plugin(CodegraphSqlite)
     // Open (and cache) a store connection against the first graph before anything changes on disk.
-    const before = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'first', limit: 10 })
+    const before = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'first', limit: 10 })
     expect(before.nodes.some(node => node.name === 'first')).toBe(true)
 
     await import('node:fs/promises').then(fs => fs.writeFile(`${root}/a.ts`, 'export function second() {}\n'))
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
 
     // The same session, same store instance, no reconnect on the caller's part: this must not read
     // back the graph the pooled connection was opened against before the rebuild.
-    const after = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'first', limit: 10 })
+    const after = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'first', limit: 10 })
     expect(after.nodes.some(node => node.name === 'first')).toBe(false)
-    const updated = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'second', limit: 10 })
+    const updated = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'second', limit: 10 })
     expect(updated.nodes.some(node => node.name === 'second')).toBe(true)
   })
 
@@ -716,18 +716,18 @@ describe('structgraph-tree-sitter plugin', () => {
 
   it('rejects a non-positive-integer bound at load', async () => {
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     new FakeFs(ctx)
-    await expect(ctx.plugin(StructgraphTreeSitter, { maxFiles: 0 })).rejects.toThrow(/maxFiles/)
+    await expect(ctx.plugin(CodegraphTreeSitter, { maxFiles: 0 })).rejects.toThrow(/maxFiles/)
   })
 
   it('replaces a previous run\'s graph rather than merging with it', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await import('node:fs/promises').then(fs => fs.writeFile(`${root}/a.ts`, 'export function second() {}\n'))
-    await ctx.structgraph.index(root)
-    const db = new DatabaseSync(`${root}/.structgraph/structgraph.db`, { readOnly: true })
+    await ctx.codegraph.index(root)
+    const db = new DatabaseSync(`${root}/.codegraph/codegraph.db`, { readOnly: true })
     const names = db.prepare("SELECT name FROM nodes WHERE kind = 'function'").all() as { name: string }[]
     expect(names.map(row => row.name)).toEqual(['second'])
     db.close()
@@ -736,7 +736,7 @@ describe('structgraph-tree-sitter plugin', () => {
   it('orders equal-count languages alphabetically in the report', async () => {
     const root = await writeProject({ 'a.py': 'def a():\n    pass\n', 'b.go': 'package main\nfunc b() {}\n' })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report.languages).toEqual([{ language: 'go', fileCount: 1 }, { language: 'python', fileCount: 1 }])
   })
 
@@ -747,7 +747,7 @@ describe('structgraph-tree-sitter plugin', () => {
       'lib/a.ts': 'export function compiled() {}\n',
     })
     const ctx = await seam()
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report.filesIndexed).toBe(1)
   })
 
@@ -758,23 +758,23 @@ describe('structgraph-tree-sitter plugin', () => {
       'lib/a.ts': 'export function compiled() {}\n',
     })
     const ctx = await seam({ respectGitignore: false })
-    const report = await ctx.structgraph.index(root)
+    const report = await ctx.codegraph.index(root)
     expect(report.filesIndexed).toBe(2)
   })
 
   it('uses the configured indexer id', async () => {
     const ctx = await seam({ indexerId: 'custom-id' })
-    expect(DEFAULT_INDEXER_ID).toBe('structgraph-tree-sitter')
+    expect(DEFAULT_INDEXER_ID).toBe('codegraph-tree-sitter')
     const root = await writeProject({ 'a.ts': 'export function foo() {}\n' })
-    await expect(ctx.structgraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
+    await expect(ctx.codegraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
   })
 
-  it('watches a real workspace end to end: a file edit is reflected without a manual structgraph_index', async () => {
+  it('watches a real workspace end to end: a file edit is reflected without a manual codegraph_index', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = await seam({ watch: true, watchDebounceMs: 50 })
     const fs = fsOf(ctx)
     // The baseline index() this establishes is also what starts the watcher — see ensureWatching().
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await waitFor(() => fs.listings.includes(root))
 
     const databasePath = join(root, DATABASE_RELATIVE_PATH)
@@ -789,12 +789,12 @@ describe('structgraph-tree-sitter plugin', () => {
     await ctx.fiber.dispose()
   }, 15_000)
 
-  it('settles after one edit instead of rebuilding forever from its own .structgraph write', async () => {
+  it('settles after one edit instead of rebuilding forever from its own .codegraph write', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = await seam({ watch: true, watchDebounceMs: 50 })
     const fs = fsOf(ctx)
     const databasePath = join(root, DATABASE_RELATIVE_PATH)
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await waitFor(() => fs.listings.includes(root))
 
     await writeFile(join(root, 'a.ts'), 'export function second() { return 2 }\n')
@@ -802,9 +802,9 @@ describe('structgraph-tree-sitter plugin', () => {
     await waitFor(() => functionNames(databasePath).includes('second'))
     const mtimeAfterEdit = (await fsStat(databasePath)).mtimeMs
 
-    // Every rebuild writes `.structgraph`, and the root's watch does report a change to a direct child
+    // Every rebuild writes `.codegraph`, and the root's watch does report a change to a direct child
     // of the root, so the notification below is exactly what the watcher's own write provokes. It
-    // must not rebuild: `.structgraph` is excluded, so the re-listing attributes no in-scope change.
+    // must not rebuild: `.codegraph` is excluded, so the re-listing attributes no in-scope change.
     fs.emit(root)
     await new Promise(resolve => setTimeout(resolve, 400))
     expect((await fsStat(databasePath)).mtimeMs).toBe(mtimeAfterEdit)
@@ -814,13 +814,13 @@ describe('structgraph-tree-sitter plugin', () => {
   it('watches by default when `watch` is left unset', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     new FakeFs(ctx)
     // Bypasses seam()'s `watch: false` override on purpose — this is the one test asserting the
     // plugin's actual shipped default, not the opt-out most other tests here use to stay isolated.
-    await ctx.plugin(StructgraphTreeSitter, { watchDebounceMs: 50 })
+    await ctx.plugin(CodegraphTreeSitter, { watchDebounceMs: 50 })
     const fs = fsOf(ctx)
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await waitFor(() => fs.openWatches() > 0)
     expect(fs.watches.map(watch => watch.targetKey)).toEqual([root])
     await ctx.fiber.dispose()
@@ -830,25 +830,25 @@ describe('structgraph-tree-sitter plugin', () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
     const ctx = await seam({ watch: true, watchDebounceMs: 200 })
     const fs = fsOf(ctx)
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await waitFor(() => fs.openWatches() > 0)
     // ensureWatching()'s own watchers.has() guard is what this exercises: a second index() on the
     // same root must not construct (and start()) a second watcher over it.
-    await expect(ctx.structgraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
+    await expect(ctx.codegraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
     await new Promise(resolve => setTimeout(resolve, 100))
     expect(fs.watches.filter(watch => watch.targetKey === root)).toHaveLength(1)
     expect(fs.openWatches()).toBe(1)
     await ctx.fiber.dispose()
   })
 
-  it('STRUCTGRAPH_NO_WATCH=1 keeps watching off even when the config asks for it', async () => {
+  it('CODEGRAPH_NO_WATCH=1 keeps watching off even when the config asks for it', async () => {
     const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
-    const originalEnv = process.env.STRUCTGRAPH_NO_WATCH
-    process.env.STRUCTGRAPH_NO_WATCH = '1'
+    const originalEnv = process.env.CODEGRAPH_NO_WATCH
+    process.env.CODEGRAPH_NO_WATCH = '1'
     const ctx = await seam({ watch: true, watchDebounceMs: 50 })
     const fs = fsOf(ctx)
     try {
-      await ctx.structgraph.index(root)
+      await ctx.codegraph.index(root)
       // Nothing was ever asked of the seam, so no watch exists — no waiting on a debounce window is
       // needed to conclude that no rebuild can happen.
       await new Promise(resolve => setTimeout(resolve, 100))
@@ -856,8 +856,8 @@ describe('structgraph-tree-sitter plugin', () => {
       await writeFile(join(root, 'a.ts'), 'export function second() { return 2 }\n')
       expect(functionNames(join(root, DATABASE_RELATIVE_PATH))).toEqual(['first'])
     } finally {
-      if (originalEnv === undefined) delete process.env.STRUCTGRAPH_NO_WATCH
-      else process.env.STRUCTGRAPH_NO_WATCH = originalEnv
+      if (originalEnv === undefined) delete process.env.CODEGRAPH_NO_WATCH
+      else process.env.CODEGRAPH_NO_WATCH = originalEnv
       await ctx.fiber.dispose()
     }
   })
@@ -869,7 +869,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await seam({ watch: true })
       // The backend cannot watch at all: the seam's own "unsupported provider" rejection.
       fsOf(ctx).watchFailure = Object.assign(new Error('unsupported'), { code: 'FS_IO_ERROR' })
-      await ctx.structgraph.index(root)
+      await ctx.codegraph.index(root)
       await waitFor(() => errorSpy.mock.calls.length > 0, 5_000)
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('stopped permanently'))
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('WATCH_UNAVAILABLE'))
@@ -884,7 +884,7 @@ describe('structgraph-tree-sitter plugin', () => {
     // overwritable, or a workspace that now fits would keep reporting the old reason forever.
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = await seam({ watch: true, watchDebounceMs: 50 })
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     const stateFile = join(root, INDEX_WATCH_STATE_RELATIVE_PATH)
     await waitFor(() => existsSync(stateFile))
     const state = JSON.parse(await readFile(stateFile, 'utf8')) as { watching?: unknown; at?: unknown }
@@ -901,7 +901,7 @@ describe('structgraph-tree-sitter plugin', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const ctx = await seam({ watch: true, maxWatchedEntries: 1 })
-      await ctx.structgraph.index(root)
+      await ctx.codegraph.index(root)
       const stateFile = join(root, INDEX_WATCH_STATE_RELATIVE_PATH)
       await waitFor(() => existsSync(stateFile))
       const state = JSON.parse(await readFile(stateFile, 'utf8')) as { watching?: unknown; code?: unknown; at?: unknown }
@@ -934,7 +934,7 @@ describe('structgraph-tree-sitter plugin', () => {
       }
       return listDir(target)
     }
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await rm(root, { recursive: true, force: true })
     release()
     await new Promise(resolve => setTimeout(resolve, 200))
@@ -943,7 +943,7 @@ describe('structgraph-tree-sitter plugin', () => {
   }, 10_000)
 
   it('reports a watch-state record it could not write instead of losing the degradation', async () => {
-    // A read-only `.structgraph` (here: replaced by a file) must not turn a degraded watcher into a
+    // A read-only `.codegraph` (here: replaced by a file) must not turn a degraded watcher into a
     // failed index call — but it also must not be silent, because this whole sidecar exists to make
     // the degradation visible.
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
@@ -951,7 +951,7 @@ describe('structgraph-tree-sitter plugin', () => {
     try {
       const ctx = await seam({ watch: true, maxWatchedEntries: 1 })
       const fs = fsOf(ctx)
-      // Hold the arm pass on its first directory listing, so the `.structgraph` swap below lands
+      // Hold the arm pass on its first directory listing, so the `.codegraph` swap below lands
       // before the watcher decides anything. `index()` has already returned by then; the watcher runs
       // on its own background promise.
       let release: () => void = () => {}
@@ -967,9 +967,9 @@ describe('structgraph-tree-sitter plugin', () => {
         }
         return listDir(target)
       }
-      await ctx.structgraph.index(root)
-      await rm(join(root, '.structgraph'), { recursive: true, force: true })
-      await writeFile(join(root, '.structgraph'), 'not a directory')
+      await ctx.codegraph.index(root)
+      await rm(join(root, '.codegraph'), { recursive: true, force: true })
+      await writeFile(join(root, '.codegraph'), 'not a directory')
       release()
       await waitFor(
         () => errorSpy.mock.calls.some(args => String(args[0]).includes('could not record the watch state')),
@@ -984,17 +984,17 @@ describe('structgraph-tree-sitter plugin', () => {
   it('requires an fs service: the indexer does not register until one is mounted', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
-    await ctx.plugin(StructgraphTreeSitter, { watch: false })
+    await ctx.plugin(Codegraph)
+    await ctx.plugin(CodegraphTreeSitter, { watch: false })
     // `fs` is a declared dependency, so nothing registers until a backend provides it.
-    await expect(ctx.structgraph.index(root)).rejects.toThrow(
-      expect.objectContaining<Partial<StructgraphError>>({ code: 'STRUCTGRAPH_NO_INDEXER' }),
+    await expect(ctx.codegraph.index(root)).rejects.toThrow(
+      expect.objectContaining<Partial<CodegraphError>>({ code: 'CODEGRAPH_NO_INDEXER' }),
     )
 
     new FakeFs(ctx)
     // A pending plugin fiber applies once its dependencies resolve.
     await new Promise(resolve => setImmediate(resolve))
-    await expect(ctx.structgraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
+    await expect(ctx.codegraph.index(root)).resolves.toMatchObject({ filesIndexed: 1 })
     await ctx.fiber.dispose()
   })
 
@@ -1004,11 +1004,11 @@ describe('structgraph-tree-sitter plugin', () => {
       'src/b.ts': "import { a } from './a'\nexport function b() { return a() }\n",
     })
     const ctx = await seam()
-    const first = await ctx.structgraph.index(root)
+    const first = await ctx.codegraph.index(root)
     expect(first.filesReused).toBe(0)
     expect(first.filesIndexed).toBe(2)
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesIndexed).toBe(2)
     expect(second.filesReused).toBe(2)
     // The index is rebuilt from the same extractions, so the graph must not change shape.
@@ -1019,7 +1019,7 @@ describe('structgraph-tree-sitter plugin', () => {
   it('writes the parse cache beside the graph after a successful run', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     const raw = await readFile(join(root, EXTRACTION_CACHE_RELATIVE_PATH), 'utf8')
     expect(JSON.parse(raw)).toMatchObject({
       cacheVersion: EXTRACTION_CACHE_VERSION,
@@ -1030,10 +1030,10 @@ describe('structgraph-tree-sitter plugin', () => {
   it('re-parses only the file that changed since the cached run', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     await writeFile(join(root, 'a.ts'), 'export function renamed() {}\n')
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesIndexed).toBe(2)
     expect(second.filesReused).toBe(1)
 
@@ -1053,13 +1053,13 @@ describe('structgraph-tree-sitter plugin', () => {
       'src/b.ts': "import { a } from './a'\nexport function b() { return a() }\n",
     })
     const ctx = await seam()
-    const first = await ctx.structgraph.index(root)
+    const first = await ctx.codegraph.index(root)
     const fs = fsOf(ctx)
     const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
     const before = await readFile(cachePath, 'utf8')
     const writes = vi.spyOn(fs, 'writeText')
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesReused).toBe(2)
     expect(second.filesIndexed).toBe(2)
     expect(second.nodeCount).toBe(first.nodeCount)
@@ -1070,13 +1070,13 @@ describe('structgraph-tree-sitter plugin', () => {
   it('rewrites the parse cache when one file changed', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     const fs = fsOf(ctx)
     const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
     const writes = vi.spyOn(fs, 'writeText')
     await writeFile(join(root, 'a.ts'), 'export function renamed() {}\n')
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesReused).toBe(1)
     expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
     const document = JSON.parse(await readFile(cachePath, 'utf8')) as {
@@ -1089,13 +1089,13 @@ describe('structgraph-tree-sitter plugin', () => {
   it('rewrites the cache to prune a deleted file even when every remaining file is reused', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n', 'b.ts': 'export function b() {}\n' })
     const ctx = await seam()
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     const fs = fsOf(ctx)
     const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
     const writes = vi.spyOn(fs, 'writeText')
     await rm(join(root, 'b.ts'))
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesIndexed).toBe(1)
     expect(second.filesReused).toBe(1)
     expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
@@ -1106,7 +1106,7 @@ describe('structgraph-tree-sitter plugin', () => {
   it('refreshes cached metadata after a hash-verified touch, then skips the next unchanged write', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = await seam({ cacheVerify: 'hash' })
-    await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
     const fs = fsOf(ctx)
     const cachePath = join(root, EXTRACTION_CACHE_RELATIVE_PATH)
     const writes = vi.spyOn(fs, 'writeText')
@@ -1114,7 +1114,7 @@ describe('structgraph-tree-sitter plugin', () => {
     await utimes(join(root, 'a.ts'), touched, touched)
     const measured = await fsStat(join(root, 'a.ts'))
 
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesReused).toBe(1)
     expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(1)
     const document = JSON.parse(await readFile(cachePath, 'utf8')) as {
@@ -1131,7 +1131,7 @@ describe('structgraph-tree-sitter plugin', () => {
     }
 
     writes.mockClear()
-    const third = await ctx.structgraph.index(root)
+    const third = await ctx.codegraph.index(root)
     expect(third.filesReused).toBe(1)
     expect(writes.mock.calls.filter(([target]) => target.targetKey === cachePath)).toHaveLength(0)
   })
@@ -1139,44 +1139,44 @@ describe('structgraph-tree-sitter plugin', () => {
   it('verifies cached files by content hash when configured', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = await seam({ cacheVerify: 'hash' })
-    const first = await ctx.structgraph.index(root)
+    const first = await ctx.codegraph.index(root)
     expect(first.filesReused).toBe(0)
-    const second = await ctx.structgraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesReused).toBe(1)
   })
 
   it('parses every file on every run when reuseParsedCache is false', async () => {
     const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
     const ctx = await seam({ reuseParsedCache: false })
-    await ctx.structgraph.index(root)
-    const second = await ctx.structgraph.index(root)
+    await ctx.codegraph.index(root)
+    const second = await ctx.codegraph.index(root)
     expect(second.filesReused).toBe(0)
   })
 
   it('rejects an unknown cacheVerify mode at load', async () => {
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     new FakeFs(ctx)
-    await expect(ctx.plugin(StructgraphTreeSitter, { cacheVerify: 'sha' } as never)).rejects.toThrow()
+    await expect(ctx.plugin(CodegraphTreeSitter, { cacheVerify: 'sha' } as never)).rejects.toThrow()
   })
 
   it('rejects an unknown engine mode at load', async () => {
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     new FakeFs(ctx)
-    await expect(ctx.plugin(StructgraphTreeSitter, { engine: 'wasm' } as never)).rejects.toThrow()
+    await expect(ctx.plugin(CodegraphTreeSitter, { engine: 'wasm' } as never)).rejects.toThrow()
   })
 
   it('defaults jpaNaming to snake and rejects an unknown policy at load', async () => {
-    expect(StructgraphTreeSitter.Config({}).jpaNaming).toBe('snake')
+    expect(CodegraphTreeSitter.Config({}).jpaNaming).toBe('snake')
     const ctx = new Context()
-    await ctx.plugin(Structgraph)
+    await ctx.plugin(Codegraph)
     new FakeFs(ctx)
-    await expect(ctx.plugin(StructgraphTreeSitter, { jpaNaming: 'camel' } as never)).rejects.toThrow()
+    await expect(ctx.plugin(CodegraphTreeSitter, { jpaNaming: 'camel' } as never)).rejects.toThrow()
   })
 
   it('defaults the engine to auto, which indexes the same workspace as js', async () => {
-    expect(StructgraphTreeSitter.Config({}).engine).toBe('auto')
+    expect(CodegraphTreeSitter.Config({}).engine).toBe('auto')
     const root = await writeProject({
       'src/a.ts': "import { b } from './b'\nexport function a() { return b() }\n",
       'src/b.ts': 'export function b() { return 1 }\n',
@@ -1184,8 +1184,8 @@ describe('structgraph-tree-sitter plugin', () => {
     })
     // No cache on either run: with reuse off, every file goes through an extractor both times, so any
     // difference in the written graph has to come from the extractor the engine setting selected.
-    const jsReport = await (await seam({ engine: 'js', reuseParsedCache: false })).structgraph.index(root)
-    const autoReport = await (await seam({ engine: 'auto', reuseParsedCache: false })).structgraph.index(root)
+    const jsReport = await (await seam({ engine: 'js', reuseParsedCache: false })).codegraph.index(root)
+    const autoReport = await (await seam({ engine: 'auto', reuseParsedCache: false })).codegraph.index(root)
     expect(autoReport).toMatchObject({
       projectRoot: root,
       filesIndexed: jsReport.filesIndexed,
@@ -1207,10 +1207,10 @@ describe('structgraph-tree-sitter plugin', () => {
       // fails at the rename that would commit it — so the recorded message is the real one.
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/structgraph.db/blocker.txt': 'not a graph\n',
+        '.codegraph/codegraph.db/blocker.txt': 'not a graph\n',
       })
       const ctx = await seam()
-      const failure = await ctx.structgraph.index(root).then(() => undefined, (error: unknown) => error as Error)
+      const failure = await ctx.codegraph.index(root).then(() => undefined, (error: unknown) => error as Error)
       expect(failure).toBeInstanceOf(Error)
 
       const recorded = await readFailure(root)
@@ -1218,7 +1218,7 @@ describe('structgraph-tree-sitter plugin', () => {
       expect(recorded?.failedAt).toBeGreaterThan(0)
 
       await rm(join(root, DATABASE_RELATIVE_PATH), { recursive: true, force: true })
-      await ctx.structgraph.index(root)
+      await ctx.codegraph.index(root)
       // The graph exists again, so "there is no index because …" is no longer true about it.
       expect(existsSync(join(root, INDEX_FAILURE_RELATIVE_PATH))).toBe(false)
     })
@@ -1226,7 +1226,7 @@ describe('structgraph-tree-sitter plugin', () => {
     it('records an automatic failure under the automatic path', async () => {
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/structgraph.db/blocker.txt': 'not a graph\n',
+        '.codegraph/codegraph.db/blocker.txt': 'not a graph\n',
       })
       const ctx = await autoIndexSeam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -1236,7 +1236,7 @@ describe('structgraph-tree-sitter plugin', () => {
         // which caller asked. The automatic run then overwrites it, so waiting for 'auto' is waiting
         // for the final record rather than for a race.
         await waitFor(async () => (await readFailure(root))?.source === 'auto')
-        expect((await readFailure(root))?.message).toContain('structgraph.db')
+        expect((await readFailure(root))?.message).toContain('codegraph.db')
       } finally {
         errorSpy.mockRestore()
       }
@@ -1251,7 +1251,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam({ config: { autoIndexTimeoutMs: 500, autoRefreshAfterMs: 1 } })
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       // A run that ignores its signal entirely: the worst case the deadline exists for.
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation(() => new Promise(() => {}))
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation(() => new Promise(() => {}))
       try {
         await registerAgent(ctx, root)
         await waitFor(() => indexSpy.mock.calls.length === 1)
@@ -1278,7 +1278,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
       const ctx = await autoIndexSeam({ config: { autoIndexTimeoutMs: 20 } })
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation((_projectRoot, signal) =>
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation((_projectRoot, signal) =>
         new Promise((_resolve, reject) => {
           signal?.addEventListener('abort', () => { reject(new Error('This operation was aborted')) })
         }))
@@ -1298,7 +1298,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
       const ctx = await autoIndexSeam()
       let seen: AbortSignal | undefined
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation((_projectRoot, signal) => {
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation((_projectRoot, signal) => {
         seen = signal
         return new Promise(() => {})
       })
@@ -1318,7 +1318,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function first() {}\n' })
       const ctx = await seam({ watch: true, watchDebounceMs: 20 })
       const fs = fsOf(ctx)
-      await ctx.structgraph.index(root)
+      await ctx.codegraph.index(root)
       await waitFor(() => fs.listings.includes(root))
 
       // Put a directory where the graph file belongs: the next rebuild reaches its rename and fails,
@@ -1333,16 +1333,16 @@ describe('structgraph-tree-sitter plugin', () => {
     }, 15_000)
 
     it('swallows an unwritable failure record instead of turning it into a second failure', async () => {
-      // `.structgraph` is a file here, so the graph write and the record of its failure both fail. The
+      // `.codegraph` is a file here, so the graph write and the record of its failure both fail. The
       // caller must still see the original error; the diagnostic is best-effort by contract.
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph': 'not a directory\n',
+        '.codegraph': 'not a directory\n',
       })
       const ctx = await seam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
-        await expect(ctx.structgraph.index(root)).rejects.toThrow(/EEXIST|ENOTDIR/)
+        await expect(ctx.codegraph.index(root)).rejects.toThrow(/EEXIST|ENOTDIR/)
         // The failed record is reported once rather than replacing the caller's error.
         expect(errorSpy.mock.calls.some(args => String(args[0]).includes('could not record'))).toBe(true)
         expect(existsSync(join(root, DATABASE_RELATIVE_PATH))).toBe(false)
@@ -1356,7 +1356,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await seam()
       // The tool's own cancel and the plugin's unload both abort this signal; neither is a diagnosis
       // of the workspace, so no record may outlive the process that cancelled the run.
-      await expect(ctx.structgraph.index(root, AbortSignal.abort())).rejects.toThrow()
+      await expect(ctx.codegraph.index(root, AbortSignal.abort())).rejects.toThrow()
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(existsSync(join(root, INDEX_FAILURE_RELATIVE_PATH))).toBe(false)
     })
@@ -1365,7 +1365,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
       const ctx = await autoIndexSeam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation((_projectRoot, signal) =>
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation((_projectRoot, signal) =>
         new Promise((_resolve, reject) => {
           signal?.addEventListener('abort', () => { reject(new Error('This operation was aborted')) })
         }))
@@ -1390,7 +1390,7 @@ describe('structgraph-tree-sitter plugin', () => {
       const ctx = await autoIndexSeam({ config: { autoIndexTimeoutMs: 100, autoRefreshAfterMs: 1 } })
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       let settleFirst: (() => void) | undefined
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation(() => {
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation(() => {
         if (settleFirst === undefined) {
           return new Promise<never>(resolve => { settleFirst = () => { resolve(undefined as never) } })
         }
@@ -1456,7 +1456,7 @@ describe('structgraph-tree-sitter plugin', () => {
         'a.ts': 'export const a = 1\n',
       })
       const ctx = await autoIndexSeam()
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index')
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index')
       try {
         await registerAgent(ctx, root)
         // An automatic run's first await is the size scan, so "not called yet" on its own would also
@@ -1552,17 +1552,17 @@ describe('structgraph-tree-sitter plugin', () => {
         'a.ts': 'export function a() {}\n',
         // The sidecar's timestamp is the cross-process record of how recently a run finished, which is
         // what "already current" means here — not merely "a graph exists".
-        '.structgraph/status.json': JSON.stringify({ indexedAt: Date.now() }),
+        '.codegraph/status.json': JSON.stringify({ indexedAt: Date.now() }),
       })
       const ctx = await autoIndexSeam()
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index')
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index')
       try {
         await registerAgent(ctx, root)
         // Same reasoning as the harness-home case: a stale control workspace registered here proves
         // the automatic path reaches the index call, so the fresh root's absence is about freshness.
         const stale = await writeProject({
           'a.ts': 'export function staleWorkspace() {}\n',
-          '.structgraph/status.json': JSON.stringify({ indexedAt: 0 }),
+          '.codegraph/status.json': JSON.stringify({ indexedAt: 0 }),
         })
         await registerAgent(ctx, stale)
         await waitFor(() => indexSpy.mock.calls.some(([projectRoot]) => projectRoot === stale))
@@ -1576,7 +1576,7 @@ describe('structgraph-tree-sitter plugin', () => {
     it('refreshes an index that has gone stale, which is also what restarts watching', async () => {
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/status.json': JSON.stringify({ indexedAt: 0 }),
+        '.codegraph/status.json': JSON.stringify({ indexedAt: 0 }),
       })
       const ctx = await autoIndexSeam()
 
@@ -1592,7 +1592,7 @@ describe('structgraph-tree-sitter plugin', () => {
     it('treats an unreadable sidecar as stale, so a damaged record is rebuilt rather than trusted', async () => {
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/status.json': '{not json',
+        '.codegraph/status.json': '{not json',
       })
       const ctx = await autoIndexSeam()
 
@@ -1604,7 +1604,7 @@ describe('structgraph-tree-sitter plugin', () => {
     it('treats a sidecar that parses to a non-object as stale', async () => {
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/status.json': 'null',
+        '.codegraph/status.json': 'null',
       })
       const ctx = await autoIndexSeam()
 
@@ -1618,7 +1618,7 @@ describe('structgraph-tree-sitter plugin', () => {
     it('treats a sidecar without a numeric timestamp as stale', async () => {
       const root = await writeProject({
         'a.ts': 'export function a() {}\n',
-        '.structgraph/status.json': JSON.stringify({ indexedAt: 'yesterday' }),
+        '.codegraph/status.json': JSON.stringify({ indexedAt: 'yesterday' }),
       })
       const ctx = await autoIndexSeam()
 
@@ -1661,8 +1661,8 @@ describe('structgraph-tree-sitter plugin', () => {
       const root = await writeProject({ 'a.ts': 'export function a() {}\n' })
       const off = await autoIndexSeam({ config: { autoIndexOnSession: false } })
       const on = await autoIndexSeam()
-      const offSpy = vi.spyOn(off.structgraph, 'index')
-      const onSpy = vi.spyOn(on.structgraph, 'index')
+      const offSpy = vi.spyOn(off.codegraph, 'index')
+      const onSpy = vi.spyOn(on.codegraph, 'index')
       try {
         // The mounted composition is the positive control: the same dispatch, the same workspace and
         // the same test body reach `index` there, so its absence below is about the config rather
@@ -1688,14 +1688,14 @@ describe('structgraph-tree-sitter plugin', () => {
       // registry to keep emitting — so the composition is mounted here with the indexer's own fiber
       // kept, and only that fiber is disposed.
       const ctx = new Context()
-      await ctx.plugin(Structgraph)
+      await ctx.plugin(Codegraph)
       new FakeFs(ctx)
-      const indexer = ctx.plugin(StructgraphTreeSitter, { watch: false })
+      const indexer = ctx.plugin(CodegraphTreeSitter, { watch: false })
       await indexer
       await ctx.plugin(SessionDataService, [])
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
-      const indexSpy = vi.spyOn(ctx.structgraph, 'index').mockImplementation(() => new Promise(() => {}))
+      const indexSpy = vi.spyOn(ctx.codegraph, 'index').mockImplementation(() => new Promise(() => {}))
       try {
         await registerAgent(ctx, first)
         await waitFor(() => indexSpy.mock.calls.length === 1)
@@ -1716,7 +1716,7 @@ describe('structgraph-tree-sitter plugin', () => {
       // An absolute path that no indexer claims: a valid session workspace location, but nothing can
       // build there. The name is per-run so a leftover directory from an earlier run cannot turn the
       // path into an indexable workspace and swallow the failure this test needs.
-      const missingRoot = join(tmpdir(), `structgraph-auto-index-missing-${String(process.pid)}-${String(Date.now())}`)
+      const missingRoot = join(tmpdir(), `codegraph-auto-index-missing-${String(process.pid)}-${String(Date.now())}`)
       const ctx = await autoIndexSeam()
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
@@ -1788,7 +1788,7 @@ describe('the graph worker path in the indexer', () => {
     installGraphWorkerConstructorForTests(FakeGraphWorker)
     const ctx = await seam()
     try {
-      const report = await ctx.structgraph.index(root)
+      const report = await ctx.codegraph.index(root)
       expect(FakeGraphWorker.instances).toHaveLength(1)
       expect(report).toMatchObject({ filesIndexed: 200, nodeCount: 11, edgeCount: 22, unresolvedCount: 3, unresolvedLikelyInternalCount: 1 })
     } finally {
@@ -1805,7 +1805,7 @@ describe('the graph worker path in the indexer', () => {
     installGraphWorkerConstructorForTests(FakeGraphWorker)
     const ctx = await seam()
     try {
-      const report = await ctx.structgraph.index(root)
+      const report = await ctx.codegraph.index(root)
       expect(FakeGraphWorker.instances).toHaveLength(1)
       expect(report.filesIndexed).toBe(200)
       expect(report.nodeCount).toBeGreaterThan(200)
@@ -1823,7 +1823,7 @@ describe('the graph worker path in the indexer', () => {
     installGraphWorkerConstructorForTests(FakeGraphWorker)
     const ctx = await seam()
     try {
-      await expect(ctx.structgraph.index(root)).rejects.toMatchObject({ message: 'bad job', code: 'E_BAD' })
+      await expect(ctx.codegraph.index(root)).rejects.toMatchObject({ message: 'bad job', code: 'E_BAD' })
       expect(FakeGraphWorker.instances).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()

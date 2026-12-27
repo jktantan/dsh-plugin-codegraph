@@ -2,7 +2,7 @@
  * Per-root serialization for index builds. Automatic session indexing, watcher refreshes and the
  * panel's reindex button all reach the same indexer; without this queue they could overlap on one
  * root and race the same temporary database and lock file. Different roots stay independent.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/root-runs
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/root-runs
  */
 
 /** Serializes async tasks per project root while letting different roots proceed independently. */

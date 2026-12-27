@@ -1,16 +1,16 @@
 {
-  "name": "@jktantan/dsh-plugin-structgraph-indexer-linux-arm64-gnu",
+  "name": "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu",
   "version": "0.6.5",
-  "description": "The native structgraph extraction engine for Linux arm64 (glibc). Installed automatically by @jktantan/dsh-plugin-structgraph-tree-sitter; do not depend on it directly.",
+  "description": "The native codegraph extraction engine for Linux arm64 (glibc). Installed automatically by @jktantan/dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
   "os": [
     "linux"
   ],
   "cpu": [
     "arm64"
   ],
-  "main": "structgraph-indexer.linux-arm64-gnu.node",
+  "main": "codegraph-indexer.linux-arm64-gnu.node",
   "files": [
-    "structgraph-indexer.linux-arm64-gnu.node",
+    "codegraph-indexer.linux-arm64-gnu.node",
     "LICENSE",
     "THIRD-PARTY-NOTICES",
     "README.md"
@@ -19,6 +19,6 @@
   "author": "CC ZHAO",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jktantan/dsh-plugin-structgraph.git"
+    "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git"
   }
 }

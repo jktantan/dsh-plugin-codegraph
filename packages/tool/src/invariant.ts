@@ -1,22 +1,22 @@
 /**
- * Package-owned invariant companion for `@jktantan/dsh-plugin-structgraph-tool`.
- * @module @jktantan/dsh-plugin-structgraph-tool/invariant
+ * Package-owned invariant companion for `@jktantan/dsh-plugin-codegraph-tool`.
+ * @module @jktantan/dsh-plugin-codegraph-tool/invariant
  */
 
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph-tool'
+const PACKAGE_NAME = '@jktantan/dsh-plugin-codegraph-tool'
 
 /** Cordis companion plugin name. */
-export const name = 'tool-structgraph-invariant'
+export const name = 'tool-codegraph-invariant'
 /** Service required before the companion can reserve package ownership. */
 export const inject = ['invariants']
 
 /**
  * No runtime invariant: this stateless adapter contributes one tool and prompt section, while graph
- * query results and source retrieval remain owned by the structgraph and filesystem seams it composes.
+ * query results and source retrieval remain owned by the codegraph and filesystem seams it composes.
  */
 const install: InvariantInstaller = () => {}
 

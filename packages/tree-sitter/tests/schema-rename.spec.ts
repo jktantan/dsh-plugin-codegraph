@@ -54,8 +54,8 @@ const INPUT = { files: [], nodes: [], edges: [], unresolved: [], filesMinified: 
 
 /** A temp database path inside a directory that already exists. */
 async function tempDatabasePath(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-structgraph-rename-'))
-  return join(root, '.structgraph', 'structgraph.db')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-rename-'))
+  return join(root, '.codegraph', 'codegraph.db')
 }
 
 beforeEach(() => {
@@ -69,7 +69,7 @@ describe('writeGraph rename retry', () => {
   it('publishes the graph when rename succeeds first time', async () => {
     const path = await tempDatabasePath()
     await writeGraph(path, INPUT)
-    expect((await readdir(dirname(path))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dirname(path))).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('retries a transient EPERM and publishes on a later attempt', async () => {
@@ -77,7 +77,7 @@ describe('writeGraph rename retry', () => {
     renameControl.remainingFailures = 1
     const path = await tempDatabasePath()
     await writeGraph(path, INPUT)
-    expect((await readdir(dirname(path))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dirname(path))).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('treats EBUSY and EACCES as transient too', async () => {
@@ -85,13 +85,13 @@ describe('writeGraph rename retry', () => {
     renameControl.code = 'EBUSY'
     const busy = await tempDatabasePath()
     await writeGraph(busy, INPUT)
-    expect((await readdir(dirname(busy))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dirname(busy))).sort()).toEqual(['codegraph.db', 'status.json'])
 
     renameControl.remainingFailures = 1
     renameControl.code = 'EACCES'
     const denied = await tempDatabasePath()
     await writeGraph(denied, INPUT)
-    expect((await readdir(dirname(denied))).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dirname(denied))).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('gives up after four attempts and leaves no temp file behind', async () => {
@@ -120,7 +120,7 @@ describe('writeGraph rename retry', () => {
     // held it, so the right answer is "dead holder" and a fresh attempt.
     readControl.failFor = '.graph.lock'
     await writeGraph(path, INPUT)
-    expect((await readdir(dir)).sort()).toEqual(['status.json', 'structgraph.db'])
+    expect((await readdir(dir)).sort()).toEqual(['codegraph.db', 'status.json'])
   })
 
   it('surfaces a lock-open failure that is not contention', async () => {

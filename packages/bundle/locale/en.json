@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Structgraph",
+    "title": "Codegraph",
     "description": "Structural code intelligence for DeepSeek Harness: local tree-sitter code graphs and tools for exploring declarations, calls, impact, and paths.",
     "detail": "docs/DETAIL.md"
   }

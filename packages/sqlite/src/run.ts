@@ -1,13 +1,13 @@
 /**
  * The store's request dispatcher, shared by the in-process store and its query worker.
- * @module @jktantan/dsh-plugin-structgraph-sqlite/run
+ * @module @jktantan/dsh-plugin-codegraph-sqlite/run
  */
 
-import { assertNever } from '@jktantan/dsh-plugin-structgraph-service'
+import { assertNever } from '@jktantan/dsh-plugin-codegraph-service'
 import type {
-  StructgraphRequest,
-  StructgraphResultFor,
-} from '@jktantan/dsh-plugin-structgraph-service'
+  CodegraphRequest,
+  CodegraphResultFor,
+} from '@jktantan/dsh-plugin-codegraph-service'
 import type { GraphPool } from './database.ts'
 import { changedAsync, explain, files, finishStatus, impact, node, outline, overview, prepareStatus, relations, review, search, symbolAt, tests, trace, unresolved } from './queries.ts'
 import type { StatusSnapshot } from './queries.ts'
@@ -34,58 +34,58 @@ export interface StoreWorkerConfig extends StoreQueryConfig {
  * @param request - the normalized seam request.
  * @returns the result member matching `request.operation`.
  */
-export async function runStoreQuery<R extends StructgraphRequest>(
+export async function runStoreQuery<R extends CodegraphRequest>(
   pool: GraphPool,
   config: StoreQueryConfig,
   request: R,
-): Promise<StructgraphResultFor<R>> {
+): Promise<CodegraphResultFor<R>> {
   if (request.operation === 'status') {
     const snapshot = readStatusSnapshot(pool, config, request.projectRoot)
-    return await finishStatus(request.projectRoot, snapshot) as StructgraphResultFor<R>
+    return await finishStatus(request.projectRoot, snapshot) as CodegraphResultFor<R>
   }
   const db = pool.acquire(request.projectRoot)
   try {
     switch (request.operation) {
       case 'search':
-        return search(db, request) as StructgraphResultFor<R>
+        return search(db, request) as CodegraphResultFor<R>
       case 'node':
-        return node(db, request) as StructgraphResultFor<R>
+        return node(db, request) as CodegraphResultFor<R>
       case 'callers':
       case 'callees':
-        return relations(db, request) as StructgraphResultFor<R>
+        return relations(db, request) as CodegraphResultFor<R>
       case 'impact':
         return impact(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'changed':
         return await changedAsync(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'review':
         return review(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'tests':
         return tests(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'explain':
         return explain(db, request, (origin, depth, budget) =>
-          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkImpact(db, origin, depth, budget ?? config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'trace':
         return trace(db, request, (from, to, maxDepth, maxPaths) =>
-          walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as StructgraphResultFor<R>
+          walkTrace(db, from, to, maxDepth, maxPaths, config.maxTraversalNodes)) as CodegraphResultFor<R>
       case 'outline':
-        return outline(db, request) as StructgraphResultFor<R>
+        return outline(db, request) as CodegraphResultFor<R>
       case 'symbol_at':
-        return symbolAt(db, request) as StructgraphResultFor<R>
+        return symbolAt(db, request) as CodegraphResultFor<R>
       case 'unresolved':
-        return unresolved(db, request) as StructgraphResultFor<R>
+        return unresolved(db, request) as CodegraphResultFor<R>
       case 'files':
-        return files(db, request) as StructgraphResultFor<R>
+        return files(db, request) as CodegraphResultFor<R>
       case 'overview':
-        return overview(db, request) as StructgraphResultFor<R>
+        return overview(db, request) as CodegraphResultFor<R>
       case 'mapping':
-        return mapping(db, request) as StructgraphResultFor<R>
+        return mapping(db, request) as CodegraphResultFor<R>
       /* v8 ignore next -- exhaustive over the seam's closed operation union; unreachable. */
       default:
-        return assertNever(request, 'structgraph-sqlite request')
+        return assertNever(request, 'codegraph-sqlite request')
     }
   } finally {
     // Every non-status operation above is synchronous apart from changed's bounded stat phase, so

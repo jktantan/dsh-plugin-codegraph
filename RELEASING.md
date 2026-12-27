@@ -1,0 +1,54 @@
+# Releasing
+
+This repository publishes six JavaScript packages and five native platform packages to npmjs under `@jktantan/dsh-plugin-codegraph*`. npm publication happens **only** from GitHub Actions on a pushed `v<version>` tag. There is no manual `workflow_dispatch` publish path, branch push, or GitHub release trigger.
+
+## Changelog policy
+
+- Every release must add a section to [CHANGELOG.md](CHANGELOG.md) before the version is tagged: `## [<version>] - YYYY-MM-DD`, followed by non-empty notes (added/changed/fixed, breaking changes and upgrade notes when needed).
+- `pnpm run release:prepare <version>` refuses a target version with no matching dated section, so it fails before changing any manifest.
+- `pnpm run check:versions` (the release gate run by CI and by the publish workflow) refuses to pass unless the checked-out package version has a dated, non-empty section in `CHANGELOG.md`.
+
+## Release checklist
+
+1. Make sure the working tree is clean and CI is green on `main`.
+2. Edit `CHANGELOG.md` first and add the `## [<version>] - YYYY-MM-DD` section for the version being released. Document breaking changes and user-visible migration steps.
+3. Dry-run the version bump:
+
+   ```sh
+   pnpm run release:prepare 0.7.0 --dry-run
+   ```
+
+   This validates the version direction, changelog entry, addon pins, and `minimumReleaseAgeExclude` changes without writing anything.
+4. Bump every published manifest, the five addon pins, and `minimumReleaseAgeExclude`:
+
+   ```sh
+   pnpm run release:prepare 0.7.0
+   git diff --stat
+   ```
+
+   The script deliberately does not rewrite `pnpm-lock.yaml`: the platform addon versions do not exist on npm until the tag workflow publishes them.
+5. Commit and tag:
+
+   ```sh
+   git commit -am "chore(release): 0.7.0"
+   git tag v0.7.0
+   git push origin main && git push origin v0.7.0
+   ```
+
+6. Watch the `Publish` workflow. It checks out the tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog gate), installs with the frozen lockfile, typechecks, runs tests with the native addon required, builds TypeScript, then publishes platform packages before the six JS packages.
+7. After the workflow succeeds, finish the lockfile update on a clean checkout:
+
+   ```sh
+   pnpm run release:finish
+   git add pnpm-lock.yaml
+   git commit -m "chore: record platform packages in lockfile"
+   git push origin main
+   ```
+
+## Requirements and safety notes
+
+- `id-token: write` is required for npm provenance; workflow publishing uses npm provenance. The repository secret `NPM_TOKEN` must be an npm granular/automation token allowed to publish all eleven packages (six JS packages and five platform packages). If npm Trusted Publishing is configured for all those packages on npmjs, the token requirement can later be removed; while the project uses `NODE_AUTH_TOKEN`, keep the token scoped to this repository and rotate it when maintainers change.
+- Configure protected tags/environments in GitHub if you want a reviewer gate before a `v*` tag can trigger publishing. The workflow itself refuses tags whose name does not equal `v` plus the manifest version, and its publish job is serialized with `concurrency: npm-publish`.
+- npm versions are immutable: never reuse or move a published tag to different content. If publishing fails after the platform addons were published, fix the problem, bump to a new version, add its changelog section, and push a new tag. A re-run of the same workflow tolerates already-published platform packages at the same version, but every verification step runs before the first publish.
+- Do not add `workflow_dispatch`, `release`, or branch-push triggers to the publish job. If a manual workflow is ever needed for verification only, it must not have access to npm credentials or the `publish` job.
+- `CHANGELOG.md` is the single source of release notes for users; ensure every user-visible change in the release is listed there before tagging.

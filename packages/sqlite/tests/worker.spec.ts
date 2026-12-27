@@ -2,9 +2,9 @@ import { rm, stat } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Structgraph, { rootGate, StructgraphError } from '@jktantan/dsh-plugin-structgraph-service'
-import type { StructgraphRequest } from '@jktantan/dsh-plugin-structgraph-service'
-import * as StructgraphSqlite from '../src/index.ts'
+import Codegraph, { rootGate, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphRequest } from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphSqlite from '../src/index.ts'
 import { databasePath } from '../src/database.ts'
 import {
   attachQueryWorker,
@@ -87,8 +87,8 @@ async function project(seed: Parameters<typeof seedProject>[0]): Promise<string>
 async function mount(config?: Record<string, unknown>): Promise<Context> {
   const ctx = new Context()
   context = ctx
-  await ctx.plugin(Structgraph)
-  await ctx.plugin(StructgraphSqlite, config)
+  await ctx.plugin(Codegraph)
+  await ctx.plugin(CodegraphSqlite, config)
   return ctx
 }
 
@@ -137,10 +137,10 @@ describe('the query worker loop', () => {
     attachQueryWorker(port)
     port.emit('message', { id: 1, config: CONFIG, request: { operation: 'node', projectRoot: '/missing-root', symbol: 'x', limit: 5 } })
     port.emit('message', { id: 2, config: CONFIG, request: { operation: 'bogus' } })
-    const throwing = { get operation(): string { throw 'string failure' } } as unknown as StructgraphRequest
+    const throwing = { get operation(): string { throw 'string failure' } } as unknown as CodegraphRequest
     port.emit('message', { id: 3, config: CONFIG, request: throwing })
     await waitFor(() => responses.length === 3)
-    expect(responses[0]).toMatchObject({ id: 1, ok: false, error: { code: 'STRUCTGRAPH_UNAVAILABLE' } })
+    expect(responses[0]).toMatchObject({ id: 1, ok: false, error: { code: 'CODEGRAPH_UNAVAILABLE' } })
     expect(responses[1]).toMatchObject({ id: 2, ok: false })
     expect((responses[1] as { error: { code?: string } }).error.code).toBeUndefined()
     expect(responses[2]).toMatchObject({ id: 3, ok: false, error: { message: 'string failure' } })
@@ -184,7 +184,7 @@ describe('the query worker pool', () => {
     })
     const coded = pool.query(SEARCH_REQUEST)
     ports[0]!.emit('message', { id: 1, ok: false, error: { message: 'bad code', code: 'E_BAD' } })
-    await expect(coded).rejects.toBeInstanceOf(StructgraphError)
+    await expect(coded).rejects.toBeInstanceOf(CodegraphError)
     await expect(coded).rejects.toMatchObject({ code: 'E_BAD' })
     const plain = pool.query(SEARCH_REQUEST)
     ports[0]!.emit('message', { id: 2, ok: false, error: { message: 'no code' } })
@@ -340,10 +340,10 @@ describe('the store with large graphs', () => {
     }
     installQueryWorkerConstructorForTests(FakeWorker)
     const ctx = await mount()
-    const result = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
+    const result = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
     expect(result).toEqual({ kind: 'search', nodes: [], total: 0, truncated: false })
     expect(FakeWorker.instances).toHaveLength(1)
-    const summary = await ctx.structgraph.query({ operation: 'status', projectRoot: root })
+    const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
     expect(summary).toMatchObject({ kind: 'status' })
     expect(FakeWorker.instances).toHaveLength(1)
   })
@@ -355,7 +355,7 @@ describe('the store with large graphs', () => {
     }
     installQueryWorkerConstructorForTests(FakeWorker)
     const ctx = await mount()
-    const result = await ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
+    const result = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
     expect(result).toMatchObject({ kind: 'search' })
     expect(result.nodes.map(node => node.name)).toContain('main')
   })
@@ -368,7 +368,7 @@ describe('the store with large graphs', () => {
     }
     installQueryWorkerConstructorForTests(FakeWorker)
     const ctx = await mount()
-    await expect(ctx.structgraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 }))
+    await expect(ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 }))
       .rejects.toMatchObject({ code: 'E_BAD' })
   })
 
@@ -381,7 +381,7 @@ describe('the store with large graphs', () => {
       ],
     })
     const ctx = await mount()
-    const result = await ctx.structgraph.query({ operation: 'changed', projectRoot: root, depth: 1, limit: 5 })
+    const result = await ctx.codegraph.query({ operation: 'changed', projectRoot: root, depth: 1, limit: 5 })
     expect(result.kind).toBe('changed')
     expect(result.source).toBe('staleness')
     expect(result.files).toEqual([expect.objectContaining({ path: 'src/app.ts', indexed: true })])

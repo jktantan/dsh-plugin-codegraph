@@ -20,13 +20,13 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import Structgraph, { graphPaths } from '@jktantan/dsh-plugin-structgraph-service'
+import Codegraph, { graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import * as FsLocal from '@deepseek-ai/dsh-fs-local'
-import * as StructgraphSqlite from '@jktantan/dsh-plugin-structgraph-sqlite'
-import * as ToolStructgraph from '@jktantan/dsh-plugin-structgraph-tool'
+import * as CodegraphSqlite from '@jktantan/dsh-plugin-codegraph-sqlite'
+import * as ToolCodegraph from '@jktantan/dsh-plugin-codegraph-tool'
 
-// Opt-in: point DSH_STRUCTGRAPH_LIVE_ROOT at a workspace the external codegraph CLI has indexed.
-const WORKSPACE = process.env['DSH_STRUCTGRAPH_LIVE_ROOT'] ?? ''
+// Opt-in: point DSH_CODEGRAPH_LIVE_ROOT at a workspace the external codegraph CLI has indexed.
+const WORKSPACE = process.env['DSH_CODEGRAPH_LIVE_ROOT'] ?? ''
 const present = WORKSPACE !== '' && existsSync(graphPaths(WORKSPACE).database)
 
 let boot: string | undefined
@@ -39,9 +39,9 @@ afterEach(async () => {
   boot = undefined
 })
 
-describe.skipIf(!present)('tool-structgraph against a live external index', () => {
+describe.skipIf(!present)('tool-codegraph against a live external index', () => {
   it('answers every operation from the assembled tool', async () => {
-    boot = await mkdtemp(join(tmpdir(), 'dsh-structgraph-live-'))
+    boot = await mkdtemp(join(tmpdir(), 'dsh-codegraph-live-'))
     const configPath = join(boot, 'cordis.yml')
     await writeFile(configPath, [
       "- name: '@deepseek-ai/dsh-session-data'",
@@ -53,9 +53,9 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
       "- name: '@deepseek-ai/dsh-fs-local'",
       '  config:',
       `    cwd: ${JSON.stringify(WORKSPACE)}`,
-      "- name: '@jktantan/dsh-plugin-structgraph-service'",
-      "- name: '@jktantan/dsh-plugin-structgraph-sqlite'",
-      "- name: '@jktantan/dsh-plugin-structgraph-tool'",
+      "- name: '@jktantan/dsh-plugin-codegraph-service'",
+      "- name: '@jktantan/dsh-plugin-codegraph-sqlite'",
+      "- name: '@jktantan/dsh-plugin-codegraph-tool'",
       '',
     ].join('\n'))
 
@@ -72,9 +72,9 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
       ['@deepseek-ai/dsh-tools', ToolRuntime],
       ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
       ['@deepseek-ai/dsh-fs-local', FsLocal],
-      ['@jktantan/dsh-plugin-structgraph-service', Structgraph],
-      ['@jktantan/dsh-plugin-structgraph-sqlite', StructgraphSqlite],
-      ['@jktantan/dsh-plugin-structgraph-tool', ToolStructgraph],
+      ['@jktantan/dsh-plugin-codegraph-service', Codegraph],
+      ['@jktantan/dsh-plugin-codegraph-sqlite', CodegraphSqlite],
+      ['@jktantan/dsh-plugin-codegraph-tool', ToolCodegraph],
     ])
     ctx.loader.internal = {
       version: 'v2',
@@ -87,7 +87,7 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
     await ctx.loader.await()
 
     const scope = ctx.plugin(() => {})
-    const id = SessionId('structgraph-live')
+    const id = SessionId('codegraph-live')
     const session = {
       id,
       header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd: WORKSPACE },
@@ -129,17 +129,17 @@ describe.skipIf(!present)('tool-structgraph against a live external index', () =
     const transcript: string[] = []
     for (const [index, args] of calls.entries()) {
       const batch = await ctx.tools.execute({
-        calls: [{ type: 'tool-call', id: ToolCallId(`live-${index}`), name: 'structgraph', arguments: JSON.stringify(args) }],
+        calls: [{ type: 'tool-call', id: ToolCallId(`live-${index}`), name: 'codegraph', arguments: JSON.stringify(args) }],
         signal: new AbortController().signal,
         agent: owner,
       })
       const outcome = batch.results[0]
-      if (outcome === undefined) throw new Error('tool structgraph produced no result')
+      if (outcome === undefined) throw new Error('tool codegraph produced no result')
       const result = outcome.result
       const text = result.content.filter(block => block.type === 'text').map(block => block.text).join('')
       transcript.push(`### ${JSON.stringify(args['operation'])} (isError=${result.isError})\n${text}`)
       expect(result.isError).toBe(false)
     }
-    await writeFile(join(tmpdir(), 'dsh-structgraph-live-tool.md'), transcript.join('\n\n'))
+    await writeFile(join(tmpdir(), 'dsh-codegraph-live-tool.md'), transcript.join('\n\n'))
   }, 60_000)
 })

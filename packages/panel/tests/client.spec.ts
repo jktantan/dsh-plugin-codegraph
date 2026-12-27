@@ -15,7 +15,7 @@ import { describe, expect, it } from 'vitest'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_PATH = resolve(HERE, '../lib/client.js')
 const SOURCE = readFileSync(CLIENT_PATH, 'utf8')
-const API = '/dsh-plugin-structgraph/api'
+const API = '/dsh-plugin-codegraph/api'
 
 type El = { type: any; props: Record<string, any>; children: any[] }
 type FetchCall = { url: string; init: any }
@@ -93,7 +93,7 @@ function pillOf(tree: any): El {
 }
 
 function anchorOf(tree: any): El {
-  const hit = findAll(tree, (el) => el.props['data-composer-stat'] === 'structgraph')[0]
+  const hit = findAll(tree, (el) => el.props['data-composer-stat'] === 'codegraph')[0]
   if (!hit) throw new Error('未找到图谱状态入口')
   return hit
 }
@@ -103,7 +103,7 @@ function dialogOf(tree: any): El | undefined {
 }
 
 function toneOf(tree: any): string {
-  return String(anchorOf(tree).props['data-structgraph-state'])
+  return String(anchorOf(tree).props['data-codegraph-state'])
 }
 
 const STATUS = {
@@ -146,7 +146,7 @@ function missingBody(extra: any = {}) {
     ok: false,
     root: '/tmp/ws',
     reason: 'missing',
-    message: '这个工作区还没有索引，先跑一次 structgraph_index',
+    message: '这个工作区还没有索引，先跑一次 codegraph_index',
     failure: null,
     ...extra,
   }
@@ -396,12 +396,12 @@ async function openPanel(app: App, tree: any) {
 describe('客户端模块契约', () => {
   it('只用 conversation.composer.dock 插槽注册列表项，不再碰 settings.section', () => {
     const app = setup()
-    expect(app.spec.id).toBe('@jktantan/dsh-plugin-structgraph-panel')
-    expect(app.module.name).toBe('structgraph-panel-client')
+    expect(app.spec.id).toBe('@jktantan/dsh-plugin-codegraph-panel')
+    expect(app.module.name).toBe('codegraph-panel-client')
     expect(app.module.inject).toEqual(['slots', 'locale'])
     expect(typeof app.module.apply).toBe('function')
     expect(app.injectCalls).toEqual(['conversation.composer.dock'])
-    expect(app.params).toMatchObject({ name: 'conversation.composer.dock', id: 'structgraph', order: 2 })
+    expect(app.params).toMatchObject({ name: 'conversation.composer.dock', id: 'codegraph', order: 2 })
     expect(typeof app.Component).toBe('function')
     expect(app.injectCalls).not.toContain('settings.section')
     expect(JSON.stringify(app.params)).not.toContain('settings.section')
@@ -483,8 +483,8 @@ describe('会话底部图谱状态胶囊', () => {
   })
 
   it.each([
-    ['missing', '这个工作区还没有索引，先跑一次 structgraph_index'],
-    ['legacy', '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建'],
+    ['missing', '这个工作区还没有索引，先跑一次 codegraph_index'],
+    ['legacy', '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建'],
   ])('未建图（%s）：灰色「图谱 未建立」，弹层显示路径与说明并提供「建立图谱」', async (reason, message) => {
     const app = setup()
     const fetchMock = makeFetch(() =>
@@ -505,8 +505,8 @@ describe('会话底部图谱状态胶囊', () => {
   })
 
   it.each([
-    ['missing', '这个工作区还没有索引，先跑一次 structgraph_index'],
-    ['legacy', '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建'],
+    ['missing', '这个工作区还没有索引，先跑一次 codegraph_index'],
+    ['legacy', '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建'],
   ])('旧宿主 404（无 reason）也能从消息识别 %s 并显示未建立', async (_kind, message) => {
     const app = setup()
     const fetchMock = makeFetch(() => jsonResponse({ ok: false, root: '/tmp/ws', message }, 404))
@@ -606,7 +606,7 @@ describe('会话底部图谱状态胶囊', () => {
 
   it('状态文件读取失败（unreadable）显示红色失败与原因，并提供「刷新索引」', async () => {
     const app = setup()
-    const message = '索引状态文件无法解析，先跑一次 structgraph_index 重建'
+    const message = '索引状态文件无法解析，先跑一次 codegraph_index 重建'
     const fetchMock = makeFetch(() =>
       jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unreadable', message, failure: null }, 500),
     )
@@ -875,14 +875,14 @@ describe('界面语言与官方 locale', () => {
   it('向官方 locale 注册 zh/en 字典，并只在注册成功时声明 locale 命名空间', () => {
     const app = setup()
     expect(app.module.inject).toEqual(['slots', 'locale'])
-    expect(app.params.locale).toBe('dsh-plugin-structgraph.panel')
-    expect(app.localeEffectCalls).toEqual(['structgraph: panel locale'])
+    expect(app.params.locale).toBe('dsh-plugin-codegraph.panel')
+    expect(app.localeEffectCalls).toEqual(['codegraph: panel locale'])
     expect(app.warnings).toEqual([])
-    const dictionaries = app.localeDictionaries.get('dsh-plugin-structgraph.panel')
+    const dictionaries = app.localeDictionaries.get('dsh-plugin-codegraph.panel')
     expect(Object.keys(dictionaries).sort()).toEqual(['en', 'zh'])
     expect(dictionaries.zh['dialog.title']).toBe('代码图谱')
-    expect(dictionaries.en['dialog.title']).toBe('Structgraph')
-    expect(dictionaries.en['panel.stateMissing']).toContain('structgraph_index')
+    expect(dictionaries.en['dialog.title']).toBe('Codegraph')
+    expect(dictionaries.en['panel.stateMissing']).toContain('codegraph_index')
     expect(app.localeCleanups).toHaveLength(1)
     app.localeCleanups[0]()
     expect(app.localeDictionaries.size).toBe(0)
@@ -906,7 +906,7 @@ describe('界面语言与官方 locale', () => {
     expect(app.params.locale).toBeUndefined()
     expect(app.localeDictionaries.size).toBe(0)
     const tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('Structgraph: 34 symbols')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols')
   })
 
   it('zh 与 en 即时切换：胶囊和已打开的弹层重译，内容不变时 portal 仍复用', async () => {
@@ -923,8 +923,8 @@ describe('界面语言与官方 locale', () => {
 
     app.setLocale('en')
     tree = app.render()
-    expect(textOf(pillOf(tree))).toBe('Structgraph: 34 symbols · 3 files stale')
-    expect(dialogOf(tree)!.props['aria-label']).toBe('Structgraph')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols · 3 files stale')
+    expect(dialogOf(tree)!.props['aria-label']).toBe('Codegraph')
     expect(textOf(dialogOf(tree)!)).toContain('Session workspace')
     expect(buttonByText(dialogOf(tree)!, 'Refresh index')).toBeTruthy()
     expect(textOf(dialogOf(tree)!)).not.toContain('刷新索引')
@@ -945,12 +945,12 @@ describe('界面语言与官方 locale', () => {
     const app = setup({ locale: 'en' })
     app.sandbox.fetch = makeFetch(() => jsonResponse(okBody(RICH_STATUS, { staleFileCount: 1 }))).fn
     let tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('Structgraph: 34 symbols · 1 file stale')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols · 1 file stale')
     tree = await openPanel(app, tree)
     const dialog = dialogOf(tree)!
     const text = textOf(dialog)
     for (const expected of [
-      'Structgraph', 'Session workspace', 'Workspace', 'Files 12', 'Symbols 34', 'Edges 56',
+      'Codegraph', 'Session workspace', 'Workspace', 'Files 12', 'Symbols 34', 'Edges 56',
       'Unresolved 7', 'Likely internal gaps 2', 'Generated files skipped 3', 'Stale files 1',
       'Extraction engine auto → mixed', 'Rust extraction 4', 'JS fallback 3',
       'Fallback reasons Native addon unavailable 1 · Invalid response 2',
@@ -961,7 +961,7 @@ describe('界面语言与官方 locale', () => {
     const failure = { failedAt: STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
     failed.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, { failure }))).fn
     let failedTree = await boot(failed)
-    expect(textOf(pillOf(failedTree))).toBe('Structgraph: failed')
+    expect(textOf(pillOf(failedTree))).toBe('Codegraph: failed')
     failedTree = await openPanel(failed, failedTree)
     expect(textOf(dialogOf(failedTree)!)).toContain('Latest failure')
     expect(textOf(dialogOf(failedTree)!)).toContain('Diagnostic: Error: disk full')
@@ -976,19 +976,19 @@ describe('界面语言与官方 locale', () => {
       diagnostic: 'EACCES',
     }, 500)).fn
     let tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('Structgraph: not built')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: not built')
     tree = await openPanel(app, tree)
     const dialog = dialogOf(tree)!
-    expect(textOf(dialog)).toContain('This workspace has no index yet; run structgraph_index first')
+    expect(textOf(dialog)).toContain('This workspace has no index yet; run codegraph_index first')
     expect(textOf(dialog)).toContain('Diagnostic: EACCES')
     expect(textOf(dialog)).not.toContain('这个旧中文消息不应显示')
     expect(buttonByText(dialog, 'Build graph')).toBeTruthy()
   })
 
   it.each([
-    ['missing', missingBody(), 'Structgraph: not built', 'This workspace has no index yet; run structgraph_index first', 'Build graph'],
-    ['legacy', { ok: false, root: '/tmp/ws', reason: 'legacy', failure: null, message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 structgraph_index 重建' }, 'Structgraph: not built', 'This workspace has a legacy index with no status summary; run structgraph_index to rebuild it', 'Build graph'],
-    ['unreadable', { ok: false, root: '/tmp/ws', reason: 'unreadable', failure: null, message: '索引状态文件无法解析，先跑一次 structgraph_index 重建' }, 'Structgraph: failed', 'The index status file could not be read; run structgraph_index to rebuild it', 'Refresh index'],
+    ['missing', missingBody(), 'Codegraph: not built', 'This workspace has no index yet; run codegraph_index first', 'Build graph'],
+    ['legacy', { ok: false, root: '/tmp/ws', reason: 'legacy', failure: null, message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建' }, 'Codegraph: not built', 'This workspace has a legacy index with no status summary; run codegraph_index to rebuild it', 'Build graph'],
+    ['unreadable', { ok: false, root: '/tmp/ws', reason: 'unreadable', failure: null, message: '索引状态文件无法解析，先跑一次 codegraph_index 重建' }, 'Codegraph: failed', 'The index status file could not be read; run codegraph_index to rebuild it', 'Refresh index'],
   ])('英文界面仍能本地化旧宿主无 messageKey 的 %s 响应', async (reason, body, pillLabel, message, actionLabel) => {
     const app = setup({ locale: 'en' })
     app.sandbox.fetch = makeFetch(() => jsonResponse(body, 404)).fn
@@ -1019,7 +1019,7 @@ describe('界面语言与官方 locale', () => {
     tree = await openPanel(app, tree)
     await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
     tree = app.render()
-    expect(textOf(pillOf(tree))).toBe('Structgraph: failed')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: failed')
     let dialogText = textOf(dialogOf(tree)!)
     expect(dialogText).toContain('Rebuild failed')
     expect(dialogText).toContain('Diagnostic: Error: EACCES')
@@ -1051,7 +1051,7 @@ describe('界面语言与官方 locale', () => {
     tree = await openPanel(app, tree)
     await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
     tree = app.render()
-    expect(textOf(pillOf(tree))).toBe('Structgraph: 50 symbols')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: 50 symbols')
     let dialogText = textOf(dialogOf(tree)!)
     expect(dialogText).toContain('Rebuilt: 12 files / 50 symbols')
     expect(dialogText).not.toContain('旧中文通知不应显示')
@@ -1084,6 +1084,6 @@ describe('界面语言与官方 locale', () => {
     const app = setup({ locale: 'fr' })
     app.sandbox.fetch = makeFetch(() => jsonResponse(okBody())).fn
     const tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('Structgraph: 34 symbols')
+    expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols')
   })
 })

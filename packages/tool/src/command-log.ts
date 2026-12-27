@@ -1,25 +1,25 @@
 /**
- * The last `/structgraph` command each session ran, kept in memory so the prompt can say so.
+ * The last `/codegraph` command each session ran, kept in memory so the prompt can say so.
  *
  * A slash command is executed "without sending it to the model" — the host logs `command/run` and
  * `command/done` in the session, but neither event projects into the model's messages. That is the
  * right default for a shell-like command, and the wrong one for this plugin: after
- * `/structgraph index` the model is the next thing that wants to know the graph changed, and after
- * `/structgraph files <pattern>` the user already saw an answer the model never did. One line in the
+ * `/codegraph index` the model is the next thing that wants to know the graph changed, and after
+ * `/codegraph files <pattern>` the user already saw an answer the model never did. One line in the
  * prompt closes that gap without turning the command into a model turn.
  *
  * Deliberately small and process-local: one entry per session, overwritten, and ignored once it is
  * stale. Nothing here is authoritative — the index sidecar remains the source of truth about the
  * graph itself; this only carries "the user just asked something".
- * @module @jktantan/dsh-plugin-structgraph-tool/command-log
+ * @module @jktantan/dsh-plugin-codegraph-tool/command-log
  */
 
 /** How long a recorded command keeps appearing in the prompt. */
 export const COMMAND_LOG_WINDOW_MS = 10 * 60 * 1000
 
-/** One settled `/structgraph` invocation, as the prompt needs it. */
+/** One settled `/codegraph` invocation, as the prompt needs it. */
 export interface CommandRun {
-  /** The subcommand and its argument, trimmed — what the user typed after `/structgraph`. */
+  /** The subcommand and its argument, trimmed — what the user typed after `/codegraph`. */
   readonly input: string
   /** The text the command printed back to the user. */
   readonly text: string
@@ -79,7 +79,7 @@ export function commandRunHint(sessionId: string | undefined, now: number = Date
   if (run === undefined) return ''
   const [first = ''] = run.text.split('\n')
   const clipped = first.length > 200 ? `${first.slice(0, 200)}…` : first
-  const subject = `/structgraph ${run.input === '' ? 'status' : run.input}`
+  const subject = `/codegraph ${run.input === '' ? 'status' : run.input}`
   return run.ok
     ? `In this session the user ran ${subject} and saw: ${clipped}`
     : `In this session the user ran ${subject} and it failed: ${clipped}`

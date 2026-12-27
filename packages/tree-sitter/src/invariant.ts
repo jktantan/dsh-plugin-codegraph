@@ -1,16 +1,16 @@
 /**
- * Package-owned invariant companion for `@jktantan/dsh-plugin-structgraph-tree-sitter`.
- * @module @jktantan/dsh-plugin-structgraph-tree-sitter/invariant
+ * Package-owned invariant companion for `@jktantan/dsh-plugin-codegraph-tree-sitter`.
+ * @module @jktantan/dsh-plugin-codegraph-tree-sitter/invariant
  */
 
 /* jscpd:ignore-start */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = '@jktantan/dsh-plugin-structgraph-tree-sitter'
+const PACKAGE_NAME = '@jktantan/dsh-plugin-codegraph-tree-sitter'
 
 /** Cordis companion plugin name. */
-export const name = 'structgraph-tree-sitter-invariant'
+export const name = 'codegraph-tree-sitter-invariant'
 /** Service required before the companion can reserve package ownership. */
 export const inject = ['invariants']
 
