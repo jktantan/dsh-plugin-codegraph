@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-panel",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Session-composer status pill for @jktantan/dsh-plugin-codegraph: shows the current workspace's 图谱 index state with details and refresh/build actions. Browser half only — every number comes from the host's /dsh-plugin-codegraph/api/* routes.",
   "keywords": [
     "dsh",

@@ -184,6 +184,12 @@ jobs:
       - name: Stage bundle README
         run: cp README.md packages/bundle/README.md
 
+      # npm publish includes the package README in the npm registry metadata; pnpm 11's publish did
+      # not, even though its tarball contained the file. npm does not understand pnpm's `workspace:`
+      # protocol, so resolve those ranges to this release's concrete versions before publishing.
+      - name: Resolve workspace dependency ranges
+        run: node scripts/resolve-workspace-deps.mjs
+
       # Platform packages go first so an npm consumer never sees the main package
       # before its optional native prerequisites exist. A re-run after a partial
       # publish finds them already present — that is a success, not a failure,
@@ -203,9 +209,10 @@ jobs:
             fi
           done
 
-      # Walk only `packages/*` (the six JS packages), in dependency order, rewriting every
-      # `workspace:^` range into the concrete published version. The native directories are now
-      # workspace members too, but they were published individually above; including them here
-      # would attempt a second publish of each platform package.
+      # Walk only `packages/*` (the six JS packages), in dependency order. They are published with
+      # npm (not pnpm) so the registry carries their README metadata; the `workspace:` ranges were
+      # resolved to concrete versions by the step above. The native directories are workspace
+      # members too, but they were published individually above; including them here would attempt
+      # a second publish of each platform package.
       - name: Publish
-        run: pnpm --config.verifyDepsBeforeRun=false -r --filter "./packages/*" publish --access public --no-git-checks
+        run: pnpm --config.verifyDepsBeforeRun=false -r --filter "./packages/*" exec -- npm publish --access public

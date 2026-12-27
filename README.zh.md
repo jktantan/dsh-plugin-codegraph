@@ -349,6 +349,8 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 平台插件包是 workspace 成员，因此可在发布前同步它们的 lockfile 版本：`release:prepare` 更新各清单，再用 `pnpm install --lockfile-only` 更新 `pnpm-lock.yaml`。
 
+发布工作流对平台包和 JavaScript 包都使用 `npm publish`：pnpm 11 虽然把 README 打进了 tarball，但不会将它写入 npm 注册表的 README 元数据。发布前会有一个步骤先把 `workspace:` 范围解析为本次发布的具体版本。
+
 ```sh
 # 1. 先在 CHANGELOG.md 写好本次发布小节
 pnpm run release:prepare 0.7.0      # 所有发布清单 + 五个插件版本 pin + exclude 列表
@@ -358,7 +360,7 @@ git tag v0.7.0 && git push origin main && git push origin v0.7.0   # 只推 tag 
 # 然后为该 tag 创建并发布稳定的 GitHub Release，才会触发 publish.yml
 ```
 
-`pnpm run check:versions` 就是那道门禁。它核对六个包版本、五个平台插件清单、它们的 `optionalDependencies` pin、lockfile 记录的说明符、`minimumReleaseAgeExclude` 列表，以及 `CHANGELOG.md` 是否有当前版本的小节——在发布之前就失败，而不是发布到一半才发现。`ci.yml` 与 `publish.yml` 都会先跑它。
+`pnpm run check:versions` 就是那道门禁。它核对六个包版本、五个平台插件清单、它们的 `optionalDependencies` pin、lockfile 记录的说明符、`minimumReleaseAgeExclude` 列表、每个发布包在 npm 页面所需的非空 `keywords` 与 `README.md`，以及 `CHANGELOG.md` 是否有当前版本的小节——在发布之前就失败，而不是发布到一半才发现。`ci.yml` 与 `publish.yml` 都会先跑它。
 
 ## 许可
 

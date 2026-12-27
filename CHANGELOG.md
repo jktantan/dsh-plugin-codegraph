@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-27
+
+### Fixed
+
+- **npm package pages now carry READMEs and keywords:** the six JavaScript packages are published with `npm publish` after resolving `workspace:` ranges to the release's concrete versions, so npm receives the README metadata that `pnpm publish` omitted from the registry packument even though the tarball contained the file. The five native platform packages now declare `keywords` in their manifests. The release gate requires non-empty `keywords` and README content for every published package.
+
 ## [0.7.0] - 2026-12-27
 
 First release under the `@jktantan/dsh-plugin-codegraph` name, renamed from `@jktantan/dsh-plugin-structgraph`.

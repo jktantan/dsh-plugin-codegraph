@@ -1,7 +1,20 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-indexer-darwin-x64",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "The native codegraph extraction engine for macOS on Intel. Installed automatically by @jktantan/dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
+  "keywords": [
+    "codegraph",
+    "code-graph",
+    "indexer",
+    "tree-sitter",
+    "native-addon",
+    "static-analysis",
+    "code-intelligence",
+    "dsh",
+    "dsh-plugin",
+    "macos",
+    "darwin-x64"
+  ],
   "os": [
     "darwin"
   ],

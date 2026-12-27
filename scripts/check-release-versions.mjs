@@ -73,6 +73,7 @@ const WORKSPACE_FILE = 'pnpm-workspace.yaml'
 const LOCKFILE = 'pnpm-lock.yaml'
 const EXCLUDE_KEY = 'minimumReleaseAgeExclude'
 const LICENSE_FILE = 'LICENSE'
+const README_FILE = 'README.md'
 const NOTICES_FILE = 'THIRD-PARTY-NOTICES'
 const CHANGELOG_FILE = 'CHANGELOG.md'
 const MIT_MARKERS = [
@@ -352,6 +353,42 @@ function checkMitLicenseField(manifestPath, manifest) {
   }
 }
 
+/** Whether a manifest value is a non-empty string. */
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+/**
+ * Every published npm page needs keywords and README content. The publish
+ * workflow uses `npm publish`, because pnpm 11 omitted README metadata from the
+ * registry packument even when the tarball contained the file; this gate keeps
+ * a release from missing either input in the first place.
+ */
+function checkRegistryMetadata(manifestPath, relativeDir, manifest) {
+  if (manifest === undefined) return
+  const keywords = manifest.keywords
+  if (!Array.isArray(keywords) || keywords.length === 0 || !keywords.every(isNonEmptyString)) {
+    complain(`${manifestPath}: "keywords" must be a non-empty array of non-empty strings so the npm page can list the package`)
+  }
+
+  const candidates = [`${relativeDir}/${README_FILE}`]
+  // The bundle's README is copied from the repository root at publish time.
+  if (relativeDir === 'packages/bundle') candidates.push(README_FILE)
+  const readmePath = candidates.find(candidate => existsSync(join(REPO_ROOT, candidate)))
+  if (readmePath === undefined) {
+    complain(`${candidates[0]}: missing — every published package needs a README.md so npm can render its page`)
+    return
+  }
+  let size
+  try {
+    size = statSync(join(REPO_ROOT, readmePath)).size
+  } catch (error) {
+    complain(`${readmePath}: cannot be read (${error.code ?? error.message}) — every published package needs README.md content`)
+    return
+  }
+  if (size === 0) complain(`${readmePath}: is empty — every published package needs README.md content`)
+}
+
 /**
  * One package's LICENSE must exist and be the canonical root LICENSE byte for
  * byte: that is what keeps the original copyright line and the MIT permission
@@ -582,6 +619,10 @@ function main() {
     return
   }
 
+  for (const entry of jsPackages) {
+    checkRegistryMetadata(entry.manifestPath, entry.dir, entry.manifest)
+  }
+
   const jsVersions = new Map()
   for (const entry of jsPackages) {
     const version = versionOf(entry.manifestPath, entry.manifest)
@@ -612,6 +653,7 @@ function main() {
         const version = versionOf(manifestPath, manifest)
         if (manifest === undefined) continue
         checkAddonManifestShape(`crates/${crate}`, target, manifestPath, manifest)
+        checkRegistryMetadata(manifestPath, `${npmDir}/${target}`, manifest)
 
         const name = manifest.name
         if (typeof name !== 'string' || name === '') {

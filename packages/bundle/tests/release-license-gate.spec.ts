@@ -60,15 +60,18 @@ function makeFixture(): string {
   writeJson(root, 'package.json', { name: 'fixture-root', version: '0.0.0', private: true, license: 'MIT' })
   writeFileSync(join(root, 'pnpm-workspace.yaml'), 'minimumReleaseAgeExclude:\n  - demo-win32-x64-msvc@1.0.0\n  - demo-win32-x64-msvc\n')
   writeFixtureFile(root, 'LICENSE', rootLicense)
+  writeFixtureFile(root, 'README.md', '# Fixture\n')
   writeFixtureFile(root, 'CHANGELOG.md', '# Changelog\n\n## [1.0.0] - 2026-01-01\n\n- Fixture release.\n')
 
   writeJson(root, 'packages/demo/package.json', {
     name: 'demo',
     version: '1.0.0',
     license: 'MIT',
+    keywords: ['demo', 'codegraph'],
     files: ['lib/index.js'],
   })
   writeFixtureFile(root, 'packages/demo/LICENSE', rootLicense)
+  writeFixtureFile(root, 'packages/demo/README.md', '# Demo package\n')
 
   writeFixtureFile(root, 'crates/native/Cargo.toml', '[package]\nname = "native"\nversion = "1.0.0"\nlicense = "MIT"\n')
   writeFixtureFile(root, 'crates/native/Cargo.lock', [
@@ -100,6 +103,7 @@ function makeFixture(): string {
     name: 'demo-win32-x64-msvc',
     version: '1.0.0',
     license: 'MIT',
+    keywords: ['demo', 'native-addon'],
     os: ['win32'],
     cpu: ['x64'],
     main: 'demo.win32-x64-msvc.node',
@@ -107,6 +111,7 @@ function makeFixture(): string {
   })
   writeFixtureFile(root, `${addonDir}/LICENSE`, rootLicense)
   writeFixtureFile(root, `${addonDir}/THIRD-PARTY-NOTICES`, FIXTURE_NOTICES)
+  writeFixtureFile(root, `${addonDir}/README.md`, '# Demo native addon\n')
   writeFixtureFile(root, `${addonDir}/demo.win32-x64-msvc.node`, 'not a real binary')
 
   return root
@@ -164,6 +169,59 @@ describe('release license gate', () => {
     const result = runGate(fixture)
     expect(result.status).toBe(1)
     expectFailure(result.stderr, 'packages/demo/package.json', 'license')
+  })
+
+  it('fails when a published JS package has no keywords', () => {
+    const fixture = makeFixture()
+    const manifestPath = 'packages/demo/package.json'
+    const manifest = JSON.parse(readFileSync(join(fixture, manifestPath), 'utf8'))
+    delete manifest.keywords
+    writeJson(fixture, manifestPath, manifest)
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, manifestPath, 'keywords')
+  })
+
+  it('fails when a native platform package has no keywords', () => {
+    const fixture = makeFixture()
+    const manifestPath = 'crates/native/npm/win32-x64-msvc/package.json'
+    const manifest = JSON.parse(readFileSync(join(fixture, manifestPath), 'utf8'))
+    delete manifest.keywords
+    writeJson(fixture, manifestPath, manifest)
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, manifestPath, 'keywords')
+  })
+
+  it('fails when a published JS package has no README', () => {
+    const fixture = makeFixture()
+    rmSync(join(fixture, 'packages/demo/README.md'))
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, 'packages/demo/README.md')
+  })
+
+  it('fails when a native platform package has no README', () => {
+    const fixture = makeFixture()
+    rmSync(join(fixture, 'crates/native/npm/win32-x64-msvc/README.md'))
+    const result = runGate(fixture)
+    expect(result.status).toBe(1)
+    expectFailure(result.stderr, 'crates/native/npm/win32-x64-msvc/README.md')
+  })
+
+  it('accepts the bundle README copied from the repository root', () => {
+    const fixture = makeFixture()
+    writeJson(fixture, 'packages/bundle/package.json', {
+      name: 'demo-bundle',
+      version: '1.0.0',
+      license: 'MIT',
+      keywords: ['demo', 'bundle'],
+    })
+    writeFixtureFile(fixture, 'packages/bundle/LICENSE', rootLicense)
+    const result = runGate(fixture)
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toBe('ok 1.0.0')
   })
 
   it('fails when a native platform package loses its LICENSE', () => {

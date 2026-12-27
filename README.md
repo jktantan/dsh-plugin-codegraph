@@ -349,6 +349,8 @@ Every release must add a dated section for the release version to [CHANGELOG.md]
 
 The native addon packages are workspace members, so their lockfile pins can be synced before publishing; `release:prepare` bumps the manifests and `pnpm install --lockfile-only` updates `pnpm-lock.yaml`.
 
+The publish workflow uses `npm publish` for both the platform and JavaScript packages, because pnpm 11 omitted README metadata from the npm registry even though the tarball contained it. A publish-time step resolves `workspace:` ranges to the release version first.
+
 ```sh
 # 1. add the release section to CHANGELOG.md first
 pnpm run release:prepare 0.7.0      # every published manifest + the five addon pins + the exclude list
@@ -358,7 +360,7 @@ git tag v0.7.0 && git push origin main && git push origin v0.7.0   # tag push al
 # then create and publish a stable GitHub Release for v0.7.0; that triggers publish.yml
 ```
 
-`pnpm run check:versions` is that gate. It compares the six package versions, the five addon manifests, their `optionalDependencies` pins, the lockfile's recorded specifiers, the `minimumReleaseAgeExclude` list, and that `CHANGELOG.md` has a section for the current version — and fails *before* anything is published rather than halfway through a release. Both `ci.yml` and `publish.yml` run it first.
+`pnpm run check:versions` is that gate. It compares the six package versions, the five addon manifests, their `optionalDependencies` pins, the lockfile's recorded specifiers, the `minimumReleaseAgeExclude` list, the non-empty `keywords` and `README.md` required for every published package's npm page, and that `CHANGELOG.md` has a section for the current version — and fails *before* anything is published rather than halfway through a release. Both `ci.yml` and `publish.yml` run it first.
 
 ## License
 
