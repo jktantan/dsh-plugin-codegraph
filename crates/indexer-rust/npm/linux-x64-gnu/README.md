@@ -18,7 +18,7 @@ The `.node` binary is staged for this platform package by the publish workflow f
 
 ## Author
 
-CC ZHAO
+jktantan
 
 ## License
 
