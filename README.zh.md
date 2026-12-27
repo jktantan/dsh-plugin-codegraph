@@ -347,16 +347,15 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 每次发布都必须在 [CHANGELOG.md](CHANGELOG.md) 添加当前版本对应的小节；`release:prepare` 和 `check:versions` 会拒绝缺少该小节的版本。完整清单见 [RELEASING.md](RELEASING.md)。npmjs 发布只由发布稳定的、指向 `v<version>` tag 的 GitHub Release 触发；只推 tag 或分支、或手动运行都不会发布。
 
-需要两条命令，因为平台插件尚未出现在 registry 前无法重新生成 `pnpm-lock.yaml`：只有 release 触发的工作流发布它之后，插件版本才可被解析。
+平台插件包是 workspace 成员，因此可在发布前同步它们的 lockfile 版本：`release:prepare` 更新各清单，再用 `pnpm install --lockfile-only` 更新 `pnpm-lock.yaml`。
 
 ```sh
 # 1. 先在 CHANGELOG.md 写好本次发布小节
 pnpm run release:prepare 0.7.0      # 所有发布清单 + 五个插件版本 pin + exclude 列表
-git commit -am "chore(release): 0.7.0"
-git tag v0.7.0 && git push origin v0.7.0   # 只推 tag 不会发布
+pnpm install --lockfile-only --config.minimumReleaseAge=0   # 同步 lockfile 里的插件版本 pin
+git add -A && git commit -m "chore(release): 0.7.0"
+git tag v0.7.0 && git push origin main && git push origin v0.7.0   # 只推 tag 不会发布
 # 然后为该 tag 创建并发布稳定的 GitHub Release，才会触发 publish.yml
-pnpm run release:finish             # 重新生成 lockfile，再跑一遍 CI 门禁
-git add pnpm-lock.yaml && git commit -m "chore: 补上平台包在 lockfile 里的记录"
 ```
 
 `pnpm run check:versions` 就是那道门禁。它核对六个包版本、五个平台插件清单、它们的 `optionalDependencies` pin、lockfile 记录的说明符、`minimumReleaseAgeExclude` 列表，以及 `CHANGELOG.md` 是否有当前版本的小节——在发布之前就失败，而不是发布到一半才发现。`ci.yml` 与 `publish.yml` 都会先跑它。

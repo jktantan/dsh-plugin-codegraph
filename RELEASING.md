@@ -23,27 +23,21 @@ This repository publishes six JavaScript packages and five native platform packa
 
    ```sh
    pnpm run release:prepare 0.7.0
+   pnpm install --lockfile-only --config.minimumReleaseAge=0
    git diff --stat
    ```
 
-   The script deliberately does not rewrite `pnpm-lock.yaml`: the platform addon versions do not exist on npm until the release workflow publishes them.
+   The platform addon packages are workspace members (`linkWorkspacePackages: true`), so `pnpm install --lockfile-only` can sync their bumped `pnpm-lock.yaml` specifiers before publishing. Include the lockfile in the release commit; the pre-publish gate requires it.
 5. Commit, tag, and push (the tag push does not publish by itself):
 
    ```sh
-   git commit -am "chore(release): 0.7.0"
+   git add -A && git commit -m "chore(release): 0.7.0"
    git tag v0.7.0
    git push origin main && git push origin v0.7.0
    ```
 
 6. Create a GitHub Release targeting `v0.7.0` (a draft can be prepared and reviewed first) and publish it. Only a **stable** published release triggers the `Publish` workflow; prereleases are ignored. The workflow checks out the release tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog gate), installs with the frozen lockfile, typechecks, runs tests with the native addon required, builds TypeScript, then publishes platform packages before the six JS packages.
-7. After the workflow succeeds, finish the lockfile update on a clean checkout:
-
-   ```sh
-   pnpm run release:finish
-   git add pnpm-lock.yaml
-   git commit -m "chore: record platform packages in lockfile"
-   git push origin main
-   ```
+7. Confirm the `Publish` workflow run succeeds. `pnpm run release:finish` remains available as an optional post-publication lockfile refresh and verification check.
 
 ## Requirements and safety notes
 

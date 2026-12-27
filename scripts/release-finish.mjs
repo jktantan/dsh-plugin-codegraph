@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 /**
- * Second half of a release: regenerate the lockfile and prove the release is
- * consistent before the release commit.
+ * Release verification helper: refresh the lockfile and prove the release is
+ * consistent.
  *
- * It exists because the lockfile cannot be regenerated in `release-prepare.mjs`:
- * a platform addon version can only be resolved after that version is on the
- * registry, and the addons are published by the tag-triggered workflow. Run this
- * once the addon publish job has finished.
+ * The native platform packages are workspace members (`linkWorkspacePackages:
+ * true`), so the lockfile can be synced before publishing with
+ * `pnpm install --lockfile-only --config.minimumReleaseAge=0`. This helper
+ * refreshes the lockfile and re-runs the release gate after that change (or
+ * after a publication) as an optional verification step.
  *
  * What it does, in order:
  *
- *   1. `pnpm install` — writes the addon pins into `pnpm-lock.yaml`. Without this
- *      step `.github/workflows/ci.yml`'s `--frozen-lockfile` fails on every run
- *      with `ERR_PNPM_OUTDATED_LOCKFILE`.
+ *   1. `pnpm install` — writes the addon pins into `pnpm-lock.yaml`. Without
+ *      the pinned specifiers, the frozen-lockfile gate fails before publishing.
  *   2. `pnpm run check:versions` — re-runs the same gate CI runs, so the state
  *      that is about to be committed is the state CI will accept.
  *
@@ -50,11 +50,11 @@ function run(command, args) {
 }
 
 function main() {
-  console.log('regenerating the lockfile (the addon pins can only resolve after they are published)')
+  console.log('refreshing the lockfile and verifying the release state')
   if (!run('pnpm', ['install'])) {
     console.error(
-      'If pnpm cannot reach the registry, the addons were not published yet: wait for the tag workflow'
-      + ' to finish, then run this again.',
+      'If pnpm cannot reach the registry, check network access or wait for the GitHub Release publish'
+      + ' workflow to finish, then run this again.',
     )
     process.exitCode = 1
     return
@@ -67,9 +67,8 @@ function main() {
     return
   }
 
-  console.log('\nDone. Review the lockfile diff, then:')
-  console.log('  git add -A && git commit -m "chore: 补上平台包在 lockfile 里的记录"')
-  console.log('  git push && git push --tags')
+  console.log('\nDone. If the lockfile changed, review it and commit it with the release; otherwise no action is needed.')
+  console.log('Publishing still happens only when a stable GitHub Release is published.')
 }
 
 main()

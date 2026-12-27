@@ -14,11 +14,12 @@
  *     bumped without a regenerated lockfile fails every CI run with
  *     `ERR_PNPM_OUTDATED_LOCKFILE`.
  *
- * This script deliberately does **not** touch the lockfile: an addon version can
- * only enter it once that version exists on the registry, so the lockfile cannot
- * be regenerated before the addons are published. That is what
- * `release-finish.mjs` is for, and why the release is two commands rather than
- * one.
+ * This script deliberately does **not** touch the lockfile. The native addon
+ * packages are workspace members (`linkWorkspacePackages: true`), so their
+ * bumped pins can be synced before publishing with
+ * `pnpm install --lockfile-only --config.minimumReleaseAge=0`. Include that
+ * lockfile update in the release commit; otherwise the frozen-lockfile gate
+ * fails before anything is published.
  *
  * Everything it edits is discovered, not hardcoded:
  *
@@ -406,9 +407,10 @@ function main() {
   for (const change of changes) console.log(`  ${change.path}: ${change.what}`)
   console.log()
   console.log('Next:')
-  console.log('  1. git commit -am "chore(release): ' + version + '"')
-  console.log('  2. git tag v' + version + ' && git push --tags   # CI publishes the addons first')
-  console.log('  3. wait for the addons to finish publishing, then run: pnpm run release:finish')
+  console.log('  1. pnpm install --lockfile-only --config.minimumReleaseAge=0   # sync addon pins in pnpm-lock.yaml')
+  console.log('  2. git add -A && git commit -m "chore(release): ' + version + '"')
+  console.log('  3. git tag v' + version + ' && git push origin main && git push origin v' + version)
+  console.log('  4. create and publish a stable GitHub Release for v' + version + ' (pushing the tag alone does not publish)')
 }
 
 main()
