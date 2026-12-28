@@ -6,7 +6,7 @@
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）加上结构化代码理解能力。
 
-> **Fork 声明：** 本项目 fork 自 CC ZHAO 的 [`dsh-plugin-codegraph`](https://github.com/CC19990113/dsh-plugin-codegraph)，由 `@jktantan/dsh-plugin-structgraph` 更名延续而来，继续以原 MIT 许可分发；见[致谢](#致谢)与 [LICENSE](LICENSE)。
+> **Fork 声明：** 本项目 fork 自 CC ZHAO 的 [`dsh-plugin-codegraph`](https://github.com/CC19990113/dsh-plugin-codegraph)，由 `@jktantan/dsh-plugin-structgraph` 更名延续而来，继续以原 MIT 许可分发；修改与新增部分的版权归 jktantan（Copyright (c) 2026 jktantan）。见[致谢](#致谢)与 [LICENSE](LICENSE)。
 
 发布历史见 [CHANGELOG.md](CHANGELOG.md)；发布流程见 [RELEASING.md](RELEASING.md)。
 
@@ -333,7 +333,7 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 ## 致谢
 
-本项目 fork 自 [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph)（CC ZHAO，MIT）。原版权声明 `Copyright (c) 2026 CC ZHAO` 与 MIT 许可文本完整保留在 [LICENSE](LICENSE)；本 fork 以同一 MIT 许可分发。
+本项目 fork 自 [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph)（CC ZHAO，MIT）。原版权声明 `Copyright (c) 2026 CC ZHAO` 与 MIT 许可文本完整保留在 [LICENSE](LICENSE)；本 fork 的修改与新增部分版权归 jktantan（Copyright (c) 2026 jktantan），两项版权声明在 [LICENSE](LICENSE) 中并存，本 fork 以同一 MIT 许可分发。
 
 磁盘图格式——位于 `.codegraph/codegraph.db` 的 schema 版本 4——源自 [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph)（MIT），一个为 AI agent 打造、本地优先的代码智能工具。本插件有意采用该格式：已有 `.codegraph/` 工作区保持两个工具都能读取，新工作区使用 `.codegraph/`，更名前的 `.structgraph/` 工作区原地继续可读。这里的索引器、存储与工具都是对照 DeepSeek Harness 插件模型独立实现的。
 
@@ -364,4 +364,4 @@ git tag v0.7.0 && git push origin main && git push origin v0.7.0   # 只推 tag 
 
 ## 许可
 
-[MIT](LICENSE)
+[MIT](LICENSE) — 原始作品版权归 CC ZHAO；修改与新增部分版权归 jktantan。

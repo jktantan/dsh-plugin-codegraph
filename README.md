@@ -6,7 +6,7 @@ English | [中文](README.zh.md)
 
 Structural code intelligence for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`).
 
-> **Fork notice:** This project is a fork of [`dsh-plugin-codegraph`](https://github.com/CC19990113/dsh-plugin-codegraph) by CC ZHAO. It is the continuation/rename of `@jktantan/dsh-plugin-structgraph` and continues to be distributed under the original MIT license; see [Credits](#credits) and [LICENSE](LICENSE).
+> **Fork notice:** This project is a fork of [`dsh-plugin-codegraph`](https://github.com/CC19990113/dsh-plugin-codegraph) by CC ZHAO. It is the continuation/rename of `@jktantan/dsh-plugin-structgraph` and continues to be distributed under the original MIT license; modifications and additions are Copyright (c) 2026 jktantan. See [Credits](#credits) and [LICENSE](LICENSE).
 
 Release history lives in [CHANGELOG.md](CHANGELOG.md); the release process is in [RELEASING.md](RELEASING.md).
 
@@ -333,7 +333,7 @@ The split is not ceremony. The seam carries no source text and performs no files
 
 ## Credits
 
-This project is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). The original copyright notice — `Copyright (c) 2026 CC ZHAO` — and the MIT license text remain intact in [LICENSE](LICENSE); this fork is distributed under the same MIT License.
+This project is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). The original copyright notice — `Copyright (c) 2026 CC ZHAO` — and the MIT license text remain intact in [LICENSE](LICENSE). Modifications and additions in this fork are Copyright (c) 2026 jktantan; both copyright notices coexist in [LICENSE](LICENSE), and this fork is distributed under the same MIT License.
 
 The on-disk graph format — schema version 4 at `.codegraph/codegraph.db` — originates with [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) (MIT), a local-first code-intelligence tool for AI agents. This plugin adopts that format deliberately: existing `.codegraph/` workspaces stay readable by both tools, new workspaces live in `.codegraph/`, and pre-rename `.structgraph/` workspaces remain readable in place. The indexer, store, and tool here are independent implementations written against the DeepSeek Harness plugin model.
 
@@ -364,4 +364,4 @@ git tag v0.7.0 && git push origin main && git push origin v0.7.0   # tag push al
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — original work Copyright (c) 2026 CC ZHAO; modifications and additions Copyright (c) 2026 jktantan.

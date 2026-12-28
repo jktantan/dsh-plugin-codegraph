@@ -22,4 +22,4 @@ See the [project README](https://github.com/jktantan/dsh-plugin-codegraph#readme
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — original work Copyright (c) 2026 CC ZHAO; modifications and additions Copyright (c) 2026 jktantan. This fork is distributed under the same MIT License.

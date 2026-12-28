@@ -15,6 +15,7 @@
   ],
   "license": "MIT",
   "author": "jktantan",
+  "contributors": ["CC ZHAO"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",

@@ -9,16 +9,18 @@ The `.node` binary is staged for this platform package by the publish workflow f
 ## Contents
 
 - `codegraph-indexer.linux-arm64-gnu.node` — the compiled napi addon for this platform.
-- [LICENSE](LICENSE) — the MIT License with the original copyright notice `Copyright (c) 2026 CC ZHAO`.
+- [LICENSE](LICENSE) — the MIT License with the original copyright notice `Copyright (c) 2026 CC ZHAO` and the modifications copyright notice `Copyright (c) 2026 jktantan`.
 - [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) — copyright notices and license texts for the 60 Rust crates pinned in the repository's `Cargo.lock` (the addon's full dependency set, including build-time and proc-macro crates).
 
 ## Source and support
 
-@jktantan/dsh-plugin-codegraph is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). Source, documentation and the issue tracker are at [jktantan/dsh-plugin-codegraph](https://github.com/jktantan/dsh-plugin-codegraph).
+@jktantan/dsh-plugin-codegraph is forked from [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph) (CC ZHAO, MIT). Modifications and additions in this fork are Copyright (c) 2026 jktantan. Source, documentation and the issue tracker are at [jktantan/dsh-plugin-codegraph](https://github.com/jktantan/dsh-plugin-codegraph).
 
 ## Author
 
 jktantan
+
+Original project by CC ZHAO.
 
 ## License
 

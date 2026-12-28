@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
+  "author": "jktantan",
+  "contributors": ["CC ZHAO"],
   "description": "Native tree-sitter extraction engine for @jktantan/dsh-plugin-codegraph",
   "main": "index.js",
   "types": "index.d.ts",

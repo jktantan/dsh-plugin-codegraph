@@ -41,4 +41,4 @@ Browser half of **[@jktantan/dsh-plugin-codegraph](https://github.com/jktantan/d
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — original work Copyright (c) 2026 CC ZHAO; modifications and additions Copyright (c) 2026 jktantan. This fork is distributed under the same MIT License.
