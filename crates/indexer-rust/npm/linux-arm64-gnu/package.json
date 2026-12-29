@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "The native codegraph extraction engine for Linux arm64 (glibc). Installed automatically by @jktantan/dsh-plugin-codegraph-tree-sitter; do not depend on it directly.",
   "keywords": [
     "codegraph",

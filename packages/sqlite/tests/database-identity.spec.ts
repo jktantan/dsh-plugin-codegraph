@@ -8,7 +8,7 @@ import { GraphPool } from '../src/database.ts'
 import { seedProject } from './fixture.ts'
 
 const fsControl = vi.hoisted(() => ({
-  mode: 'real' as 'real' | 'throw' | 'other',
+  mode: 'real' as 'real' | 'throw' | 'missing' | 'other',
   ino: undefined as number | undefined,
 }))
 
@@ -19,6 +19,9 @@ vi.mock('node:fs', async (importOriginal) => {
     options?: Parameters<typeof actual.statSync>[1],
   ) => {
     if (fsControl.mode === 'throw') throw new Error('the graph is mid-replace')
+    if (fsControl.mode === 'missing') {
+      throw Object.assign(new Error('the graph path is between unlink and rename'), { code: 'ENOENT' })
+    }
     const stats = actual.statSync(path, options as never)
     if (String(path).endsWith('codegraph.db')) {
       const ino = fsControl.ino ?? stats.ino
@@ -59,6 +62,17 @@ describe('GraphPool identity checks (stat-controlled)', () => {
     const original = pool.acquire(root)
 
     fsControl.mode = 'throw'
+    expect(pool.acquire(root) === original).toBe(true)
+    expect(() => original.prepare('SELECT 1')).not.toThrow()
+  })
+
+  it('keeps serving the cached legacy connection while its path reports ENOENT', async () => {
+    const root = await project()
+    const pool = new GraphPool(4)
+    pools.push(pool)
+    const original = pool.acquire(root)
+
+    fsControl.mode = 'missing'
     expect(pool.acquire(root) === original).toBe(true)
     expect(() => original.prepare('SELECT 1')).not.toThrow()
   })

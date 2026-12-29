@@ -59,6 +59,7 @@ await check('a supported file yields exactly the six extraction fields', async (
     'key', 'parentKey', 'kind', 'name', 'container', 'startLine', 'endLine',
     'startColumn', 'endColumn', 'isExported', 'isAsync', 'isStatic', 'isAbstract',
     'visibility', 'signature', 'docstring', 'typeParameters', 'decorators',
+    'parameterCount',
   ])) {
     throw new Error(`unexpected definition keys ${JSON.stringify(Object.keys(definition))}`)
   }
@@ -70,6 +71,7 @@ await check('a supported file yields exactly the six extraction fields', async (
     // `export function foo() { return bar() }` — `bar` starts at UTF-16 offset 31.
     column: 31,
     isMemberCall: false,
+    argumentCount: 0,
   }])) {
     throw new Error(`unexpected call ${JSON.stringify(result.extraction.calls)}`)
   }

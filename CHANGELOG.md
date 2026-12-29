@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-29
+
+### Fixed
+
+- **Legacy schema-v4 cached reads survive a transiently absent database path:** `GraphPool` keeps serving a cached legacy connection while its path reports `ENOENT` (the window between unlink and rename during an atomic replacement) and no unified graph has appeared; once the path resolves to a new inode it reopens, and a present unified graph still takes precedence. This restores the Linux-only `connection identity` regression test and is also pinned on every platform through the stat-controlled `database-identity` suite.
+- **Native addon contract check matches the extractor contract:** `check-addon.mjs` now expects the optional `parameterCount` definition field and `argumentCount` call field that the Rust addon emits, so the release native gate passes again.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

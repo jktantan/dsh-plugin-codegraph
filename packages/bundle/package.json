@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Structural code intelligence for DeepSeek Harness — gives the agent codegraph and codegraph_index tools for source, SQL data-layer and Spring configuration graphs across one or many workspace roots, from a tree-sitter index it builds itself",
   "keywords": [
     "dsh",

@@ -200,7 +200,10 @@ export class GraphPool {
       if (this.open.has(unifiedKey) && unifiedPresence !== 'missing') {
         return this.acquireAt(unifiedKey, unifiedKey, () => openUnifiedGraph(scope, unifiedKey))
       }
-      if (legacyKey !== undefined && this.open.has(legacyKey) && unifiedPresence !== 'present' && statPresence(legacyKey) !== 'missing') {
+      // An atomic replacement removes the old file briefly before renaming the new one into place;
+      // keep serving a cached legacy connection while its path is absent (or unstatable) and no
+      // unified graph has appeared. `acquireAt` reopens once the path resolves to a new inode.
+      if (legacyKey !== undefined && this.open.has(legacyKey) && unifiedPresence !== 'present') {
         return this.acquireAt(legacyKey, legacyKey, () => openLegacyV4Graph(scope, legacyKey))
       }
     }
