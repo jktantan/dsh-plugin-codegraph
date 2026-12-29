@@ -13,7 +13,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { graphPaths, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
-import type { CodegraphScope, GraphPaths, IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphScope, GraphPaths, IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexStatusWorkspaceScope, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
 
 type SidecarPaths = Pick<GraphPaths, 'directory' | 'database' | 'status' | 'failure' | 'watchState'>
 
@@ -66,10 +66,34 @@ export function readIndexStatusAt(paths: SidecarPaths): IndexStatusFile | undefi
     || unresolvedLikelyInternalCount === undefined
   ) return undefined
   const engine = readEngineUsage(record['engine'])
+  const scope = readStatusScope(record['scope'])
   return {
     indexedAt, filesIndexed, filesMinified, nodeCount, edgeCount, unresolvedCount, unresolvedLikelyInternalCount,
     ...engine === undefined ? {} : { engine },
+    ...scope === undefined ? {} : { scope },
   }
+}
+
+/** Whether a persisted root coverage entry has the fields and states this plugin writes. */
+function isRootCoverage(value: unknown): value is IndexStatusWorkspaceScope['roots'][number] {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return typeof record['rootId'] === 'string' && typeof record['label'] === 'string'
+    && typeof record['path'] === 'string'
+    && (record['coverage'] === 'indexed' || record['coverage'] === 'unindexed' || record['coverage'] === 'unavailable')
+}
+
+/**
+ * Validate the optional root-coverage scope without making the status summary depend on it.
+ * A malformed scope is dropped as a whole so prompt rendering never trusts a partial shape.
+ */
+function readStatusScope(value: unknown): IndexStatusWorkspaceScope | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  if (record['kind'] !== 'graph' || typeof record['graphId'] !== 'string'
+    || typeof record['legacy'] !== 'boolean' || typeof record['partial'] !== 'boolean'
+    || !Array.isArray(record['roots']) || !record['roots'].every(isRootCoverage)) return undefined
+  return record as unknown as IndexStatusWorkspaceScope
 }
 
 /**
@@ -270,7 +294,7 @@ export function indexStatusHint(projectRoot: string | undefined): string {
     kind: 'graph',
     graphId: scope.graphId,
     storeDir: scope.storeDir,
-    roots: scope.roots.map(path => ({ label: labels.get(rootId(path)) ?? path, path })),
+    roots: scope.roots.map(path => ({ label: labels.get(rootId(path))!, path })),
   })
 }
 

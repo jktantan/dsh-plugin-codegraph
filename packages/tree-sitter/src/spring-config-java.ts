@@ -551,11 +551,7 @@ function scanSource(ctx: Context, tokens: readonly JToken[]): void {
     }
     if (value === '@' && tokens[i + 1]?.value === 'interface') {
       // Annotation type declarations are not Spring configuration targets.
-      const leading = collectLeading(tokens, i, tokens.length, ctx.imports)
-      i = leading.next
-      if (tokens[i]?.kind === 'word' && tokens[i]!.value === 'interface') {
-        i = typeParse(i, [], tokens.length)
-      }
+      i = typeParse(i + 1, [], tokens.length)
       continue
     }
     const leading = collectLeading(tokens, i, tokens.length, ctx.imports)

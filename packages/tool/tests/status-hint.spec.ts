@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { formatIndexedAt, indexStatusHint, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from '../src/status-hint.ts'
+import { formatIndexedAt, indexStatusHint, indexStatusHintForTarget, readIndexFailureFile, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from '../src/status-hint.ts'
 import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 
 const roots: string[] = []
@@ -66,6 +66,20 @@ const WATCH = {
   at: Date.UTC(2026, 10, 3, 2, 5),
 }
 
+const ROOTS = [
+  { rootId: 'r-indexed', label: 'alpha', path: '/alpha', coverage: 'indexed' },
+  { rootId: 'r-unindexed', label: 'beta', path: '/beta', coverage: 'unindexed' },
+  { rootId: 'r-unavailable', label: 'gamma', path: '/gamma', coverage: 'unavailable' },
+] as const
+
+const SCOPE = {
+  kind: 'graph',
+  graphId: 'g-0123456789abcdef0123456789abcdef',
+  legacy: false,
+  partial: false,
+  roots: ROOTS,
+}
+
 describe('readIndexStatus', () => {
   it('reads a well-formed summary', async () => {
     const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
@@ -117,6 +131,31 @@ describe('readIndexStatus', () => {
   it('keeps the legacy summary shape when the engine block is absent', async () => {
     const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
     expect(readIndexStatus(root)).not.toHaveProperty('engine')
+  })
+
+  it('reads a validated workspace scope beside the summary', async () => {
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...STATUS, scope: SCOPE }) })
+    expect(readIndexStatus(root)).toEqual({ ...STATUS, scope: SCOPE })
+  })
+
+  it.each([
+    ['a string scope', 'scope'],
+    ['a null scope', null],
+    ['a non-graph kind', { ...SCOPE, kind: 'workspace' }],
+    ['a non-string graphId', { ...SCOPE, graphId: 7 }],
+    ['a non-boolean legacy', { ...SCOPE, legacy: 'no' }],
+    ['a non-boolean partial', { ...SCOPE, partial: 'yes' }],
+    ['a non-array roots', { ...SCOPE, roots: {} }],
+    ['a string root', { ...SCOPE, roots: ['root'] }],
+    ['a null root', { ...SCOPE, roots: [null] }],
+    ['a root without rootId', { ...SCOPE, roots: [{ label: 'alpha', path: '/alpha', coverage: 'indexed' }] }],
+    ['a root with a non-string label', { ...SCOPE, roots: [{ ...ROOTS[0], label: 7 }] }],
+    ['a root with a non-string path', { ...SCOPE, roots: [{ ...ROOTS[0], path: 7 }] }],
+    ['a root with an unknown coverage', { ...SCOPE, roots: [{ ...ROOTS[0], coverage: 'partial' }] }],
+  ])('drops a malformed workspace scope carrying %s but keeps the summary', async (_label, scope) => {
+    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...STATUS, scope }) })
+    expect(readIndexStatus(root)).toEqual(STATUS)
+    expect(readIndexStatus(root)).not.toHaveProperty('scope')
   })
 
   it.each([
@@ -196,6 +235,54 @@ describe('indexStatusHint', () => {
     expect(hint).toContain(`A code graph for ${graphTarget(root).label} is available.`)
     expect(hint).toContain('Live rebuilding is NOT running')
     expect(hint).toContain('WATCH_COST_EXCEEDED')
+  })
+
+  it('reports partial coverage naming roots that are not fully indexed', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify({
+        ...STATUS,
+        scope: { ...SCOPE, partial: true, roots: ROOTS },
+      }),
+    })
+    const hint = indexStatusHint(root)
+    expect(hint).toContain('Coverage is partial; roots not fully indexed: beta, gamma.')
+  })
+
+  it('does not report partial coverage when every listed root is indexed', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify({
+        ...STATUS,
+        scope: { ...SCOPE, partial: true, roots: [ROOTS[0]] },
+      }),
+    })
+    expect(indexStatusHint(root)).not.toContain('Coverage is partial')
+  })
+
+  it('does not report root coverage when the scope is not partial', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify({
+        ...STATUS,
+        scope: { ...SCOPE, partial: false, roots: ROOTS },
+      }),
+    })
+    expect(indexStatusHint(root)).not.toContain('Coverage is partial')
+  })
+
+  it('answers the same no-workspace sentence for an undefined prompt target', () => {
+    expect(indexStatusHintForTarget(undefined)).toBe(
+      'This session has no workspace bound, so codegraph needs an explicit project_path on every call.',
+    )
+  })
+})
+
+describe('readIndexFailureFile', () => {
+  it('reads the failure record written beside a legacy project graph', async () => {
+    const failure = { failedAt: Date.UTC(2026, 10, 3, 2, 5), message: 'index failed', source: 'auto' }
+    const root = await workspace({ '.codegraph/last-error.json': JSON.stringify(failure) })
+    expect(readIndexFailureFile(root)).toEqual(failure)
   })
 })
 

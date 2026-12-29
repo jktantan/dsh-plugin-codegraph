@@ -20,7 +20,7 @@
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "vitest run --coverage --coverage.thresholds.perFile=false --coverage.thresholds.lines=90 --coverage.thresholds.functions=90 --coverage.thresholds.statements=90 --coverage.thresholds.branches=80",
     "clean": "tsc -b --clean",
     "check:versions": "node scripts/check-release-versions.mjs",
     "release:prepare": "node scripts/release-prepare.mjs",

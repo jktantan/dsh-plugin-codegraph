@@ -1,5 +1,5 @@
 /** Regression coverage for the workspace graph store (SPEC-2 §5.2): trusted manifests, TTL/LRU GC and store-only access. */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -60,6 +60,21 @@ describe('workspace graph store', () => {
     expect(isTrustedWorkspaceManifest({ ...good, roots: [good.roots[0], good.roots[0]] })).toBe(false)
     expect(isTrustedWorkspaceManifest({ ...good, lastUsedAt: undefined })).toBe(false)
     expect(isTrustedWorkspaceManifest({ ...good, graphId: 'g-nope' })).toBe(false)
+  })
+
+  it('rejects malformed root entries, duplicate identities and mismatched path hashes', () => {
+    const good = manifestFor(['/work/a', '/work/b'])
+    const root = good.roots[0]!
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [null] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, rootId: 5 }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, label: 5 }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, label: '   ' }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, path: 5 }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, path: '' }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [{ ...root, rootId: rootId('/work/other') }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [root, { ...root, rootId: rootId('/work/other') }] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [root, { ...good.roots[1]!, label: root.label }] })).toBe(false)
   })
 
   it('writes and reads manifests atomically and refuses untrusted identities', async () => {
@@ -141,5 +156,70 @@ describe('workspace graph store', () => {
     expect(existsSync(failingDir)).toBe(true)
     expect(existsSync(expiredDir)).toBe(false)
     expect(logs.join('\n')).toContain(failing.graphId)
+  })
+
+  it('recovers after a rejected GC run and reports non-ENOENT listing failures', async () => {
+    const base = tempDir()
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const nonEnoentFs: WorkspaceStoreFs = {
+        ...nodeAdapter,
+        async readdir() { throw 'plain failure' },
+      }
+      const listed = await gcWorkspaceGraphs({ base, protectedGraphIds: [], ttlMs: 1_000, maxGraphs: 8, fs: nonEnoentFs })
+      expect(listed).toEqual({ deleted: [], retained: [], failed: [] })
+      expect(spy).toHaveBeenCalledWith(expect.stringContaining('plain failure'))
+      const missingBase = await gcWorkspaceGraphs({ base: join(base, 'missing'), protectedGraphIds: [], ttlMs: 1_000, maxGraphs: 8, log: () => undefined })
+      expect(missingBase).toEqual({ deleted: [], retained: [], failed: [] })
+      const throwingLog = (): never => { throw new Error('log exploded') }
+      await expect(gcWorkspaceGraphs({ base, protectedGraphIds: [], ttlMs: 1_000, maxGraphs: 8, fs: nonEnoentFs, log: throwingLog })).rejects.toThrow('log exploded')
+      const recovered = await gcWorkspaceGraphs({ base: join(base, 'missing'), protectedGraphIds: [], ttlMs: 1_000, maxGraphs: 8, log: () => undefined })
+      expect(recovered).toEqual({ deleted: [], retained: [], failed: [] })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('reports a delete failure after isolation and retains the graph', async () => {
+    const base = tempDir()
+    const expired = manifestFor(['/work/delete-fail/a'], { lastUsedAt: 100 })
+    await seed(base, expired)
+    const logs: string[] = []
+    const fs: WorkspaceStoreFs = {
+      ...nodeAdapter,
+      async rm(path) { if (path.includes(expired.graphId)) throw new Error('delete denied'); return nodeAdapter.rm(path) },
+    }
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1_000, maxGraphs: 8, fs, log: message => logs.push(message) })
+    expect(result).toEqual({ deleted: [], retained: [expired.graphId], failed: [{ graphId: expired.graphId, error: 'delete denied' }] })
+    expect(logs.join('\n')).toContain('could not delete isolated workspace graph')
+  })
+
+  it('breaks LRU ties by graph id', async () => {
+    const base = tempDir()
+    const first = manifestFor(['/work/tie-a/a'], { lastUsedAt: 500 })
+    const second = manifestFor(['/work/tie-b/b'], { lastUsedAt: 500 })
+    await seed(base, first)
+    await seed(base, second)
+    const ids = [first.graphId, second.graphId].sort()
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1_000_000, maxGraphs: 1, fs: nodeAdapter, log: () => undefined })
+    expect(result.deleted).toEqual([ids[0]])
+    expect(result.retained).toEqual([ids[1]])
+  })
+
+  it('retains the oldest fresh graph when its LRU removal fails', async () => {
+    const base = tempDir()
+    const oldest = manifestFor(['/work/lru-fail-a/a'], { lastUsedAt: 400 })
+    const newer = manifestFor(['/work/lru-fail-b/b'], { lastUsedAt: 500 })
+    await seed(base, oldest)
+    await seed(base, newer)
+    const logs: string[] = []
+    const fs: WorkspaceStoreFs = {
+      ...nodeAdapter,
+      async rm(path) { if (path.includes(oldest.graphId)) throw new Error('cannot delete'); return nodeAdapter.rm(path) },
+    }
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1_000_000, maxGraphs: 1, fs, log: message => logs.push(message) })
+    expect(result.deleted).toEqual([])
+    expect([...result.retained].sort()).toEqual([oldest.graphId, newer.graphId].sort())
+    expect(result.failed).toEqual([{ graphId: oldest.graphId, error: 'cannot delete' }])
   })
 })
