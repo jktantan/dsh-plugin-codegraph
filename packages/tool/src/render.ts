@@ -21,6 +21,15 @@ interface RenderSymbol {
   is_test?: boolean
   signature?: string
   docstring?: string
+  root_label?: string
+}
+
+/** True while rendering an answer whose workspace has exactly one root, where labels add no information. */
+let singleRootRender = false
+
+/** Prefix a location with its workspace root label on multi-root graphs; single-root text is untouched. */
+function rootTag(label: string | undefined): string {
+  return label === undefined || singleRootRender ? '' : `[${label}] `
 }
 
 /** A symbol as one scannable line. */
@@ -28,7 +37,7 @@ function symbolLine(symbol: RenderSymbol, includeSignature = true): string {
   const exported = symbol.exported ? '' : ' (local)'
   const test = symbol.is_test === true ? ' (test)' : ''
   const signature = !includeSignature || symbol.signature === undefined ? '' : `  ${symbol.signature.replaceAll('\n', ' ')}`
-  return `${symbol.path}:${symbol.line}  ${symbol.kind} ${symbol.name}${exported}${test}${signature}`
+  return `${rootTag(symbol.root_label)}${symbol.path}:${symbol.line}  ${symbol.kind} ${symbol.name}${exported}${test}${signature}`
 }
 
 /** The `N shown of M` suffix a truncatable list carries. */
@@ -37,15 +46,17 @@ function counted(shown: number, total: number, truncated: boolean): string {
 }
 
 /** A fenced source block, labelled with the line the slice starts at. */
-function codeBlock(path: string, code: string | null, startLine: number | undefined): string[] {
-  if (code === null) return [`  (source unavailable for ${path})`]
+function codeBlock(path: string, code: string | null, startLine: number | undefined, rootLabel?: string): string[] {
+  const tagged = `${rootTag(rootLabel)}${path}`
+  if (code === null) return [`  (source unavailable for ${tagged})`]
   const from = startLine === undefined ? '' : ` from line ${startLine}`
-  return [`  ${path}${from}:`, '```', code, '```']
+  return [`  ${tagged}${from}:`, '```', code, '```']
 }
 
 /** The source-or-omission view shared by `explore` and `context` files. */
 interface RenderExploredFile {
   readonly path: string
+  readonly root_label?: string | undefined
   readonly code: string | null
   readonly code_start_line?: number | undefined
   readonly source_omitted?: 'test' | 'generated' | 'budget' | 'output_budget' | undefined
@@ -58,11 +69,12 @@ interface RenderExploredFile {
  * @returns the fenced source block or a one-line omission marker.
  */
 function exploredBlock(file: RenderExploredFile): string[] {
-  if (file.source_omitted === 'test') return [`  ${file.path}: source omitted (test file; pass include_tests: true to include it)`]
-  if (file.source_omitted === 'generated') return [`  ${file.path}: source omitted (generated or vendored path; pass include_generated: true to include it)`]
-  if (file.source_omitted === 'budget') return [`  ${file.path}: source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)`]
-  if (file.source_omitted === 'output_budget') return [`  ${file.path}: source omitted by the output budget; pass full: true, raise the output budget, or narrow the query`]
-  return codeBlock(file.path, file.code, file.code_start_line)
+  const tagged = `${rootTag(file.root_label)}${file.path}`
+  if (file.source_omitted === 'test') return [`  ${tagged}: source omitted (test file; pass include_tests: true to include it)`]
+  if (file.source_omitted === 'generated') return [`  ${tagged}: source omitted (generated or vendored path; pass include_generated: true to include it)`]
+  if (file.source_omitted === 'budget') return [`  ${tagged}: source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)`]
+  if (file.source_omitted === 'output_budget') return [`  ${tagged}: source omitted by the output budget; pass full: true, raise the output budget, or narrow the query`]
+  return codeBlock(file.path, file.code, file.code_start_line, file.root_label)
 }
 
 /**
@@ -256,6 +268,7 @@ function affectedSectionLines(header: string, entries: readonly RenderAffected[]
 /** One changed/review file with its capped declaration list. */
 interface RenderChangedFile {
   readonly path: string
+  readonly root_label?: string | undefined
   readonly indexed: boolean
   readonly is_test?: boolean | undefined
   readonly symbols: readonly RenderSymbol[]
@@ -269,7 +282,7 @@ function changedFileLines(files: readonly RenderChangedFile[], brief = false, bu
   for (const file of files) {
     const test = file.is_test === true ? ' (test)' : ''
     const indexed = file.indexed ? '' : ' (not indexed)'
-    lines.push(`  ${file.path}${test}${indexed}`)
+    lines.push(`  ${rootTag(file.root_label)}${file.path}${test}${indexed}`)
     if (file.symbols_total === 0) {
       lines.push('    (no indexed declarations)')
     } else if (file.symbols.length === 0) {
@@ -520,7 +533,7 @@ function riskLines(risk: RenderRisk, includeCaveat = true): string[] {
 
 /** Render paths the indexer skipped or failed to extract fully, with their reasons. */
 function issueLines(
-  issues: readonly { readonly path: string; readonly reason: string; readonly detail: string; readonly indexed: boolean }[],
+  issues: readonly { readonly path: string; readonly root_label?: string | undefined; readonly reason: string; readonly detail: string; readonly indexed: boolean }[],
   total: number | undefined,
   truncated: boolean | undefined,
 ): string[] {
@@ -530,7 +543,7 @@ function issueLines(
     const detail = issue.detail.replaceAll('\n', ' ').trim()
     const clipped = detail.length > 200 ? `${detail.slice(0, 200)}…` : detail
     const indexed = issue.indexed ? '  (indexed with parse errors)' : ''
-    lines.push(`  ${issue.path}  [${issue.reason}]${indexed}${clipped === '' ? '' : `  ${clipped}`}`)
+    lines.push(`  ${rootTag(issue.root_label)}${issue.path}  [${issue.reason}]${indexed}${clipped === '' ? '' : `  ${clipped}`}`)
   }
   return lines
 }
@@ -563,7 +576,7 @@ function renderBody(value: CodegraphToolValue): string {
         lines.push('Reaches:')
         lines.push(...value.outgoing.map(relation => `  [${relation.via}] ${symbolLine(relation)}`))
       }
-      if (value.code !== null) lines.push(...codeBlock(value.symbol.path, value.code, value.symbol.line))
+      if (value.code !== null) lines.push(...codeBlock(value.symbol.path, value.code, value.symbol.line, value.symbol.root_label))
       return lines.join('\n')
     }
     case 'callers':
@@ -655,7 +668,7 @@ function renderBody(value: CodegraphToolValue): string {
           : '  (no hunks matched this path filter)')
       }
       for (const hunk of value.hunks) {
-        lines.push(`  ${hunk.path}  old ${hunk.old_start}+${hunk.old_lines} -> new ${hunk.new_start}+${hunk.new_lines}`)
+        lines.push(`  ${rootTag(hunk.root_label)}${hunk.path}  old ${hunk.old_start}+${hunk.old_lines} -> new ${hunk.new_start}+${hunk.new_lines}`)
         if (hunk.source_omitted === 'deletion_only') {
           lines.push(`    (deletion-only hunk; anchored at new-side deletion point line ${Math.max(1, hunk.new_start)}; matching may hit an adjacent declaration)`)
         } else if (hunk.source_omitted === 'brief') {
@@ -666,7 +679,7 @@ function renderBody(value: CodegraphToolValue): string {
           lines.push('    (hunk source unavailable: the file could not be read)')
         } else if (hunk.code !== undefined) {
           const from = hunk.code_start_line === undefined ? '' : ` from line ${hunk.code_start_line}`
-          lines.push(`  ${hunk.path}${from}:`, '```', hunk.code, '```')
+          lines.push(`  ${rootTag(hunk.root_label)}${hunk.path}${from}:`, '```', hunk.code, '```')
           if (hunk.code_truncated === true) {
             lines.push(brief
               ? '    (hunk source truncated to the brief budget; pass full: true for the full source)'
@@ -693,7 +706,7 @@ function renderBody(value: CodegraphToolValue): string {
       for (const file of value.files) {
         const test = file.is_test === true ? ' (test)' : ''
         const indexed = file.indexed ? '' : ' (not indexed)'
-        lines.push(`  ${file.path}${test}${indexed}`)
+        lines.push(`  ${rootTag(file.root_label)}${file.path}${test}${indexed}`)
         if (file.symbols_total === 0) {
           lines.push('    (no indexed declaration intersects these hunks; the file may be unindexed, skipped, or the graph stale)')
         } else if (file.symbols.length === 0) {
@@ -857,7 +870,7 @@ function renderBody(value: CodegraphToolValue): string {
       } else {
         lines.push(
           `Indexed files${counted(value.files.length, value.total, value.truncated)}:`,
-          ...value.files.map(file => `${file.path}  ${file.language}  ${file.symbol_count} symbols`),
+          ...value.files.map(file => `${rootTag(file.root_label)}${file.path}  ${file.language}  ${file.symbol_count} symbols`),
         )
       }
       lines.push(...issueLines(issues, value.issue_total, value.issues_truncated))
@@ -896,7 +909,7 @@ function renderBody(value: CodegraphToolValue): string {
           let location = site.file
           if (site.line !== undefined) location += `:${site.line}${site.column === undefined ? '' : `:${site.column}`}`
           const kind = site.likely_external ? 'likely external (not a workspace declaration)' : 'possible missing edge'
-          lines.push(`  ${location}  [${kind}]  calls ${site.name}  (source: ${site.source})`)
+          lines.push(`  ${rootTag(site.root_label)}${location}  [${kind}]  calls ${site.name}  (source: ${site.source})`)
         }
       }
       if (value.likely_internal_total > 0) {
@@ -907,7 +920,8 @@ function renderBody(value: CodegraphToolValue): string {
       return lines.join('\n')
     }
     case 'overview': {
-      const scopeLabel = value.scope === 'production'
+      const symbolScope = value.symbol_scope ?? (value.scope as unknown)
+      const scopeLabel = symbolScope === 'production'
         ? 'production scope (test declarations excluded)'
         : 'all declarations'
       const lines = [
@@ -915,7 +929,7 @@ function renderBody(value: CodegraphToolValue): string {
         `Scope: ${scopeLabel} — ${value.files} files, ${value.symbols} symbols, ${value.exported} exported.`,
       ]
       if (value.test_metadata) {
-        lines.push(value.scope === 'production'
+        lines.push(symbolScope === 'production'
           ? 'Test metadata is present; pass include_tests: true to include test code in modules and hubs.'
           : 'Scope includes test code; pass include_tests: false (the default) for production only.')
       } else {
@@ -926,7 +940,7 @@ function renderBody(value: CodegraphToolValue): string {
       } else {
         lines.push(`Modules by symbols${counted(value.modules.length, value.module_total, value.modules_truncated)} (directory groups; cross-module edges only, contains excluded):`)
         for (const module of value.modules) {
-          lines.push(`  ${module.module}  files ${module.files}, symbols ${module.symbols}, exported ${module.exported} | out calls/imports/references/type_of/other ${module.out_calls}/${module.out_imports}/${module.out_references}/${module.out_type_of}/${module.out_other} | in calls/imports/references/type_of/other ${module.in_calls}/${module.in_imports}/${module.in_references}/${module.in_type_of}/${module.in_other}`)
+          lines.push(`  ${rootTag(module.root_label)}${module.module}  files ${module.files}, symbols ${module.symbols}, exported ${module.exported} | out calls/imports/references/type_of/other ${module.out_calls}/${module.out_imports}/${module.out_references}/${module.out_type_of}/${module.out_other} | in calls/imports/references/type_of/other ${module.in_calls}/${module.in_imports}/${module.in_references}/${module.in_type_of}/${module.in_other}`)
         }
         if (value.modules_truncated) {
           lines.push(`  (${value.module_total - value.modules.length} more modules not shown; raise limit for more, up to 200.)`)
@@ -937,7 +951,7 @@ function renderBody(value: CodegraphToolValue): string {
       } else {
         lines.push(`Hubs by incoming edges${counted(value.hubs.length, value.hub_total, value.hubs_truncated)}:`)
         for (const hub of value.hubs) {
-          lines.push(`  ${hub.name} (${hub.kind}) ${hub.path}:${hub.line}  in ${hub.incoming} (calls ${hub.incoming_calls}), out ${hub.outgoing}${hub.exported ? '' : ' (local)'}${hub.is_test === true ? ' (test)' : ''}`)
+          lines.push(`  ${rootTag(hub.root_label)}${hub.name} (${hub.kind}) ${hub.path}:${hub.line}  in ${hub.incoming} (calls ${hub.incoming_calls}), out ${hub.outgoing}${hub.exported ? '' : ' (local)'}${hub.is_test === true ? ' (test)' : ''}`)
         }
         if (value.hubs_truncated) {
           lines.push(`  (${value.hub_total - value.hubs.length} more symbols not shown; raise limit for more, up to 200.)`)
@@ -954,6 +968,48 @@ function renderBody(value: CodegraphToolValue): string {
         lines.push(`Unresolved call sites: ${value.unresolved_total} total, ${value.unresolved_likely_internal} likely internal (possible missing edges); fall back to grep/read for those names.`)
       }
       lines.push('Counts cover resolved graph edges only. Drill into one change or symbol with changed, impact, callers, callees or tests; an empty or surprising answer is not proof that code is absent.')
+      return lines.join('\n')
+    }
+    case 'config': {
+      if (!value.available) {
+        return `Spring configuration facts are not indexed for ${value.project_path}. Rebuild the graph with codegraph_index to index the Spring YAML configuration bridge.`
+      }
+      const scope = `${value.key === undefined ? '' : ` key starting at ${value.key}`}${value.path === undefined ? '' : ` under ${value.path}`}`
+      const lines: string[] = [`Spring configuration facts for ${value.project_path}${scope}:`]
+      lines.push(`Coverage: ${value.coverage ?? 'complete'}.`)
+      lines.push(`Sources${counted(value.sources.length, value.total_sources, value.sources_truncated)}:`)
+      if (value.sources.length === 0) lines.push('  (no configuration sources matched)')
+      for (const source of value.sources) {
+        const origins = source.origins.map(origin => origin.declared_by === undefined
+          ? origin.kind
+          : `${origin.kind} from ${origin.declared_by.path}:${origin.declared_by.line}:${origin.declared_by.column}`).join(', ')
+        lines.push(`  ${rootTag(source.root_label)}${source.path} [${source.status}] (${origins})`)
+      }
+      lines.push(`Configuration keys${counted(value.keys.length, value.total_keys, value.truncated)}:`)
+      if (value.keys.length === 0) lines.push('  (no configuration keys matched)')
+      for (const entry of value.keys) {
+        lines.push(`  ${entry.key}  ${symbolLine(entry.node)}`)
+        for (const definition of entry.definitions) {
+          const profiles = [definition.file_profile === undefined ? '' : `profile ${definition.file_profile}`, ...(definition.on_profile === undefined ? [] : [`on-profile ${definition.on_profile.join(', ')}`])].filter(part => part !== '').join('; ')
+          lines.push(`    defined at ${rootTag(definition.root_label)}${definition.path}:${definition.line}:${definition.column} (document ${definition.document}${profiles === '' ? '' : `; ${profiles}`})`)
+        }
+        for (const binding of entry.bindings) {
+          lines.push(`    ← ${rootTag(binding.root_label)}${binding.path}:${binding.line}:${binding.column} ${binding.source.name} [${binding.binding_kind}, ${binding.match} ${binding.lookup}]`)
+        }
+      }
+      lines.push(`Unmatched Java bindings${counted(value.unmatched_references.length, value.total_unmatched_references, value.unmatched_references_truncated)}:`)
+      if (value.unmatched_references.length === 0) lines.push('  (none)')
+      for (const reference of value.unmatched_references) {
+        lines.push(`  ${rootTag(reference.root_label)}${reference.path}:${reference.line}:${reference.column} ${reference.source.name} [${reference.binding_kind} ${reference.lookup}]`)
+      }
+      lines.push(`Config extraction gaps${counted(value.gaps.length, value.total_gaps, value.gaps_truncated)}:`)
+      if (value.gaps.length === 0) {
+        lines.push(value.total_gaps === 0 ? '  (none)' : `  (none shown; ${value.total_gaps} gaps exist in the graph outside this filter or page)`)
+      }
+      for (const gap of value.gaps) {
+        const where = gap.path === undefined ? '' : ` ${gap.path}${gap.line === undefined ? '' : `:${gap.line}${gap.column === undefined ? '' : `:${gap.column}`}`}`
+        lines.push(`  ${rootTag(gap.root_label)}[${gap.kind}]${where}  ${gap.detail}`)
+      }
       return lines.join('\n')
     }
     case 'mapping': {
@@ -977,7 +1033,7 @@ function renderBody(value: CodegraphToolValue): string {
           } else {
             lines.push('  entities:')
             for (const entity of table.entities) {
-              lines.push(`    ${entity.path}:${entity.line}  ${entity.name}  [${entity.source}]`)
+              lines.push(`    ${rootTag(entity.root_label)}${entity.path}:${entity.line}  ${entity.name}  [${entity.source}]`)
             }
           }
           if (table.columns.length === 0) {
@@ -990,7 +1046,7 @@ function renderBody(value: CodegraphToolValue): string {
                 lines.push('      (no mapped entity field)')
               } else {
                 for (const field of column.fields) {
-                  lines.push(`      ← ${field.path}:${field.line}  ${field.qualified_name}  [${field.source}]`)
+                  lines.push(`      ← ${rootTag(field.root_label)}${field.path}:${field.line}  ${field.qualified_name}  [${field.source}]`)
                 }
               }
             }
@@ -1004,14 +1060,14 @@ function renderBody(value: CodegraphToolValue): string {
         lines.push(`Mapping issues (${value.issues.length}):`)
         for (const issue of value.issues) {
           const where = issue.path === undefined ? '' : ` ${issue.path}${issue.line === undefined ? '' : `:${issue.line}`}`
-          lines.push(`  [${issue.kind}]${groupTag(issue.database, issue.dialect)}${where}${issue.symbol === undefined ? '' : ` ${issue.symbol}`}  ${issue.detail}`)
+          lines.push(`  [${issue.kind}]${groupTag(issue.database, issue.dialect)}${rootTag(issue.root_label)}${where}${issue.symbol === undefined ? '' : ` ${issue.symbol}`}  ${issue.detail}`)
         }
       }
       if (value.gaps.length > 0) {
         lines.push(`Data extraction gaps (${value.gaps.length}):`)
         for (const gap of value.gaps) {
           const where = gap.path === undefined ? '' : ` ${gap.path}${gap.line === undefined ? '' : `:${gap.line}`}`
-          lines.push(`  [${gap.kind}]${groupTag(gap.database, gap.dialect)}${where}${gap.symbol === undefined ? '' : ` ${gap.symbol}`}  ${gap.detail}`)
+          lines.push(`  [${gap.kind}]${groupTag(gap.database, gap.dialect)}${rootTag(gap.root_label)}${where}${gap.symbol === undefined ? '' : ` ${gap.symbol}`}  ${gap.detail}`)
         }
       }
       return lines.join('\n')
@@ -1144,11 +1200,57 @@ function renderBody(value: CodegraphToolValue): string {
  * @returns the rendered text.
  */
 export function renderCodegraph(value: CodegraphToolValue): string {
-  const body = renderBody(value)
-  const budget = budgetLines(value as Parameters<typeof budgetLines>[0])
-  const rendered = budget.length === 0 ? body : `${body}\n${budget.join('\n')}`
-  const freshness = 'freshness' in value ? value.freshness : undefined
-  if (freshness === undefined) return rendered
-  const warnings = freshnessLines(freshness)
-  return warnings.length === 0 ? rendered : [...warnings, '', rendered].join('\n')
+  const previousSingleRoot = singleRootRender
+  const scopeValue = (value as unknown as { readonly scope?: { readonly roots?: unknown } }).scope
+  singleRootRender = scopeValue !== null && typeof scopeValue === 'object' && Array.isArray(scopeValue.roots) && scopeValue.roots.length === 1
+  try {
+    const scope = scopeLines(value as unknown as { readonly scope?: unknown })
+    const body = renderBody(value)
+    const budget = budgetLines(value as Parameters<typeof budgetLines>[0])
+    const rendered = budget.length === 0 ? body : `${body}\n${budget.join('\n')}`
+    const freshness = 'freshness' in value ? value.freshness : undefined
+    const warnings = freshness === undefined ? [] : freshnessLines(freshness)
+    const prefix = [...scope, ...warnings]
+    return prefix.length === 0 ? rendered : [...prefix, '', rendered].join('\n')
+  } finally {
+    singleRootRender = previousSingleRoot
+  }
+}
+
+/** One root as the tool's workspace scope carries it. */
+interface RenderWorkspaceRoot {
+  readonly rootId?: string
+  readonly label?: string
+  readonly path?: string
+  readonly coverage?: string
+  readonly unavailableReason?: string
+  readonly filesIndexed?: number
+}
+
+/**
+ * One compact scope block for a multi-root workspace answer: graph identity, every root, and whether
+ * the answer is partial. Single-root (v4) answers carry no workspace scope and render unchanged.
+ */
+function scopeLines(value: { readonly scope?: unknown }): string[] {
+  const scope = value.scope
+  if (scope === null || typeof scope !== 'object') return []
+  const candidate = scope as { readonly kind?: unknown; readonly graphId?: unknown; readonly roots?: unknown; readonly partial?: unknown }
+  if (candidate.kind !== 'graph' || !Array.isArray(candidate.roots)) return []
+  const roots = candidate.roots as readonly RenderWorkspaceRoot[]
+  const indexed = roots.filter(root => root.coverage === 'indexed').length
+  const partial = candidate.partial === true
+  const graphId = typeof candidate.graphId === 'string' ? candidate.graphId : 'unknown'
+  const lines = [`Workspace graph ${graphId} (${roots.length} roots, ${indexed} indexed${partial ? ', partial coverage' : ''}):`]
+  for (const root of roots) {
+    const label = root.label ?? root.rootId ?? 'root'
+    const coverage = root.coverage ?? 'unknown'
+    const id = root.rootId === undefined ? '' : ` (${root.rootId})`
+    const files = root.filesIndexed === undefined ? '' : `, ${root.filesIndexed} files`
+    const reason = root.unavailableReason === undefined ? '' : ` — ${root.unavailableReason}`
+    lines.push(`  - ${label}${id} [${coverage}${files}] ${root.path ?? ''}${reason}`)
+  }
+  if (partial) {
+    lines.push('[graph scope] Partial coverage: roots above that are not indexed or unavailable are missing from this answer; totals and affected sets are lower bounds for those roots.')
+  }
+  return lines
 }

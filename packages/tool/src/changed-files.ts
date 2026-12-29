@@ -351,3 +351,119 @@ export async function readGitReview(
   if (untracked === undefined) return undefined
   return { ...parseUnifiedDiff(diff), untracked }
 }
+
+/** One normalized workspace root as git discovery needs it. */
+export interface WorkspaceGitRoot {
+  readonly rootId: string
+  readonly rootLabel: string
+  readonly path: string
+}
+
+/** Per-root changed paths from git, or why this root could not answer. */
+export interface WorkspaceGitChanged {
+  readonly rootId: string
+  readonly rootLabel: string
+  readonly path: string
+  readonly available: boolean
+  readonly reason?: 'git_unavailable'
+  /** Root-relative changed paths (tracked and untracked), sorted. */
+  readonly files: readonly string[]
+}
+
+/** Per-root review diff from git, or why this root could not answer. */
+export interface WorkspaceGitReview {
+  readonly rootId: string
+  readonly rootLabel: string
+  readonly path: string
+  readonly available: boolean
+  readonly reason?: 'git_unavailable'
+  readonly review?: GitReviewChange
+}
+
+/** Whether a candidate root path is strictly nested inside a parent root. */
+function strictlyInside(child: string, parent: string): boolean {
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`
+  return child.length > prefix.length && child.startsWith(prefix)
+}
+
+/** Root-relative directory prefixes that belong to a more specific nested root. */
+function nestedPrefixesFor(root: WorkspaceGitRoot, roots: readonly WorkspaceGitRoot[]): string[] {
+  const rootBase = root.path.endsWith('/') ? root.path : `${root.path}/`
+  return roots
+    .filter(other => other.rootId !== root.rootId && strictlyInside(other.path, root.path))
+    .map(other => other.path.slice(rootBase.length))
+    .sort((a, b) => b.length - a.length)
+}
+
+/** Whether a root-relative path or directory belongs to a more specific nested root. */
+function inNestedPrefix(path: string, prefixes: readonly string[]): boolean {
+  return prefixes.some(prefix => path === prefix || path.startsWith(`${prefix}/`))
+}
+
+/** Normalize a git-reported path into the slash-separated root-relative form used by the graph. */
+function gitRelativePath(path: string): string {
+  return path.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '')
+}
+
+/**
+ * Collect uncommitted changed paths separately for each workspace root through the host's
+ * subprocess port. Each root runs git with its own directory as cwd (so a subdirectory root gets
+ * root-relative paths via --relative), and paths owned by a more specific nested root are removed
+ * from the ancestor root's list. A root without git stays explicit instead of looking unchanged.
+ */
+export async function collectWorkspaceChanged(
+  port: unknown,
+  roots: readonly WorkspaceGitRoot[],
+  signal?: AbortSignal,
+): Promise<WorkspaceGitChanged[]> {
+  const out: WorkspaceGitChanged[] = []
+  for (const root of roots) {
+    const prefixes = nestedPrefixesFor(root, roots)
+    const files = await readGitChangedPaths(port, root.path, signal)
+    if (files === undefined) {
+      out.push({ rootId: root.rootId, rootLabel: root.rootLabel, path: root.path, available: false, reason: 'git_unavailable', files: [] })
+      continue
+    }
+    const kept = [...new Set(files.map(gitRelativePath))]
+      .filter(path => path.length > 0 && !inNestedPrefix(path, prefixes))
+      .sort((a, b) => a.localeCompare(b, 'en'))
+    out.push({ rootId: root.rootId, rootLabel: root.rootLabel, path: root.path, available: true, files: kept })
+  }
+  return out
+}
+
+/**
+ * Collect zero-context review diffs separately for each workspace root through the host's
+ * subprocess port, removing files, hunks, skipped and untracked entries owned by nested roots.
+ */
+export async function collectWorkspaceReview(
+  port: unknown,
+  roots: readonly WorkspaceGitRoot[],
+  signal?: AbortSignal,
+): Promise<WorkspaceGitReview[]> {
+  const out: WorkspaceGitReview[] = []
+  for (const root of roots) {
+    const prefixes = nestedPrefixesFor(root, roots)
+    const review = await readGitReview(port, root.path, signal)
+    if (review === undefined) {
+      out.push({ rootId: root.rootId, rootLabel: root.rootLabel, path: root.path, available: false, reason: 'git_unavailable' })
+      continue
+    }
+    const normalize = (path: string): string => gitRelativePath(path)
+    const files = review.files
+      .map(file => ({ ...file, path: normalize(file.path) }))
+      .filter(file => !inNestedPrefix(file.path, prefixes))
+    const hunks = review.hunks
+      .filter(hunk => !inNestedPrefix(normalize(hunk.path), prefixes))
+      .map(hunk => ({ ...hunk, path: normalize(hunk.path) }))
+    const skipped = review.skipped
+      .filter(skip => !inNestedPrefix(normalize(skip.path), prefixes))
+      .map(skip => ({ ...skip, path: normalize(skip.path) }))
+    const untracked = review.untracked
+      .map(normalize)
+      .filter(path => path.length > 0 && !inNestedPrefix(path, prefixes))
+      .sort((a, b) => a.localeCompare(b, 'en'))
+    out.push({ rootId: root.rootId, rootLabel: root.rootLabel, path: root.path, available: true, review: { files, hunks, skipped, untracked } })
+  }
+  return out
+}

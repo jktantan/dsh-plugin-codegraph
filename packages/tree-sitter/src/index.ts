@@ -29,9 +29,8 @@
  * @module @jktantan/dsh-plugin-codegraph-tree-sitter
  */
 
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
-import { dirname, join, posix } from 'node:path'
+import { mkdir, stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -39,29 +38,28 @@ import {
   DATABASE_RELATIVE_PATH,
   GRAPH_DIRECTORY,
   LEGACY_GRAPH_DIRECTORY,
-  graphPaths,
-  rootGate,
+  resolveWorkspaceStoreDir,
+  rootId,
+  rootLabels,
+  scopeForRoots,
+  workspaceGraphPaths,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import type {
   CodegraphIndexer,
   CodegraphIndexReport,
-  IndexFailureFile,
+  CodegraphScope,
   IndexWatchStateFile,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import { DEFAULT_JPA_NAMING, DEFAULT_SQL_DATABASE, validateSqlConfig } from './sql-config.ts'
 import type { JpaNaming, SqlDatabaseRule } from './sql-config.ts'
-import { LANGUAGE_TABLE, languageFor } from './languages.ts'
-import { isExcluded, walkAndExtract } from './walk.ts'
-import type { EngineMode } from './walk.ts'
-import { writeParseCache } from './cache.ts'
+import { LANGUAGE_TABLE } from './languages.ts'
+import type { EngineMode, WalkConfig } from './walk.ts'
 import type { ParseCacheFileSystem } from './cache.ts'
-import { writeJsonAtomically } from './schema.ts'
-import { createWatcher } from './watcher.ts'
-import type { WatchFileSystem, Watcher } from './watcher.ts'
+import { writeJsonAtomically } from './graph-io.ts'
+import type { WatchFileSystem } from './watcher.ts'
 import { decideWatch, readProcVersion } from './watch-policy.ts'
-import { RootRunCoordinator } from './root-runs.ts'
-import { GraphWorkerClient, GraphWorkerUnavailableError, buildGraphJob } from './graph-worker.ts'
-import type { GraphBuildCounts, GraphBuildJob } from './graph-worker.ts'
+import { indexWorkspace } from './workspace-index.ts'
+import { WorkspaceRuntimeManager } from './workspace-manager.ts'
 import {
   DEFAULT_CONCURRENCY,
   DEFAULT_EXCLUDE,
@@ -403,13 +401,6 @@ export function apply(ctx: Context, config: Config): void {
     exclude: [...new Set([...resolved.exclude, GRAPH_DIRECTORY, LEGACY_GRAPH_DIRECTORY])],
   }
 
-  // One queue per root: automatic session indexing, watcher refreshes and the panel's reindex all
-  // enter through the indexer, so they share this coordinator instead of racing the same temp DB.
-  const rootRuns = new RootRunCoordinator()
-  // Resolve+write happens off the main thread for large workspaces; the client falls back inline
-  // when the worker cannot start, preserving the optional-worker contract.
-  const graphWorker = new GraphWorkerClient()
-
   // Watching and the parse cache both go through the host's filesystem seam rather than `node:fs`, so
   // they follow the same execution world the rest of the harness reads: a remote or confined backend
   // watches and caches on its own side, and the cache's read/write pass through the same policy the
@@ -419,38 +410,12 @@ export function apply(ctx: Context, config: Config): void {
   // from host 0.2 onward, while this package supports older peers that have no such member to import.
   const fileSystem = (ctx as Context & { readonly fs: WatchFileSystem & ParseCacheFileSystem }).fs
 
-  // Keyed by project root, private to this plugin instance: never registered on `ctx`, so there is no
-  // cross-plugin relation here for an invariant to describe — just process-local bookkeeping this
-  // effect's cleanup below tears down on unload.
-  const watchers = new Map<string, Watcher>()
-
-  // When this instance last started an automatic index, keyed by root. This is not a "already done"
-  // set: an index goes stale while the process runs, so a later session in the same workspace may
-  // legitimately trigger another refresh. The map only keeps a burst of sessions opened at once from
-  // queueing the same rebuild repeatedly; the freshness decision itself reads the status sidecar.
-  const lastAutoRun = new Map<string, number>()
-
-  // Roots whose background run is still executing. Kept apart from `lastAutoRun`, which is a time
-  // window: a first build can outlive the window, and two builds on one root would only race the same
-  // index files.
-  const autoIndexInFlight = new Set<string>()
-
-  // Controllers of the automatic runs still executing. Kept so the plugin's own unload can abort them
-  // rather than leaving a parse writing into a graph nobody is listening for any more; each run removes
-  // its own controller in `finally`.
-  const autoIndexControllers = new Set<AbortController>()
-
-  // `agent/created` is typed by `@deepseek-ai/dsh-agent`'s module augmentation. Reading the event
-  // through a local structural face keeps this package's host dependencies unchanged: it needs one
-  // event name and one payload shape, not the whole agent package.
-  const agentEvents = ctx as unknown as AgentLifecycleContext
-
   /**
    * Per-root tail of the watch-state writes, so two state changes cannot land out of order.
    *
    * A start can degrade in the same turn it begins, and `writeJsonAtomically` is a rename: the second
    * call must not overtake the first, or the sidecar would keep describing the state that came before.
-   * @see recordWatchState
+   * @see recordWorkspaceWatchState
    */
   const watchStateWrites = new Map<string, Promise<void>>()
 
@@ -469,542 +434,111 @@ export function apply(ctx: Context, config: Config): void {
    * @param root - absolute workspace path.
    * @param state - the state to persist; the last call wins.
    */
-  function recordWatchState(root: string, state: IndexWatchStateFile): void {
-    const previous = watchStateWrites.get(root) ?? Promise.resolve()
+  /** Persist one graph's watch state beside its unified graph; never writes into a source root. */
+  function recordWorkspaceWatchState(scope: CodegraphScope, state: IndexWatchStateFile): void {
+    const key = `workspace:${scope.graphId}`
+    const previous = watchStateWrites.get(key) ?? Promise.resolve()
     const next = previous
       .then(async () => {
-        // A workspace that no longer exists is not a place to write: `mkdir(recursive)` would
-        // recreate the very directory the user deleted, leaving an empty one behind. The state it
-        // would have recorded describes a watcher nobody can use any more.
-        if (!existsSync(root)) return
-        const target = graphPaths(root).watchState
+        const target = workspaceGraphPaths(scope.storeDir, scope.graphId).watchState
         await mkdir(dirname(target), { recursive: true })
         await writeJsonAtomically(target, state)
       })
       .catch((error: unknown) => {
-        console.error(`codegraph-tree-sitter: could not record the watch state for ${root}: ${describeFailure(error)}`)
+        console.error(`codegraph-tree-sitter: could not record the watch state for workspace graph ${scope.graphId}: ${describeFailure(error)}`)
       })
-    watchStateWrites.set(root, next)
+    watchStateWrites.set(key, next)
   }
 
-  /** Start (or leave running) file watching for `projectRoot`, once it has a baseline to refresh. */
-  function ensureWatching(projectRoot: string): void {
-    if (watchers.has(projectRoot)) return
-    const decision = decideWatch({
-      configuredWatch: resolved.watch,
-      root: projectRoot,
-      env: process.env,
-      platform: process.platform,
-      procVersion: readProcVersion,
+  /** Build one unified graph from its ordered root scope (failure recording is owned by the runtime manager). */
+  function buildWorkspaceGraph(scope: CodegraphScope, signal: AbortSignal): Promise<CodegraphIndexReport> {
+    const paths = scope.roots.map(path => ({ rootId: rootId(path), path }))
+    const labels = rootLabels(paths)
+    const roots = paths.map((root, position) => ({ ...root, label: labels.get(root.rootId) ?? root.path, position }))
+    return indexWorkspace({
+      graphId: scope.graphId,
+      storeDir: scope.storeDir,
+      roots,
+      config: walkConfig(runConfig),
+      fs: fileSystem,
+      sqlConfig: { rules: runConfig.sqlDatabases, defaultDatabase: runConfig.defaultDatabase },
+      jpaNaming: runConfig.jpaNaming,
+      signal,
     })
-    if (!decision.enabled) return
-    const watcher = createWatcher({
-      root: projectRoot,
+  }
+
+  const workspaceRuntime = new WorkspaceRuntimeManager(
+    {
+      autoRefreshAfterMs: runConfig.autoRefreshAfterMs,
+      autoIndexMaxFiles: runConfig.autoIndexMaxFiles,
+      autoIndexTimeoutMs: runConfig.autoIndexTimeoutMs,
+      autoIndexOnSession: runConfig.autoIndexOnSession,
       exclude: runConfig.exclude,
       respectGitignore: runConfig.respectGitignore,
-      debounceMs: runConfig.watchDebounceMs,
+      watchDebounceMs: runConfig.watchDebounceMs,
       maxWatchedDirectories: runConfig.maxWatchedDirectories,
       maxWatchedEntries: runConfig.maxWatchedEntries,
-      sync: () => runSync(projectRoot, runConfig, fileSystem, graphWorker, rootRuns),
-      // No diagnostics service is wired into this package's dependencies; this is the floor for
-      // "degradation must be visible" until one is, per NOTES.local.md. The sidecar below is the
-      // part a user actually sees: without it a workspace whose auto-rebuild never worked looks
-      // exactly like one where it does.
-      onDegraded: (reason) => {
-        console.error(
-          `codegraph-tree-sitter: file watching for "${projectRoot}" stopped permanently (${reason.code}); ` +
-          'the index will no longer refresh on its own — run codegraph_index manually to update it.',
-        )
-        recordWatchState(projectRoot, { watching: false, code: reason.code, at: Date.now() })
+      watchAllowed: (roots) => roots.length > 0 && roots.every(root => decideWatch({
+        configuredWatch: resolved.watch,
+        root,
+        env: process.env,
+        platform: process.platform,
+        procVersion: readProcVersion,
+      }).enabled),
+    },
+    {
+      fs: fileSystem,
+      build: buildWorkspaceGraph,
+      gc: (protectedGraphIds) => {
+        // Resolved at call time: a GC queued just before plugin unload must not throw on an inactive context.
+        const service = ctx.get('codegraph')
+        return service === undefined
+          ? Promise.resolve({ deleted: [], retained: [], failed: [] })
+          : service.gcWorkspaceGraphs(protectedGraphIds)
       },
-      // The clearing half: a workspace that fits after a restart must be able to say so, or the one
-      // recorded reason outlives the tree that produced it.
-      onWatching: () => {
-        recordWatchState(projectRoot, { watching: true, at: Date.now() })
-      },
-    }, fileSystem)
-    watchers.set(projectRoot, watcher)
-    watcher.start()
-  }
+      recordWatchState: recordWorkspaceWatchState,
+    },
+  )
 
   const indexer: CodegraphIndexer = {
     id: CodegraphIndexerId(resolved.indexerId),
-    async canIndex(projectRoot) {
-      try {
-        return (await stat(projectRoot)).isDirectory()
-      } catch {
-        // Only the existence probe runs in the try. Any rejection — missing path, or no permission
-        // to look — means this indexer cannot build a graph here, which is the answer the seam asked
-        // for rather than a failure to report.
-        return false
+    async canIndex(target) {
+      if (typeof target === 'string') {
+        try {
+          return (await stat(target)).isDirectory()
+        } catch {
+          return false
+        }
       }
+      return target.roots.length > 0
     },
-    async index(projectRoot, signal) {
-      try {
-        const report = await rootRuns.run(projectRoot, () => runIndex(projectRoot, runConfig, fileSystem, graphWorker, signal))
-        // Watching starts only after a successful index establishes the baseline it refreshes — never
-        // from a canIndex() probe or a failed run.
-        ensureWatching(projectRoot)
-        return report
-      } catch (error) {
-        // One entry point for every explicit build: `codegraph_index` and the `/codegraph index`
-        // command both reach the seam here. An automatic run passes through too, but records its own
-        // 'auto' label afterwards, so the final record names the path that actually asked.
-        // An abort is not a failure of the workspace: the tool's cancel and the plugin's unload both
-        // abort this signal, and a record saying "This operation was aborted" would outlive the
-        // process that wrote it and be read back as a diagnosis.
-        if (signal?.aborted !== true) await writeIndexFailure(projectRoot, 'tool', error)
-        throw error
-      }
+    async index(target, signal) {
+      const scope: CodegraphScope = typeof target === 'string'
+        ? scopeForRoots([target], resolveWorkspaceStoreDir(process.env))
+        : target
+      return workspaceRuntime.indexExplicit(scope, signal)
     },
   }
 
   ctx.effect(function* () {
     yield () => {
-      // Aborting goes first: a run still writing when this plugin unloads would otherwise keep the
-      // parse alive past the index it serves, and leave a graph half-written by an instance nobody
-      // asked for any more. Each run's own `finally` drops it from the set.
-      for (const controller of autoIndexControllers) controller.abort()
-      autoIndexControllers.clear()
-      for (const watcher of watchers.values()) watcher.stop()
-      watchers.clear()
-      graphWorker.close()
+      workspaceRuntime.shutdown()
     }
-    if (resolved.autoIndexOnSession) {
-      // Registered inside this effect so the listener follows the plugin's lifetime: unloading the
-      // plugin must stop new sessions from scheduling work this instance can no longer run.
-      yield agentEvents.on('agent/created', payload => autoIndexOnSession(
-        ctx, runConfig, lastAutoRun, autoIndexInFlight, autoIndexControllers, payload, ensureWatching,
-      ))
-    }
+    yield ctx.codegraph.subscribeSessionScope(event => {
+      if (event.type === 'released') {
+        workspaceRuntime.onScopeReleased(event.sessionId)
+        return
+      }
+      // A scope over the root cap is a deliberate refusal: never start building or watching it.
+      if (event.resolution.reason === 'too-large') return
+      // Every other pin — workspace environment bound, cwd fallback, or subagent single root — is a
+      // unified 1..N graph target owned by the same runtime.
+      workspaceRuntime.onScopePinned(event.sessionId, event.resolution.scope)
+    })
     yield ctx.codegraph.registerIndexer(indexer)
   }, 'codegraph-tree-sitter')
 }
 
-/**
- * The agent side of an `agent/created` payload, declared structurally rather than imported from
- * `@deepseek-ai/dsh-agent`: this package supports a wider host range than one `dsh-agent` release, so
- * it names only the fields it reads. `session.header.cwd` is the workspace a session was opened in —
- * the root this indexer is asked to index by hand otherwise.
- */
-interface AgentCreatedPayload {
-  /** The agent just registered; absent only on a malformed dispatch. */
-  readonly agent?: {
-    /** The agent's session id, which owns any background job it starts. */
-    readonly id: string
-    /** The agent's live session, whose header carries the workspace. */
-    readonly session?: {
-      /** Durable session metadata, always present on a real session. */
-      readonly header?: {
-        /** Absolute workspace path, absent when the session was created without one. */
-        readonly cwd?: string
-      }
-    }
-  }
-}
-
-/**
- * The slice of `ctx`'s event surface this plugin listens on, declared structurally for the same
- * reason as {@link AgentCreatedPayload}: importing `@deepseek-ai/dsh-agent` for its event typing would
- * add a host dependency this indexer does not otherwise need.
- */
-interface AgentLifecycleContext {
-  /**
-   * Subscribe to one agent-created notification.
-   * @param name - the event name, `agent/created`.
-   * @param listener - receives the dispatch payload.
-   * @returns the disposer that unsubscribes.
-   */
-  on(name: 'agent/created', listener: (payload: AgentCreatedPayload) => void): () => boolean
-}
-
-/**
- * Whether a directory is the harness's own home rather than a project checkout.
- *
- * `sessions/` and `profiles/` together are what makes it one: either alone is a plausible folder
- * name inside an ordinary repository, and requiring both keeps a real workspace eligible. The check
- * exists because a DSH home is by construction tens of thousands of files — indexing it can only
- * ever hit the session-start size guard, so queueing the job produces a failure and nothing else.
- * @param root - the absolute workspace path.
- * @returns true when the directory holds the harness's own state.
- */
-function isHarnessHome(root: string): boolean {
-  return existsSync(join(root, 'sessions')) && existsSync(join(root, 'profiles'))
-}
-
-/**
- * Index a new session's workspace in the background — when nothing has indexed it yet, or when what
- * is there has gone stale.
- *
- * Runs synchronously inside `agent/created` dispatch, so it must never block or throw: it only decides
- * whether a build is warranted and starts one in the background. A synchronous build here would stall
- * agent creation for the length of a parse.
- *
- * The run deliberately does **not** go through the host's job registry. A registered job reports its
- * settlement back to the owning agent: the host injects a completion notice into the next step and,
- * under its default `wakeup` delivery, opens a turn on an idle one. An automatic index nobody asked
- * for must not appear in the transcript or start a reply of its own, so this runs as a plain
- * background promise. The explicit `codegraph_index` tool still registers a job — there a caller is
- * waiting for the id.
- *
- * Refreshing a stale index is what restarts the file watcher after a host restart: watching only
- * begins once a successful index has established a baseline, so a workspace whose index is minutes
- * old would otherwise stay frozen at whatever the last process left behind.
- * @param ctx - the plugin context.
- * @param config - the resolved plugin configuration, for the staleness threshold.
- * @param lastAutoRun - when this instance last started an automatic index for each root.
- * @param autoIndexInFlight - roots whose background run is still executing, so a slow build cannot be
- * started twice by sessions that open past the freshness window.
- * @param autoIndexControllers - controllers of the automatic runs this instance has in flight, so the
- * plugin's unload can abort them.
- * @param payload - the `agent/created` dispatch payload.
- * @param ensureWatching - starts file watching for a workspace that is already current.
- */
-function autoIndexOnSession(
-  ctx: Context,
-  config: ResolvedConfig,
-  lastAutoRun: Map<string, number>,
-  autoIndexInFlight: Set<string>,
-  autoIndexControllers: Set<AbortController>,
-  payload: AgentCreatedPayload,
-  ensureWatching: (root: string) => void,
-): void {
-  try {
-    const agent = payload.agent
-    const root = agent?.session?.header?.cwd
-    // No workspace means no root to claim: an agent created without a `cwd` has nothing to index.
-    if (agent === undefined || !root) return
-    // DSH's own home directory is not a code repository — `sessions/`, `attachments/`, the index
-    // databases and the installed plugins below it are a program's state. It is also tens of
-    // thousands of files, so every session opened there queued a job whose only possible outcome was
-    // the size guard failing. Skipping here keeps the job list honest: what is not a candidate never
-    // becomes a failure the user cannot act on.
-    if (isHarnessHome(root)) return
-    const now = Date.now()
-    // A burst of sessions opened on one workspace must not queue the same rebuild repeatedly.
-    const previous = lastAutoRun.get(root)
-    if (previous !== undefined && now - previous < config.autoRefreshAfterMs) return
-    // A build already running for this root is the one the window would have deduplicated had it been
-    // slow enough to straddle it; starting a second would only race the same index files.
-    if (autoIndexInFlight.has(root)) return
-    // A fresh sidecar means a recent run is already describing this workspace; an absent, unreadable
-    // or old one means the graph is missing or behind.
-    const indexedAt = readStatusIndexedAt(root)
-    if (indexedAt !== undefined && now - indexedAt < config.autoRefreshAfterMs) {
-      // The graph is current, so no build is warranted — but watching is process-local state and
-      // this is the first time this process has seen this workspace. Without this call, a restart
-      // followed by a session in an up-to-date workspace would leave it unwatched until the sidecar
-      // aged out, and every edit until then would silently not reach the graph.
-      ensureWatching(root)
-      return
-    }
-    lastAutoRun.set(root, now)
-    autoIndexInFlight.add(root)
-    // Never rejects: a lost index is a degradation, not an error the session can act on. The in-flight
-    // entry is released by the run itself rather than here, because only that run knows whether a
-    // deadline has already replaced it — see `runAutomaticIndex`.
-    void runAutomaticIndex(ctx, root, config, autoIndexInFlight, autoIndexControllers)
-  } catch (error) {
-    // The host treats a throwing listener as vetoing publication. Losing an index is a degradation,
-    // never a reason to stop a session from starting.
-    // Nothing in the block above throws for a payload-shaped agent: the only ways here are the host's
-    // own event bus or a path helper, which a unit test cannot arrange without mocking `node:fs`.
-    /* v8 ignore next */
-    console.error(`codegraph-tree-sitter: automatic indexing for a new session failed: ${String(error)}`)
-  }
-}
-
-/**
- * Run one automatic index to completion, reporting a failure instead of propagating it.
- *
- * The size guard stays: parsing a workspace past `autoIndexMaxFiles` would exhaust the WASM heap and
- * take the desktop down with it, and an automatic index is a convenience. Skipping it is a decision,
- * not a failure, so it is logged once and the session continues untouched.
- *
- * A run that fails now also leaves {@link INDEX_FAILURE_RELATIVE_PATH} beside the graph, and a run that
- * exceeds {@link Config.autoIndexTimeoutMs} is aborted and recorded as such. Both exist for the same
- * reason: the user's only view of an automatic run is `codegraph status`, and "no index" without a
- * reason sent them looking for a bug in their workspace rather than in the run.
- * @param ctx - the plugin context.
- * @param root - absolute workspace path.
- * @param config - the resolved plugin configuration.
- * @param autoIndexInFlight - roots whose background run is still executing; a timed-out run releases
- * its own entry because a run that ignores its signal may never settle.
- * @param autoIndexControllers - controllers of the automatic runs in flight, for the plugin's unload
- * to abort.
- */
-async function runAutomaticIndex(
-  ctx: Context,
-  root: string,
-  config: ResolvedConfig,
-  autoIndexInFlight: Set<string>,
-  autoIndexControllers: Set<AbortController>,
-): Promise<void> {
-  const controller = new AbortController()
-  autoIndexControllers.add(controller)
-  const timeoutMs = config.autoIndexTimeoutMs
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    // The record is written here rather than left to the `catch` below: a run that ignores its signal
-    // may never settle, and then the failure this deadline is describing would never be recorded.
-    void writeIndexFailure(root, 'auto', `automatic index timed out after ${String(timeoutMs)}ms`)
-    // Released here for the same reason: the promise's own `finally` is exactly what a run that never
-    // settles never reaches, and every later session in this workspace would skip indexing forever.
-    autoIndexInFlight.delete(root)
-    // The controller is dropped here too: `finally` is what would normally release it, and this is the
-    // path a run that ignores its signal never reaches. Leaving it in the set would make the plugin's
-    // own unload abort a run that already gave up — and keep it alive, with the workspace it holds, for
-    // the life of the process.
-    autoIndexControllers.delete(controller)
-    controller.abort()
-  }, timeoutMs)
-  // A pending deadline must not be the reason a short-lived host process stays up.
-  timer.unref()
-  try {
-    const oversized = await exceedsAutoIndexLimit(root, config, controller.signal)
-    if (oversized !== undefined) {
-      console.error(
-        `codegraph-tree-sitter: skipped automatic indexing of ${root}: it holds at least ${String(oversized)} ` +
-          `candidate source files, past the ${String(config.autoIndexMaxFiles)}-file session-start limit. ` +
-          'Run codegraph_index yourself if you want a graph for it.',
-      )
-      return
-    }
-    // A successful index is what starts file watching, inside `indexer.index`.
-    await ctx.codegraph.index(root, controller.signal)
-  } catch (error) {
-    // An abort that did not come from the deadline is the plugin unloading: nobody is waiting for this
-    // graph any more, so it is not a workspace failure and gets neither a log line nor a record.
-    if (controller.signal.aborted && !timedOut) return
-    // One message either way, but "timed out" and "the indexer threw" are different diagnoses: the
-    // first says the workspace is too large or too slow, the second names what actually broke.
-    const message = timedOut
-      ? `automatic index timed out after ${String(timeoutMs)}ms`
-      : describeFailure(error)
-    console.error(`codegraph-tree-sitter: automatic index for ${root} failed: ${message}`)
-    await writeIndexFailure(root, 'auto', message)
-  } finally {
-    clearTimeout(timer)
-    autoIndexControllers.delete(controller)
-    // Only while this run still owns the entry. A run that passed its deadline released the root in the
-    // timer callback — that release is what lets a later session retry at all, because a run that
-    // ignores its signal may never reach this line — and deleting here by root alone would then take
-    // away whichever newer run has claimed the same workspace since.
-    if (!timedOut) autoIndexInFlight.delete(root)
-  }
-}
-
-/**
- * How many candidate source files `root` holds, when that is past the session-start limit.
- *
- * Deliberately a **bounded directory walk that never reads a file**: it counts what `discover` would
- * hand the parser and stops one past the limit. The alternative — starting the real run and bailing
- * when memory runs out — is what froze the machine this guard exists to prevent.
- * @param root - absolute workspace path.
- * @param config - the resolved plugin configuration (for the limit and the exclude list).
- * @param signal - aborts the walk.
- * @returns the count once it exceeds the limit, or `undefined` when the workspace is small enough.
- */
-async function exceedsAutoIndexLimit(
-  root: string,
-  config: ResolvedConfig,
-  signal: AbortSignal,
-): Promise<number | undefined> {
-  const excluded = new Set(config.exclude)
-  const limit = config.autoIndexMaxFiles
-  let count = 0
-
-  async function scan(relativeDir: string): Promise<boolean> {
-    signal.throwIfAborted()
-    let entries
-    try {
-      entries = await readdir(posix.join(root, relativeDir), { withFileTypes: true })
-    } catch {
-      // An unreadable directory contributes nothing to a count that exists to protect against size.
-      return false
-    }
-    for (const entry of entries) {
-      const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
-      if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, [])) continue
-      if (entry.isDirectory()) {
-        if (await scan(relativePath)) return true
-        continue
-      }
-      if (!entry.isFile()) continue
-      const spec = languageFor(posix.extname(entry.name))
-      if (spec === undefined) continue
-      count += 1
-      if (count > limit) return true
-    }
-    return false
-  }
-
-  return (await scan('')) ? count : undefined
-}
-
-/**
- * When the workspace's sidecar says its index was built.
- * @param root - the workspace root.
- * @returns the epoch-millisecond timestamp, or `undefined` when the sidecar is absent or unreadable —
- *   either way the graph cannot be trusted to be current.
- */
-function readStatusIndexedAt(root: string): number | undefined {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(graphPaths(root).status, 'utf8'))
-    if (typeof parsed !== 'object' || parsed === null) return undefined
-    const indexedAt = (parsed as { indexedAt?: unknown }).indexedAt
-    return typeof indexedAt === 'number' && Number.isFinite(indexedAt) ? indexedAt : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Run one watch-triggered reindex. Always a full rebuild in this version — `runIndex` has no notion of
- * a file subset — so the watcher's own collected paths are not consulted here.
- * @param projectRoot - absolute path of the workspace to refresh.
- * @param config - the resolved plugin configuration.
- * @param fs - the filesystem seam the parse cache is read and written through.
- * @returns how many files the rebuild indexed, and how long it took.
- */
-async function runSync(
-  projectRoot: string,
-  config: ResolvedConfig,
-  fs: ParseCacheFileSystem,
-  graphWorker: GraphWorkerClient,
-  rootRuns: RootRunCoordinator,
-): Promise<{ filesChanged: number; durationMs: number }> {
-  const startedAt = Date.now()
-  try {
-    const report = await rootRuns.run(projectRoot, () => runIndex(projectRoot, config, fs, graphWorker))
-    return { filesChanged: report.filesIndexed, durationMs: Date.now() - startedAt }
-  } catch (error) {
-    // A watch rebuild has no caller to fail: the debounce already returned, so the only trace of a
-    // failed refresh used to be one console line in a process nobody reads interactively.
-    await writeIndexFailure(projectRoot, 'watch', error)
-    throw error
-  }
-}
-
-/**
- * One indexing run: walk, parse, resolve, and write.
- * @param projectRoot - absolute path of the workspace to index.
- * @param config - the resolved plugin configuration.
- * @param fs - the filesystem seam the parse cache is read and written through.
- * @param signal - aborts the run.
- * @returns the run's report.
- */
-async function runIndex(
-  projectRoot: string,
-  config: ResolvedConfig,
-  fs: ParseCacheFileSystem,
-  graphWorker: GraphWorkerClient,
-  signal?: AbortSignal,
-): Promise<CodegraphIndexReport> {
-  const { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues, auxiliarySources } = await walkAndExtract(projectRoot, {
-    exclude: config.exclude,
-    respectGitignore: config.respectGitignore,
-    skipMinified: config.skipMinified,
-    maxFileBytes: config.maxFileBytes,
-    maxFiles: config.maxFiles,
-    concurrency: config.concurrency,
-    languages: config.languages,
-    reuseParsedCache: config.reuseParsedCache,
-    cacheVerify: config.cacheVerify,
-    engine: config.engine,
-  }, fs, signal)
-  signal?.throwIfAborted()
-
-  const indexedAt = Date.now()
-  const paths = graphPaths(projectRoot)
-  const job: GraphBuildJob = {
-    projectRoot, databasePath: paths.database, files, indexedAt, filesMinified, engine, issues, auxiliarySources,
-    sqlConfig: { rules: config.sqlDatabases, defaultDatabase: config.defaultDatabase },
-    jpaNaming: config.jpaNaming,
-  }
-  let counts: GraphBuildCounts
-  if (files.length >= GRAPH_WORKER_MIN_FILES) {
-    try {
-      counts = await graphWorker.run(job)
-    } catch (error) {
-      // A worker that cannot start or dies is optional infrastructure: build inline so the index
-      // still succeeds. A job-level error (for example a lock timeout) is a real failure and must
-      // propagate rather than being retried synchronously.
-      if (!(error instanceof GraphWorkerUnavailableError)) throw error
-      counts = await rootGate.write(projectRoot, () => buildGraphJob(job))
-    }
-  } else {
-    counts = await rootGate.write(projectRoot, () => buildGraphJob(job))
-  }
-  signal?.throwIfAborted()
-
-  // The graph is back, so the recorded reason for its absence is no longer true. Cleared here rather
-  // than in `index()` because the watch path reaches this function without going through it; the
-  // deletion tolerates absence, which is the common case on a healthy workspace.
-  await rm(paths.failure, { force: true })
-
-  // Only after the graph is in place: the cache records the extractions this run actually committed,
-  // so a run that failed before writing its graph leaves the previous cache — and the mtimes it was
-  // built from — alone instead of vouching for a graph that was never written.
-  // An unchanged cache document need not be serialized and atomically rewritten. This is decided by
-  // walkAndExtract from full reuse, no leftover entries and current mtime/size — not by hashing the
-  // old JSON here, which would pay most of the same cost.
-  if (!parseCacheUnchanged) await writeParseCache(fs, projectRoot, files)
-
-  const languageCounts = new Map<string, number>()
-  for (const file of files) languageCounts.set(file.language, (languageCounts.get(file.language) ?? 0) + 1)
-  const languages = [...languageCounts.entries()]
-    .map(([language, fileCount]) => ({ language, fileCount }))
-    .sort((left, right) => right.fileCount - left.fileCount || left.language.localeCompare(right.language))
-
-  return {
-    projectRoot,
-    filesIndexed: files.length,
-    filesSkipped,
-    filesMinified,
-    filesReused,
-    nodeCount: counts.nodeCount,
-    edgeCount: counts.edgeCount,
-    unresolvedCount: counts.unresolvedCount,
-    unresolvedLikelyInternalCount: counts.unresolvedLikelyInternalCount,
-    languages,
-    engine,
-  }
-}
-
-/**
- * Record why a run failed beside the graph, so a later `codegraph status` can explain an absent index.
- *
- * Best-effort by design: the run has already failed, and a diagnostic that cannot be written must not
- * replace that failure with a different one. `mkdir` is recursive because the graph directory itself
- * may not exist yet — a run that failed early never got as far as creating it. The record itself goes through
- * {@link writeJsonAtomically}: `status` reads this file synchronously while another run may be
- * rewriting it, and a reader must never see a half-written record.
- * @param root - absolute workspace path.
- * @param source - which path started the run.
- * @param reason - whatever the run threw, stringified; a non-Error rejection is still worth recording.
- */
-async function writeIndexFailure(
-  root: string,
-  source: IndexFailureFile['source'],
-  reason: unknown,
-): Promise<void> {
-  const failure: IndexFailureFile = { failedAt: Date.now(), message: describeFailure(reason), source }
-  try {
-    // A root that does not exist is not a workspace: writing the record there would create the very
-    // directory the failed run reported as missing. Only the console line covers that case.
-    if (!existsSync(root)) return
-    const target = graphPaths(root).failure
-    await mkdir(dirname(target), { recursive: true })
-    await writeJsonAtomically(target, failure)
-  } catch (error) {
-    // A read-only workspace, or a file where the graph directory belongs. The caller still sees the original
-    // failure — this record was only ever a diagnostic, never a precondition for reporting anything —
-    // but a diagnostic that could not be written is itself worth one line rather than silence.
-    console.error(`codegraph-tree-sitter: could not record the indexing failure for ${root}: ${describeFailure(error)}`)
-  }
-}
 
 /**
  * The text of one failed run, as a reader of the record should see it.
@@ -1020,6 +554,21 @@ function describeFailure(reason: unknown): string {
 }
 
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
+function walkConfig(config: ResolvedConfig): WalkConfig {
+  return {
+    exclude: config.exclude,
+    respectGitignore: config.respectGitignore,
+    skipMinified: config.skipMinified,
+    maxFileBytes: config.maxFileBytes,
+    maxFiles: config.maxFiles,
+    concurrency: config.concurrency,
+    languages: config.languages,
+    reuseParsedCache: config.reuseParsedCache,
+    cacheVerify: config.cacheVerify,
+    engine: config.engine,
+  }
+}
+
 function assertPositiveInteger(field: string, value: number): void {
   if (!Number.isInteger(value) || value < 1) {
     throw new Error(`codegraph-tree-sitter: ${field} must be a positive integer`)

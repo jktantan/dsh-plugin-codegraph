@@ -1,9 +1,8 @@
 /**
  * SQLite graph store for `ctx.codegraph`. One plugin instance registers one store that answers every
- * seam operation from the on-disk knowledge graph an external `codegraph` indexer writes to
- * `<projectRoot>/.codegraph/codegraph.db`, or `.codegraph/codegraph.db` in a new workspace,
- * opening each project read-only and keeping a bounded set
- * of connections warm.
+ * seam operation from the unified schema-v5 graph in the DSH store directory, or (for a one-root
+ * scope with no unified graph yet) from a legacy schema-v4 graph through a read-only projection.
+ * Connections are opened read-only and kept warm in a bounded pool.
  *
  * The store is host-local by construction: `node:sqlite` opens a path on the machine running the
  * harness, so availability is decided against the host filesystem rather than `ctx.fs`. A workspace
@@ -26,7 +25,7 @@ import type {
   CodegraphStoreProvider,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import type {} from '@jktantan/dsh-plugin-codegraph-service'
-import { GraphPool, databasePath } from './database.ts'
+import { GraphPool, databasePath, databaseExists, gateKeyForRequest, queryTarget } from './database.ts'
 import { runStoreQuery } from './run.ts'
 import { QueryWorkerPool, QueryWorkerUnavailableError, shouldOffloadQuery } from './worker.ts'
 
@@ -36,7 +35,10 @@ export {
   SUPPORTED_FORMAT_VERSION,
   databasePath,
   openGraph,
+  openUnifiedGraph,
+  workspaceDatabasePath,
 } from './database.ts'
+export { openLegacyV4Graph } from './legacy-v4.ts'
 export { toEdge, toFile, toNode } from './rows.ts'
 export { escapeLike, ftsPhrase, likeAnywhere, normalizeScope } from './sql.ts'
 export { walkImpact, walkTrace, type ImpactHit, type ImpactWalk, type Step, type TraceWalk } from './traverse.ts'
@@ -109,21 +111,24 @@ export function apply(ctx: Context, config: Config): void {
   const workerPool = new QueryWorkerPool(resolved)
   const store: CodegraphStoreProvider = {
     id: CodegraphStoreId(resolved.storeId),
-    async indexes(projectRoot) {
+    async indexes(target) {
+      // Every normalized scope belongs to this store, even before its database exists: only this
+      // provider can distinguish "not built yet" (status answers indexed:false) from a damaged
+      // graph, and a bare string legacy probe still reports whether a legacy graph exists.
+      if (typeof target !== 'string') return true
+      if (databaseExists(databasePath(target))) return true
       try {
-        await access(databasePath(projectRoot))
+        await access(databasePath(target))
         return true
       } catch {
-        // Only the existence probe runs in the try. Any rejection — missing file, missing
-        // directory, or no permission to look — means this store cannot serve the root, which is
-        // the answer the seam asked for rather than a failure to report.
         return false
       }
     },
     async query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
+      const target = queryTarget(request)
       let databaseSize = 0
       try {
-        databaseSize = statSync(databasePath(request.projectRoot)).size
+        databaseSize = statSync(target.path).size
       } catch {
         // A missing or unreadable database stays on the inline path, which reports the store's own
         // structured error rather than turning a stat failure into a worker failure.
@@ -137,7 +142,7 @@ export function apply(ctx: Context, config: Config): void {
           if (!(error instanceof QueryWorkerUnavailableError)) throw error
         }
       }
-      return rootGate.read(request.projectRoot, () => runStoreQuery(pool, resolved, request))
+      return rootGate.read(gateKeyForRequest(request), () => runStoreQuery(pool, resolved, request))
     },
   }
 

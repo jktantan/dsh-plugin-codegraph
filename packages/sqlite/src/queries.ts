@@ -1,7 +1,8 @@
 /**
  * The seam operations against one open graph database. Their SQLite work is synchronous:
  * `node:sqlite` is a synchronous binding. `status` splits its filesystem freshness check into an
- * async phase so the caller can close the connection before awaiting the filesystem.
+ * async phase so the caller can close the connection before awaiting the filesystem. Both schema
+ * v4 single-root graphs and schema v5 workspace graphs are read here.
  * @module @jktantan/dsh-plugin-codegraph-sqlite/queries
  */
 
@@ -42,6 +43,7 @@ import type {
   CodegraphRisk,
   CodegraphSearchRequest,
   CodegraphSearchResult,
+  CodegraphScope,
   CodegraphStatusResult,
   CodegraphSymbolAtRequest,
   CodegraphSymbolAtResult,
@@ -63,6 +65,7 @@ import {
   KIND_RANK_CASE,
   NODE_COLUMNS,
   SEARCH_ORDER,
+  SEARCH_TIER_CASE,
   SYMBOL_SCORE_ORDER,
   SYMBOL_TIER_CASE,
   fileScopeParams,
@@ -71,6 +74,9 @@ import {
   likeAnywhere,
   normalizeScope,
 } from './sql.ts'
+import { readWorkspaceContext, unindexedWorkspaceScope, withWorkspaceScope } from './workspace.ts'
+import type { WorkspaceContext } from './workspace.ts'
+import type { RootStamp } from './rows.ts'
 
 /** Run a statement and return its rows already typed as raw records. */
 function rows(db: DatabaseSync, sql: string, ...params: unknown[]): NodeRow[] {
@@ -165,11 +171,30 @@ function readGraphStats(db: DatabaseSync): GraphStats | null {
 }
 
 /** Projection of the node columns plus the test marker when this graph records test nodes. */
-function nodeColumns(db: DatabaseSync): string {
+function nodeColumns(db: DatabaseSync, withRoot = false): string {
+  const base = withRoot ? `${NODE_COLUMNS}, n.root_id AS root_id` : NODE_COLUMNS
   return hasTable(db, 'test_nodes')
-    ? `${NODE_COLUMNS}, EXISTS (SELECT 1 FROM test_nodes t WHERE t.node_id = n.id) AS is_test`
-    : NODE_COLUMNS
+    ? `${base}, EXISTS (SELECT 1 FROM test_nodes t WHERE t.node_id = n.id) AS is_test`
+    : base
 }
+
+/** The unified scope context for a query: every graph now uses the schema-v5 logical shape. */
+export function workspaceFor(db: DatabaseSync, request: { readonly scope?: CodegraphScope }): WorkspaceContext {
+  return readWorkspaceContext(db, request.scope)
+}
+
+/** Root-provenance stamp for a raw row's root_id column. */
+function rowStamp(workspace: WorkspaceContext | undefined, row: NodeRow): RootStamp | undefined {
+  if (workspace === undefined) return undefined
+  const root = row['root_id']
+  return typeof root === 'string' ? workspace.stamp(root) : undefined
+}
+
+/** Workspace tie-breaking order for symbol candidates: relevance first, then root, file and line. */
+const WORKSPACE_SYMBOL_ORDER = 'symbol_tier, kind_rank, n.is_exported DESC, n.root_id, n.file_path, n.start_line'
+
+/** Workspace tie-breaking order for search hits. Binds the query four times like SEARCH_ORDER. */
+const WORKSPACE_SEARCH_ORDER = `${SEARCH_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.root_id, n.file_path, n.start_line`
 
 /**
  * The outcome of resolving a requested symbol name against the index.
@@ -212,22 +237,45 @@ interface ScoredCandidate {
  * @param path - optional project-relative file or directory prefix to restrict candidates to.
  * @returns the resolution outcome; see {@link SymbolResolution}.
  */
-function resolveSymbol(db: DatabaseSync, symbol: string, path?: string): SymbolResolution {
+function resolveSymbol(
+  db: DatabaseSync,
+  symbol: string,
+  path?: string,
+  workspace?: WorkspaceContext,
+  rootId?: string,
+): SymbolResolution {
   const scope = normalizeScope(path)
+  if (workspace !== undefined && scope !== undefined && rootId === undefined) {
+    throw new CodegraphError('path is relative to a workspace root; pass a root selector', 'CODEGRAPH_ROOT_REQUIRED')
+  }
   const scopeClause = scope === undefined ? '' : ` AND ${FILE_SCOPE_CLAUSE}`
   const scopeParams = scope === undefined ? [] : fileScopeParams(scope)
+  const rootClause = workspace !== undefined && rootId !== undefined ? ' AND n.root_id = ?' : ''
+  if (workspace !== undefined && /^r-[0-9a-f]{32}:/.test(symbol)) {
+    // A workspace node id already names its root: locate it exactly instead of treating it as a symbol.
+    const exact = rows(
+      db,
+      `SELECT ${nodeColumns(db, true)} FROM nodes n WHERE n.id = ?${rootClause}`,
+      symbol,
+      ...workspace !== undefined && rootId !== undefined ? [rootId] : [],
+    )
+    const hit = exact[0]
+    if (hit === undefined) return { node: null, ambiguous: false, candidates: [], alternatives: [] }
+    return { node: toNode(hit, rowStamp(workspace, hit)), ambiguous: false, candidates: [], alternatives: [] }
+  }
   const found = rows(
     db,
-    `SELECT ${nodeColumns(db)}, ${SYMBOL_TIER_CASE} AS symbol_tier, ${KIND_RANK_CASE} AS kind_rank
+    `SELECT ${nodeColumns(db, workspace !== undefined)}, ${SYMBOL_TIER_CASE} AS symbol_tier, ${KIND_RANK_CASE} AS kind_rank
        FROM nodes n
-      WHERE (n.qualified_name = ? OR n.name = ? OR lower(n.name) = lower(?))${scopeClause}
-      ORDER BY ${SYMBOL_SCORE_ORDER}`,
+      WHERE (n.qualified_name = ? OR n.name = ? OR lower(n.name) = lower(?))${rootClause}${scopeClause}
+     ORDER BY ${workspace !== undefined ? WORKSPACE_SYMBOL_ORDER : SYMBOL_SCORE_ORDER}`,
     symbol, symbol, symbol,
     symbol, symbol, symbol,
+    ...workspace !== undefined && rootId !== undefined ? [rootId] : [],
     ...scopeParams,
   )
   const scored: ScoredCandidate[] = found.map((row) => {
-    const node = toNode(row)
+    const node = toNode(row, rowStamp(workspace, row))
     return { node, tier: Number(row['symbol_tier']), kindRank: Number(row['kind_rank']) }
   })
   const best = scored[0]
@@ -253,14 +301,20 @@ function resolveSymbol(db: DatabaseSync, symbol: string, path?: string): SymbolR
  * @returns the matching declarations, most relevant first, with the pre-limit total.
  */
 export function search(db: DatabaseSync, request: CodegraphSearchRequest): CodegraphSearchResult {
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
   const like = likeAnywhere(request.query)
   const kind = request.kind ?? null
   const language = request.language ?? null
   // A path filter is an additional AND condition on the outer nodes row, so both the count and the
   // page share it. `n` is the outer nodes alias in both statements.
   const scope = normalizeScope(request.path)
+  if (workspace !== undefined && scope !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
   const scopeClause = scope === undefined ? '' : ` AND ${FILE_SCOPE_CLAUSE}`
   const scopeParams = scope === undefined ? [] : fileScopeParams(scope)
+  const rootClause = workspace !== undefined && selectedRoot !== undefined ? ' AND n.root_id = ?' : ''
   // The trigram accelerator is exact only for ASCII strings of at least three characters. The
   // candidates are rechecked with the original LIKE expressions, so case-insensitive Unicode
   // folding in the trigram tokenizer can never widen which names match. Only use it when a bounded
@@ -290,17 +344,17 @@ export function search(db: DatabaseSync, request: CodegraphSearchRequest): Codeg
     JOIN (
       ${scan}
     ) m ON m.rid = n.rowid
-    WHERE (? IS NULL OR n.kind = ?) AND (? IS NULL OR n.language = ?)${scopeClause}`
+    WHERE (? IS NULL OR n.kind = ?) AND (? IS NULL OR n.language = ?)${rootClause}${scopeClause}`
   const filters = accelerated
-    ? [trigramPhrase(request.query), like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
-    : [like, like, ftsPhrase(request.query), kind, kind, language, language, ...scopeParams]
+    ? [trigramPhrase(request.query), like, like, ftsPhrase(request.query), kind, kind, language, language, ...workspace !== undefined && selectedRoot !== undefined ? [selectedRoot] : [], ...scopeParams]
+    : [like, like, ftsPhrase(request.query), kind, kind, language, language, ...workspace !== undefined && selectedRoot !== undefined ? [selectedRoot] : [], ...scopeParams]
   // Fetch the page first. When it is short, every match fit in the page, so its length is the
   // total and the second (full-candidate) count statement is unnecessary. Broad queries still
   // need the count, but a window count over all candidates was measurably slower than this
   // conditional second pass for them; exact-symbol searches now pay for one statement only.
   const matches = rows(
     db,
-    `SELECT ${nodeColumns(db)} ${candidates} ORDER BY ${SEARCH_ORDER} LIMIT ?`,
+    `SELECT ${nodeColumns(db, workspace !== undefined)} ${candidates} ORDER BY ${workspace !== undefined ? WORKSPACE_SEARCH_ORDER : SEARCH_ORDER} LIMIT ?`,
     ...filters,
     request.query, request.query, request.query, request.query,
     request.limit,
@@ -308,8 +362,9 @@ export function search(db: DatabaseSync, request: CodegraphSearchRequest): Codeg
   const total = matches.length < request.limit
     ? matches.length
     : scalar(db, `SELECT count(*) AS total ${candidates}`, ...filters)
-  const nodes = matches.map(toNode)
-  return { kind: 'search', nodes, total, truncated: total > nodes.length }
+  const nodes = matches.map(row => toNode(row, rowStamp(workspace, row)))
+  const result: CodegraphSearchResult = { kind: 'search', nodes, total, truncated: total > nodes.length }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /** Read every edge on one side of a node, with the node at the far end. */
@@ -320,6 +375,7 @@ function relationsOf(
   edgeKind: string | null,
   limit: number,
   testFilter: 'production' | 'test' | null = null,
+  workspace?: WorkspaceContext,
 ): { relations: CodegraphRelation[]; total: number } {
   const anchor = direction === 'incoming' ? 'target' : 'source'
   const far = direction === 'incoming' ? 'source' : 'target'
@@ -340,18 +396,18 @@ function relationsOf(
     db,
     // MIN(e.line) both picks the earliest site and, per SQLite's bare-column rule for a query with a
     // single MIN aggregate, makes every other `e.` column come from that same earliest row.
-    `SELECT ${nodeColumns(db)}, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
+    `SELECT ${nodeColumns(db, workspace !== undefined)}, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
             MIN(e.line) AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata,
             count(*) AS site_count
        FROM edges e
        JOIN nodes n ON n.id = e.${far}
        ${where}
        ${grouping}
-       ORDER BY n.file_path, MIN(e.line), n.start_line, n.start_column, n.id, e.kind
+       ORDER BY ${workspace !== undefined ? 'n.root_id, ' : ''}n.file_path, MIN(e.line), n.start_line, n.start_column, n.id, e.kind
        LIMIT ?`,
     id, edgeKind, edgeKind, limit,
   ).map(row => ({
-    node: toNode(row),
+    node: toNode(row, rowStamp(workspace, row)),
     edge: toEdge(row),
     siteCount: Number(row['site_count']),
   }))
@@ -366,7 +422,12 @@ function relationsOf(
  * matches nothing.
  */
 export function node(db: DatabaseSync, request: CodegraphNodeRequest): CodegraphNodeResult {
-  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const resolution = resolveSymbol(db, request.symbol, request.path, workspace, selectedRoot)
   // When nothing was chosen every same-name candidate is an alternative; when one was chosen the
   // rest are. The report stays bounded by the caller's limit, unlike `candidates`, which must
   // list the whole tied group or it could hide the very ambiguity it reports.
@@ -375,7 +436,7 @@ export function node(db: DatabaseSync, request: CodegraphNodeRequest): Codegraph
     : resolution.alternatives).slice(0, request.limit)
   const best = resolution.node
   if (best === null) {
-    return {
+    const result: CodegraphNodeResult = {
       kind: 'node',
       node: null,
       incoming: [],
@@ -384,16 +445,18 @@ export function node(db: DatabaseSync, request: CodegraphNodeRequest): Codegraph
       ambiguous: resolution.ambiguous,
       candidates: resolution.candidates,
     }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  return {
+  const result: CodegraphNodeResult = {
     kind: 'node',
     node: best,
-    incoming: relationsOf(db, best.id, 'incoming', null, request.limit).relations,
-    outgoing: relationsOf(db, best.id, 'outgoing', null, request.limit).relations,
+    incoming: relationsOf(db, best.id, 'incoming', null, request.limit, null, workspace).relations,
+    outgoing: relationsOf(db, best.id, 'outgoing', null, request.limit, null, workspace).relations,
     alternatives,
     ambiguous: false,
     candidates: [],
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -407,10 +470,15 @@ export function relations(
   request: CodegraphCallersRequest | CodegraphCalleesRequest,
 ): CodegraphRelationsResult {
   const kind = request.operation === 'callers' ? 'callers' as const : 'callees' as const
-  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const resolution = resolveSymbol(db, request.symbol, request.path, workspace, selectedRoot)
   const subject = resolution.node
   if (subject === null) {
-    return {
+    const result: CodegraphRelationsResult = {
       kind,
       subject: null,
       relations: [],
@@ -419,10 +487,11 @@ export function relations(
       ambiguous: resolution.ambiguous,
       candidates: resolution.candidates,
     }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const direction = request.operation === 'callers' ? 'incoming' as const : 'outgoing' as const
-  const found = relationsOf(db, subject.id, direction, 'calls', request.limit)
-  return {
+  const found = relationsOf(db, subject.id, direction, 'calls', request.limit, null, workspace)
+  const result: CodegraphRelationsResult = {
     kind,
     subject,
     relations: found.relations,
@@ -431,10 +500,11 @@ export function relations(
     ambiguous: false,
     candidates: [],
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /** Read many nodes by id, preserving the caller's order. */
-function nodesByIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Map<string, CodegraphNode> {
+function nodesByIds(db: DatabaseSync, ids: readonly CodegraphNodeId[], workspace?: WorkspaceContext): Map<string, CodegraphNode> {
   if (ids.length === 0) return new Map()
   const found: CodegraphNode[] = []
   // Batched because a walk over a large repository can reach more ids than SQLite accepts as
@@ -443,9 +513,9 @@ function nodesByIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Map<stri
     const chunk = ids.slice(offset, offset + 500)
     found.push(...rows(
       db,
-      `SELECT ${nodeColumns(db)} FROM nodes n WHERE n.id IN (${new Array(chunk.length).fill('?').join(', ')})`,
+      `SELECT ${nodeColumns(db, workspace !== undefined)} FROM nodes n WHERE n.id IN (${new Array(chunk.length).fill('?').join(', ')})`,
       ...chunk,
-    ).map(toNode))
+    ).map(row => toNode(row, rowStamp(workspace, row))))
   }
   return new Map(found.map(entry => [entry.id, entry]))
 }
@@ -472,6 +542,7 @@ function impactEntryOf(
 ): CodegraphImpactEntry | null {
   const affected = byId.get(hit.node)
   if (affected === undefined) return null
+  const siteNode = byId.get(hit.edge.source)
   const hops: CodegraphTraceHop[] = [{ node: subject }]
   for (const step of hit.path) {
     const reached = byId.get(step.node)
@@ -484,7 +555,9 @@ function impactEntryOf(
     via: hit.via,
     edge: { ...hit.edge },
     site: {
-      file: byId.get(hit.edge.source)?.filePath ?? affected.filePath,
+      file: siteNode?.filePath ?? affected.filePath,
+      ...siteNode?.rootId === undefined ? {} : { rootId: siteNode.rootId },
+      ...siteNode?.rootLabel === undefined ? {} : { rootLabel: siteNode.rootLabel },
       ...hit.edge.line === undefined ? {} : { line: hit.edge.line },
       ...hit.edge.column === undefined ? {} : { column: hit.edge.column },
     },
@@ -494,8 +567,8 @@ function impactEntryOf(
 }
 
 /** Build the entries for one origin's hits, nearest-first as the walk produced them. */
-function impactEntries(db: DatabaseSync, subject: CodegraphNode, hits: readonly ImpactHit[]): CodegraphImpactEntry[] {
-  const byId = nodesByIds(db, idsForHits(hits))
+function impactEntries(db: DatabaseSync, subject: CodegraphNode, hits: readonly ImpactHit[], workspace?: WorkspaceContext): CodegraphImpactEntry[] {
+  const byId = nodesByIds(db, idsForHits(hits), workspace)
   const entries: CodegraphImpactEntry[] = []
   for (const hit of hits) {
     const entry = impactEntryOf(subject, hit, byId)
@@ -517,10 +590,15 @@ export function impact(
   request: CodegraphImpactRequest,
   walk: ImpactWalk,
 ): CodegraphImpactResult {
-  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const resolution = resolveSymbol(db, request.symbol, request.path, workspace, selectedRoot)
   const subject = resolution.node
   if (subject === null) {
-    return {
+    const result: CodegraphImpactResult = {
       kind: 'impact',
       subject: null,
       entries: [],
@@ -529,10 +607,11 @@ export function impact(
       ambiguous: resolution.ambiguous,
       candidates: resolution.candidates,
     }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const { hits, exhausted } = walk(subject.id, request.depth)
-  const entries = impactEntries(db, subject, hits.slice(0, request.limit))
-  return {
+  const entries = impactEntries(db, subject, hits.slice(0, request.limit), workspace)
+  const result: CodegraphImpactResult = {
     kind: 'impact',
     subject,
     entries,
@@ -544,6 +623,7 @@ export function impact(
     testCount: entries.filter(entry => entry.isTest === true).length,
     risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -561,19 +641,28 @@ export function trace(
 ): CodegraphTraceResult {
   // Each end is resolved independently: `fromPath`/`toPath` override the shared `path` for that end
   // only, so a flow between two same-named declarations in different files can name both files.
-  const fromResolution = resolveSymbol(db, request.from, request.fromPath ?? request.path)
-  const toResolution = resolveSymbol(db, request.to, request.toPath ?? request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  const fromPath = request.fromPath ?? request.path
+  const toPath = request.toPath ?? request.path
+  if (workspace !== undefined && selectedRoot === undefined
+    && (normalizeScope(fromPath) !== undefined || normalizeScope(toPath) !== undefined)) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const fromResolution = resolveSymbol(db, request.from, fromPath, workspace, selectedRoot)
+  const toResolution = resolveSymbol(db, request.to, toPath, workspace, selectedRoot)
   const from = fromResolution.node
   const to = toResolution.node
   const ambiguous = fromResolution.ambiguous || toResolution.ambiguous
   const fromCandidates = fromResolution.candidates
   const toCandidates = toResolution.candidates
   if (from === null || to === null) {
-    return { kind: 'trace', from, to, paths: [], ambiguous, fromCandidates, toCandidates }
+    const result: CodegraphTraceResult = { kind: 'trace', from, to, paths: [], ambiguous, fromCandidates, toCandidates }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const walked = walk(from.id, to.id, request.maxDepth, request.maxPaths)
   const reached = [...new Set(walked.flatMap(path => path.map(step => step.node)))] as CodegraphNodeId[]
-  const byId = nodesByIds(db, reached)
+  const byId = nodesByIds(db, reached, workspace)
   const paths: (readonly CodegraphTraceHop[])[] = []
   for (const path of walked) {
     const hops: CodegraphTraceHop[] = [{ node: from }]
@@ -590,7 +679,8 @@ export function trace(
     // reported with a hole in it; other paths in the same answer remain valid.
     if (complete) paths.push(hops)
   }
-  return { kind: 'trace', from, to, paths, ambiguous: false, fromCandidates: [], toCandidates: [] }
+  const result: CodegraphTraceResult = { kind: 'trace', from, to, paths, ambiguous: false, fromCandidates: [], toCandidates: [] }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -619,17 +709,23 @@ function strictlyContains(outer: CodegraphNode, inner: CodegraphNode): boolean {
  * @returns the declarations with the pre-limit total; an unknown file yields an empty outline.
  */
 export function outline(db: DatabaseSync, request: CodegraphOutlineRequest): CodegraphOutlineResult {
+  const workspace = workspaceFor(db, request)
+  const selectedRoot = workspace?.requireRoot(request.root, 'file')
   const file = normalizeScope(request.file) ?? ''
-  const where = "WHERE n.file_path = ? AND n.kind <> 'file'"
-  const total = scalar(db, `SELECT count(*) AS total FROM nodes n ${where}`, file)
+  const rootClause = workspace !== undefined ? ' AND n.root_id = ?' : ''
+  const where = `WHERE n.file_path = ?${rootClause} AND n.kind <> 'file'`
+  const params = workspace !== undefined ? [file, selectedRoot] : [file]
+  const total = scalar(db, `SELECT count(*) AS total FROM nodes n ${where}`, ...params)
   const nodes = rows(
     db,
-    `SELECT ${nodeColumns(db)} FROM nodes n ${where}
+    `SELECT ${nodeColumns(db, workspace !== undefined)} FROM nodes n ${where}
       ORDER BY n.start_line, n.start_column, n.end_line DESC, n.end_column DESC, n.id
       LIMIT ?`,
-    file, request.limit,
-  ).map(toNode)
-  return { kind: 'outline', file, nodes, total, truncated: total > nodes.length }
+    ...params, request.limit,
+  ).map(row => toNode(row, rowStamp(workspace, row)))
+  const stamp = workspace?.stamp(selectedRoot)
+  const result: CodegraphOutlineResult = { kind: 'outline', file, nodes, total, truncated: total > nodes.length, ...stamp === undefined ? {} : stamp }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -646,9 +742,11 @@ export function outline(db: DatabaseSync, request: CodegraphOutlineRequest): Cod
  * @returns the innermost declaration, or null with `ambiguous`/`candidates` when none or several tie.
  */
 export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): CodegraphSymbolAtResult {
+  const workspace = workspaceFor(db, request)
+  const selectedRoot = workspace?.requireRoot(request.root, 'file')
   const file = normalizeScope(request.file) ?? ''
-  let where = "WHERE n.file_path = ? AND n.kind <> 'file' AND n.start_line <= ? AND n.end_line >= ?"
-  const params: unknown[] = [file, request.line, request.line]
+  let where = `WHERE n.file_path = ?${workspace !== undefined ? ' AND n.root_id = ?' : ''} AND n.kind <> 'file' AND n.start_line <= ? AND n.end_line >= ?`
+  const params: unknown[] = workspace !== undefined ? [file, selectedRoot, request.line, request.line] : [file, request.line, request.line]
   if (request.column !== undefined) {
     // Since the line is already known to be inside the range, only a boundary line needs the column:
     // the start line requires column >= start_column, the end line requires column <= end_column.
@@ -657,18 +755,23 @@ export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): C
   }
   const found = rows(
     db,
-    `SELECT ${nodeColumns(db)} FROM nodes n ${where}
+    `SELECT ${nodeColumns(db, workspace !== undefined)} FROM nodes n ${where}
       ORDER BY n.start_line DESC, n.start_column DESC, n.end_line, n.end_column, n.id`,
     ...params,
-  ).map(toNode)
+  ).map(row => toNode(row, rowStamp(workspace, row)))
   const innermost = found.filter(candidate => !found.some(other => other !== candidate
     && strictlyContains(candidate, other)))
   const tightest = innermost[0]
-  if (tightest === undefined) return { kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [] }
-  if (innermost.length > 1) {
-    return { kind: 'symbol_at', symbol: null, ambiguous: true, candidates: innermost }
+  if (tightest === undefined) {
+    const result: CodegraphSymbolAtResult = { kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [] }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  return { kind: 'symbol_at', symbol: tightest, ambiguous: false, candidates: [] }
+  if (innermost.length > 1) {
+    const result: CodegraphSymbolAtResult = { kind: 'symbol_at', symbol: null, ambiguous: true, candidates: innermost }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
+  }
+  const result: CodegraphSymbolAtResult = { kind: 'symbol_at', symbol: tightest, ambiguous: false, candidates: [] }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -678,6 +781,8 @@ export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): C
  * @returns the matching files ordered by path, with the pre-limit total.
  */
 export function files(db: DatabaseSync, request: CodegraphFilesRequest): CodegraphFilesResult {
+  const workspace = workspaceFor(db, request)
+  if (workspace !== undefined) return workspaceFiles(db, workspace, request)
   const prefix = request.path === undefined ? null : `${request.path.replace(/\/+$/, '')}/%`
   const pattern = request.pattern ?? null
   const where = 'WHERE (? IS NULL OR path LIKE ?) AND (? IS NULL OR path GLOB ?)'
@@ -691,7 +796,7 @@ export function files(db: DatabaseSync, request: CodegraphFilesRequest): Codegra
     `SELECT path, language, size, node_count, modified_at, indexed_at${fileColumns} FROM files ${where} ORDER BY path LIMIT ?`,
     ...filters,
     request.limit,
-  ).map(toFile)
+  ).map(row => toFile(row))
   const result: CodegraphFilesResult = { kind: 'files', files: found, total, truncated: total > found.length }
   if (!hasTable(db, 'file_issues')) return result
   // Issues use the same path/glob filter and limit as the indexed file listing, but their own
@@ -702,8 +807,52 @@ export function files(db: DatabaseSync, request: CodegraphFilesRequest): Codegra
     `SELECT path, reason, detail, indexed FROM file_issues ${where} ORDER BY path, reason LIMIT ?`,
     ...filters,
     request.limit,
-  ).map(toIssue)
+  ).map(row => toIssue(row))
   return { ...result, issues, issueTotal, issuesTruncated: issueTotal > issues.length }
+}
+
+/** List indexed files in a workspace graph, with root provenance and optional root filtering. */
+function workspaceFiles(db: DatabaseSync, workspace: WorkspaceContext, request: CodegraphFilesRequest): CodegraphFilesResult {
+  const normalizedPath = normalizeScope(request.path)
+  const pattern = request.pattern ?? null
+  const needsRoot = normalizedPath !== undefined || pattern !== null
+  const rootId = needsRoot ? workspace.requireRoot(request.root, normalizedPath !== undefined ? 'path' : 'pattern') : workspace.resolve(request.root)
+  const conditions: string[] = []
+  const filters: unknown[] = []
+  if (rootId !== undefined) {
+    conditions.push('root_id = ?')
+    filters.push(rootId)
+  }
+  if (normalizedPath !== undefined) {
+    conditions.push("path LIKE ? ESCAPE '\\'")
+    filters.push(`${normalizedPath.replaceAll('%', '\\%').replaceAll('_', '\\_')}/%`)
+  }
+  if (pattern !== null) {
+    conditions.push('path GLOB ?')
+    filters.push(pattern)
+  }
+  const where = conditions.length === 0 ? '' : `WHERE ${conditions.join(' AND ')}`
+  const finalWhere = where
+  const total = scalar(db, `SELECT count(*) AS total FROM files ${finalWhere}`, ...filters)
+  const fileColumns = hasTable(db, 'test_files')
+    ? ', EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = files.root_id AND tf.path = files.path) AS is_test'
+    : ''
+  const found = rows(
+    db,
+    `SELECT root_id, path, language, size, node_count, modified_at, indexed_at${fileColumns} FROM files ${finalWhere} ORDER BY root_id, path LIMIT ?`,
+    ...filters,
+    request.limit,
+  ).map(row => toFile(row, workspace.stamp(typeof row['root_id'] === 'string' ? row['root_id'] : undefined)))
+  const result: CodegraphFilesResult = { kind: 'files', files: found, total, truncated: total > found.length }
+  if (!hasTable(db, 'file_issues')) return withWorkspaceScope(workspace, result)
+  const issueTotal = scalar(db, `SELECT count(*) AS total FROM file_issues ${finalWhere}`, ...filters)
+  const issues = rows(
+    db,
+    `SELECT root_id, path, reason, detail, indexed FROM file_issues ${finalWhere} ORDER BY root_id, path, reason LIMIT ?`,
+    ...filters,
+    request.limit,
+  ).map(row => toIssue(row, workspace.stamp(typeof row['root_id'] === 'string' ? row['root_id'] : undefined)))
+  return withWorkspaceScope(workspace, { ...result, issues, issueTotal, issuesTruncated: issueTotal > issues.length })
 }
 
 /**
@@ -711,7 +860,7 @@ export function files(db: DatabaseSync, request: CodegraphFilesRequest): Codegra
  * @param row - the raw `file_issues` row.
  * @returns the validated issue record.
  */
-function toIssue(row: NodeRow): CodegraphFileIssue {
+function toIssue(row: NodeRow, stamp?: RootStamp): CodegraphFileIssue {
   const path = row['path']
   const reason = row['reason']
   const detail = row['detail']
@@ -720,7 +869,7 @@ function toIssue(row: NodeRow): CodegraphFileIssue {
     || (detail !== null && typeof detail !== 'string') || typeof indexed !== 'number') {
     throw new CodegraphError('the file issue table has a malformed record', 'CODEGRAPH_MALFORMED_INDEX')
   }
-  return { path, reason: reason as CodegraphFileIssueReason, detail: detail ?? '', indexed: indexed !== 0 }
+  return { ...stamp === undefined ? {} : { rootId: stamp.rootId, rootLabel: stamp.rootLabel }, path, reason: reason as CodegraphFileIssueReason, detail: detail ?? '', indexed: indexed !== 0 }
 }
 
 /**
@@ -728,16 +877,16 @@ function toIssue(row: NodeRow): CodegraphFileIssue {
  * Missing entirely counts as stale — it is the most unambiguous case there is, and treating a
  * deleted file as merely "unchanged" would hide the one drift a caller most needs to know about.
  */
-function isStale(projectRoot: string, relativePath: string, indexedModifiedAt: number): boolean {
+function isStale(projectRoot: string, relativePath: string, indexedModifiedAt: number, rootPath?: string): boolean {
   try {
-    return statSync(join(projectRoot, relativePath)).mtimeMs > indexedModifiedAt
+    return statSync(join(rootPath ?? projectRoot, relativePath)).mtimeMs > indexedModifiedAt
   } catch {
     return true
   }
 }
 
 /** Validate one `files` row's path and timestamp for a freshness check. */
-function stalenessCandidate(row: Record<string, unknown>): StalenessCandidate {
+function stalenessCandidate(row: Record<string, unknown>, workspace?: WorkspaceContext): StalenessCandidate {
   const path = row['path']
   const modifiedAt = row['modified_at']
   if (typeof path !== 'string') {
@@ -746,7 +895,16 @@ function stalenessCandidate(row: Record<string, unknown>): StalenessCandidate {
   if (typeof modifiedAt !== 'number') {
     throw new CodegraphError('the code graph has a malformed file timestamp', 'CODEGRAPH_MALFORMED_INDEX')
   }
-  return { path, modifiedAt }
+  if (workspace === undefined) return { path, modifiedAt }
+  const rootId = row['root_id']
+  if (typeof rootId !== 'string') {
+    throw new CodegraphError('the workspace code graph has a malformed file root', 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  const root = workspace.byId.get(rootId)
+  if (root === undefined) {
+    throw new CodegraphError(`an indexed file names unknown root "${rootId}"`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  return { path, modifiedAt, rootPath: root.path }
 }
 
 /** Maximum filesystem stats in flight for the async `status` freshness phase. */
@@ -756,6 +914,7 @@ const STALENESS_STAT_CONCURRENCY = 16
 interface StalenessCandidate {
   readonly path: string
   readonly modifiedAt: number
+  readonly rootPath?: string
 }
 
 /** The SQLite-derived half of a status answer, before its filesystem freshness phase. */
@@ -773,7 +932,8 @@ export interface StatusSnapshot {
  * @param maxChecks - largest number of indexed files to check before reporting a lower bound.
  * @returns the SQLite-derived result fields plus the validated stale-check candidates.
  */
-export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: number): StatusSnapshot {
+export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: number, workspaceScope?: CodegraphScope): StatusSnapshot {
+  const workspace = readWorkspaceContext(db, workspaceScope)
   const stats = readGraphStats(db)
   const languages = stats?.languages ?? rows(
     db,
@@ -790,10 +950,10 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
   const indexedAt = stats !== null ? stats.indexedAt : scalar(db, 'SELECT MAX(indexed_at) AS indexed_at FROM files')
   // One extra row beyond the cap distinguishes "exactly this many files" from "more than this many"
   // without a second count query, mirroring the same trick `node`'s alternatives use.
-  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path LIMIT ?', maxChecks + 1)
+  const candidates = rows(db, 'SELECT root_id, path, modified_at FROM files ORDER BY root_id, path LIMIT ?', maxChecks + 1)
   const truncated = candidates.length > maxChecks
   const checked = truncated ? candidates.slice(0, maxChecks) : candidates
-  const validated = checked.map(stalenessCandidate)
+  const validated = checked.map(row => stalenessCandidate(row, workspace))
   let result: StatusSnapshot['result'] = {
     kind: 'status',
     projectRoot,
@@ -801,8 +961,10 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
     nodeCount: stats?.nodes ?? scalar(db, 'SELECT count(*) AS c FROM nodes'),
     edgeCount: stats?.edges ?? scalar(db, 'SELECT count(*) AS c FROM edges'),
     languages,
-    formatVersion: SUPPORTED_FORMAT_VERSION,
+    formatVersion: workspace.legacy ? 4 : SUPPORTED_FORMAT_VERSION,
     indexedAt: stats !== null ? indexedAt : (indexedAt === 0 ? null : indexedAt),
+    indexed: true,
+    scope: workspace.scopeInfo,
   }
   if (stats !== null) {
     result = { ...result, fileIssueCount: stats.fileIssueTotal, fileIssueCounts: stats.fileIssueCounts }
@@ -825,7 +987,7 @@ export function prepareStatus(db: DatabaseSync, projectRoot: string, maxChecks: 
 /** Check one candidate without blocking on a failing stat; missing files count as stale. */
 async function isStaleAsync(projectRoot: string, candidate: StalenessCandidate): Promise<boolean> {
   try {
-    return (await stat(join(projectRoot, candidate.path))).mtimeMs > candidate.modifiedAt
+    return (await stat(join(candidate.rootPath ?? projectRoot, candidate.path))).mtimeMs > candidate.modifiedAt
   } catch {
     return true
   }
@@ -856,13 +1018,33 @@ export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot
  * looking for drift, so a call against a very large index stays cheap.
  * @returns the index summary.
  */
-export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number): CodegraphStatusResult {
-  const snapshot = prepareStatus(db, projectRoot, maxStalenessChecks)
+export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number, workspaceScope?: CodegraphScope): CodegraphStatusResult {
+  const snapshot = prepareStatus(db, projectRoot, maxStalenessChecks, workspaceScope)
   let staleFileCount = 0
   for (const candidate of snapshot.candidates) {
-    if (isStale(projectRoot, candidate.path, candidate.modifiedAt)) staleFileCount += 1
+    if (isStale(projectRoot, candidate.path, candidate.modifiedAt, candidate.rootPath)) staleFileCount += 1
   }
   return { ...snapshot.result, staleFileCount, staleFileCountTruncated: snapshot.truncated }
+}
+
+/** The status answer for a workspace whose graph does not exist yet. */
+export function unindexedWorkspaceStatus(scope: CodegraphScope, legacyAvailable = false): CodegraphStatusResult {
+  return {
+    kind: 'status',
+    indexed: false,
+    projectRoot: scope.roots[0] ?? '',
+    fileCount: 0,
+    nodeCount: 0,
+    edgeCount: 0,
+    languages: [],
+    formatVersion: 5,
+    indexedAt: null,
+    staleFileCount: 0,
+    staleFileCountTruncated: false,
+    fileIssueCount: 0,
+    fileIssueCounts: {},
+    scope: unindexedWorkspaceScope(scope, legacyAvailable),
+  }
 }
 
 /**
@@ -874,7 +1056,80 @@ export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks
  * @param request - the unresolved query with its optional path filter and limit.
  * @returns the sites, the pre-limit totals, and how many look like genuine gaps.
  */
+
+/** Workspace (v5) unresolved sites: root-scoped paths and stamps, global or per-root totals. */
+function unresolvedWorkspace(
+  db: DatabaseSync,
+  request: CodegraphUnresolvedRequest,
+  workspace: WorkspaceContext,
+): CodegraphUnresolvedResult {
+  let selectedRoot = workspace.resolve(request.root)
+  const prefix = normalizeScope(request.path)
+  if (prefix !== undefined && selectedRoot === undefined) selectedRoot = workspace.requireRoot(request.root, 'path')
+  if (!hasTable(db, 'unresolved_refs')) {
+    return withWorkspaceScope(workspace, { kind: 'unresolved', sites: [], total: 0, truncated: false, likelyInternalTotal: 0 } as CodegraphUnresolvedResult)
+  }
+  const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
+  const hasLikelyExternal = columns.some(column => column['name'] === 'likely_external')
+  const externalFlag = hasLikelyExternal
+    ? 'CASE WHEN COALESCE(u.likely_external, 0) <> 0 THEN 1 ELSE 0 END'
+    : '0'
+  const conditions: string[] = []
+  const params: string[] = []
+  if (prefix !== undefined) {
+    if (/[A-Z]/.test(prefix)) {
+      conditions.push("(u.file_path = ? OR u.file_path LIKE ? ESCAPE '\\')")
+    } else {
+      conditions.push('(u.file_path = ? OR (u.file_path >= ? AND u.file_path < ?))')
+    }
+    for (const value of prefix === undefined ? [] : /[A-Z]/.test(prefix) ? fileScopeParams(prefix) : [prefix, prefix + '/', prefix + '0']) params.push(value)
+  }
+  if (selectedRoot !== undefined) {
+    conditions.push('u.root_id = ?')
+    params.push(selectedRoot)
+  }
+  const where = conditions.length === 0 ? '' : `WHERE ${conditions.join(' AND ')}`
+  const internalWhere = conditions.length === 0 ? 'WHERE' : `${where} AND`
+  const stats = readGraphStats(db)
+  const total = conditions.length === 0 && stats !== null
+    ? stats.unresolvedTotal
+    : scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${where}`, ...params)
+  const likelyInternalTotal = conditions.length === 0 && stats !== null
+    ? stats.unresolvedLikelyInternal
+    : scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`, ...params)
+  const found = db.prepare(
+    `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, u.root_id, ${externalFlag} AS likely_external
+      FROM unresolved_refs u ${where}
+      ORDER BY likely_external ASC, u.root_id, u.file_path, u.line, u.col, u.id
+      LIMIT ?`,
+  ).all(...params as never[], request.limit) as Array<Record<string, unknown>>
+  const sites: CodegraphUnresolvedSite[] = found.map((row) => {
+    const source = row['source']
+    const file = row['file_path']
+    const name = row['callee_name']
+    if (typeof source !== 'string' || typeof file !== 'string' || typeof name !== 'string') {
+      throw new CodegraphError('the unresolved call table has a malformed record', 'CODEGRAPH_MALFORMED_INDEX')
+    }
+    const line = row['line']
+    const column = row['col']
+    const root = row['root_id']
+    const stamp = workspace.stamp(typeof root === 'string' ? root : null)
+    return {
+      file,
+      name,
+      source,
+      ...(stamp ?? {}),
+      ...(typeof line === 'number' ? { line } : {}),
+      ...(typeof column === 'number' ? { column } : {}),
+      likelyExternal: Number(row['likely_external']) !== 0,
+    }
+  })
+  return withWorkspaceScope(workspace, { kind: 'unresolved', sites, total, truncated: total > sites.length, likelyInternalTotal })
+}
+
 export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest): CodegraphUnresolvedResult {
+  const workspace = workspaceFor(db, request)
+  if (workspace !== undefined) return unresolvedWorkspace(db, request, workspace)
   const hasTable = scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'unresolved_refs'")
   if (hasTable === 0) {
     return { kind: 'unresolved', sites: [], total: 0, truncated: false, likelyInternalTotal: 0 }
@@ -1093,10 +1348,15 @@ export function tests(
   request: CodegraphTestsRequest,
   walk: ImpactWalk,
 ): CodegraphTestsResult {
-  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const resolution = resolveSymbol(db, request.symbol, request.path, workspace, selectedRoot)
   const subject = resolution.node
   if (subject === null) {
-    return {
+    const result: CodegraphTestsResult = {
       kind: 'tests',
       subject: null,
       tests: [],
@@ -1105,12 +1365,13 @@ export function tests(
       ambiguous: resolution.ambiguous,
       candidates: resolution.candidates,
     }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const { hits, exhausted } = walk(subject.id, request.depth)
   const testIds = testNodeIds(db, hits.map(hit => hit.node))
   const matching = hits.filter(hit => testIds.has(hit.node))
-  const entries = impactEntries(db, subject, matching.slice(0, request.limit))
-  return {
+  const entries = impactEntries(db, subject, matching.slice(0, request.limit), workspace)
+  const result: CodegraphTestsResult = {
     kind: 'tests',
     subject,
     tests: entries,
@@ -1120,6 +1381,7 @@ export function tests(
     candidates: [],
     risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -1138,10 +1400,15 @@ export function explain(
   walk: ImpactWalk,
 ): CodegraphExplainResult {
   const testMetadata = hasTestMetadata(db)
-  const resolution = resolveSymbol(db, request.symbol, request.path)
+  const workspace = workspaceFor(db, request)
+  let selectedRoot = workspace?.resolve(request.root)
+  if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
+    selectedRoot = workspace.requireRoot(request.root, 'path')
+  }
+  const resolution = resolveSymbol(db, request.symbol, request.path, workspace, selectedRoot)
   const subject = resolution.node
   if (subject === null) {
-    return {
+    const result: CodegraphExplainResult = {
       kind: 'explain',
       subject: null,
       ambiguous: resolution.ambiguous,
@@ -1159,16 +1426,17 @@ export function explain(
       testsTotal: testMetadata ? 0 : null,
       testsTruncated: testMetadata ? false : null,
     }
+    return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  const callers = relationsOf(db, subject.id, 'incoming', 'calls', request.limit, testMetadata ? 'production' : null)
-  const callees = relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, testMetadata ? 'production' : null)
-  const testCallers = testMetadata ? relationsOf(db, subject.id, 'incoming', 'calls', request.limit, 'test') : null
-  const testCallees = testMetadata ? relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, 'test') : null
+  const callers = relationsOf(db, subject.id, 'incoming', 'calls', request.limit, testMetadata ? 'production' : null, workspace)
+  const callees = relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, testMetadata ? 'production' : null, workspace)
+  const testCallers = testMetadata ? relationsOf(db, subject.id, 'incoming', 'calls', request.limit, 'test', workspace) : null
+  const testCallees = testMetadata ? relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, 'test', workspace) : null
   const { hits, exhausted } = walk(subject.id, request.depth)
   const testIds = testNodeIds(db, hits.map(hit => hit.node))
   const matching = hits.filter(hit => testIds.has(hit.node))
-  const reachableTests = impactEntries(db, subject, matching.slice(0, request.limit))
-  return {
+  const reachableTests = impactEntries(db, subject, matching.slice(0, request.limit), workspace)
+  const result: CodegraphExplainResult = {
     kind: 'explain',
     subject,
     ambiguous: false,
@@ -1187,6 +1455,7 @@ export function explain(
     testsTruncated: testMetadata ? exhausted || matching.length > reachableTests.length : null,
     risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
 /**
@@ -1200,7 +1469,7 @@ function changedFileOf(db: DatabaseSync, path: string): CodegraphChangedFile {
       WHERE n.file_path = ? AND n.kind <> 'file'
       ORDER BY n.start_line, n.start_column, n.end_line, n.end_column, n.id`,
     path,
-  ).map(toNode)
+  ).map(row => toNode(row))
   const indexed = symbols.length > 0
     || scalar(db, 'SELECT count(*) AS c FROM nodes n WHERE n.file_path = ?', path) > 0
     || scalar(db, 'SELECT count(*) AS c FROM files WHERE path = ?', path) > 0
@@ -1229,7 +1498,7 @@ function staleChangedPaths(db: DatabaseSync, projectRoot: string): string[] {
  * batches off the main thread so a large workspace's changed query does not freeze the host.
  */
 async function staleChangedPathsAsync(db: DatabaseSync, projectRoot: string): Promise<string[]> {
-  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path').map(stalenessCandidate)
+  const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path').map(row => stalenessCandidate(row))
   const changed: string[] = []
   for (let offset = 0; offset < candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
     const batch = candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
@@ -1333,12 +1602,14 @@ export function changed(
   db: DatabaseSync,
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
+  workspace?: WorkspaceContext,
 ): CodegraphChangedResult {
-  if (request.files !== undefined) {
+  if (workspace !== undefined) return changedWorkspace(db, request, walk, workspace)
+  if (request.files! !== undefined) {
     const explicit = explicitChangedPaths(request)
     return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
   }
-  return changedFromPaths(db, request, walk, staleChangedPaths(db, request.projectRoot), 'staleness')
+  return changedFromPaths(db, request, walk, staleChangedPaths(db, request.projectRoot!), 'staleness')
 }
 
 /**
@@ -1349,12 +1620,14 @@ export async function changedAsync(
   db: DatabaseSync,
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
+  workspace?: WorkspaceContext,
 ): Promise<CodegraphChangedResult> {
-  if (request.files !== undefined) {
+  if (workspace !== undefined) return changedWorkspaceAsync(db, request, walk, workspace)
+  if (request.files! !== undefined) {
     const explicit = explicitChangedPaths(request)
     return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
   }
-  const paths = await staleChangedPathsAsync(db, request.projectRoot)
+  const paths = await staleChangedPathsAsync(db, request.projectRoot!)
   return changedFromPaths(db, request, walk, paths, 'staleness')
 }
 
@@ -1365,7 +1638,7 @@ function explicitChangedPaths(request: CodegraphChangedRequest): {
 } {
   const paths: string[] = []
   const seen = new Set<string>()
-  for (const raw of request.files as readonly string[]) {
+  for (const raw of request.files! as readonly string[]) {
     const normalized = normalizeScope(raw)
     if (normalized === undefined || seen.has(normalized)) continue
     seen.add(normalized)
@@ -1450,11 +1723,13 @@ export function review(
   db: DatabaseSync,
   request: CodegraphReviewRequest,
   walk: ImpactWalk,
+  workspace?: WorkspaceContext,
 ): CodegraphReviewResult {
+  if (workspace !== undefined) return reviewWorkspace(db, request, walk, workspace)
   const scope = normalizeScope(request.path)
   const files: CodegraphReviewFileResult[] = []
   const seen = new Set<string>()
-  for (const requested of request.files) {
+  for (const requested of request.files!) {
     const path = normalizeScope(requested.path)
     if (path === undefined || seen.has(path)) continue
     seen.add(path)
@@ -1526,6 +1801,259 @@ export function review(
   }
 }
 
+/** Whether a workspace changed entry names the selected root filter. */
+function workspaceChangedFilesOf(
+  db: DatabaseSync,
+  rootId: string,
+  path: string,
+  workspace: WorkspaceContext,
+): CodegraphChangedFile {
+  const root = workspace.byId.get(rootId)
+  const symbols = rows(
+    db,
+    `SELECT ${nodeColumns(db, true)} FROM nodes n
+      WHERE n.root_id = ? AND n.file_path = ? AND n.kind <> 'file'
+      ORDER BY n.start_line, n.start_column, n.end_line, n.end_column, n.id`,
+    rootId,
+    path,
+  ).map(row => toNode(row, rowStamp(workspace, row)))
+  const indexed = symbols.length > 0
+    || scalar(db, 'SELECT count(*) AS c FROM nodes n WHERE n.root_id = ? AND n.file_path = ?', rootId, path) > 0
+    || scalar(db, 'SELECT count(*) AS c FROM files WHERE root_id = ? AND path = ?', rootId, path) > 0
+  const isTest = hasTable(db, 'test_files')
+    && scalar(db, 'SELECT count(*) AS c FROM test_files WHERE root_id = ? AND path = ?', rootId, path) > 0
+  return {
+    ...root === undefined ? {} : { rootId: root.rootId, rootLabel: root.label },
+    path,
+    indexed,
+    ...isTest ? { isTest: true } : {},
+    symbols,
+  }
+}
+
+/** Build workspace changed files from explicit root-scoped entries, preserving order and dropping duplicates. */
+function workspaceChangedEntries(
+  entries: readonly { readonly rootId: string; readonly path: string }[],
+  workspace: WorkspaceContext,
+): { readonly rootId: string; readonly path: string }[] {
+  const out: { readonly rootId: string; readonly path: string }[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const path = normalizeScope(entry.path)
+    if (path === undefined || !workspace.byId.has(entry.rootId)) continue
+    const key = `${entry.rootId}\u0000${path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ rootId: entry.rootId, path })
+  }
+  return out
+}
+
+/** Sync no-git staleness fallback across all roots of a schema-v5 workspace graph. */
+function staleWorkspaceEntries(db: DatabaseSync, workspace: WorkspaceContext): { readonly rootId: string; readonly path: string }[] {
+  const changed: { readonly rootId: string; readonly path: string }[] = []
+  const rowsFound = rows(db, 'SELECT root_id, path, modified_at FROM files WHERE root_id IS NOT NULL ORDER BY root_id, path')
+  for (const row of rowsFound) {
+    const rootId = row['root_id']
+    if (typeof rootId !== 'string') continue
+    const root = workspace.byId.get(rootId)
+    if (root === undefined) continue
+    const candidate = stalenessCandidate(row, workspace)
+    if (isStale(root.path, candidate.path, candidate.modifiedAt, root.path)) changed.push({ rootId, path: candidate.path })
+  }
+  return changed
+}
+
+/** Async no-git staleness fallback across all roots of a schema-v5 workspace graph. */
+async function staleWorkspaceEntriesAsync(db: DatabaseSync, workspace: WorkspaceContext): Promise<{ readonly rootId: string; readonly path: string }[]> {
+  const found = rows(db, 'SELECT root_id, path, modified_at FROM files WHERE root_id IS NOT NULL ORDER BY root_id, path')
+  const candidates: { readonly rootId: string; readonly candidate: StalenessCandidate }[] = []
+  for (const row of found) {
+    const rootId = row['root_id']
+    if (typeof rootId !== 'string') continue
+    const root = workspace.byId.get(rootId)
+    if (root === undefined) continue
+    candidates.push({ rootId, candidate: stalenessCandidate(row, workspace) })
+  }
+  const changed: { readonly rootId: string; readonly path: string }[] = []
+  for (let offset = 0; offset < candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    const batch = candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
+    const stale = await Promise.all(batch.map(entry => isStaleAsync(entry.candidate.rootPath ?? '', entry.candidate)))
+    for (let index = 0; index < batch.length; index += 1) {
+      if (stale[index]) changed.push({ rootId: batch[index]!.rootId, path: batch[index]!.candidate.path })
+    }
+  }
+  return changed
+}
+
+/** Shared reverse-reachability surface for workspace changed and review queries. */
+function workspaceChangedSurface(
+  db: DatabaseSync,
+  request: CodegraphChangedRequest | CodegraphReviewRequest,
+  walk: ImpactWalk,
+  changedFiles: readonly CodegraphChangedFile[],
+  workspace: WorkspaceContext,
+): {
+  readonly metadata: boolean
+  readonly changedSymbols: readonly CodegraphNode[]
+  readonly symbolHitIds: Map<CodegraphNodeId, CodegraphNodeId[]>
+  readonly filtered: readonly { readonly subject: CodegraphNode; readonly hit: ImpactHit }[]
+  readonly exhaustedWalk: boolean
+  readonly byId: ReadonlyMap<string, CodegraphNode>
+} {
+  const metadata = hasTestMetadata(db)
+  const changedSymbols = changedFiles.flatMap(file => file.symbols)
+  const symbolHitIds = new Map<CodegraphNodeId, CodegraphNodeId[]>()
+  const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
+  let exhaustedWalk = false
+  for (const file of changedFiles) {
+    for (const symbol of file.symbols) {
+      const { hits, exhausted } = walk(symbol.id, request.depth)
+      if (exhausted) exhaustedWalk = true
+      symbolHitIds.set(symbol.id, hits.map(hit => hit.node))
+      for (const hit of hits) {
+        const existing = nearest.get(hit.node)
+        if (existing === undefined || hit.distance < existing.hit.distance) {
+          nearest.set(hit.node, { subject: symbol, hit })
+        }
+      }
+    }
+  }
+  const candidates = [...nearest.values()].sort((a, b) => a.hit.distance - b.hit.distance)
+  const scope = normalizeScope(request.path)
+  let filtered = candidates
+  if (scope !== undefined) {
+    const affected = nodesByIds(db, candidates.map(candidate => candidate.hit.node), workspace)
+    filtered = candidates.filter(candidate => inPathScope(affected.get(candidate.hit.node)?.filePath, scope))
+  }
+  return { metadata, changedSymbols, symbolHitIds, filtered, exhaustedWalk, byId: new Map() }
+}
+
+/** Workspace changed answer over root-scoped explicit entries or the staleness fallback. */
+function changedWorkspace(
+  db: DatabaseSync,
+  request: CodegraphChangedRequest,
+  walk: ImpactWalk,
+  workspace: WorkspaceContext,
+  explicit?: readonly { readonly rootId: string; readonly path: string }[],
+  explicitSource?: 'files' | 'git' | 'staleness',
+): CodegraphChangedResult {
+  const selected = workspace.resolve(request.root)
+  const sourceEntries = explicit ?? request.workspaceFiles ?? staleWorkspaceEntries(db, workspace)
+  const entries = workspaceChangedEntries(sourceEntries, workspace).filter(entry => selected === undefined || entry.rootId === selected)
+  const changedFiles = entries.map(entry => workspaceChangedFilesOf(db, entry.rootId, entry.path, workspace))
+  const surface = workspaceChangedSurface(db, request, walk, changedFiles, workspace)
+  const kept = surface.filtered.slice(0, request.limit)
+  const needIds = new Set<CodegraphNodeId>()
+  for (const candidate of kept) for (const id of idsForHits([candidate.hit])) needIds.add(id)
+  const byId = nodesByIds(db, [...needIds], workspace)
+  const result: CodegraphImpactEntry[] = []
+  for (const candidate of kept) {
+    const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
+    if (entry !== null) result.push(entry)
+  }
+  const total = surface.filtered.length
+  return withWorkspaceScope(workspace, {
+    kind: 'changed' as const,
+    source: explicitSource ?? (explicit !== undefined || request.workspaceFiles !== undefined ? (request.source ?? 'files' as const) : 'staleness' as const),
+    files: changedFiles,
+    entries: result,
+    total,
+    truncated: surface.exhaustedWalk || total > result.length,
+    ambiguous: false as const,
+    candidates: [],
+    productionCount: result.filter(entry => entry.isTest !== true).length,
+    testCount: result.filter(entry => entry.isTest === true).length,
+    risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
+  })
+}
+
+/** Async workspace changed answer used by the store query path. */
+async function changedWorkspaceAsync(
+  db: DatabaseSync,
+  request: CodegraphChangedRequest,
+  walk: ImpactWalk,
+  workspace: WorkspaceContext,
+): Promise<CodegraphChangedResult> {
+  if (request.workspaceFiles !== undefined) return changedWorkspace(db, request, walk, workspace, request.workspaceFiles)
+  const explicit = await staleWorkspaceEntriesAsync(db, workspace)
+  return changedWorkspace(db, request, walk, workspace, explicit, request.source ?? 'staleness')
+}
+
+/** Workspace review answer: per-root hunks map to that root's declarations, walks may cross roots. */
+function reviewWorkspace(
+  db: DatabaseSync,
+  request: CodegraphReviewRequest,
+  walk: ImpactWalk,
+  workspace: WorkspaceContext,
+): CodegraphReviewResult {
+  const selected = workspace.resolve(request.root)
+  const scope = normalizeScope(request.path)
+  const requestedFiles: readonly { readonly rootId: string; readonly path: string; readonly spans: readonly { readonly start: number; readonly end: number }[] }[] =
+    request.workspaceFiles !== undefined
+      ? request.workspaceFiles
+      : request.files!.map(file => ({ rootId: workspace.requireRoot(request.root, 'files'), path: file.path, spans: file.spans }))
+  const files: CodegraphReviewFileResult[] = []
+  const seen = new Set<string>()
+  for (const requested of requestedFiles) {
+    if (selected !== undefined && requested.rootId !== selected) continue
+    const path = normalizeScope(requested.path)
+    if (path === undefined || !workspace.byId.has(requested.rootId)) continue
+    const key = `${requested.rootId}\u0000${path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    if (scope !== undefined && !inPathScope(path, scope)) continue
+    const file = workspaceChangedFilesOf(db, requested.rootId, path, workspace)
+    const symbols = file.symbols.filter(symbol => requested.spans.some(
+      span => symbol.startLine <= span.end && symbol.endLine >= span.start,
+    ))
+    const root = workspace.byId.get(requested.rootId)
+    files.push({
+      rootId: requested.rootId,
+      rootLabel: root?.label ?? requested.rootId,
+      path,
+      indexed: file.indexed,
+      ...file.isTest === true ? { isTest: true as const } : {},
+      symbols,
+      spans: requested.spans,
+    })
+  }
+  const surface = workspaceChangedSurface(db, request, walk, files, workspace)
+  const allHitIds = new Set<CodegraphNodeId>()
+  for (const ids of surface.symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
+  const testIds = testNodeIds(db, [...allHitIds])
+  const directCallersAll = surface.filtered.filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
+  const directCallers = directCallersAll.slice(0, request.limit)
+  const reachableTests = surface.filtered.filter(candidate => testIds.has(candidate.hit.node))
+  const keptTests = reachableTests.slice(0, request.limit)
+  const wantIds = new Set<CodegraphNodeId>()
+  for (const candidate of [...directCallers, ...keptTests]) for (const id of idsForHits([candidate.hit])) wantIds.add(id)
+  const byId = nodesByIds(db, [...wantIds], workspace)
+  const entries: CodegraphImpactEntry[] = []
+  for (const candidate of directCallers) {
+    const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
+    if (entry !== null) entries.push(entry)
+  }
+  const tests: CodegraphImpactEntry[] = []
+  for (const candidate of keptTests) {
+    const entry = impactEntryOf(candidate.subject, candidate.hit, byId)
+    if (entry !== null) tests.push(entry)
+  }
+  return withWorkspaceScope(workspace, {
+    kind: 'review' as const,
+    files,
+    entries,
+    total: directCallersAll.length,
+    truncated: surface.exhaustedWalk || directCallersAll.length > entries.length,
+    tests,
+    testsTotal: reachableTests.length,
+    testsTruncated: surface.exhaustedWalk || reachableTests.length > tests.length,
+    productionCount: entries.length,
+    testCount: tests.length,
+    risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
+  })
+}
+
 /**
  * Directory grouping used by the overview. This is a deterministic display grouping, not a claim
  * that the directories are architectural boundaries: `packages/tool/src/index.ts` and
@@ -1589,7 +2117,272 @@ function compareCodeUnits(left: string, right: string): number {
  * @param request - the overview query with its test-scope and list-size bounds.
  * @returns graph and scope totals, modules, hubs, test-presence clues, unresolved counts and truncation flags.
  */
+
+/** Unresolved totals for one root of a workspace graph, independent of graph-wide stats. */
+function workspaceUnresolvedCounts(db: DatabaseSync, rootId: string): { total: number; likelyInternal: number } | null {
+  if (!hasTable(db, 'unresolved_refs')) return null
+  const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
+  const total = scalar(db, 'SELECT count(*) AS c FROM unresolved_refs WHERE root_id = ?', rootId)
+  const likelyInternal = columns.some(column => column['name'] === 'likely_external')
+    ? scalar(db, 'SELECT count(*) AS c FROM unresolved_refs WHERE root_id = ? AND COALESCE(likely_external, 0) = 0', rootId)
+    : total
+  return { total, likelyInternal }
+}
+
+/** Schema-v5 overview: root-qualified modules, optional single-root internal-only statistics. */
+function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, workspace: WorkspaceContext): CodegraphOverviewResult {
+  const selectedRoot = workspace.resolve(request.root)
+  const selectedRootInfo = selectedRoot === undefined ? undefined : workspace.byId.get(selectedRoot)
+  if (selectedRoot !== undefined && selectedRootInfo === undefined) {
+    throw new CodegraphError(`an indexed workspace names unknown root "${selectedRoot}"`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  const testMetadata = hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
+  const scope: 'production' | 'all' = testMetadata && request.includeTests !== true ? 'production' : 'all'
+  const nodeScope = scope === 'production'
+    ? 'NOT EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = n.id)'
+    : '1 = 1'
+  const fileScope = scope === 'production'
+    ? 'NOT EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = f.root_id AND tf.path = f.path)'
+    : '1 = 1'
+  const nodeFilter = selectedRoot === undefined ? '' : ' AND n.root_id = ?'
+  const fileFilter = selectedRoot === undefined ? '' : ' AND f.root_id = ?'
+  const rootParams = selectedRoot === undefined ? [] : [selectedRoot]
+
+  let graphFiles: number
+  let graphNodes: number
+  let graphEdges: number
+  let crossRootEdgesExcluded: number | undefined
+  if (selectedRoot === undefined) {
+    graphFiles = scalar(db, 'SELECT count(*) AS c FROM files')
+    graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes')
+    graphEdges = scalar(db, 'SELECT count(*) AS c FROM edges')
+  } else {
+    graphFiles = scalar(db, 'SELECT count(*) AS c FROM files f WHERE f.root_id = ?', selectedRoot)
+    graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes n WHERE n.root_id = ?', selectedRoot)
+    graphEdges = scalar(
+      db,
+      `SELECT count(*) AS c FROM edges e
+         JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE s.root_id = ? AND t.root_id = ?`,
+      selectedRoot, selectedRoot,
+    )
+    crossRootEdgesExcluded = scalar(
+      db,
+      `SELECT count(*) AS c FROM edges e
+         JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE e.kind <> 'contains' AND (s.root_id = ? OR t.root_id = ?)
+          AND (s.root_id IS NOT ? OR t.root_id IS NOT ?)`,
+      selectedRoot, selectedRoot, selectedRoot, selectedRoot,
+    )
+  }
+  const files = scalar(db, `SELECT count(*) AS c FROM files f WHERE ${fileScope}${fileFilter}`, ...rootParams)
+  const symbols = scalar(db, `SELECT count(*) AS c FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}`, ...rootParams)
+  const exported = scalar(
+    db,
+    `SELECT COALESCE(SUM(CASE WHEN n.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS c
+       FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}`,
+    ...rootParams,
+  )
+
+  const modules = new Map<string, OverviewModuleAccumulator>()
+  const moduleOf = (rootId: string | undefined, name: string): OverviewModuleAccumulator => {
+    const key = `${rootId ?? ''}\u0000${name}`
+    let module = modules.get(key)
+    if (module === undefined) {
+      const stamp = workspace.stamp(rootId)
+      module = {
+        module: name, files: 0, symbols: 0, exported: 0,
+        ...(stamp ?? {}),
+        outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0,
+        inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0,
+      }
+      modules.set(key, module)
+    }
+    return module
+  }
+
+  const moduleSql = overviewModuleSql('f.path')
+  for (const row of rows(
+    db,
+    `SELECT m.module AS module, m.root_id AS root_id, count(*) AS files
+       FROM (SELECT ${moduleSql} AS module, f.root_id AS root_id FROM files f WHERE ${fileScope}${fileFilter}) m
+      GROUP BY m.root_id, m.module`,
+    ...rootParams,
+  )) {
+    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
+    moduleOf(rootId, String(row['module'])).files = Number(row['files'])
+  }
+
+  const nodeModuleSql = overviewModuleSql('n.file_path')
+  for (const row of rows(
+    db,
+    `SELECT m.module AS module, m.root_id AS root_id, count(*) AS symbols,
+            COALESCE(SUM(CASE WHEN m.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS exported
+       FROM (SELECT ${nodeModuleSql} AS module, n.root_id AS root_id, n.is_exported AS is_exported
+               FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}) m
+      GROUP BY m.root_id, m.module`,
+    ...rootParams,
+  )) {
+    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
+    const module = moduleOf(rootId, String(row['module']))
+    module.symbols = Number(row['symbols'])
+    module.exported = Number(row['exported'])
+  }
+
+  const nodeModules = new Map<string, { readonly key: string; readonly rootId: string | undefined; readonly module: string }>()
+  for (const row of rows(
+    db,
+    `SELECT n.id AS id, n.file_path AS file_path, n.root_id AS root_id FROM nodes n WHERE ${nodeScope}${nodeFilter}`,
+    ...rootParams,
+  )) {
+    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
+    const module = overviewModuleOf(String(row['file_path']))
+    nodeModules.set(String(row['id']), { key: `${rootId ?? ''}\u0000${module}`, rootId, module })
+  }
+  const crossOut = new Map<string, Map<string, number>>()
+  const crossIn = new Map<string, Map<string, number>>()
+  const addCross = (target: Map<string, Map<string, number>>, key: string, kind: string): void => {
+    let byKind = target.get(key)
+    if (byKind === undefined) {
+      byKind = new Map()
+      target.set(key, byKind)
+    }
+    byKind.set(kind, (byKind.get(kind) ?? 0) + 1)
+  }
+  for (const row of rows(db, "SELECT e.source AS source, e.target AS target, e.kind AS kind FROM edges e WHERE e.kind <> 'contains'")) {
+    const sourceModule = nodeModules.get(String(row['source']))
+    const targetModule = nodeModules.get(String(row['target']))
+    if (sourceModule === undefined || targetModule === undefined || sourceModule.key === targetModule.key) continue
+    const kind = String(row['kind'])
+    addCross(crossOut, sourceModule.key, kind)
+    addCross(crossIn, targetModule.key, kind)
+  }
+  for (const [direction, byModule] of [['out', crossOut], ['in', crossIn]] as const) {
+    for (const [key, byKind] of byModule) {
+      const node = [...nodeModules.values()].find(entry => entry.key === key)
+      if (node === undefined) continue
+      const module = moduleOf(node.rootId, node.module)
+      for (const [kind, count] of byKind) {
+        const edgeKey = `${direction}${overviewEdgeFamily(kind)}` as OverviewEdgeKey
+        module[edgeKey] = count
+      }
+    }
+  }
+
+  const sortedModules = [...modules.values()].sort((left, right) => {
+    const leftRoot = left.rootLabel ?? left.rootId ?? '\uffff'
+    const rightRoot = right.rootLabel ?? right.rootId ?? '\uffff'
+    return compareCodeUnits(leftRoot, rightRoot) || compareCodeUnits(left.module, right.module)
+  })
+  const moduleTotal = sortedModules.length
+  const keptModules = sortedModules.slice(0, request.limit)
+
+  const isTestExpression = testMetadata
+    ? 'CASE WHEN EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = n.id) THEN 1 ELSE 0 END'
+    : '0'
+  const hubRows = rows(
+    db,
+    `WITH scoped_nodes AS (
+       SELECT n.id AS id, ${isTestExpression} AS is_test, n.root_id AS root_id
+         FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}
+     ), incoming AS (
+       SELECT e.target AS id, count(*) AS incoming,
+              COALESCE(SUM(CASE WHEN e.kind = 'calls' THEN 1 ELSE 0 END), 0) AS incoming_calls
+         FROM edges e JOIN scoped_nodes src ON src.id = e.source
+        WHERE e.kind <> 'contains'
+        GROUP BY e.target
+     )
+     SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
+            n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
+            n.root_id AS root_id, sn.is_test AS is_test,
+            COALESCE(i.incoming, 0) AS incoming,
+            COALESCE(i.incoming_calls, 0) AS incoming_calls,
+            (SELECT count(*) FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
+              WHERE e.source = n.id AND e.kind <> 'contains') AS outgoing
+       FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
+       LEFT JOIN incoming i ON i.id = n.id
+      ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
+      LIMIT ?`,
+    ...rootParams,
+    request.limit,
+  )
+  const hubs = hubRows.map((row) => {
+    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
+    return {
+      name: String(row['name']),
+      qualifiedName: String(row['qualified_name']),
+      kind: String(row['kind']),
+      filePath: String(row['file_path']),
+      startLine: Number(row['start_line']),
+      exported: Number(row['is_exported']) !== 0,
+      ...(workspace.stamp(rootId) ?? {}),
+      ...(Number(row['is_test']) !== 0 ? { isTest: true } : {}),
+      incoming: Number(row['incoming']),
+      incomingCalls: Number(row['incoming_calls']),
+      outgoing: Number(row['outgoing']),
+    }
+  })
+  const hubTotal = symbols
+
+  let tests: CodegraphOverviewResult['tests'] = null
+  if (testMetadata) {
+    const testFiles = scalar(
+      db,
+      `SELECT count(*) AS c FROM files f WHERE EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = f.root_id AND tf.path = f.path)${fileFilter}`,
+      ...rootParams,
+    )
+    const testSymbols = scalar(
+      db,
+      `SELECT count(*) AS c FROM nodes n JOIN test_nodes tn ON tn.node_id = n.id WHERE n.kind <> 'file'${nodeFilter}`,
+      ...rootParams,
+    )
+    const rootEdgeFilter = selectedRoot === undefined ? '' : ' AND s.root_id = ? AND t.root_id = ?'
+    const edgeParams = selectedRoot === undefined ? [] : [selectedRoot, selectedRoot]
+    const testEdgeWhere = `FROM edges e
+        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE e.kind <> 'contains' AND t.kind <> 'file'${rootEdgeFilter}
+          AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
+          AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
+    tests = testSymbols === 0
+      ? { files: testFiles, symbols: 0, productionTargets: 0, edges: 0 }
+      : {
+          files: testFiles,
+          symbols: testSymbols,
+          productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`, ...edgeParams),
+          edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`, ...edgeParams),
+        }
+  }
+
+  const unresolved = selectedRoot === undefined ? unresolvedCounts(db) : workspaceUnresolvedCounts(db, selectedRoot)
+  return {
+    kind: 'overview',
+    testMetadata,
+    scope,
+    workspaceScope: workspace.scopeInfo,
+    ...(selectedRootInfo === undefined ? {} : { root: { rootId: selectedRootInfo.rootId, rootLabel: selectedRootInfo.label } }),
+    ...(crossRootEdgesExcluded === undefined ? {} : { crossRootEdgesExcluded }),
+    graphFiles,
+    graphNodes,
+    graphEdges,
+    files,
+    symbols,
+    exported,
+    modules: keptModules,
+    moduleTotal,
+    modulesTruncated: moduleTotal > keptModules.length,
+    hubs,
+    hubTotal,
+    hubsTruncated: hubTotal > hubs.length,
+    limit: request.limit,
+    unresolvedTotal: unresolved?.total ?? null,
+    unresolvedLikelyInternal: unresolved?.likelyInternal ?? null,
+    tests,
+  }
+}
+
 export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): CodegraphOverviewResult {
+  const workspace = workspaceFor(db, request)
+  if (workspace !== undefined) return overviewWorkspace(db, request, workspace)
   const testMetadata = hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
   const scope: 'production' | 'all' = testMetadata && request.includeTests !== true ? 'production' : 'all'
   const nodeScope = scope === 'production'

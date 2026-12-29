@@ -35,6 +35,11 @@ export interface MyBatisData {
   readonly gaps: MyBatisGap[]
 }
 
+export interface MyBatisExtractionOptions {
+  /** Override the default relative-path SQL routing (used by multi-root callers with namespaced paths). */
+  readonly resolveSource?: (path: string) => { readonly database: string; readonly dialect: SqlDialect }
+}
+
 interface Origin {
   readonly filePath: string
   readonly language: string
@@ -210,13 +215,13 @@ interface WrapperCall {
   readonly line: number
 }
 
-export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number, sqlConfig?: SqlDatabaseConfig, jpaNaming: JpaNaming = DEFAULT_JPA_NAMING): MyBatisData {
+export function extractMyBatisData(sources: readonly MyBatisSource[], existingNodes: readonly GraphNode[], now: number, sqlConfig?: SqlDatabaseConfig, jpaNaming: JpaNaming = DEFAULT_JPA_NAMING, options?: MyBatisExtractionOptions): MyBatisData {
   const config = sqlConfig ?? DEFAULT_SQL_CONFIG
   const resolvedSources = new Map<string, ReturnType<typeof resolveSqlSource>>()
   function resolveSource(path: string): ReturnType<typeof resolveSqlSource> {
     let resolved = resolvedSources.get(path)
     if (resolved === undefined) {
-      resolved = resolveSqlSource(path, config)
+      resolved = options?.resolveSource?.(path) ?? resolveSqlSource(path, config)
       resolvedSources.set(path, resolved)
     }
     return resolved

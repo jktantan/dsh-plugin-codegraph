@@ -81,7 +81,7 @@ END`
  * beats a prefix, which beats any other match (a substring, or a documentation or signature hit).
  * Binds the query four times.
  */
-const SEARCH_TIER_CASE = `CASE
+export const SEARCH_TIER_CASE = `CASE
   WHEN n.name = ? THEN 0
   WHEN lower(n.name) = lower(?) THEN 1
   WHEN lower(n.name) LIKE lower(?) || '%' THEN 2

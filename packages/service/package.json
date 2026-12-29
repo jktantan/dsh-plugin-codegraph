@@ -1,7 +1,7 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-service",
-  "version": "0.7.1",
-  "description": "Service Definition for the DeepSeek Harness code-graph capability seam (ctx.codegraph): a graph-store and graph-indexer provider registry with per-query, order-independent selection over eight normalized structural queries",
+  "version": "0.8.0",
+  "description": "Service Definition for the DeepSeek Harness code-graph capability seam (ctx.codegraph): a graph-store and graph-indexer provider registry with per-query, order-independent selection over the full query vocabulary, plus 1..N-root workspace scopes and session binding",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -16,7 +16,9 @@
   ],
   "license": "MIT",
   "author": "jktantan",
-  "contributors": ["CC ZHAO"],
+  "contributors": [
+    "CC ZHAO"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",

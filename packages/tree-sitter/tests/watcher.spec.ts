@@ -259,7 +259,7 @@ describe('createWatcher over the filesystem seam', () => {
   it('attributes a change by re-listing the directory and diffing it against the last listing', async () => {
     const listing = repoListing()
     const fake = makeFakeFs({ listing })
-    const sync = vi.fn(() => Promise.resolve({ filesChanged: 0, durationMs: 0 }))
+    const sync = vi.fn((_paths?: readonly string[]) => Promise.resolve({ filesChanged: 0, durationMs: 0 }))
     const watcher = createWatcher(watchConfig({ sync }), fake.fs)
     watcher.start()
     await settle()
@@ -272,11 +272,11 @@ describe('createWatcher over the filesystem seam', () => {
     listing['/repo/src/nested'] = {}
     fake.watches.find(watch => watch.targetKey === '/repo')!.emit()
     await settle()
-    expect(watcher.getPendingFiles().sort()).toEqual(['a.ts', 'docs'])
+    expect([...watcher.getPendingFiles()].sort()).toEqual(['a.ts', 'docs'])
 
     fake.watches.find(watch => watch.targetKey === '/repo/src/nested')!.emit()
     await settle()
-    expect(watcher.getPendingFiles().sort()).toEqual(['a.ts', 'docs', 'src/nested/c.ts'])
+    expect([...watcher.getPendingFiles()].sort()).toEqual(['a.ts', 'docs', 'src/nested/c.ts'])
     vi.advanceTimersByTime(100)
     expect(sync).toHaveBeenCalledTimes(1)
     expect(sync.mock.calls[0]![0]).toEqual(expect.arrayContaining(['a.ts', 'docs', 'src/nested/c.ts']))
@@ -358,7 +358,7 @@ describe('createWatcher over the filesystem seam', () => {
     listing['/repo/newdir'] = { 'd.ts': file('d2') }
     fake.watches.find(watch => watch.targetKey === '/repo/newdir')!.emit()
     await settle()
-    expect(watcher.getPendingFiles().sort()).toEqual(['newdir', 'newdir/d.ts'])
+    expect([...watcher.getPendingFiles()].sort()).toEqual(['newdir', 'newdir/d.ts'])
     vi.advanceTimersByTime(100)
     expect(sync).toHaveBeenCalledTimes(1)
   })
@@ -896,7 +896,7 @@ describe('createWatcher over the filesystem seam', () => {
   it('debounces changes from several directories into one sync call', async () => {
     const listing = repoListing()
     const fake = makeFakeFs({ listing })
-    const sync = vi.fn(() => Promise.resolve({ filesChanged: 0, durationMs: 0 }))
+    const sync = vi.fn((_paths?: readonly string[]) => Promise.resolve({ filesChanged: 0, durationMs: 0 }))
     const watcher = createWatcher(watchConfig({ sync }), fake.fs)
     watcher.start()
     await settle()
@@ -990,7 +990,7 @@ describe('createWatcher over the filesystem seam', () => {
     const listing = repoListing()
     const fake = makeFakeFs({ listing })
     let resolveFirst: (() => void) | undefined
-    const sync = vi.fn(() => new Promise<{ filesChanged: number; durationMs: number }>((resolve) => {
+    const sync = vi.fn((_paths?: readonly string[]) => new Promise<{ filesChanged: number; durationMs: number }>((resolve) => {
       resolveFirst ??= () => resolve({ filesChanged: 0, durationMs: 0 })
     }))
     const watcher = createWatcher(watchConfig({ sync }), fake.fs)
@@ -1066,5 +1066,81 @@ describe('createWatcher exclusion parity with the walk (real .gitignore)', () =>
     await sleep(100)
     expect(fake.resolveCalls).toEqual([root])
     expect(fake.watches.map(watch => watch.targetKey).sort()).toEqual([root, `${root}/src`].sort())
+  })
+})
+
+describe('createWatcher over multiple roots', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('watches every root and triggers one whole-graph sync for a change in any root', async () => {
+    const listing: Listing = {
+      '/alpha': { 'a.ts': file('a1') },
+      '/beta': { 'b.ts': file('b1') },
+    }
+    const fake = makeFakeFs({ listing })
+    const sync = vi.fn(async () => ({ filesChanged: 1, durationMs: 1 }))
+    const watcher = createWatcher(watchConfig({ root: '/alpha', roots: ['/alpha', '/beta'], sync }), fake.fs)
+    watcher.start()
+    await settle()
+    expect(watchedPaths(fake)).toEqual(['/alpha', '/beta'])
+    listing['/beta'] = { 'b.ts': file('b2') }
+    fake.watches.find(watch => watch.targetKey === '/beta')!.emit()
+    await settle()
+    vi.advanceTimersByTime(100)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(watcher.getPendingFiles()).toEqual([])
+  })
+
+  it('skips a nested root inside its parent root so each directory is watched once', async () => {
+    const listing: Listing = {
+      '/repo': { src: directory(), 'a.ts': file('a1') },
+      '/repo/src': { nested: directory(), 'b.ts': file('b1') },
+      '/repo/src/nested': { 'c.ts': file('c1') },
+    }
+    const fake = makeFakeFs({ listing })
+    const watcher = createWatcher(watchConfig({ root: '/repo', roots: ['/repo', '/repo/src/nested'] }), fake.fs)
+    watcher.start()
+    await settle()
+    expect(watchedPaths(fake)).toEqual(['/repo', '/repo/src', '/repo/src/nested'])
+    watcher.stop()
+    expect(fake.watches.every(watch => watch.closed === 1)).toBe(true)
+  })
+
+  it('degrades the whole watcher when directories across roots exceed the shared cap', async () => {
+    const listing: Listing = {
+      '/alpha': { 'a.ts': file('a1') },
+      '/beta': { 'b.ts': file('b1') },
+    }
+    const fake = makeFakeFs({ listing })
+    const onDegraded = vi.fn()
+    const watcher = createWatcher(watchConfig({ root: '/alpha', roots: ['/alpha', '/beta'], maxWatchedDirectories: 1, onDegraded }), fake.fs)
+    watcher.start()
+    await settle()
+    expect(watcher.isDegraded()).toBe(true)
+    expect(onDegraded).toHaveBeenCalledWith({ code: 'WATCH_LIMIT_EXCEEDED' })
+    expect(fake.watches).toEqual([])
+  })
+
+  it('degrades the whole watcher when entries across roots exceed the shared entry budget', async () => {
+    const listing: Listing = {
+      '/alpha': { 'a.ts': file('a1') },
+      '/beta': { 'b.ts': file('b1') },
+    }
+    const fake = makeFakeFs({ listing })
+    const onDegraded = vi.fn()
+    // Two root directories plus two direct files cost 4 watches; 3 is one short.
+    const watcher = createWatcher(watchConfig({ root: '/alpha', roots: ['/alpha', '/beta'], maxWatchedEntries: 3, onDegraded }), fake.fs)
+    watcher.start()
+    await settle()
+    expect(watcher.isDegraded()).toBe(true)
+    expect(onDegraded).toHaveBeenCalledWith({ code: 'WATCH_COST_EXCEEDED' })
+    expect(fake.watches).toEqual([])
   })
 })

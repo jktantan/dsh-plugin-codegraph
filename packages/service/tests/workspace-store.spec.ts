@@ -1,0 +1,145 @@
+/** Regression coverage for the workspace graph store (SPEC-2 §5.2): trusted manifests, TTL/LRU GC and store-only access. */
+import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promises as nodeFs } from 'node:fs'
+import { normalizeRootPath, rootId, workspaceGraphId } from '../src/workspace.ts'
+import {
+  WORKSPACE_MANIFEST_FORMAT,
+  gcWorkspaceGraphs,
+  isTrustedWorkspaceManifest,
+  readManifest,
+  touchLastUsed,
+  writeManifestAtomic,
+  type WorkspaceManifest,
+  type WorkspaceStoreFs,
+} from '../src/workspace-store.ts'
+
+const dirs: string[] = []
+function tempDir(): string { const dir = mkdtempSync(join(tmpdir(), 'codegraph-store-')); dirs.push(dir); return dir }
+afterEach(() => { while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true }) })
+
+function manifestFor(paths: readonly string[], times: { createdAt?: number; lastBuiltAt?: number; lastUsedAt?: number } = {}): WorkspaceManifest {
+  const sorted = [...new Set(paths.map(path => normalizeRootPath(path)))].sort()
+  const roots = sorted.map((path, index) => ({ rootId: rootId(path), label: `r${String(index + 1)}`, path }))
+  return {
+    format: WORKSPACE_MANIFEST_FORMAT,
+    graphId: workspaceGraphId(roots.map(root => root.rootId)),
+    roots,
+    createdAt: times.createdAt ?? 100,
+    lastBuiltAt: times.lastBuiltAt ?? 100,
+    lastUsedAt: times.lastUsedAt ?? 100,
+  }
+}
+
+async function seed(base: string, manifest: WorkspaceManifest, options: { corrupt?: boolean } = {}): Promise<string> {
+  const dir = join(base, manifest.graphId)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'codegraph.db'), 'not touched by GC tests')
+  writeFileSync(join(dir, 'manifest.json'), options.corrupt === true ? '{bad' : JSON.stringify(manifest))
+  return dir
+}
+
+const nodeAdapter: WorkspaceStoreFs = {
+  async readdir(path) { return (await nodeFs.readdir(path, { withFileTypes: true })).map(entry => ({ name: entry.name, isDirectory: entry.isDirectory() })) },
+  readFile: path => nodeFs.readFile(path, 'utf8'),
+  writeFile: (path, data) => nodeFs.writeFile(path, data, 'utf8'),
+  async mkdir(path) { await nodeFs.mkdir(path, { recursive: true }) },
+  rename: (from, to) => nodeFs.rename(from, to),
+  async rm(path) { await nodeFs.rm(path, { recursive: true, force: true }) },
+}
+
+describe('workspace graph store', () => {
+  it('validates manifests and rejects wrong format, graph id, duplicate roots or missing fields', () => {
+    const good = manifestFor(['/work/a', '/work/b'])
+    expect(isTrustedWorkspaceManifest(good)).toBe(true)
+    expect(isTrustedWorkspaceManifest(good, good.graphId)).toBe(true)
+    expect(isTrustedWorkspaceManifest({ ...good, format: 4 })).toBe(false)
+    expect(isTrustedWorkspaceManifest(good, manifestFor(['/work/c']).graphId)).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, roots: [good.roots[0], good.roots[0]] })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, lastUsedAt: undefined })).toBe(false)
+    expect(isTrustedWorkspaceManifest({ ...good, graphId: 'g-nope' })).toBe(false)
+  })
+
+  it('writes and reads manifests atomically and refuses untrusted identities', async () => {
+    const base = tempDir()
+    const manifest = manifestFor(['/work/a', '/work/b'])
+    const graphDir = join(base, manifest.graphId)
+    await writeManifestAtomic(graphDir, manifest, nodeAdapter)
+    expect(await readManifest(graphDir, nodeAdapter)).toEqual(manifest)
+    expect(await readManifest(join(base, 'g-missing'), nodeAdapter)).toBeUndefined()
+    await expect(writeManifestAtomic(graphDir, { ...manifest, graphId: manifestFor(['/work/z']).graphId }, nodeAdapter)).rejects.toThrow(/untrusted workspace manifest/)
+    writeFileSync(join(graphDir, 'manifest.json'), '{"format":5}')
+    expect(await readManifest(graphDir, nodeAdapter)).toBeUndefined()
+  })
+
+  it('touchLastUsed moves forward only and leaves missing or foreign graph ids alone', async () => {
+    const base = tempDir()
+    const manifest = manifestFor(['/work/a', '/work/b'], { lastUsedAt: 1000 })
+    const dir = await seed(base, manifest)
+    expect(await touchLastUsed(base, manifest.graphId, 500, nodeAdapter)).toBe(true)
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).lastUsedAt).toBe(1000)
+    expect(await touchLastUsed(base, manifest.graphId, 5000, nodeAdapter)).toBe(true)
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).lastUsedAt).toBe(5000)
+    expect(await touchLastUsed(base, 'not-a-graph', 9999, nodeAdapter)).toBe(false)
+    expect(await touchLastUsed(base, 'g-00000000000000000000000000000000', 9999, nodeAdapter)).toBe(false)
+  })
+
+  it('deletes expired unprotected trusted graphs and keeps protected, fresh, corrupt and foreign entries', async () => {
+    const base = tempDir()
+    const now = 10_000
+    const ttl = 1_000
+    const expired = manifestFor(['/work/expired/a', '/work/expired/b'], { lastUsedAt: 100 })
+    const protectedGraph = manifestFor(['/work/protected/a', '/work/protected/b'], { lastUsedAt: 100 })
+    const fresh = manifestFor(['/work/fresh/a', '/work/fresh/b'], { lastUsedAt: 9_500 })
+    const corrupt = manifestFor(['/work/corrupt/a', '/work/corrupt/b'], { lastUsedAt: 100 })
+    const expiredDir = await seed(base, expired)
+    const protectedDir = await seed(base, protectedGraph)
+    const freshDir = await seed(base, fresh)
+    const corruptDir = await seed(base, corrupt, { corrupt: true })
+    mkdirSync(join(base, 'not-a-graph'), { recursive: true })
+    mkdirSync(join(base, '.codegraph'), { recursive: true })
+    writeFileSync(join(base, '.codegraph', 'codegraph.db'), 'v4')
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [protectedGraph.graphId], now, ttlMs: ttl, maxGraphs: 8, fs: nodeAdapter, log: () => undefined })
+    expect(result.deleted).toEqual([expired.graphId])
+    expect(result.failed).toEqual([])
+    expect(existsSync(expiredDir)).toBe(false)
+    expect(existsSync(protectedDir)).toBe(true)
+    expect(existsSync(freshDir)).toBe(true)
+    expect(existsSync(corruptDir)).toBe(true)
+    expect(existsSync(join(base, '.codegraph', 'codegraph.db'))).toBe(true)
+    expect(readFileSync(join(protectedDir, 'codegraph.db'), 'utf8')).toBe('not touched by GC tests')
+  })
+
+  it('evicts least-recently-used unprotected graphs down to maxGraphs', async () => {
+    const base = tempDir()
+    const now = 10_000
+    const graphs = [1, 2, 3, 4].map(index => manifestFor([`/work/lru${String(index)}/a`, `/work/lru${String(index)}/b`], { lastUsedAt: index * 100 }))
+    for (const graph of graphs) await seed(base, graph)
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now, ttlMs: 1_000_000, maxGraphs: 2, fs: nodeAdapter, log: () => undefined })
+    expect([...result.deleted].sort()).toEqual([graphs[0]!.graphId, graphs[1]!.graphId].sort())
+    expect([...result.retained].sort()).toEqual([graphs[2]!.graphId, graphs[3]!.graphId].sort())
+    for (const graph of graphs) expect(existsSync(join(base, graph.graphId))).toBe(graph === graphs[2] || graph === graphs[3])
+  })
+
+  it('continues GC when isolating one graph fails and reports the failure', async () => {
+    const base = tempDir()
+    const failing = manifestFor(['/work/fail/a', '/work/fail/b'], { lastUsedAt: 100 })
+    const expired = manifestFor(['/work/ok/a', '/work/ok/b'], { lastUsedAt: 100 })
+    const failingDir = await seed(base, failing)
+    const expiredDir = await seed(base, expired)
+    const logs: string[] = []
+    const fs: WorkspaceStoreFs = {
+      ...nodeAdapter,
+      async rename(from, to) { if (from === failingDir) throw new Error('locked'); return nodeAdapter.rename(from, to) },
+    }
+    const result = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1_000, maxGraphs: 8, fs, log: message => logs.push(message) })
+    expect(result.deleted).toEqual([expired.graphId])
+    expect(result.failed).toEqual([{ graphId: failing.graphId, error: 'locked' }])
+    expect(result.retained).toContain(failing.graphId)
+    expect(existsSync(failingDir)).toBe(true)
+    expect(existsSync(expiredDir)).toBe(false)
+    expect(logs.join('\n')).toContain(failing.graphId)
+  })
+})

@@ -1,7 +1,7 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-tree-sitter",
-  "version": "0.7.1",
-  "description": "Self-built code-graph indexer for DeepSeek Harness — parses a workspace with web-tree-sitter and writes schema version 4 to .codegraph/codegraph.db, or .structgraph/structgraph.db for pre-rename legacy workspaces, the same on-disk format the codegraph CLI writes",
+  "version": "0.8.0",
+  "description": "Self-built code-graph indexer for DeepSeek Harness — parses one or many workspace roots with tree-sitter and writes unified schema-v5 graphs under $DSH_HOME/codegraph/workspaces, including SQL data-layer and Spring YAML configuration facts",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -18,7 +18,9 @@
   ],
   "license": "MIT",
   "author": "jktantan",
-  "contributors": ["CC ZHAO"],
+  "contributors": [
+    "CC ZHAO"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jktantan/dsh-plugin-codegraph.git",
@@ -61,18 +63,19 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.21.0",
     "@jktantan/dsh-plugin-codegraph-service": "workspace:^",
-    "web-tree-sitter": "^0.25.10"
+    "web-tree-sitter": "^0.25.10",
+    "yaml": "2.9.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.3.0",
     "@deepseek-ai/dsh-fs": "^0.4.0-rc.1"
   },
   "optionalDependencies": {
-    "@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64": "0.7.1",
-    "@jktantan/dsh-plugin-codegraph-indexer-darwin-x64": "0.7.1",
-    "@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu": "0.7.1",
-    "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu": "0.7.1",
-    "@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc": "0.7.1"
+    "@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64": "0.8.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-darwin-x64": "0.8.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu": "0.8.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu": "0.8.0",
+    "@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc": "0.8.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.3.0",

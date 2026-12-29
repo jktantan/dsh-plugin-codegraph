@@ -18,7 +18,7 @@ Browser half of **[@jktantan/dsh-plugin-codegraph](https://github.com/jktantan/d
 
 读取中的一小段会显示 `图谱 读取中…`；没有会话工作区时显示 `图谱 未建立`。
 
-点击胶囊打开的弹层通过 portal 挂到 `document.body`，显示只读的当前工作区路径、索引时间、文件 / 符号 / 边 / 未解析 / 疑似内部缺口 / 跳过生成文件数、待更新文件数、抽取引擎（requested → actual、Rust 抽取数、JS 回退数、回退原因）、语言分布，以及比最近一次索引更新的最近失败原因。没有索引时提供 **建立图谱**，已有索引时提供 **刷新索引**；构建期间按钮禁用并显示 `构建中…`，完成后自动重读状态。再点胶囊、按 Escape 或点弹层以外会关闭弹层。打开弹层与切换工作区都会重读 `/state`，不轮询。
+点击胶囊打开的弹层通过 portal 挂到 `document.body`，显示只读的当前工作区路径（多根会话显示“工作区图谱 · N 个根”、各根的标签/路径/覆盖状态与部分覆盖提示）、索引时间、文件 / 符号 / 边 / 未解析 / 疑似内部缺口 / 跳过生成文件数、待更新文件数、抽取引擎（requested → actual、Rust 抽取数、JS 回退数、回退原因）、语言分布，以及比最近一次索引更新的最近失败原因。没有索引时提供 **建立图谱**，已有索引时提供 **刷新索引**；构建期间按钮禁用并显示 `构建中…`，完成后自动重读状态。再点胶囊、按 Escape 或点弹层以外会关闭弹层。打开弹层与切换工作区都会重读 `/state`，不轮询。
 
 胶囊、弹层、按钮、统计字段、失败来源、回退原因、tooltip 与 ARIA 标签都提供中文和英文两套文案（上表为中文示例）。客户端模块把 `locale` 与 `slots` 一起声明为 Cordis 注入依赖，待两者就绪后通过官方浏览器端 `ctx.locale` 服务注册 `dsh-plugin-codegraph.panel` 字典，并在 slot 注册时声明 `locale`，因此切换 DSH 界面语言会即时重渲胶囊与已打开的弹层。面板要求宿主提供客户端 locale 服务（`engines` 要求 DSH `^0.4.0-rc.1`）；若字典注册失败，面板继续工作并回退英文。面向模型的工具不受这里的面板语言影响。
 
@@ -28,14 +28,15 @@ Browser half of **[@jktantan/dsh-plugin-codegraph](https://github.com/jktantan/d
 
 | 请求 | 作用 |
 | --- | --- |
-| `GET /dsh-plugin-codegraph/api/state?root=<abs path>` | 读当前布局的状态文件（`<root>/.codegraph/status.json`，旧布局工作区为 `<root>/.structgraph/status.json`）。成功返回 `{ ok: true, root, status, staleFileCount, staleFileCountTruncated, failure }`；错误返回 `{ ok: false, root?, message, reason?, failure?, messageKey?, messageParams?, diagnostic? }` |
-| `POST /dsh-plugin-codegraph/api/reindex`，body `{ "root": "<abs path>" }` | 重建该工作区的图，成功返回 `{ ok: true, message, messageKey: "panel.reindexSuccess", messageParams: { files, nodes } }`；失败返回 `{ ok: false, message, messageKey?, messageParams?, diagnostic? }`；同根已有重建在跑时返回 409 |
+| `GET /dsh-plugin-codegraph/api/state?root=<abs path>` | 显式单根目标的状态查询，规则与会话目标相同：优先读统一图谱存储的状态与失败记录（`<storeDir>/<graphId>/status.json`、`last-error.json`，`$DSH_HOME/codegraph/workspaces` 或 `workspaceStoreDir`），该目标的统一图谱不存在时才只读回退到旧的 v4 sidecar（`<root>/.codegraph/status.json`，旧布局为 `<root>/.structgraph/status.json`）。成功返回 `{ ok: true, root, status, staleFileCount, staleFileCountTruncated, failure }`；错误返回 `{ ok: false, root?, message, reason?, failure?, messageKey?, messageParams?, diagnostic? }` |
+| `GET /dsh-plugin-codegraph/api/state?sessionId=<id>` | 按当前会话解析目标并返回统一图谱状态 `{ ok: true, scope, indexed, status, failure, watch }`（`scope.kind === 'graph'`，含 `graphId`、`legacy`、各根 `coverage` 与 `partial`；未建图时 `indexed: false` 且各根为 `unindexed`，但不泄露路径；单根目标未建统一图谱但存在旧 v4 图时只读回退，`scope.legacy: true`）。未知或不可访问的会话返回 404（`panel.sessionUnavailable`） |
+| `POST /dsh-plugin-codegraph/api/reindex`，body `{ "root": "<abs path>" }` 或 `{ "sessionId": "<id>" }` | 重建目标对应的统一图谱（1..N 根；旧 v4 图存在时重建会写入统一图谱完成升级），成功返回 `{ ok: true, message, messageKey: "panel.reindexSuccess", messageParams: { files, nodes } }`；失败返回 `{ ok: false, message, messageKey?, messageParams?, diagnostic? }`；`root` 与 `sessionId` 同时给出返回 400；同一目标已有重建在跑时返回 409（按 graphId 去重） |
 
-`status` 就是状态 sidecar 的原文；`failure` 来自同一布局的 `last-error.json`（`{ failedAt, message, source }`）。`staleFileCount` 通过 `ctx.codegraph.query({ operation: 'status' })` 得到，统计被修改或删除的已索引文件；存储无法回答时它是 `null`，弹层显示 `—`，不会伪造 0。`reason` 区分 `missing`（没有索引）、`legacy`（旧版本建过、没有状态摘要）和 `unreadable`（状态文件无法解析）；旧版宿主没有 `reason` 时，客户端从提示文案里识别前两种。旧版响应没有 `staleFileCount` 时同样按未知显示。这两种兼容都只影响显示，不会改动磁盘。
+`status` 就是状态 sidecar 的原文；`failure` 来自同一图谱存储的 `last-error.json`（`{ failedAt, message, source }`）。`staleFileCount` 通过 `ctx.codegraph.query({ operation: 'status' })` 得到，统计被修改或删除的已索引文件；存储无法回答时它是 `null`，弹层显示 `—`，不会伪造 0。`reason` 区分 `missing`（没有索引）、`legacy`（旧版本建过、没有状态摘要）和 `unreadable`（状态文件无法解析）；旧版宿主没有 `reason` 时，客户端从提示文案里识别前两种。旧版响应没有 `staleFileCount` 时同样按未知显示。这两种兼容都只影响显示，不会改动磁盘。
 
 `message` 是供旧客户端显示的原有中文文案，保留不变；`messageKey` 是稳定的本地化键（`panel.*`），需要数字时由 `messageParams` 带参数。客户端优先按 key 在当前界面语言中显示，并继续兼容只有 `reason` + 旧 `message` 的旧宿主响应；未知或原始诊断仍作为文本显示。`diagnostic` 单独携带底层错误原文，不参与翻译，也不会被主句覆盖。
 
-路由只读当前布局里由 `graphPaths(root)` 选中的状态文件与失败记录，不开放任意文件访问；缺少 `root` 或 `root` 非绝对存在目录时返回 400。请求失败只在弹层里显示错误文本，不抛异常、不白屏。
+`root` 路由解析显式单根目标并按与会话目标相同的规则定位统一图谱存储（统一图谱不存在时才只读回退旧 v4 sidecar）；`sessionId` 路由由宿主按当前会话的固定目标解析统一图谱与存储目录（回落到 cwd 时也是单根统一图谱，而不是 v4 图），不开放任意文件访问；缺少 `root` 或 `root` 非绝对存在目录时返回 400，`sessionId` 不存在/不可访问返回 404 且不携带任何路径。客户端优先用 `sessionId` 请求，遇到旧宿主无法识别的 `panel.sessionUnavailable`/`panel.invalidRoot` 时回退 `root` 请求以兼容旧版；请求失败只在弹层里显示错误文本，不抛异常、不白屏。
 
 安装方式与配置见[项目 README](https://github.com/jktantan/dsh-plugin-codegraph#readme)。
 

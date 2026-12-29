@@ -12,8 +12,21 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
-import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
+import { graphPaths, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphScope, GraphPaths, IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
+
+type SidecarPaths = Pick<GraphPaths, 'directory' | 'database' | 'status' | 'failure' | 'watchState'>
+
+/**
+ * Sidecars to read for a scope: the unified graph store, or — for a one-root target whose unified
+ * database is absent — the legacy v4 layout that the read-only adapter may still answer from.
+ * Never used for writing; a rebuild always writes the unified store.
+ */
+export function readSidecarPaths(scope: CodegraphScope): SidecarPaths {
+  const unified = workspaceGraphPaths(scope.storeDir, scope.graphId)
+  if (scope.roots.length === 1 && !existsSync(unified.database)) return graphPaths(scope.roots[0]!)
+  return unified
+}
 
 /**
  * Read an indexing run's persisted summary.
@@ -21,9 +34,18 @@ import type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchSta
  * @returns the summary, or `undefined` when the file is absent, unreadable, or not shaped like one.
  */
 export function readIndexStatus(projectRoot: string): IndexStatusFile | undefined {
+  return readIndexStatusAt(graphPaths(projectRoot))
+}
+
+/**
+ * Read the status sidecar at explicit paths (v4 project layout or v5 workspace store).
+ * @param paths - resolved graph paths.
+ * @returns the validated summary, or `undefined`.
+ */
+export function readIndexStatusAt(paths: SidecarPaths): IndexStatusFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).status, 'utf8'))
+    parsed = JSON.parse(readFileSync(paths.status, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON: all three mean "no summary to trust", which the caller renders
     // as the weaker statement rather than as an error. A prompt line must never fail an assembly.
@@ -112,9 +134,18 @@ function isActualEngine(value: unknown): value is IndexEngineUsage['actual'] {
  * @returns the record as written, or undefined when there is none to report.
  */
 export function readIndexFailureFile(projectRoot: string): IndexFailureFile | undefined {
+  return readIndexFailureFileAt(graphPaths(projectRoot))
+}
+
+/**
+ * Read the failure sidecar at explicit paths (v4 project layout or v5 workspace store).
+ * @param paths - resolved graph paths.
+ * @returns the failure record, or `undefined`.
+ */
+export function readIndexFailureFileAt(paths: SidecarPaths): IndexFailureFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).failure, 'utf8'))
+    parsed = JSON.parse(readFileSync(paths.failure, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON: all three mean "no recorded reason", which the callers render
     // as the weaker statement rather than as an error. A status answer must never fail on this.
@@ -166,9 +197,18 @@ export function formatIndexedAt(indexedAt: number): string {
  *   one — every one of which renders as the weaker "no degradation recorded".
  */
 export function readWatchState(projectRoot: string): IndexWatchStateFile | undefined {
+  return readWatchStateAt(graphPaths(projectRoot))
+}
+
+/**
+ * Read the watch-state sidecar at explicit paths (v4 project layout or v5 workspace store).
+ * @param paths - resolved graph paths.
+ * @returns the recorded state, or `undefined`.
+ */
+export function readWatchStateAt(paths: SidecarPaths): IndexWatchStateFile | undefined {
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(graphPaths(projectRoot).watchState, 'utf8'))
+    parsed = JSON.parse(readFileSync(paths.watchState, 'utf8'))
   } catch {
     // Absent, unreadable, or not JSON. A prompt line must never fail an assembly over a hint.
     return undefined
@@ -193,7 +233,12 @@ export function readWatchState(projectRoot: string): IndexWatchStateFile | undef
  * @returns the degradation sentence, or an empty string when there is nothing to warn about.
  */
 export function watchStateHint(projectRoot: string): string {
-  const state = readWatchState(projectRoot)
+  return watchStateHintAt(projectRoot, graphPaths(projectRoot))
+}
+
+/** Render the watcher degradation sentence for explicit storage paths. */
+function watchStateHintAt(projectRoot: string, paths: SidecarPaths): string {
+  const state = readWatchStateAt(paths)
   if (state === undefined || state.watching) return ''
   // The two caps report different codes, so the reason is quoted rather than paraphrased — a caller
   // raising one budget does not want to learn it raised the wrong one from a sentence this file made
@@ -218,22 +263,64 @@ export function indexStatusHint(projectRoot: string | undefined): string {
   if (projectRoot === undefined) {
     return 'This session has no workspace bound, so codegraph needs an explicit project_path on every call.'
   }
-  const warning = watchStateHint(projectRoot)
-  const summary = indexStatusSummary(projectRoot)
-  return warning === '' ? summary : `${summary}\n\n${warning}`
+  const scope = scopeForRoots([projectRoot], resolveWorkspaceStoreDir(process.env))
+  const ids = scope.roots.map(path => rootId(path))
+  const labels = rootLabels(scope.roots.map((path, index) => ({ rootId: ids[index]!, path })))
+  return indexStatusHintForTarget({
+    kind: 'graph',
+    graphId: scope.graphId,
+    storeDir: scope.storeDir,
+    roots: scope.roots.map(path => ({ label: labels.get(rootId(path)) ?? path, path })),
+  })
+}
+
+/** The target a prompt-time status hint can describe without opening SQLite. */
+export interface PromptStatusTarget {
+  readonly kind: 'graph'
+  readonly graphId: string
+  readonly storeDir: string
+  readonly roots: readonly { readonly label: string; readonly path: string }[]
 }
 
 /**
- * The index half of {@link indexStatusHint}: what the sidecar says about the graph itself.
- * @param projectRoot - absolute workspace root.
- * @returns the sentence naming the graph's state.
+ * The index status sentence for a resolved single-root or workspace target.
+ * @param target - the session's target, or undefined when it has no bound workspace.
+ * @returns the prompt sentence, including watcher degradation when recorded.
  */
-function indexStatusSummary(projectRoot: string): string {
-  const status = readIndexStatus(projectRoot)
-  if (status !== undefined || existsSync(graphPaths(projectRoot).database)) {
-    return `A code graph is available for ${projectRoot}. Call codegraph status for counts, freshness and engine details.`
+export function indexStatusHintForTarget(target: PromptStatusTarget | undefined): string {
+  if (target === undefined) {
+    return 'This session has no workspace bound, so codegraph needs an explicit project_path on every call.'
   }
-  return `No code graph exists for ${projectRoot} yet. Call codegraph_index once to build one; queries fail until then.`
+  const paths = workspaceGraphPaths(target.storeDir, target.graphId)
+  const warning = watchStateHintAt(target.roots.length === 1 ? target.roots[0]!.path : 'the workspace graph', paths)
+  const summary = indexStatusSummaryAt(paths, target)
+  return warning === '' ? summary : `${summary}\n\n${warning}`
+}
+
+/** The index sentence for explicit paths and a unified graph target description. */
+function indexStatusSummaryAt(
+  paths: SidecarPaths,
+  workspace: PromptStatusTarget,
+): string {
+  const status = readIndexStatusAt(paths)
+  const labels = workspace.roots.map(root => root.label).join(', ')
+  const multi = workspace.roots.length > 1
+  const noun = multi ? 'A multi-root code graph' : 'A code graph'
+  const suffix = multi ? ` for ${workspace.roots.length} roots (${labels})` : ` for ${labels}`
+  if (status !== undefined) {
+    const unavailable = status.scope?.roots
+      .filter(root => root.coverage !== 'indexed')
+      .map(root => root.label)
+      .join(', ')
+    const coverage = status.scope?.partial === true && unavailable !== undefined && unavailable !== ''
+      ? ` Coverage is partial; roots not fully indexed: ${unavailable}.`
+      : ''
+    return `${noun}${suffix} is available.${coverage} Call codegraph status for counts, freshness and engine details.`
+  }
+  if (existsSync(paths.database)) {
+    return `${noun}${suffix} is available. Call codegraph status for counts, freshness and engine details.`
+  }
+  return `No code graph exists${suffix} yet. Call codegraph_index once to build one; queries fail until then.`
 }
 
 /**

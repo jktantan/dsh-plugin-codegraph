@@ -148,6 +148,23 @@ export interface WalkResult {
   readonly auxiliarySources: MyBatisSource[]
 }
 
+/** Shared candidate budget across the roots of one workspace build. */
+export interface WalkBudget {
+  readonly limit: number
+  used: number
+  overflow: number
+}
+
+/** Optional multi-root hooks. Omitting them keeps the single-root walk unchanged. */
+export interface WalkOptions {
+  /** Skip a root-relative path (a directory owned by a more specific listed root, or a file inside it). */
+  readonly skipPath?: (relativePath: string, isDirectory: boolean) => boolean
+  /** Count candidates against a shared limit instead of this root's own maxFiles. */
+  readonly budget?: WalkBudget
+  /** Preload the cache for this root; when absent the walk reads its own v4 cache. */
+  readonly cache?: ReadonlyMap<string, CachedFile>
+}
+
 /** One candidate file the directory scan found, not yet parsed. */
 interface Candidate {
   readonly path: string
@@ -166,6 +183,7 @@ async function discover(
   projectRoot: string,
   config: WalkConfig,
   signal?: AbortSignal,
+  options?: WalkOptions,
 ): Promise<{ candidates: Candidate[]; overflow: number; issues: CodegraphFileIssue[] }> {
   const excluded = new Set(config.exclude)
   const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
@@ -178,6 +196,7 @@ async function discover(
     const entries = await readdir(posix.join(projectRoot, relativeDir), { withFileTypes: true })
     for (const entry of entries) {
       const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+      if (options?.skipPath?.(relativePath, entry.isDirectory()) === true) continue
       if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) {
         issues.push({
           path: entry.isDirectory() ? `${relativePath}/` : relativePath,
@@ -204,16 +223,21 @@ async function discover(
         })
         continue
       }
-      if (candidates.length >= config.maxFiles) {
+      const atLimit = options?.budget !== undefined
+        ? options.budget.used >= options.budget.limit
+        : candidates.length >= config.maxFiles
+      if (atLimit) {
         issues.push({
           path: relativePath,
           reason: 'max_files',
-          detail: `maxFiles limit (${config.maxFiles}) reached`,
+          detail: `maxFiles limit (${options?.budget?.limit ?? config.maxFiles}) reached`,
           indexed: false,
         })
-        overflow++
+        if (options?.budget !== undefined) options.budget.overflow++
+        else overflow++
         continue
       }
+      if (options?.budget !== undefined) options.budget.used++
       candidates.push({ path: relativePath, absolute: posix.join(projectRoot, relativePath), language: spec.language })
     }
   }
@@ -227,6 +251,7 @@ async function scanAuxiliarySources(
   projectRoot: string,
   config: WalkConfig,
   signal?: AbortSignal,
+  options?: WalkOptions,
 ): Promise<MyBatisSource[]> {
   const excluded = new Set(config.exclude)
   const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
@@ -237,6 +262,7 @@ async function scanAuxiliarySources(
     try { entries = await readdir(posix.join(projectRoot, relativeDir), { withFileTypes: true }) } catch { return }
     for (const entry of entries) {
       const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+      if (options?.skipPath?.(relativePath, entry.isDirectory()) === true) continue
       if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) continue
       if (entry.isDirectory()) { await scan(relativePath); continue }
       if (!entry.isFile()) continue
@@ -689,10 +715,13 @@ export async function walkAndExtract(
   config: WalkConfig,
   fs: ParseCacheFileSystem,
   signal?: AbortSignal,
+  options?: WalkOptions,
 ): Promise<WalkResult> {
-  const { candidates, overflow, issues } = await discover(projectRoot, config, signal)
-  const auxiliarySources = await scanAuxiliarySources(projectRoot, config, signal)
-  const cache = config.reuseParsedCache ? await readParseCache(fs, projectRoot) : new Map<string, CachedFile>()
+  const { candidates, overflow, issues } = await discover(projectRoot, config, signal, options)
+  const auxiliarySources = await scanAuxiliarySources(projectRoot, config, signal, options)
+  const cache = config.reuseParsedCache
+    ? options?.cache ?? await readParseCache(fs, projectRoot)
+    : new Map<string, CachedFile>()
   const prepared = await mapWithConcurrency(candidates, config.concurrency, async (candidate): Promise<CandidateOutcome> => {
     try {
       return await prepareCandidate(candidate, config, cache, signal)

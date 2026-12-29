@@ -1,70 +1,171 @@
 /**
- * Connection ownership for the on-disk knowledge graph: where a project root's database lives, the
- * format-version gate every connection passes before serving a query, and the bounded pool that
- * keeps recently queried projects open.
- *
- * Databases open READ-ONLY. The external indexer may be writing through its own daemon while the
- * harness reads, so this store never takes a write lock, never recovers a journal, and never repairs
- * an index it does not own.
+ * Connection ownership for the on-disk knowledge graph: the unified workspace/single-root
+ * schema-v5 database path, the read-only legacy v4 adapter path, format validation and the
+ * bounded pool. Every database opens READ-ONLY; this store never writes or repairs an index.
  * @module @jktantan/dsh-plugin-codegraph-sqlite/database
  */
 
 import { DatabaseSync } from 'node:sqlite'
 import { statSync } from 'node:fs'
-import { DATABASE_RELATIVE_PATH, CodegraphError, graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import { DATABASE_RELATIVE_PATH, CodegraphError, graphPaths, rootId as workspaceRootId, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphScope, CodegraphRequest } from '@jktantan/dsh-plugin-codegraph-service'
+import { legacyScopeForRoot, openLegacyV4Graph } from './legacy-v4.ts'
 
 /** The current-layout database path. A real workspace may use the legacy layout instead. */
 export { DATABASE_RELATIVE_PATH }
 
-/**
- * The single on-disk format version this store reads. The format is an external specification, so
- * support is a fixed fact rather than a deployment choice; a database at any other version fails
- * loud instead of being read through assumptions that no longer hold.
- */
-export const SUPPORTED_FORMAT_VERSION = 4
+/** The single unified on-disk format version this store writes and reads. */
+export const SUPPORTED_FORMAT_VERSION = 5
 
-/**
- * The absolute path of a project root's graph database.
- * @param projectRoot - absolute path of the indexed project root.
- * @returns the database path, whether or not it exists.
- */
+/** @deprecated Compatibility alias for {@link SUPPORTED_FORMAT_VERSION}. */
+export const SUPPORTED_WORKSPACE_FORMAT_VERSION = 5
+
+/** Absolute path of a legacy project root's graph database (read-only adapter only). */
 export function databasePath(projectRoot: string): string {
   return graphPaths(projectRoot).database
 }
 
-/**
- * The format version recorded in an open database.
- * @param db - an open connection.
- * @returns the highest applied schema version.
- */
-function readFormatVersion(db: DatabaseSync): number {
-  const row = db.prepare('SELECT MAX(version) AS version FROM schema_versions').get() as
-    | { version: number | bigint | null }
-    | undefined
-  const version = row?.version
-  if (version === null || version === undefined) {
-    throw new CodegraphError('the code graph records no schema version', 'CODEGRAPH_MALFORMED_INDEX')
-  }
-  return Number(version)
+/** The database path a unified scope addresses: the shared DSH store, never a source root. */
+export function workspaceDatabasePath(scope: CodegraphScope): string {
+  return workspaceGraphPaths(scope.storeDir, scope.graphId).database
 }
 
-/**
- * The device and inode a path currently resolves to — cheap, filesystem-level proof that two opens
- * of the same path did or didn't land on the same underlying file. `ino` alone is only unique within
- * one device, so both are required.
- */
+/** Which database and lock a normalized request addresses. */
+export interface QueryTarget {
+  /** Cache key: the database path itself. */
+  readonly key: string
+  readonly gateKey: string
+  readonly path: string
+  readonly scope: CodegraphScope
+  /** True when only a legacy v4 database exists for this one-root scope. */
+  readonly legacy: boolean
+  /** True when any root still carries a legacy v4 database (hint only; never read for multi-root). */
+  readonly legacyAvailable: boolean
+}
+
+/** Resolve a normalized request's database path without touching the database. */
+export function queryTarget(request: Pick<CodegraphRequest, 'projectRoot' | 'scope'>): QueryTarget {
+  const scope: CodegraphScope | undefined = request.scope
+    ?? (request.projectRoot === undefined ? undefined : legacyScopeForRoot(request.projectRoot))
+  if (scope === undefined) {
+    throw new CodegraphError('a query requires projectRoot or roots', 'CODEGRAPH_ROOT_REQUIRED')
+  }
+  const unifiedPath = workspaceDatabasePath(scope)
+  const legacyPaths = scope.roots.map(root => databasePath(root))
+  const legacyAvailable = legacyPaths.some(path => databaseExists(path))
+  if (databaseExists(unifiedPath)) {
+    return { key: unifiedPath, gateKey: scope.graphId, path: unifiedPath, scope, legacy: false, legacyAvailable }
+  }
+  const legacyPath = scope.roots.length === 1 ? legacyPaths[0] : undefined
+  if (legacyPath !== undefined && databaseExists(legacyPath)) {
+    return { key: legacyPath, gateKey: scope.graphId, path: legacyPath, scope, legacy: true, legacyAvailable: true }
+  }
+  return { key: unifiedPath, gateKey: scope.graphId, path: unifiedPath, scope, legacy: false, legacyAvailable }
+}
+
+/** The gate key for a normalized request: always the graph id. */
+export function gateKeyForRequest(request: Pick<CodegraphRequest, 'projectRoot' | 'scope'>): string {
+  return queryTarget(request).gateKey
+}
+
+/** The required tables and metadata of a schema-v5 unified graph. */
+const UNIFIED_TABLES = [
+  'schema_versions', 'workspace_meta', 'graph_roots', 'nodes', 'edges', 'files', 'nodes_fts',
+  'nodes_trigram', 'unresolved_refs', 'test_nodes', 'test_files', 'file_issues', 'data_gaps',
+  'sg_graph_stats', 'sg_root_stats', 'config_sources', 'config_definitions', 'config_references', 'config_gaps',
+] as const
+
+/** Verify a unified schema-v5 graph's version, schema shape, metadata and root set. */
+function assertUnifiedDatabase(db: DatabaseSync, path: string, scope: CodegraphScope): void {
+  const version = Number((db.prepare('PRAGMA user_version').get() as Record<string, unknown> | undefined)?.['user_version'])
+  if (version !== SUPPORTED_FORMAT_VERSION) {
+    throw new CodegraphError(
+      `the code graph at "${path}" is format version ${Number.isFinite(version) ? version : 'unknown'}; this store reads unified version ${SUPPORTED_FORMAT_VERSION}`,
+      'CODEGRAPH_UNSUPPORTED_FORMAT',
+    )
+  }
+  const tables = new Set((db.prepare("SELECT name FROM main.sqlite_master WHERE type IN ('table','view')").all() as Array<Record<string, unknown>>).map(row => String(row['name'])))
+  for (const table of UNIFIED_TABLES) {
+    if (!tables.has(table)) {
+      throw new CodegraphError(`the code graph at "${path}" is missing its "${table}" table`, 'CODEGRAPH_MALFORMED_INDEX')
+    }
+  }
+  const meta = new Map((db.prepare('SELECT key, value FROM workspace_meta').all() as Array<Record<string, unknown>>).map(row => [String(row['key']), String(row['value'])]))
+  if (meta.get('schema_version') !== '5' || meta.get('format') !== 'codegraph-workspace-v1' || meta.get('legacy') !== undefined) {
+    throw new CodegraphError(`the code graph at "${path}" has malformed workspace metadata`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  if (meta.get('graph_id') !== scope.graphId) {
+    throw new CodegraphError(`the code graph at "${path}" belongs to a different graph`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  const roots = db.prepare('SELECT root_id FROM graph_roots').all() as Array<Record<string, unknown>>
+  if (roots.length === 0) {
+    throw new CodegraphError(`the code graph at "${path}" records no roots`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+  const recorded = roots.map(row => String(row['root_id'])).sort()
+  const expected = scope.roots.map(root => workspaceRootId(root)).sort()
+  if (recorded.length !== expected.length || recorded.some((id, index) => id !== expected[index])) {
+    throw new CodegraphError(`the code graph at "${path}" does not match the requested root set`, 'CODEGRAPH_MALFORMED_INDEX')
+  }
+}
+
+/** Open a schema-v5 unified graph read-only and prove it matches the requested scope. */
+export function openUnifiedGraph(scope: CodegraphScope, path = workspaceDatabasePath(scope)): DatabaseSync {
+  let db: DatabaseSync
+  try {
+    db = new DatabaseSync(path, { readOnly: true })
+  } catch (cause) {
+    throw new CodegraphError(`cannot open the code graph at "${path}"`, 'CODEGRAPH_UNAVAILABLE', { cause })
+  }
+  try {
+    assertUnifiedDatabase(db, path, scope)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+  return db
+}
+
+/** Backwards-compatible name for the unified open. */
+export const openWorkspaceGraph = openUnifiedGraph
+
+/** Whether the target database file currently exists. */
+export function databaseExists(path: string): boolean {
+  try {
+    statSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Distinguish a truly absent file from a transient stat failure we must not read as absence. */
+function statPresence(path: string): 'present' | 'missing' | 'unknown' {
+  try {
+    statSync(path)
+    return 'present'
+  } catch (error) {
+    const code = (error as { code?: unknown }).code
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unknown'
+  }
+}
+
+/** Open a legacy single-root schema-v4 graph through the read-only adapter. */
+export function openGraph(projectRoot: string): DatabaseSync {
+  return openLegacyV4Graph(legacyScopeForRoot(projectRoot))
+}
+
+/** A pooled connection alongside the on-disk identity it was opened against. */
+interface PooledConnection {
+  readonly db: DatabaseSync
+  readonly identity: FileIdentity
+}
+
+/** Device and inode identifying one on-disk file. */
 interface FileIdentity {
   readonly dev: number
   readonly ino: number
 }
 
-/**
- * A path's current on-disk identity, or `undefined` when it cannot be stat'd (most commonly: an
- * indexing run's atomic replace is between removing the old file and renaming the new one into place).
- * That absence is treated as "unknown, not gone" by every caller — a transient rebuild window must
- * never look like a missing graph.
- * @param path - the file to identify.
- */
 function identify(path: string): FileIdentity | undefined {
   try {
     const stats = statSync(path)
@@ -74,130 +175,87 @@ function identify(path: string): FileIdentity | undefined {
   }
 }
 
-/** Whether two identities name the same underlying file. */
 function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino
 }
 
 /**
- * Open one project's graph read-only and verify its format version.
- * @param projectRoot - absolute path of the indexed project root.
- * @returns the open, version-checked connection.
- */
-export function openGraph(projectRoot: string): DatabaseSync {
-  const path = databasePath(projectRoot)
-  let db: DatabaseSync
-  try {
-    db = new DatabaseSync(path, { readOnly: true })
-  } catch (cause) {
-    throw new CodegraphError(
-      `cannot open the code graph at "${path}"`,
-      'CODEGRAPH_UNAVAILABLE',
-      { cause },
-    )
-  }
-  let version: number
-  try {
-    version = readFormatVersion(db)
-  } catch (error) {
-    db.close()
-    throw error
-  }
-  if (version !== SUPPORTED_FORMAT_VERSION) {
-    db.close()
-    throw new CodegraphError(
-      `the code graph at "${path}" is format version ${version}; this store reads version ${SUPPORTED_FORMAT_VERSION}`,
-      'CODEGRAPH_UNSUPPORTED_FORMAT',
-    )
-  }
-  return db
-}
-
-/** A pooled connection alongside the on-disk identity it was opened against. */
-interface PooledConnection {
-  readonly db: DatabaseSync
-  readonly identity: FileIdentity
-}
-
-/**
- * A bounded set of open graph connections keyed by project root, evicting the least recently used
- * one when full. Every connection the pool hands out stays valid until {@link close}: eviction and
- * disposal both close connections, so a caller holds a connection only for the duration of one
- * synchronous query.
- *
- * A connection is opened against one specific on-disk file. An indexing run replaces that file
- * wholesale (rename over the old path), and POSIX unlink semantics mean an already-open read-only
- * connection keeps serving the REPLACED file's bytes indefinitely — reopening is the only way to see
- * the new graph. `acquire` detects that swap by comparing the device/inode recorded at open time
- * against the path's current identity, so a cache hit never silently serves a graph an indexing run
- * has already superseded.
+ * Bounded least-recently-used pool of read-only graph connections, keyed by database path.
+ * A connection is reopened when the file at its path has been replaced (device/inode changed).
  */
 export class GraphPool {
   private readonly open = new Map<string, PooledConnection>()
   private disposed = false
 
-  /**
-   * @param capacity - largest number of simultaneously open databases; at least 1.
-   */
   constructor(private readonly capacity: number) {}
 
-  /**
-   * The connection for a project root, opening and caching it on first use. Reopens automatically
-   * when the file on disk is no longer the one the cached connection was opened against.
-   * @param projectRoot - absolute path of the indexed project root.
-   * @returns the open, version-checked connection, current as of this call.
-   */
-  acquire(projectRoot: string): DatabaseSync {
+  /** Connection for a root string (legacy test helper) or a normalized scope. */
+  acquire(target: string | CodegraphScope): DatabaseSync {
+    const scope = typeof target === 'string' ? legacyScopeForRoot(target) : target
+    const requestTarget = queryTarget({ scope })
+    if (!this.open.has(requestTarget.key)) {
+      const unifiedKey = workspaceDatabasePath(scope)
+      const legacyKey = scope.roots.length === 1 && scope.roots[0] !== undefined ? databasePath(scope.roots[0]) : undefined
+      const unifiedPresence = statPresence(unifiedKey)
+      if (this.open.has(unifiedKey) && unifiedPresence !== 'missing') {
+        return this.acquireAt(unifiedKey, unifiedKey, () => openUnifiedGraph(scope, unifiedKey))
+      }
+      if (legacyKey !== undefined && this.open.has(legacyKey) && unifiedPresence !== 'present' && statPresence(legacyKey) !== 'missing') {
+        return this.acquireAt(legacyKey, legacyKey, () => openLegacyV4Graph(scope, legacyKey))
+      }
+    }
+    const open = requestTarget.legacy
+      ? () => openLegacyV4Graph(scope, requestTarget.path)
+      : () => openUnifiedGraph(scope, requestTarget.path)
+    return this.acquireAt(requestTarget.key, requestTarget.path, open)
+  }
+
+  /** Acquire a unified graph connection for a scope (name kept for existing callers). */
+  acquireWorkspace(scope: CodegraphScope): DatabaseSync {
+    return this.acquire(scope)
+  }
+
+  private acquireAt(key: string, path: string, open: () => DatabaseSync): DatabaseSync {
     if (this.disposed) {
       throw new CodegraphError('the code-graph store is disposed', 'CODEGRAPH_DISPOSED')
     }
-    const cached = this.open.get(projectRoot)
+    const cached = this.open.get(key)
     if (cached !== undefined) {
-      const current = identify(databasePath(projectRoot))
-      // `undefined` means the path is transiently unstatable — most likely an indexing run's replace
-      // is mid-flight between removing the old file and renaming the new one into place. Keep serving
-      // the connection we have rather than treating a rebuild-in-progress as a missing graph.
+      const current = identify(path)
       if (current === undefined || sameIdentity(current, cached.identity)) {
-        // Re-insert to mark most recently used; Map iteration order is insertion order.
-        this.open.delete(projectRoot)
-        this.open.set(projectRoot, cached)
+        this.open.delete(key)
+        this.open.set(key, cached)
         return cached.db
       }
       cached.db.close()
-      this.open.delete(projectRoot)
+      this.open.delete(key)
     }
-    const db = openGraph(projectRoot)
-    const identity = identify(databasePath(projectRoot))
-    // Only `undefined` when the file vanishes in the instant between opening it and this stat — an
-    // unprovokable race in tests. The sentinel never matches a real identity, so the next acquire()
-    // is forced to re-verify rather than trusting an unconfirmed connection indefinitely.
+    const db = open()
+    const identity = identify(path)
     /* v8 ignore next */
-    this.open.set(projectRoot, { db, identity: identity ?? { dev: -1, ino: -1 } })
+    this.open.set(key, { db, identity: identity ?? { dev: -1, ino: -1 } })
     this.evictOverflow()
     return db
   }
 
-  /**
-   * Drop the cached connection for one root, so a re-index may replace its file.
-   *
-   * A connection kept past the query is what breaks a Windows re-index: the writer
-   * replaces the graph with rename(), and Windows refuses to rename over a file that
-   * is open, while the design above assumes POSIX unlink semantics.
-   */
-  forget(projectRoot: string): void {
-    const entry = this.open.get(projectRoot)
+  /** Drop the cached connection for a path, root, or scope, so a rebuild may replace its file. */
+  forget(target: string | CodegraphScope): void {
+    let key = typeof target === 'string' ? target : queryTarget({ scope: target }).key
+    if (!this.open.has(key) && typeof target === 'string') {
+      const scope = legacyScopeForRoot(target)
+      key = queryTarget({ scope }).key
+    }
+    const entry = this.open.get(key)
     if (entry === undefined) return
-    // Tolerate a connection the caller already closed: the store closes it first and
-    // then forgets it, and node:sqlite throws "database is not open" on a second close.
     try {
       entry.db.close()
     } catch {
       // already closed by the caller
     }
-    this.open.delete(projectRoot)
+    this.open.delete(key)
   }
 
-  /** Close every open connection; further {@link acquire} calls fail as `CODEGRAPH_DISPOSED`. */
+  /** Close every open connection; further acquire calls fail as CODEGRAPH_DISPOSED. */
   close(): void {
     this.disposed = true
     for (const { db } of this.open.values()) db.close()
@@ -207,11 +265,9 @@ export class GraphPool {
   /** Close least-recently-used connections until the pool fits its capacity. */
   private evictOverflow(): void {
     while (this.open.size > this.capacity) {
-      // Map iteration starts at the least recently used entry, and `acquire` re-inserts on a hit,
-      // so the first entry is always the eviction candidate.
-      for (const [root, entry] of this.open) {
+      for (const [key, entry] of this.open) {
         entry.db.close()
-        this.open.delete(root)
+        this.open.delete(key)
         break
       }
     }

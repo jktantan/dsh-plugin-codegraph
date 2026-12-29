@@ -75,6 +75,11 @@ window.__ModuleLoader__.load({
         "dialog.title": "代码图谱",
         "dialog.caption": "会话工作区",
         "dialog.workspace": "当前工作区",
+        "dialog.workspaceGraph": "工作区图谱 · {count} 个根",
+        "dialog.partial": "部分覆盖：未索引或不可用的根未计入统计与遍历",
+        "coverage.indexed": "已索引",
+        "coverage.unindexed": "未索引",
+        "coverage.unavailable": "不可用",
         "dialog.noWorkspace": "没有工作区",
         "dialog.loading": "正在读取索引状态…",
         "dialog.building": "正在构建图谱…",
@@ -114,6 +119,7 @@ window.__ModuleLoader__.load({
         "panel.unknownEndpoint": "未知的面板接口",
         "panel.requestFailed": "面板请求失败",
         "panel.invalidRoot": "root 必须是一个存在的绝对路径",
+        "panel.sessionUnavailable": "会话不存在或当前进程无法访问该会话",
         "panel.stateUnreadable": "索引状态文件无法解析，先跑一次 codegraph_index 重建",
         "panel.stateLegacy": "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建",
         "panel.stateMissing": "这个工作区还没有索引，先跑一次 codegraph_index",
@@ -135,6 +141,11 @@ window.__ModuleLoader__.load({
         "dialog.title": "Codegraph",
         "dialog.caption": "Session workspace",
         "dialog.workspace": "Workspace",
+        "dialog.workspaceGraph": "Workspace graph · {count} root(s)",
+        "dialog.partial": "Partial coverage: unindexed or unavailable roots are omitted from totals and walks",
+        "coverage.indexed": "indexed",
+        "coverage.unindexed": "not indexed",
+        "coverage.unavailable": "unavailable",
         "dialog.noWorkspace": "No workspace",
         "dialog.loading": "Reading index status…",
         "dialog.building": "Building graph…",
@@ -174,6 +185,7 @@ window.__ModuleLoader__.load({
         "panel.unknownEndpoint": "Unknown panel endpoint",
         "panel.requestFailed": "Panel request failed",
         "panel.invalidRoot": "root must be an existing absolute path",
+        "panel.sessionUnavailable": "The session does not exist or is not accessible in this process",
         "panel.stateUnreadable": "The index status file could not be read; run codegraph_index to rebuild it",
         "panel.stateLegacy": "This workspace has a legacy index with no status summary; run codegraph_index to rebuild it",
         "panel.stateMissing": "This workspace has no index yet; run codegraph_index first",
@@ -447,7 +459,7 @@ window.__ModuleLoader__.load({
 
     /** 当前服务端会发送的消息键白名单；旧响应没有键时走下面的兼容路径。 */
     const SERVER_MESSAGE_KEYS = [
-      "panel.unknownEndpoint", "panel.requestFailed", "panel.invalidRoot",
+      "panel.unknownEndpoint", "panel.requestFailed", "panel.invalidRoot", "panel.sessionUnavailable",
       "panel.stateUnreadable", "panel.stateLegacy", "panel.stateMissing",
       "panel.reindexBusy", "panel.reindexSuccess", "panel.reindexFailed",
       "panel.bodyTooLarge", "panel.bodyInvalidJson",
@@ -465,6 +477,7 @@ window.__ModuleLoader__.load({
       "请求体不是合法 JSON": "panel.bodyInvalidJson",
       "未知的面板接口": "panel.unknownEndpoint",
       "root 必须是一个存在的绝对路径": "panel.invalidRoot",
+      "会话不存在或当前进程无法访问该会话": "panel.sessionUnavailable",
     };
 
     function isServerMessageKey(value) {
@@ -544,33 +557,51 @@ window.__ModuleLoader__.load({
      * 读一次 /state，把 HTTP/解析/网络错误都收敛成一个结构。成功响应里 freshness 缺席
      * （旧宿主）时给 null，而不是 0——「不知道」与「没有待更新文件」必须能区分。
      */
-    async function fetchState(root) {
-      var response;
-      try {
-        response = await fetch(API + "/state?root=" + encodeURIComponent(root));
-      } catch (error) {
-        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(error) }, null), reason: null, failure: null };
+    /**
+     * Read one state response from the host. A session id request is preferred; an older host that
+     * rejects it falls back to the legacy explicit-root request so an old panel server keeps working.
+     */
+    async function fetchState(root, sessionId) {
+      var id = typeof sessionId === "string" ? sessionId : "";
+      var first = id !== ""
+        ? await requestState(API + "/state?sessionId=" + encodeURIComponent(id))
+        : null;
+      var useFirst = first !== null && first.retryWithRoot !== true;
+      var answer = useFirst ? first : await requestState(API + "/state?root=" + encodeURIComponent(root));
+      if (answer.networkError) {
+        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), reason: null, failure: null, scope: null, indexed: false };
       }
-      var body = null;
-      var parseFailed = false;
-      try {
-        body = await response.json();
-      } catch (error) {
-        parseFailed = true;
-      }
+      var response = answer.response;
+      var body = answer.body;
+      var parseFailed = answer.parseFailed;
       var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
       if (parseFailed) {
         if (response.ok === true) {
-          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null };
+          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false };
         }
-        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null };
+        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null, scope: null, indexed: false };
       }
       if (response.ok === true) {
+        if (bodyObject && bodyObject.ok === true
+          && bodyObject.scope && typeof bodyObject.scope === "object" && !Array.isArray(bodyObject.scope)
+          && bodyObject.scope.kind === "graph" && bodyObject.indexed === false) {
+          return {
+            ok: true,
+            indexed: false,
+            status: null,
+            scope: bodyObject.scope,
+            staleFileCount: null,
+            staleFileCountTruncated: false,
+            failure: parseFailure(bodyObject.failure),
+          };
+        }
         if (bodyObject && bodyObject.ok === true
           && bodyObject.status && typeof bodyObject.status === "object" && !Array.isArray(bodyObject.status)) {
           return {
             ok: true,
+            indexed: true,
             status: bodyObject.status,
+            scope: bodyObject.scope && typeof bodyObject.scope === "object" && bodyObject.scope.kind === "graph" ? bodyObject.scope : null,
             staleFileCount: isFiniteNumber(bodyObject.staleFileCount) ? bodyObject.staleFileCount : null,
             staleFileCountTruncated: bodyObject.staleFileCountTruncated === true,
             failure: parseFailure(bodyObject.failure),
@@ -584,9 +615,11 @@ window.__ModuleLoader__.load({
             message: stateErrorDescriptor(bodyObject, stateReason) || makeMessage("error.noStatusResponse", null, null),
             reason: stateReason,
             failure: parseFailure(bodyObject.failure),
+            scope: null,
+            indexed: false,
           };
         }
-        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null };
+        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false };
       }
       var rawMessage = bodyObject && typeof bodyObject.message === "string" && bodyObject.message !== ""
         ? bodyObject.message
@@ -598,7 +631,36 @@ window.__ModuleLoader__.load({
           || (rawMessage ? rawDescriptor(rawMessage) : makeMessage("error.httpStatus", { status: String(response.status) }, null)),
         reason: responseReason,
         failure: parseFailure(bodyObject && bodyObject.failure),
+        scope: null,
+        indexed: false,
       };
+    }
+
+    /** Perform one state request; network failures become a structured error instead of throwing. */
+    async function requestState(url) {
+      var response;
+      try {
+        response = await fetch(url);
+      } catch (error) {
+        return {
+          response: { ok: false, status: 0 },
+          body: null,
+          parseFailed: true,
+          retryWithRoot: false,
+          networkError: error,
+        };
+      }
+      var body = null;
+      var parseFailed = false;
+      try {
+        body = await response.json();
+      } catch (error) {
+        parseFailed = true;
+      }
+      var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+      var sessionRejected = response.ok !== true && (response.status === 400 || response.status === 404)
+        && bodyObject !== null && (bodyObject.messageKey === "panel.sessionUnavailable" || bodyObject.messageKey === "panel.invalidRoot");
+      return { response: response, body: body, parseFailed: parseFailed, retryWithRoot: sessionRejected };
     }
 
     function metaRow(key, label, value) {
@@ -620,10 +682,14 @@ window.__ModuleLoader__.load({
         return session ? session.cwd : undefined;
       });
       var root = typeof cwd === "string" ? cwd.trim() : "";
+      var sessionKey = typeof sessionId === "string" ? sessionId : "";
 
       var [view, setView] = useState(() => ({
         root: null,
+        sessionId: null,
         phase: "loading",
+        indexed: false,
+        scope: null,
         status: null,
         staleFileCount: null,
         staleFileCountTruncated: false,
@@ -641,12 +707,15 @@ window.__ModuleLoader__.load({
       var dialogRef = useRef(null);
       var portalRef = useRef(null);
 
-      async function loadState(targetRoot, quiet) {
+      async function loadState(targetRoot, quiet, targetSessionId) {
         var seq = ++seqRef.current;
         if (!quiet) {
           setView({
             root: targetRoot,
+            sessionId: targetSessionId,
             phase: "loading",
+            indexed: false,
+            scope: null,
             status: null,
             staleFileCount: null,
             staleFileCountTruncated: false,
@@ -655,12 +724,15 @@ window.__ModuleLoader__.load({
             message: null,
           });
         }
-        var result = await fetchState(targetRoot);
+        var result = await fetchState(targetRoot, targetSessionId);
         if (seqRef.current !== seq) return;
         if (result.ok) {
           setView({
             root: targetRoot,
-            phase: "ready",
+            sessionId: targetSessionId,
+            phase: result.indexed === false ? "notBuilt" : "ready",
+            indexed: result.indexed !== false,
+            scope: result.scope || null,
             status: result.status,
             staleFileCount: result.staleFileCount,
             staleFileCountTruncated: result.staleFileCountTruncated,
@@ -671,7 +743,10 @@ window.__ModuleLoader__.load({
         } else {
           setView({
             root: targetRoot,
+            sessionId: targetSessionId,
             phase: "error",
+            indexed: false,
+            scope: null,
             status: null,
             staleFileCount: null,
             staleFileCountTruncated: false,
@@ -687,8 +762,8 @@ window.__ModuleLoader__.load({
           seqRef.current += 1;
           return;
         }
-        loadState(root, false);
-      }, [root]);
+        loadState(root, false, sessionKey);
+      }, [root, sessionKey]);
 
       useEffect(() => {
         if (!open) return;
@@ -712,13 +787,14 @@ window.__ModuleLoader__.load({
       }, [open]);
 
       function toggleOpen() {
-        if (!open && root !== "") loadState(root, true);
+        if (!open && root !== "") loadState(root, true, sessionKey);
         setOpen(!open);
       }
 
       async function handleReindex() {
         if (root === "" || busyRef.current) return;
         var target = root;
+        var targetSessionId = sessionKey;
         busyRef.current = true;
         setBusy(true);
         setNotice(null);
@@ -731,7 +807,7 @@ window.__ModuleLoader__.load({
             response = await fetch(API + "/reindex", {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ root: target }),
+              body: JSON.stringify(targetSessionId !== "" ? { sessionId: targetSessionId } : { root: target }),
             });
           } catch (error) {
             nextError = makeMessage("error.requestFailed", { detail: errorMessage(error) }, null);
@@ -758,21 +834,21 @@ window.__ModuleLoader__.load({
         if (nextNotice !== null) setNotice(nextNotice);
         if (nextError !== null) setActionError(nextError);
         try {
-          await loadState(target, true);
+          await loadState(target, true, targetSessionId);
         } finally {
           busyRef.current = false;
           setBusy(false);
         }
       }
 
-      var settled = root !== "" && view.root === root;
+      var settled = root !== "" && view.root === root && view.sessionId === sessionKey;
       var phase = root === "" ? "workspace" : settled ? view.phase : "loading";
       var status = settled ? view.status : null;
       var staleFileCount = settled ? view.staleFileCount : null;
       var staleFileCountTruncated = settled ? view.staleFileCountTruncated === true : false;
       var failure = settled ? visibleFailure(view) : null;
-      var notBuilt = root !== "" && phase === "error"
-        && (view.reason === "missing" || view.reason === "legacy") && failure === null;
+      var notBuilt = root !== "" && (phase === "notBuilt" || (phase === "error"
+        && (view.reason === "missing" || view.reason === "legacy"))) && failure === null;
 
       var tone = "muted";
       var label = t("pill.notBuilt");
@@ -807,7 +883,7 @@ window.__ModuleLoader__.load({
       if (root !== "" && phase !== "loading") {
         if (status) {
           action = "refresh";
-        } else if (phase === "error" && (view.reason === "missing" || view.reason === "legacy")) {
+        } else if (phase === "notBuilt" || (phase === "error" && (view.reason === "missing" || view.reason === "legacy"))) {
           action = "build";
         } else if (phase === "error" || phase === "ready") {
           action = "refresh";
@@ -915,6 +991,22 @@ window.__ModuleLoader__.load({
             busy ? t("action.building") : action === "build" ? t("action.build") : t("action.refresh"),
           );
 
+      var workspaceScope = settled && view.scope && view.scope.kind === "graph" ? view.scope : null;
+      var workspaceBlock = null;
+      if (workspaceScope) {
+        var rootLines = workspaceScope.roots.map(function (entry, index) {
+          var coverage = typeof entry.coverage === "string" ? entry.coverage : "unindexed";
+          var files = coverage === "indexed" && isFiniteNumber(entry.filesIndexed) ? " · " + entry.filesIndexed : "";
+          var unavailable = typeof entry.unavailableReason === "string" && entry.unavailableReason !== "" ? " (" + entry.unavailableReason + ")" : "";
+          return h("div", { key: entry.rootId || String(index), style: S.pathCode },
+            "[" + entry.label + "] " + entry.path + " · " + t("coverage." + coverage) + files + unavailable);
+        });
+        workspaceBlock = h("div", { style: S.pathRow },
+          h("span", { style: S.pathLabel }, t("dialog.workspaceGraph", { count: String(workspaceScope.roots.length) })),
+          rootLines,
+          workspaceScope.partial === true ? h("div", { style: S.muted }, t("dialog.partial")) : null);
+      }
+
       var dialogNode = h(
         "div",
         {
@@ -931,7 +1023,7 @@ window.__ModuleLoader__.load({
           h("strong", { style: S.title }, t("dialog.title")),
           h("span", { style: S.caption }, t("dialog.caption")),
         ),
-        h(
+        workspaceBlock || h(
           "div",
           { style: S.pathRow },
           h("span", { style: S.pathLabel }, t("dialog.workspace")),
@@ -987,7 +1079,9 @@ window.__ModuleLoader__.load({
       // 只在影响弹层内容的显示状态变化时重建 portal；同内容的重渲染复用同一个元素对象。
       var portalKey = JSON.stringify([
         root,
+        sessionKey,
         phase,
+        view.scope,
         status,
         staleFileCount,
         staleFileCountTruncated,

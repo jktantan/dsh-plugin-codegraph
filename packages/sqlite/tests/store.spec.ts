@@ -419,7 +419,7 @@ const TEST_SEED = {
   ],
 }
 
-const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: string, depth: number) =>
+const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: CodegraphNodeId, depth: number, _budget?: number) =>
   walkImpact(db, origin, depth, 100)
 
 describe('test awareness and change surface', () => {
@@ -634,7 +634,7 @@ describe('test awareness and change surface', () => {
     const root = await project(TEST_SEED)
     const db = openGraph(root)
     const base = impactWalk(db)
-    const partial = (origin: string, depth: number, budget?: number) => {
+    const partial = (origin: CodegraphNodeId, depth: number, budget?: number) => {
       const result = base(origin, depth, budget)
       return budget === undefined ? { ...result, exhausted: true } : result
     }
@@ -967,8 +967,8 @@ describe('test awareness and change surface', () => {
     })
 
     const baseWalk = impactWalk(db)
-    const exhaustedWalk = (origin: string, depth: number, budget?: number) => {
-      if (origin === 'fn:c1' && budget === 1000) return { hits: [], exhausted: true }
+    const exhaustedWalk = (origin: CodegraphNodeId, depth: number, budget?: number) => {
+      if (String(origin) === 'fn:c1' && budget === 1000) return { hits: [], exhausted: true }
       return baseWalk(origin, depth, budget)
     }
     const partial = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 10 }, exhaustedWalk)
@@ -1027,8 +1027,8 @@ describe('test awareness and change surface', () => {
     const root = await project(TEST_SEED)
     const db = openGraph(root)
     const baseWalk = impactWalk(db)
-    const exhaustedWalk = (origin: string, depth: number, budget?: number) => {
-      if (origin === 'fn:target' && budget === undefined) return { hits: [], exhausted: true }
+    const exhaustedWalk = (origin: CodegraphNodeId, depth: number, budget?: number) => {
+      if (String(origin) === 'fn:target' && budget === undefined) return { hits: [], exhausted: true }
       return baseWalk(origin, depth, budget)
     }
     const result = changed(db, {
@@ -1296,7 +1296,9 @@ describe('the store plugin', () => {
     const ctx = await mount()
     await expect(ctx.codegraph.query({ operation: 'status', projectRoot: root })).resolves.toBeDefined()
     await expect(ctx.codegraph.query({ operation: 'status', projectRoot: join(root, 'nowhere') }))
-      .rejects.toThrow(/no code-graph store indexes/)
+      .resolves.toMatchObject({ kind: 'status', indexed: false })
+    await expect(ctx.codegraph.query({ operation: 'overview', projectRoot: join(root, 'nowhere'), limit: 5 }))
+      .rejects.toThrow(/has not been indexed|no code-graph store indexes/)
   })
 
   it('takes its store id from configuration', async () => {

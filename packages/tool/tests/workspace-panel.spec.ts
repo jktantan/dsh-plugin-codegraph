@@ -1,0 +1,234 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import Codegraph, { normalizeRootPath, rootId, workspaceGraphId, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import * as CodegraphSqlite from '../../sqlite/src/index.ts'
+import * as CodegraphTreeSitter from '../../tree-sitter/src/index.ts'
+import { registerCommands } from '../src/command.ts'
+import type { CommandDefinition } from '../src/command.ts'
+import { PANEL_ROUTE_PREFIX, registerPanelRoutes } from '../src/panel.ts'
+import type { PanelRequest, PanelResponse, PanelRoute } from '../src/panel.ts'
+
+const cleanup: (() => Promise<void>)[] = []
+let context: Context | undefined
+afterEach(async () => {
+  await context?.fiber.dispose()
+  context = undefined
+  for (const fn of cleanup.splice(0)) await fn()
+})
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-panel-multiroot-'))
+  cleanup.push(async () => {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try { await rm(dir, { recursive: true, force: true }); return } catch (error) {
+        if (attempt === 19) throw error
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
+  })
+  return dir
+}
+async function writeFiles(root: string, files: Record<string, string>): Promise<void> {
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(root, path, '..'), { recursive: true })
+    await writeFile(join(root, path), text)
+  }
+}
+function fakeSession(id: SessionId, cwd: string): Session {
+  return { id, header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd }, inheritedEventCount: 0, seq: 0, snapshotEvents: () => [], eventAt: () => undefined } as unknown as Session
+}
+function fakeRequest(url: string, method = 'GET', body?: string): PanelRequest {
+  return {
+    url, method,
+    async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(body) },
+  }
+}
+async function invoke(route: PanelRoute | undefined, req: PanelRequest): Promise<{ statusCode: number; headers: Record<string, string>; body: string }> {
+  if (route === undefined) throw new Error('panel route was not registered')
+  const answer = {
+    statusCode: 0, headers: {} as Record<string, string>, body: '',
+    setHeader(name: string, value: string) { answer.headers[name] = value },
+    end(body?: string) { answer.body = body ?? '' },
+  } as PanelResponse & { body: string; headers: Record<string, string>; statusCode: number }
+  await route.handler(req, answer)
+  return { statusCode: answer.statusCode, headers: answer.headers, body: answer.body }
+}
+async function tick(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 10)) }
+
+describe('multi-root command and panel surfaces', () => {
+  async function setup(options: { index?: boolean } = {}) {
+    const base = await tempDir()
+    const a = join(base, 'alpha')
+    const b = join(base, 'beta')
+    const store = join(base, 'store')
+    await writeFiles(a, {
+      'src/shared.ts': 'export function shared() { return 1 }\nexport function helper() { return 2 }\n',
+      'src/a.ts': "import { shared } from './shared'\nexport function callerA() { return shared() }\n",
+    })
+    await writeFiles(b, {
+      'src/shared.ts': 'export function shared() { return 3 }\nexport function helper() { return 4 }\n',
+      'src/b.ts': "import { callerA } from '../../alpha/src/a'\nexport function entry() { return callerA() }\nexport function useShared() { return helper() }\n",
+    })
+    const ids = [rootId(a), rootId(b)]
+    const graphId = workspaceGraphId(ids)
+    const scope = { kind: 'graph' as const, roots: [a, b], graphId, storeDir: store }
+    const sessionId = SessionId('sess-multi')
+    const registry = {
+      get: (id: string) => id === 'w1' ? { id: 'w1', defaultEnvironmentId: 'e1', sessionIds: [sessionId] } : undefined,
+      resolveBySession: (id: string) => id === sessionId ? { id: 'w1', defaultEnvironmentId: 'e1', sessionIds: [sessionId] } : undefined,
+      environments: { get: (id: string) => id === 'e1' ? { resources: [{ kind: 'dir' as const, path: a }, { kind: 'dir' as const, path: b }] } : undefined },
+    }
+    const ctx = new Context()
+    context = ctx
+    await ctx.plugin(SessionDataService, [])
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(LocalFileSystem, { cwd: a })
+    ctx.provide('workspaceRegistry' as never, registry as never)
+    await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: 8 })
+    await ctx.plugin(CodegraphSqlite)
+    await ctx.plugin(CodegraphTreeSitter, { watch: false, autoIndexOnSession: false })
+    if (options.index !== false) await ctx.codegraph.index(scope as never)
+    const session = fakeSession(sessionId, a)
+    const agentScope = ctx.plugin(() => {})
+    const agent = {
+      id: sessionId, options: {}, session, model: {} as Agent['model'], inbox: {} as Agent['inbox'], status: 'idle', ctx: agentScope.ctx,
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      runMaintenance: (task: (signal: AbortSignal) => Promise<void>) => task(new AbortController().signal), whenIdle: () => Promise.resolve(),
+    } as unknown as Agent
+    ctx.agents.enter(agent)
+    await ctx.agents.announce(agent, 'startup')
+    const routes: PanelRoute[] = []
+    ctx.provide('webServer' as never, {
+      register(route: PanelRoute) { routes.push(route); return () => { const at = routes.indexOf(route); if (at >= 0) routes.splice(at, 1) } },
+    } as never)
+    const definitions: CommandDefinition[] = []
+    ctx.provide('commands' as never, {
+      register(definition: CommandDefinition) { definitions.push(definition); return () => { const at = definitions.indexOf(definition); if (at >= 0) definitions.splice(at, 1) } },
+    } as never)
+    registerPanelRoutes(ctx, { panel: true })
+    registerCommands(ctx)
+    await tick()
+    async function command(rawInput: string) {
+      const definition = definitions.find(item => item.name === 'codegraph')
+      if (definition === undefined) throw new Error('command was not registered')
+      return definition.handler({ rawInput, agent: { id: sessionId, session } })
+    }
+    return { base, a, b, store, graphId, scope, sessionId, ctx, routes, command, route: () => routes[0] }
+  }
+
+  it('answers GET /state?sessionId with the workspace scope, coverage and counts', async () => {
+    const t = await setup()
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body).toMatchObject({ ok: true, root: normalizeRootPath(t.a), indexed: true, scope: { kind: 'graph', graphId: t.graphId, partial: false } })
+    expect(body.scope.roots.map((root: any) => [root.label, root.coverage, root.filesIndexed])).toEqual([['alpha', 'indexed', 2], ['beta', 'indexed', 2]])
+    expect(body.status.filesIndexed).toBe(4)
+    expect(typeof body.staleFileCount).toBe('number')
+  })
+
+  it('answers unindexed workspace state without inventing counts and carries the failure record', async () => {
+    const t = await setup({ index: false })
+    const paths = workspaceGraphPaths(t.store, t.graphId)
+    await mkdir(paths.directory, { recursive: true })
+    await writeFile(paths.failure, JSON.stringify({ failedAt: 123, message: 'boom', source: 'auto' }))
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body).toMatchObject({ ok: true, indexed: false, status: null, staleFileCount: null, failure: { message: 'boom', source: 'auto' } })
+    expect(body.scope).toMatchObject({ kind: 'graph', graphId: t.graphId, partial: false })
+    expect(body.scope.roots.map((root: any) => root.coverage)).toEqual(['unindexed', 'unindexed'])
+    expect(body.watch).toBeNull()
+  })
+
+  it('refuses an unknown session id with a generic error and leaks no root path', async () => {
+    const t = await setup()
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=missing-session`))
+    expect(answer.statusCode).toBe(404)
+    const body = JSON.parse(answer.body) as Record<string, unknown>
+    expect(body).toMatchObject({ ok: false, messageKey: 'panel.sessionUnavailable' })
+    expect(body.root).toBeUndefined()
+    expect(answer.body).not.toContain(t.base)
+    expect(answer.body).not.toContain('alpha')
+  })
+
+  it('keeps GET /state?root and POST /reindex {root} on the single-root unified path', async () => {
+    const t = await setup({ index: false })
+    await t.ctx.codegraph.index(t.a)
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?root=${encodeURIComponent(t.a)}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body.ok).toBe(true)
+    expect(body.root).toBe(t.a)
+    expect(body.scope).toMatchObject({ kind: 'graph', legacy: false, partial: false, roots: [{ label: 'alpha', coverage: 'indexed' }] })
+    expect(body.status.filesIndexed).toBe(2)
+    const reindex = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', JSON.stringify({ root: t.a })))
+    expect(reindex.statusCode).toBe(200)
+    expect(JSON.parse(reindex.body)).toMatchObject({ ok: true, messageKey: 'panel.reindexSuccess' })
+    const both = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', JSON.stringify({ root: t.a, sessionId: t.sessionId })))
+    expect(both.statusCode).toBe(400)
+    expect(JSON.parse(both.body)).toMatchObject({ ok: false, messageKey: 'panel.invalidRoot' })
+  })
+
+  it('reindexes a whole workspace graph from {sessionId} and deduplicates concurrent runs by graphId', async () => {
+    const t = await setup({ index: false })
+    const requestUrl = `${PANEL_ROUTE_PREFIX}/reindex`
+    const body = JSON.stringify({ sessionId: t.sessionId })
+    const [first, second] = await Promise.all([
+      invoke(t.route(), fakeRequest(requestUrl, 'POST', body)),
+      invoke(t.route(), fakeRequest(requestUrl, 'POST', body)),
+    ])
+    expect([first.statusCode, second.statusCode].sort()).toEqual([200, 409])
+    const busy = first.statusCode === 409 ? first : second
+    expect(JSON.parse(busy.body)).toMatchObject({ ok: false, messageKey: 'panel.reindexBusy' })
+    const state = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    const parsed = JSON.parse(state.body) as Record<string, any>
+    expect(parsed).toMatchObject({ ok: true, indexed: true })
+    expect(parsed.status.filesIndexed).toBe(4)
+  })
+
+  it('serves /codegraph status, index and files across the pinned workspace roots', async () => {
+    const t = await setup({ index: false })
+    const before = await t.command(' status')
+    expect(before.kind).toBe('success')
+    expect(before.text).toContain(`工作区图谱 ${t.graphId}（2 个根）：`)
+    expect(before.text).toContain('[alpha]')
+    expect(before.text).toContain('[unindexed]')
+    expect(before.text).toContain('还没有索引')
+    const indexed = await t.command(' index')
+    expect(indexed.kind).toBe('success')
+    expect(indexed.text).toContain(`已重建 ${t.graphId}：4 文件 / 11 符号`)
+    const after = await t.command(' status')
+    expect(after.text).toContain(`工作区图谱 ${t.graphId}（2 个根）：`)
+    expect(after.text).toContain('[alpha]')
+    expect(after.text).toContain('[indexed，2 文件]')
+    expect(after.text).toContain('已索引：4 文件')
+    const files = await t.command(' files src/*.ts')
+    expect(files.kind).toBe('success')
+    expect(files.text).toContain('匹配 src/*.ts 的已索引文件（显示 4 / 4）')
+    expect(files.text).toContain('[alpha] src/shared.ts')
+    expect(files.text).toContain('[beta] src/shared.ts')
+    expect(files.text).toContain('[beta] src/b.ts')
+  })
+
+  it('reports a malformed workspace graph as an error instead of an unindexed workspace', async () => {
+    const t = await setup({ index: false })
+    const paths = workspaceGraphPaths(t.store, t.graphId)
+    await mkdir(paths.directory, { recursive: true })
+    await writeFile(paths.database, 'not a sqlite database')
+    const result = await t.command(' status')
+    expect(result.kind).toBe('error')
+    expect(result.text).not.toContain('还没有索引')
+  })
+})

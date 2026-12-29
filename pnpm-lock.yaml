@@ -177,6 +177,9 @@ importers:
       web-tree-sitter:
         specifier: ^0.25.10
         version: 0.25.10
+      yaml:
+        specifier: 2.9.1
+        version: 2.9.1
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: ^4.3.0
@@ -189,19 +192,19 @@ importers:
         version: 2.0.5
     optionalDependencies:
       '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64':
-        specifier: 0.7.1
+        specifier: 0.8.0
         version: link:../../crates/indexer-rust/npm/darwin-arm64
       '@jktantan/dsh-plugin-codegraph-indexer-darwin-x64':
-        specifier: 0.7.1
+        specifier: 0.8.0
         version: link:../../crates/indexer-rust/npm/darwin-x64
       '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu':
-        specifier: 0.7.1
+        specifier: 0.8.0
         version: link:../../crates/indexer-rust/npm/linux-arm64-gnu
       '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu':
-        specifier: 0.7.1
+        specifier: 0.8.0
         version: link:../../crates/indexer-rust/npm/linux-x64-gnu
       '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc':
-        specifier: 0.7.1
+        specifier: 0.8.0
         version: link:../../crates/indexer-rust/npm/win32-x64-msvc
 
 packages:

@@ -7,9 +7,11 @@ import {
   EXTRACTION_CACHE_RELATIVE_PATH,
   EXTRACTION_CACHE_VERSION,
   readParseCache,
+  readParseCacheAt,
   writeParseCache,
+  writeParseCacheAt,
 } from '../src/cache.ts'
-import type { ParseCacheFileSystem } from '../src/cache.ts'
+import type { CachedFile, ParseCacheFileSystem } from '../src/cache.ts'
 import type { ExtractedFile } from '../src/resolve.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
@@ -180,5 +182,31 @@ describe('readParseCache / writeParseCache', () => {
     const root = await writeProject({ '.codegraph': 'not a directory', 'a.ts': 'export function a() {}\n' })
     await expect(writeParseCache(fs, root, [EXTRACTED_FILE])).resolves.toBeUndefined()
     await expect(readParseCache(fs, root)).resolves.toEqual(new Map())
+  })
+
+  it('round-trips root-namespaced entries through an explicit workspace cache path', async () => {
+    const store = await writeProject({})
+    const rootA = await writeProject({ 'src/index.ts': 'export function alpha() { return 1 }\n' })
+    const rootB = await writeProject({ 'src/index.ts': 'export function beta() { return 2 }\n' })
+    const cachePath = join(store, 'g-test', 'cache', 'extractions.json')
+    const entries = new Map<string, CachedFile>()
+    for (const [rootId, root] of [['r-a', rootA], ['r-b', rootB]] as const) {
+      const { files } = await walkAndExtract(root, WALK, fs)
+      for (const file of files) {
+        entries.set(`${rootId}\u0000${file.path}`, {
+          modifiedAt: file.modifiedAt,
+          size: file.size,
+          contentHash: file.contentHash,
+          lineCount: file.lineCount,
+          language: file.language,
+          extraction: file.extraction,
+        })
+      }
+    }
+    await writeParseCacheAt(fs, cachePath, entries)
+    const read = await readParseCacheAt(fs, cachePath)
+    expect([...read.keys()].sort()).toEqual(['r-a\u0000src/index.ts', 'r-b\u0000src/index.ts'])
+    expect(read.get('r-a\u0000src/index.ts')?.contentHash).toBe(entries.get('r-a\u0000src/index.ts')?.contentHash)
+    expect(read.get('r-b\u0000src/index.ts')?.contentHash).toBe(entries.get('r-b\u0000src/index.ts')?.contentHash)
   })
 })

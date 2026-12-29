@@ -1,0 +1,370 @@
+/** Multi-root workspace runtime (SPEC-2 T11): shared in-flight builds, session-refcounted watchers, automatic freshness indexing and v5 GC triggers. */
+import { readFileSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { extname } from 'node:path'
+import { workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { CodegraphIndexReport, CodegraphScope, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
+import { writeWorkspaceFailure } from './workspace-index.ts'
+import { createWatcher } from './watcher.ts'
+import type { WatchConfig, WatchFileSystem, Watcher } from './watcher.ts'
+import { isExcluded } from './walk.ts'
+import { languageFor } from './languages.ts'
+import { nestedRootPrefixes } from './workspace-ids.ts'
+
+export interface WorkspaceRuntimeOptions {
+  readonly autoRefreshAfterMs: number
+  readonly autoIndexMaxFiles: number
+  readonly autoIndexTimeoutMs: number
+  readonly autoIndexOnSession: boolean
+  readonly exclude: readonly string[]
+  readonly respectGitignore: boolean
+  readonly watchDebounceMs: number
+  readonly maxWatchedDirectories: number
+  readonly maxWatchedEntries: number
+  readonly watchAllowed: (roots: readonly string[]) => boolean
+}
+
+export interface WorkspaceRuntimePorts {
+  readonly fs: WatchFileSystem
+  readonly build: (scope: CodegraphScope, signal: AbortSignal) => Promise<CodegraphIndexReport>
+  readonly createWatcher?: (config: WatchConfig, fs: WatchFileSystem) => Watcher
+  readonly gc?: (protectedGraphIds: readonly string[]) => Promise<unknown>
+  readonly recordWatchState?: (scope: CodegraphScope, state: IndexWatchStateFile) => void
+  readonly log?: (message: string) => void
+  readonly now?: () => number
+  readonly countCandidates?: (scope: CodegraphScope, signal: AbortSignal) => Promise<number | undefined>
+}
+
+interface GraphRefs {
+  readonly scope: CodegraphScope
+  readonly sessions: Set<string>
+}
+
+interface InFlightBuild {
+  readonly scope: CodegraphScope
+  readonly source: 'auto' | 'tool' | 'watch'
+  readonly controller: AbortController
+  promise: Promise<CodegraphIndexReport>
+}
+
+class AutoIndexSkipError extends Error {}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Candidate source files across roots, stopping one past `limit`; nested roots are counted only by their deepest owner. */
+export async function countWorkspaceCandidates(
+  roots: readonly string[],
+  exclude: readonly string[],
+  limit: number,
+  signal: AbortSignal,
+): Promise<number | undefined> {
+  const excluded = new Set(exclude)
+  const prefixes = roots.map(root => nestedRootPrefixes(root, roots.map((path, other) => ({ rootId: String(other), path }))))
+  let count = 0
+  for (let rootIndex = 0; rootIndex < roots.length; rootIndex += 1) {
+    const root = roots[rootIndex]
+    if (root === undefined) continue
+    const skip = prefixes[rootIndex] ?? []
+    const skipped = (relativePath: string): boolean => skip.some(prefix => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
+    async function scan(relativeDir: string): Promise<boolean> {
+      signal.throwIfAborted()
+      let entries
+      try {
+        entries = await readdir(root + (relativeDir === '' ? '' : '/' + relativeDir), { withFileTypes: true })
+      } catch {
+        return false
+      }
+      for (const entry of entries) {
+        const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+        if (skipped(relativePath)) continue
+        if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, [])) continue
+        if (entry.isDirectory()) {
+          if (await scan(relativePath)) return true
+          continue
+        }
+        if (!entry.isFile()) continue
+        if (languageFor(extname(entry.name)) === undefined) continue
+        count += 1
+        if (count > limit) return true
+      }
+      return false
+    }
+    if (await scan('')) return count
+  }
+  return undefined
+}
+
+/** Owns the live multi-root runtime: one shared build and one refcounted watcher per graphId. */
+export class WorkspaceRuntimeManager {
+  private readonly refs = new Map<string, GraphRefs>()
+  private readonly sessionGraphs = new Map<string, string>()
+  private readonly inFlight = new Map<string, InFlightBuild>()
+  private readonly watchers = new Map<string, { readonly scope: CodegraphScope; readonly watcher: Watcher }>()
+  private readonly lastAutoRun = new Map<string, number>()
+  private readonly controllers = new Set<AbortController>()
+  private readonly gcQueue: { tail: Promise<void> } = { tail: Promise.resolve() }
+  private stopped = false
+
+  constructor(private readonly options: WorkspaceRuntimeOptions, private readonly ports: WorkspaceRuntimePorts) {}
+
+  private now(): number {
+    return (this.ports.now ?? Date.now)()
+  }
+
+  private log(message: string): void {
+    if (this.ports.log !== undefined) this.ports.log(message)
+    else console.error(message)
+  }
+
+  private readIndexedAt(scope: CodegraphScope): number | undefined {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(workspaceGraphPaths(scope.storeDir, scope.graphId).status, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null) return undefined
+      const indexedAt = (parsed as { indexedAt?: unknown }).indexedAt
+      return typeof indexedAt === 'number' && Number.isFinite(indexedAt) ? indexedAt : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** A session pinned to this workspace graph: add a watcher reference and schedule freshness work. */
+  onScopePinned(sessionId: string, scope: CodegraphScope): void {
+    if (this.stopped) return
+    if (this.sessionGraphs.get(sessionId) === scope.graphId) {
+      const existing = this.refs.get(scope.graphId)
+      if (existing !== undefined) existing.sessions.add(sessionId)
+      return
+    }
+    this.releaseSession(sessionId)
+    this.sessionGraphs.set(sessionId, scope.graphId)
+    const existing = this.refs.get(scope.graphId)
+    if (existing !== undefined) {
+      existing.sessions.add(sessionId)
+      this.ensureWatcher(existing.scope)
+    } else {
+      const entry: GraphRefs = { scope, sessions: new Set([sessionId]) }
+      this.refs.set(scope.graphId, entry)
+      this.scheduleAutoIndex(entry.scope)
+    }
+  }
+
+  /** A session's pin was released (disposed or switched away from the graph). */
+  onScopeReleased(sessionId: string, _graphId?: string): void {
+    this.releaseSession(sessionId)
+  }
+
+  private releaseSession(sessionId: string): void {
+    const graphId = this.sessionGraphs.get(sessionId)
+    if (graphId === undefined) return
+    this.sessionGraphs.delete(sessionId)
+    const entry = this.refs.get(graphId)
+    if (entry === undefined) return
+    entry.sessions.delete(sessionId)
+    if (entry.sessions.size > 0) return
+    this.refs.delete(graphId)
+    const watcher = this.watchers.get(graphId)
+    if (watcher !== undefined) {
+      watcher.watcher.stop()
+      this.watchers.delete(graphId)
+    }
+  }
+
+  private scheduleAutoIndex(scope: CodegraphScope): void {
+    if (this.stopped || !this.options.autoIndexOnSession) return
+    if (this.inFlight.has(scope.graphId)) return
+    const now = this.now()
+    const previous = this.lastAutoRun.get(scope.graphId)
+    if (previous !== undefined && now - previous < this.options.autoRefreshAfterMs) return
+    const indexedAt = this.readIndexedAt(scope)
+    if (indexedAt !== undefined && now - indexedAt < this.options.autoRefreshAfterMs) {
+      this.ensureWatcher(scope)
+      return
+    }
+    this.lastAutoRun.set(scope.graphId, now)
+    const entry = this.startBuild(scope, 'auto', { timeoutMs: this.options.autoIndexTimeoutMs })
+    void entry.promise.catch(() => undefined)
+  }
+
+  private startBuild(
+    scope: CodegraphScope,
+    source: 'auto' | 'tool' | 'watch',
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+  ): InFlightBuild {
+    const controller = new AbortController()
+    let timedOut = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const external = options.signal
+    const onAbort = (): void => controller.abort()
+    if (external !== undefined) {
+      if (external.aborted) controller.abort()
+      else external.addEventListener('abort', onAbort, { once: true })
+    }
+    const entry: InFlightBuild = {
+      scope,
+      source,
+      controller,
+      promise: Promise.resolve({} as CodegraphIndexReport),
+    }
+    this.controllers.add(controller)
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer)
+      external?.removeEventListener('abort', onAbort)
+      this.controllers.delete(controller)
+      if (this.inFlight.get(scope.graphId) === entry) this.inFlight.delete(scope.graphId)
+    }
+    if (options.timeoutMs !== undefined) {
+      const timeoutMs = options.timeoutMs
+      timer = setTimeout(() => {
+        timedOut = true
+        const message = `automatic index timed out after ${String(timeoutMs)}ms`
+        void writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
+        this.log(`codegraph-tree-sitter: ${message}`)
+        // Release the in-flight slot in the timer itself: a build that ignores its abort signal
+        // may never settle, and a later session must still be able to retry.
+        cleanup()
+        controller.abort()
+      }, timeoutMs)
+      timer.unref()
+    }
+    const promise = (async (): Promise<CodegraphIndexReport> => {
+      // Yield once so the caller registers this entry in the in-flight table before a synchronous
+      // throw or pre-aborted signal can run the cleanup path.
+      await Promise.resolve()
+      try {
+        if (controller.signal.aborted) {
+          cleanup()
+          throw new Error('the workspace index was aborted')
+        }
+        if (source === 'auto') {
+          const oversized = this.ports.countCandidates !== undefined
+            ? await this.ports.countCandidates(scope, controller.signal)
+            : await countWorkspaceCandidates(scope.roots, this.options.exclude, this.options.autoIndexMaxFiles, controller.signal)
+          if (oversized !== undefined) {
+            const message = `skipped automatic indexing: at least ${String(oversized)} candidate source files exceed the ${String(this.options.autoIndexMaxFiles)}-file session-start limit`
+            this.log(`codegraph-tree-sitter: ${message}`)
+            await writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
+            throw new AutoIndexSkipError(message)
+          }
+        }
+        const report = await this.ports.build(scope, controller.signal)
+        cleanup()
+        this.onBuildSuccess(scope)
+        return report
+      } catch (error) {
+        cleanup()
+        if (error instanceof AutoIndexSkipError) throw error
+        if (controller.signal.aborted && !timedOut) throw error
+        if (this.stopped && !timedOut) throw error
+        if (!timedOut) {
+          const message = describeError(error)
+          this.log(`codegraph-tree-sitter: workspace index for ${scope.graphId} failed: ${message}`)
+          await writeWorkspaceFailure(scope.storeDir, scope.graphId, source, error)
+        }
+        throw error
+      }
+    })()
+    entry.promise = promise
+    this.inFlight.set(scope.graphId, entry)
+    return entry
+  }
+
+  /** Explicit or automatic index of one workspace graph, sharing any in-flight build for the same graphId. */
+  async indexExplicit(scope: CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport> {
+    const existing = this.inFlight.get(scope.graphId)
+    if (existing !== undefined) {
+      try {
+        return await existing.promise
+      } catch (error) {
+        if (!(error instanceof AutoIndexSkipError)) throw error
+      }
+    }
+    const latest = this.inFlight.get(scope.graphId)
+    if (latest !== undefined) return latest.promise
+    const entry = this.startBuild(scope, 'tool', signal === undefined ? {} : { signal })
+    return entry.promise
+  }
+
+  private onBuildSuccess(scope: CodegraphScope): void {
+    if (this.refs.has(scope.graphId)) this.ensureWatcher(scope)
+    const protectedIds = new Set<string>([scope.graphId])
+    for (const graphId of this.refs.keys()) protectedIds.add(graphId)
+    for (const graphId of this.inFlight.keys()) protectedIds.add(graphId)
+    for (const graphId of this.watchers.keys()) protectedIds.add(graphId)
+    const gc = this.ports.gc
+    if (gc === undefined) return
+    this.gcQueue.tail = this.gcQueue.tail.then(async () => {
+      try {
+        await gc([...protectedIds])
+      } catch (error) {
+        this.log(`codegraph-tree-sitter: workspace graph GC failed: ${describeError(error)}`)
+      }
+    })
+  }
+
+  private ensureWatcher(scope: CodegraphScope): void {
+    if (this.stopped || !this.options.watchAllowed(scope.roots)) return
+    const existing = this.watchers.get(scope.graphId)
+    if (existing !== undefined) return
+    const entry = this.refs.get(scope.graphId)
+    if (entry === undefined || entry.sessions.size === 0) return
+    const roots = [...scope.roots]
+    const first = roots[0]
+    if (first === undefined) return
+    const factory = this.ports.createWatcher ?? createWatcher
+    const watcher = factory({
+      root: first,
+      roots,
+      exclude: this.options.exclude,
+      respectGitignore: this.options.respectGitignore,
+      debounceMs: this.options.watchDebounceMs,
+      maxWatchedDirectories: this.options.maxWatchedDirectories,
+      maxWatchedEntries: this.options.maxWatchedEntries,
+      sync: () => this.rebuildFromWatch(scope),
+      onDegraded: (reason) => {
+        this.log(`codegraph-tree-sitter: file watching for workspace graph "${scope.graphId}" stopped permanently (${reason.code})`)
+        this.ports.recordWatchState?.(scope, { watching: false, code: reason.code, at: this.now() })
+      },
+      onWatching: () => {
+        this.ports.recordWatchState?.(scope, { watching: true, at: this.now() })
+      },
+    }, this.ports.fs)
+    this.watchers.set(scope.graphId, { scope, watcher })
+    watcher.start()
+  }
+
+  private async rebuildFromWatch(scope: CodegraphScope): Promise<{ filesChanged: number; durationMs: number }> {
+    const started = this.now()
+    try {
+      const existing = this.inFlight.get(scope.graphId)
+      const entry = existing ?? this.startBuild(scope, 'watch')
+      const report = await entry.promise
+      return { filesChanged: report.filesIndexed, durationMs: this.now() - started }
+    } catch {
+      return { filesChanged: 0, durationMs: this.now() - started }
+    }
+  }
+
+  /** Whether a watcher is currently armed for a graph (test/diagnostic surface). */
+  hasWatcher(graphId: string): boolean {
+    return this.watchers.has(graphId)
+  }
+
+  /** Whether a build is currently in flight for a graph (test/diagnostic surface). */
+  isBuilding(graphId: string): boolean {
+    return this.inFlight.has(graphId)
+  }
+
+  /** Unload: abort every build, stop every watcher and drop all references. */
+  shutdown(): void {
+    this.stopped = true
+    for (const controller of this.controllers) controller.abort()
+    this.controllers.clear()
+    for (const entry of this.watchers.values()) entry.watcher.stop()
+    this.watchers.clear()
+    this.refs.clear()
+    this.sessionGraphs.clear()
+    this.inFlight.clear()
+  }
+}

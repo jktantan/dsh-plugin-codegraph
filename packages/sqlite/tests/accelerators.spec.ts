@@ -2,15 +2,17 @@
 // aggregate stats for status/unresolved/overview, and expression indexes for unresolved scopes.
 // These tests pin their results against the original scans on the very same graph, and verify
 // every fallback (missing/invalid stats, missing trigram, older v4 without any accelerator).
+// The fixture writes one unified schema-v5 graph under an explicit store directory.
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
+import { rootId as workspaceRootId, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import { writeGraph } from '../../tree-sitter/src/schema.ts'
 import type { WriteInput } from '../../tree-sitter/src/schema.ts'
-import type { ExtractedFile, GraphEdge, GraphNode, UnresolvedRef } from '../../tree-sitter/src/resolve.ts'
-import { openGraph } from '../src/database.ts'
+import type { GraphEdge, GraphNode } from '../../tree-sitter/src/resolve.ts'
+import { openUnifiedGraph } from '../src/database.ts'
 import { overview, search, status, unresolved } from '../src/queries.ts'
 
 const NOW = 1700000000000
@@ -37,15 +39,16 @@ function handNode(id: string, name: string, filePath: string, overrides: Partial
   }
 }
 
-function makeFile(path: string, language: string, index: number): ExtractedFile {
+function makeFile(rootId: string, path: string, language: string, index: number): WriteInput['files'][number] {
   return {
-    path, language, size: 100 + index, modifiedAt: NOW + index, contentHash: 'hash-' + index,
-    lineCount: 10,
-    extraction: { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] },
+    rootId, path, language, size: 100 + index, modifiedAt: NOW + index, contentHash: 'hash-' + index,
   }
 }
 
-function makeInput(): WriteInput {
+function makeInput(root: string): WriteInput {
+  const scope = scopeForRoots([root], join(root, '.store'))
+  const rootId = workspaceRootId(scope.roots[0]!)
+  const prefix = rootId + ':'
   const specs = [
     ['src/app.ts', 'typescript'], ['src/widgets.ts', 'typescript'],
     ['src/deep/module.ts', 'typescript'], ['src/dir42/a.ts', 'javascript'],
@@ -53,7 +56,7 @@ function makeInput(): WriteInput {
     ['src/dir42x/c.ts', 'typescript'], ['src/dir420/d.ts', 'typescript'],
     ['src/filler.ts', 'python'], ['src/empty.ts', 'javascript'],
   ] as const
-  const files = specs.map(([path, language], index) => makeFile(path, language, index))
+  const files = specs.map(([path, language], index) => makeFile(rootId, path, language, index))
   const filler = Array.from({ length: 1000 }, (_, index) => {
     const suffix = String(index).padStart(3, '0')
     return handNode('filler-' + suffix, 'filler_symbol_' + suffix, 'src/filler.ts', {
@@ -114,13 +117,14 @@ function makeInput(): WriteInput {
       signature: 'function secretSignatureToken(): void',
     }),
   ]
-  const edges: GraphEdge[] = [
+  const baseEdges: GraphEdge[] = [
     { source: 'handle-factory', target: 'handle-widget', kind: 'calls', line: 5, col: 2, provenance: 'tree-sitter' },
     { source: 'handle-widget', target: 'widget-class', kind: 'references', line: 6, col: 3, provenance: 'tree-sitter' },
     { source: 'handle-docs', target: 'handle-widget', kind: 'references', provenance: 'tree-sitter' },
     { source: 'handle-factory', target: 'widget-loader', kind: 'calls', provenance: 'tree-sitter' },
   ]
-  const unresolved: UnresolvedRef[] = Array.from({ length: 30 }, (_, index) => ({
+  const edges = baseEdges.map(edge => ({ ...edge, source: prefix + edge.source, target: prefix + edge.target }))
+  const unresolved = Array.from({ length: 30 }, (_, index) => ({
     source: 'handle-widget', filePath: 'src/filler.ts', calleeName: 'missing_filler_' + index,
     line: index + 1, col: index % 3, likelyExternal: index % 4 === 0,
   }))
@@ -133,12 +137,19 @@ function makeInput(): WriteInput {
     { source: 'handle-widget', filePath: 'src/dir42', calleeName: 'exactEntry', line: 3, col: 0, likelyExternal: false },
   )
   return {
-    files, nodes: [...filler, ...overflow, ...handcrafted], edges, unresolved, filesMinified: 5, indexedAt: NOW,
+    graphId: scope.graphId,
+    roots: [{ rootId, path: scope.roots[0]!, label: 'root', position: 0, available: true }],
+    files,
+    nodes: [...filler, ...overflow, ...handcrafted].map(node => ({ ...node, id: prefix + node.id, rootId })),
+    edges,
+    unresolved: unresolved.map(ref => ({ ...ref, rootId, source: prefix + ref.source })),
+    filesMinified: files.slice(0, 5).map(file => ({ rootId, path: file.path })),
+    indexedAt: NOW,
     issues: [
-      { path: 'src/app.ts', reason: 'parse_error', detail: 'first detail', indexed: true },
-      { path: 'dist/app.min.js', reason: 'minified', detail: 'generated file', indexed: false },
-      { path: 'src/app.ts', reason: 'parse_error', detail: 'last detail wins', indexed: true },
-    ],
+      { path: 'src/app.ts', reason: 'parse_error' as const, detail: 'first detail', indexed: true },
+      { path: 'dist/app.min.js', reason: 'minified' as const, detail: 'generated file', indexed: false },
+      { path: 'src/app.ts', reason: 'parse_error' as const, detail: 'last detail wins', indexed: true },
+    ].map(issue => ({ ...issue, rootId })),
     dataGaps: [],
   }
 }
@@ -185,15 +196,16 @@ const SEARCH_CASES: readonly SearchCase[] = [
   { label: 'broad-python', query: 'symbol', kind: 'function', language: 'python', limit: 15 },
 ]
 
-function readSnapshot(root: string) {
-  const db = openGraph(root)
+function readSnapshot(root: string, scope: ReturnType<typeof scopeForRoots>) {
+  const databasePath = workspaceGraphPaths(scope.storeDir, scope.graphId).database
+  const db = new DatabaseSync(databasePath, { readOnly: true })
   try {
-    const at = { projectRoot: root }
+    const at = { scope }
     const searches = SEARCH_CASES.map(({ label, ...request }) => ({
       label, result: search(db, { operation: 'search', ...at, ...request }),
     }))
     return {
-      status: status(db, root, 100),
+      status: status(db, root, 100, scope),
       overview: overview(db, { operation: 'overview', ...at, limit: 5 }),
       searches,
       unresolved: {
@@ -224,9 +236,11 @@ function names(snapshot: Snapshot, label: string): string[] {
 describe('large-graph query accelerators', () => {
   it('indexes ASCII substrings, aggregates and unresolved scopes with results identical to scans', async () => {
     const root = await newRoot()
-    const databasePath = join(root, '.codegraph', 'codegraph.db')
-    const input = makeInput()
+    const scope = scopeForRoots([root], join(root, '.store'))
+    const databasePath = workspaceGraphPaths(scope.storeDir, scope.graphId).database
+    const input = makeInput(root)
     await writeGraph(databasePath, input)
+    openUnifiedGraph(scope).close()
     const raw = new DatabaseSync(databasePath, { readOnly: true })
     try {
       const tableCount = raw.prepare("SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'nodes_trigram'").get() as { c: number }
@@ -252,7 +266,7 @@ describe('large-graph query accelerators', () => {
       ])
     } finally { raw.close() }
 
-    const accelerated = readSnapshot(root)
+    const accelerated = readSnapshot(root, scope)
     expect(accelerated.status).toMatchObject({
       kind: 'status', projectRoot: root, fileCount: 10, nodeCount: input.nodes.length, edgeCount: 4,
       languages: [
@@ -260,7 +274,7 @@ describe('large-graph query accelerators', () => {
         { language: 'javascript', fileCount: 3 },
         { language: 'python', fileCount: 1 },
       ],
-      formatVersion: 4, indexedAt: NOW, fileIssueCount: 2,
+      formatVersion: 5, indexedAt: NOW, fileIssueCount: 2,
       fileIssueCounts: { minified: 1, parse_error: 1 }, staleFileCount: 10,
     })
     expect(accelerated.overview).toMatchObject({
@@ -325,7 +339,7 @@ describe('large-graph query accelerators', () => {
         'UPDATE sg_graph_stats SET unresolved_likely_internal = unresolved_total + 1',
       ]) {
         writer.exec(corrupt)
-        expect(readSnapshot(root)).toEqual(accelerated)
+        expect(readSnapshot(root, scope)).toEqual(accelerated)
       }
       // Removing only the trigram structure must force LIKE/FTS scans without disturbing stats.
       writer.exec(`
@@ -333,7 +347,7 @@ describe('large-graph query accelerators', () => {
         DROP TABLE nodes_trigram;
       `)
     } finally { writer.close() }
-    expect(readSnapshot(root)).toEqual(accelerated)
+    expect(readSnapshot(root, scope)).toEqual(accelerated)
 
     // Finally strip every optional structure to emulate an older schema-v4 graph: readers must keep
     // the same answers with only primary keys and the original FTS table/trigger.
@@ -346,7 +360,7 @@ describe('large-graph query accelerators', () => {
       ]) legacy.exec('DROP INDEX ' + index)
       legacy.exec('DROP TRIGGER nodes_au; DROP TRIGGER nodes_ad')
     } finally { legacy.close() }
-    const scansOnly = readSnapshot(root)
+    const scansOnly = readSnapshot(root, scope)
     expect(scansOnly).toEqual(accelerated)
   })
 })

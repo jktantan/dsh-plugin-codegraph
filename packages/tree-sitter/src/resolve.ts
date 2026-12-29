@@ -30,8 +30,11 @@
 
 import { posix } from 'node:path'
 import type { FileExtraction, RawCall, RawImport } from './extract.ts'
-import type { PathAlias } from './tsconfig-paths.ts'
+import type { AbsolutePathAlias, PathAlias } from './tsconfig-paths.ts'
 import { isTestDefinition, isTestPath } from './test-detection.ts'
+import { SourceFileUniverse, fileKey, physicalPathOf } from './workspace-files.ts'
+import type { FileRef, UniverseRoot } from './workspace-files.ts'
+import { WorkspacePackageIndex } from './workspace-packages.ts'
 
 /** One file's extraction, positioned in the workspace. */
 export interface ExtractedFile {
@@ -117,6 +120,30 @@ export interface ResolvedGraph {
   readonly nodes: GraphNode[]
   readonly edges: GraphEdge[]
   readonly unresolved: UnresolvedRef[]
+}
+
+/** A walked file placed in a multi-root graph namespace. */
+export interface WorkspaceResolverFile extends ExtractedFile {
+  readonly rootId: string
+}
+
+/** Inputs for multi-root edge resolution (SPEC-2 §8). */
+export interface WorkspaceResolverOptions {
+  readonly roots: readonly UniverseRoot[]
+  /** Per-root tsconfig/jsconfig aliases with absolute targets, keyed by rootId. */
+  readonly pathAliases?: ReadonlyMap<string, readonly AbsolutePathAlias[]>
+  /** Prebuilt package index; when omitted one is scanned from the roots. */
+  readonly packages?: WorkspacePackageIndex
+  /** Directory names excluded when scanning package manifests. */
+  readonly exclude?: readonly string[]
+}
+
+interface ResolverNamespace {
+  key(file: ExtractedFile): string
+  prefix(file: ExtractedFile): string
+  rootId(file: ExtractedFile): string | undefined
+  resolveImport(file: ExtractedFile, specifier: string, language: string, indexed: ReadonlySet<string>, pathAliases: readonly PathAlias[]): string | undefined
+  resolveJavaImport(file: ExtractedFile, specifier: string, indexed: ReadonlySet<string>): string[]
 }
 
 /** File extensions tried, in order, when a relative specifier names no extension of its own. */
@@ -363,6 +390,18 @@ function javaImportTargets(specifier: string, indexed: ReadonlySet<string>): str
   return [...indexed].filter(path => path.endsWith('.java') && `/${path}`.includes(marker))
 }
 
+/** The FileRef form of {@link javaImportTargets}, keeping distinct roots' equal relative paths apart. */
+function javaImportTargetRefs(specifier: string, files: readonly FileRef[]): FileRef[] {
+  const parts = specifier.split('.')
+  for (let keep = parts.length; keep >= 1; keep -= 1) {
+    const candidate = `${parts.slice(0, keep).join('/')}.java`
+    const matches = files.filter(file => file.relPath === candidate || file.relPath.endsWith(`/${candidate}`))
+    if (matches.length === 1) return matches
+  }
+  const marker = `/${parts.join('/')}/`
+  return files.filter(file => file.relPath.endsWith('.java') && `/${file.relPath}`.includes(marker))
+}
+
 /** One file's import bindings resolved to a workspace file, keyed by the local name they bind. */
 interface FileImportBindings {
   readonly byLocalName: ReadonlyMap<string, { readonly targetFile: string; readonly importedName: string }>
@@ -371,17 +410,18 @@ interface FileImportBindings {
 
 /** Resolve one file's raw imports against the indexed workspace. */
 function resolveImports(
-  path: string,
-  language: string,
+  file: ExtractedFile,
   imports: readonly RawImport[],
   indexed: ReadonlySet<string>,
   pathAliases: readonly PathAlias[],
+  ns: ResolverNamespace,
 ): FileImportBindings {
   const byLocalName = new Map<string, { targetFile: string; importedName: string }>()
   const targetFiles = new Set<string>()
+  const ownKey = ns.key(file)
   for (const binding of imports) {
-    if (language === 'java') {
-      const targets = javaImportTargets(binding.specifier, indexed).filter(target => target !== path)
+    if (file.language === 'java') {
+      const targets = ns.resolveJavaImport(file, binding.specifier, indexed).filter(target => target !== ownKey)
       for (const target of targets) targetFiles.add(target)
       const [only] = targets
       if (binding.localName !== '' && targets.length === 1 && only !== undefined) {
@@ -389,7 +429,7 @@ function resolveImports(
       }
       continue
     }
-    const targetFile = resolveSpecifier(path, binding.specifier, language, indexed, pathAliases)
+    const targetFile = ns.resolveImport(file, binding.specifier, file.language, indexed, pathAliases)
     if (targetFile === undefined) continue
     targetFiles.add(targetFile)
     if (binding.importedName !== '*') byLocalName.set(binding.localName, { targetFile, importedName: binding.importedName })
@@ -397,29 +437,29 @@ function resolveImports(
   return { byLocalName, targetFiles }
 }
 
-/**
- * Resolve every file's raw extraction into the workspace graph.
- * @param files - every file this run parsed, with its raw extraction.
- * @param now - epoch milliseconds recorded as every node's `updatedAt`.
- * @returns the resolved nodes, edges, and unresolved call sites.
- */
-export function resolveWorkspace(
+/** Resolve every file's raw extraction into the workspace graph in the given namespace. */
+function resolveCore(
   files: readonly ExtractedFile[],
   now: number,
-  options?: { readonly pathAliases?: readonly PathAlias[] },
+  pathAliases: readonly PathAlias[],
+  ns: ResolverNamespace,
 ): ResolvedGraph {
-  const pathAliases = options?.pathAliases ?? []
-  const indexed = new Set(files.map(file => file.path))
+  const indexed = new Set(files.map(file => ns.key(file)))
   const nodesByFile = new Map<string, GraphNode[]>()
   const parameterCounts = new Map<string, number>()
   const fileNodeId = new Map<string, string>()
   const defIdByKey = new Map<string, Map<string, string>>()
+  const nodeRootById = new Map<string, string>()
   const nodes: GraphNode[] = []
   const edges: GraphEdge[] = []
 
   for (const file of files) {
-    const id = `file:${file.path}`
-    fileNodeId.set(file.path, id)
+    const fileKeyValue = ns.key(file)
+    const prefix = ns.prefix(file)
+    const rootId = ns.rootId(file)
+    const id = `${prefix}file:${file.path}`
+    fileNodeId.set(fileKeyValue, id)
+    if (rootId !== undefined) nodeRootById.set(id, rootId)
     const testFile = isTestPath(file.path)
     const fileNode: GraphNode = {
       id,
@@ -469,7 +509,7 @@ export function resolveWorkspace(
       const qualifiedName = def.container.length === 0
         ? `${file.path}::${def.name}`
         : `${file.path}::${[...def.container, def.name].join('.')}`
-      const baseId = `${file.path}:${def.startLine}:${def.startColumn}`
+      const baseId = `${prefix}${file.path}:${def.startLine}:${def.startColumn}`
       const occurrence = (idCounts.get(baseId) ?? 0) + 1
       idCounts.set(baseId, occurrence)
       const nodeId = occurrence === 1 ? baseId : `${baseId}#${occurrence}`
@@ -500,6 +540,7 @@ export function resolveWorkspace(
       }
       openStack.push({ key: def.key, id: nodeId })
       if (def.parameterCount !== undefined) parameterCounts.set(nodeId, def.parameterCount)
+      if (rootId !== undefined) nodeRootById.set(nodeId, rootId)
       fileNodes.push({
         id: nodeId,
         kind: def.kind,
@@ -526,8 +567,8 @@ export function resolveWorkspace(
       edges.push({ source: parentId, target: nodeId, kind: 'contains', provenance: 'tree-sitter' })
     }
     nodes.push(...fileNodes)
-    nodesByFile.set(file.path, fileNodes)
-    defIdByKey.set(file.path, keyToId)
+    nodesByFile.set(fileKeyValue, fileNodes)
+    defIdByKey.set(fileKeyValue, keyToId)
   }
 
   const nameIndex = buildNameIndex(nodesByFile)
@@ -562,7 +603,9 @@ export function resolveWorkspace(
 
   /** The unique member named `name` directly inside `typeNode`, disambiguated by arity when overloaded. */
   function memberOfType(typeNode: GraphNode, name: string, argumentCount?: number): string | undefined {
-    const matches = nodes.filter(node => node.qualifiedName === `${typeNode.qualifiedName}.${name}`)
+    const ownerRoot = nodeRootById.get(typeNode.id)
+    const matches = nodes.filter(node => node.qualifiedName === `${typeNode.qualifiedName}.${name}`
+      && (ownerRoot === undefined || nodeRootById.get(node.id) === ownerRoot))
     return pickCandidate(matches, argumentCount)
   }
 
@@ -580,6 +623,7 @@ export function resolveWorkspace(
     bindings: FileImportBindings,
     localTypeByName: ReadonlyMap<string, GraphNode[]>,
   ): { readonly target: string | undefined; readonly receiverKnown: boolean } {
+    const rootId = ns.rootId(file)
     const receiver = call.receiverName
     if (receiver === undefined) return { target: undefined, receiverKnown: false }
     const caller = fileNodes.find(node => node.id === callerId)
@@ -590,29 +634,31 @@ export function resolveWorkspace(
       const enclosingKey = [...keyToId.entries()].find(([, id]) => id === enclosing.id)?.[0] as string
       const baseRef = file.extraction.heritage.find(ref => ref.sourceKey === enclosingKey && ref.relation === 'extends')
       if (baseRef === undefined) return { target: undefined, receiverKnown: true }
-      const baseId = resolveName(baseRef.targetName, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+      const baseId = resolveName(baseRef.targetName, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS, true, undefined, undefined, rootId, nodeRootById)
       const base = baseId === undefined ? undefined : nodeById.get(baseId)
       return { target: base === undefined ? undefined : memberOfType(base, call.calleeName, call.argumentCount), receiverKnown: true }
     }
-    const typeId = resolveName(receiver, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS)
+    const typeId = resolveName(receiver, bindings, nodesByFile, localTypeByName, typeReferenceNameIndex, TYPE_REFERENCE_KINDS, true, undefined, undefined, rootId, nodeRootById)
     if (typeId === undefined) return { target: undefined, receiverKnown: false }
     const typeNode = nodeById.get(typeId) as GraphNode
     return { target: memberOfType(typeNode, call.calleeName, call.argumentCount), receiverKnown: true }
   }
 
   for (const file of files) {
-    const bindings = resolveImports(file.path, file.language, file.extraction.imports, indexed, pathAliases)
+    const fileKeyValue = ns.key(file)
+    const rootId = ns.rootId(file)
+    const bindings = resolveImports(file, file.extraction.imports, indexed, pathAliases, ns)
     for (const target of bindings.targetFiles) {
-      edges.push({ source: mustGet(fileNodeId, file.path), target: mustGet(fileNodeId, target), kind: 'imports', provenance: 'tree-sitter' })
+      edges.push({ source: mustGet(fileNodeId, fileKeyValue), target: mustGet(fileNodeId, target), kind: 'imports', provenance: 'tree-sitter' })
     }
 
-    const keyToId = mustGet(defIdByKey, file.path)
+    const keyToId = mustGet(defIdByKey, fileKeyValue)
     const importedLocalNames = new Set(file.extraction.imports.map(binding => binding.localName))
-    const fileNodes = mustGet(nodesByFile, file.path)
+    const fileNodes = mustGet(nodesByFile, fileKeyValue)
     const localByName = indexByName(fileNodes)
     const localTypeByName = indexByName(fileNodes.filter(node => TYPE_REFERENCE_KINDS.has(node.kind)))
     for (const call of file.extraction.calls) {
-      const callerId = call.callerKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, call.callerKey)
+      const callerId = call.callerKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, call.callerKey)
       // A member call is resolved only when its receiver is provably `this`, `super`, or a known
       // type (`Foo.bar()`). Otherwise it keeps only the explicit-import tier: its callee names a
       // property of a receiver whose type this resolver cannot track, so the same-file and
@@ -631,6 +677,9 @@ export function resolveWorkspace(
         !call.isMemberCall,
         call.argumentCount,
         parameterCounts,
+        rootId,
+        nodeRootById,
+        !(importedLocalNames.has(call.calleeName) && !bindings.byLocalName.has(call.calleeName)),
       )
       if (resolved === undefined) {
         const likelyExternal = member.receiverKnown ? false : call.isMemberCall || importedLocalNames.has(call.calleeName)
@@ -645,7 +694,7 @@ export function resolveWorkspace(
     // on it) is a calibrated signal specifically about call-resolution gaps; folding in a different edge
     // kind would change what that count measures.
     for (const ref of file.extraction.heritage) {
-      const resolved = resolveName(ref.targetName, bindings, nodesByFile, undefined, typeNameIndex)
+      const resolved = resolveName(ref.targetName, bindings, nodesByFile, undefined, typeNameIndex, undefined, true, undefined, undefined, rootId, nodeRootById)
       if (resolved === undefined) continue
       const sourceId = mustGet(keyToId, ref.sourceKey)
       edges.push({ source: sourceId, target: resolved, kind: ref.relation, provenance: 'tree-sitter' })
@@ -654,14 +703,18 @@ export function resolveWorkspace(
       // reverse impact walk from the interface method reaches every implementation.
       const sourceType = nodeById.get(sourceId) as GraphNode
       const targetType = nodeById.get(resolved) as GraphNode
+      const sourceRoot = nodeRootById.get(sourceId)
+      const targetRoot = nodeRootById.get(resolved)
       const sourcePrefix = `${sourceType.qualifiedName}.`
       const targetPrefix = `${targetType.qualifiedName}.`
       for (const member of nodes) {
         if ((member.kind !== 'method' && member.kind !== 'function') || !member.qualifiedName.startsWith(sourcePrefix)) continue
+        if (sourceRoot !== undefined && nodeRootById.get(member.id) !== sourceRoot) continue
         if (member.qualifiedName.slice(sourcePrefix.length).includes('.')) continue
         const targets = nodes.filter(candidate => (candidate.kind === 'method' || candidate.kind === 'function')
           && candidate.name === member.name
           && candidate.qualifiedName.startsWith(targetPrefix)
+          && (targetRoot === undefined || nodeRootById.get(candidate.id) === targetRoot)
           && !candidate.qualifiedName.slice(targetPrefix.length).includes('.'))
         if (targets.length === 0) continue
         const matched = targets.length === 1
@@ -677,7 +730,7 @@ export function resolveWorkspace(
     }
 
     for (const ref of file.extraction.typeReferences ?? []) {
-      const sourceId = ref.sourceKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, ref.sourceKey)
+      const sourceId = ref.sourceKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, ref.sourceKey)
       const template = ref.template === true
       const resolved = resolveName(
         ref.targetName,
@@ -686,6 +739,11 @@ export function resolveWorkspace(
         template ? localByName : localTypeByName,
         template ? nameIndex : typeReferenceNameIndex,
         template ? undefined : TYPE_REFERENCE_KINDS,
+        true,
+        undefined,
+        undefined,
+        rootId,
+        nodeRootById,
       )
       if (resolved === undefined || resolved === sourceId) continue
       edges.push({ source: sourceId, target: resolved, kind: ref.relation, line: ref.line, col: ref.column, provenance: 'tree-sitter' })
@@ -693,8 +751,8 @@ export function resolveWorkspace(
 
     const localClassByName = indexByName(fileNodes.filter(node => node.kind === 'class'))
     for (const site of file.extraction.instantiations ?? []) {
-      const sourceId = site.sourceKey === null ? mustGet(fileNodeId, file.path) : mustGet(keyToId, site.sourceKey)
-      const resolved = resolveName(site.calleeName, bindings, nodesByFile, localClassByName, classInstantiationNameIndex, INSTANTIATION_KINDS)
+      const sourceId = site.sourceKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, site.sourceKey)
+      const resolved = resolveName(site.calleeName, bindings, nodesByFile, localClassByName, classInstantiationNameIndex, INSTANTIATION_KINDS, true, undefined, undefined, rootId, nodeRootById)
       if (resolved === undefined || resolved === sourceId) continue
       edges.push({ source: sourceId, target: resolved, kind: 'instantiates', line: site.line, col: site.column, provenance: 'tree-sitter' })
     }
@@ -703,6 +761,167 @@ export function resolveWorkspace(
   return { nodes, edges, unresolved }
 }
 
+const SINGLE_ROOT_NAMESPACE: ResolverNamespace = {
+  key: file => file.path,
+  prefix: () => '',
+  rootId: () => undefined,
+  resolveImport: (file, specifier, language, indexed, pathAliases) => resolveSpecifier(file.path, specifier, language, indexed, pathAliases),
+  resolveJavaImport: (_file, specifier, indexed) => javaImportTargets(specifier, indexed),
+}
+
+/**
+ * Resolve every file's raw extraction into the workspace graph.
+ * @param files - every file this run parsed, with its raw extraction.
+ * @param now - epoch milliseconds recorded as every node's `updatedAt`.
+ * @returns the resolved nodes, edges, and unresolved call sites.
+ */
+export function resolveWorkspace(
+  files: readonly ExtractedFile[],
+  now: number,
+  options?: { readonly pathAliases?: readonly PathAlias[] },
+): ResolvedGraph {
+  return resolveCore(files, now, options?.pathAliases ?? [], SINGLE_ROOT_NAMESPACE)
+}
+
+type WorkspaceAliasResult =
+  | { readonly status: 'none' }
+  | { readonly status: 'resolved'; readonly file: FileRef }
+  | { readonly status: 'blocked' }
+
+/** Try every compilerOptions.paths pattern whose pattern matches the specifier; one unique file wins. */
+function resolveWorkspaceAlias(
+  specifier: string,
+  suffixes: readonly string[],
+  aliases: readonly AbsolutePathAlias[],
+  universe: SourceFileUniverse,
+): WorkspaceAliasResult {
+  const found = new Map<string, FileRef>()
+  let matched = false
+  for (const alias of aliases) {
+    const star = alias.pattern.indexOf('*')
+    let capture: string | undefined
+    if (star === -1) {
+      if (specifier !== alias.pattern) continue
+    } else {
+      const prefix = alias.pattern.slice(0, star)
+      const suffix = alias.pattern.slice(star + 1)
+      if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue
+      capture = specifier.slice(prefix.length, specifier.length - suffix.length)
+    }
+    matched = true
+    for (const target of alias.targets) {
+      const base = capture === undefined ? target : target.replace('*', capture)
+      const exact = universe.fromPhysical(base)
+      if (exact !== undefined) found.set(fileKey(exact.rootId, exact.relPath), exact)
+      for (const suffix of suffixes) {
+        const candidate = universe.fromPhysical(`${base}${suffix}`)
+        if (candidate !== undefined) found.set(fileKey(candidate.rootId, candidate.relPath), candidate)
+      }
+    }
+  }
+  if (found.size === 1) return { status: 'resolved', file: [...found.values()][0]! }
+  if (found.size > 1 || matched) return { status: 'blocked' }
+  return { status: 'none' }
+}
+
+/** Resolve a relative/alias/package specifier to one indexed file across every root. */
+function resolveWorkspaceImport(
+  importerRef: FileRef,
+  specifier: string,
+  language: string,
+  universe: SourceFileUniverse,
+  packages: WorkspacePackageIndex | undefined,
+  aliases: readonly AbsolutePathAlias[],
+): FileRef | undefined {
+  if (language === 'rescript') {
+    const moduleName = specifier.split('.')[0] as string
+    const candidates = universe.all().filter((file) => {
+      const base = posix.basename(file.relPath)
+      return base === `${moduleName}.res` || base === `${moduleName}.resi`
+    })
+    if (candidates.length === 0) return undefined
+    const directories = new Set(candidates.map(file => `${file.rootId}\u0000${posix.dirname(file.relPath)}`))
+    if (directories.size !== 1) return undefined
+    return candidates.find(file => file.relPath.endsWith('.res')) ?? candidates[0]
+  }
+  const suffixes = RESOLUTION_SUFFIXES[language]
+  if (suffixes === undefined) return undefined
+  const fromDir = posix.dirname(importerRef.relPath)
+  const base = language === 'python' ? pythonRelativeBase(fromDir, specifier) : ecmascriptRelativeBase(fromDir, specifier)
+  if (base !== undefined) {
+    const root = universe.roots().find(candidate => candidate.rootId === importerRef.rootId)
+    if (root !== undefined) {
+      const physicalBase = physicalPathOf(root.path, base)
+      const exact = universe.fromPhysical(physicalBase)
+      if (exact !== undefined) return exact
+      for (const suffix of suffixes) {
+        const candidate = universe.fromPhysical(`${physicalBase}${suffix}`)
+        if (candidate !== undefined) return candidate
+      }
+    }
+  }
+  if (!PATH_ALIAS_LANGUAGES.has(language)) return undefined
+  const aliasResult = resolveWorkspaceAlias(specifier, suffixes, aliases, universe)
+  if (aliasResult.status === 'resolved') return aliasResult.file
+  if (aliasResult.status === 'blocked') return undefined
+  if (specifier.startsWith('.') || specifier.startsWith('/') || packages === undefined) return undefined
+  const resolved = packages.resolve(specifier, importerRef)
+  return resolved.kind === 'resolved' ? resolved.file : undefined
+}
+
+/** Java resolves inside the importing file's root first, then accepts only a workspace-wide unique match. */
+function workspaceJavaTargets(importer: FileRef, specifier: string, universe: SourceFileUniverse): string[] {
+  const javaFiles = universe.all().filter(file => file.relPath.endsWith('.java'))
+  const sameRoot = javaImportTargetRefs(specifier, javaFiles.filter(file => file.rootId === importer.rootId))
+    .filter(file => !(file.rootId === importer.rootId && file.relPath === importer.relPath))
+  if (sameRoot.length > 0) return sameRoot.map(file => fileKey(file.rootId, file.relPath))
+  const global = javaImportTargetRefs(specifier, javaFiles)
+    .filter(file => !(file.rootId === importer.rootId && file.relPath === importer.relPath))
+  return global.length === 1 ? [fileKey(global[0]!.rootId, global[0]!.relPath)] : []
+}
+
+/**
+ * Resolve multi-root extractions into one workspace graph. Node ids carry `<rootId>:` and map keys
+ * carry the rootId, while file paths and qualified names stay relative to the owning root.
+ * @param files - files with their owning rootId and root-relative path.
+ * @param now - epoch milliseconds recorded as every node's `updatedAt`.
+ * @param options - root universe and per-root/packages resolution inputs.
+ * @returns the resolved nodes, edges, and unresolved call sites.
+ */
+export function resolveWorkspaceEdges(
+  files: readonly WorkspaceResolverFile[],
+  now: number,
+  options: WorkspaceResolverOptions,
+): ResolvedGraph {
+  const universe = SourceFileUniverse.fromIndexed(options.roots, files.map(file => ({ rootId: file.rootId, relPath: file.path })))
+  const packages = options.packages ?? WorkspacePackageIndex.scan({
+    roots: options.roots,
+    universe,
+    ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
+  })
+  const aliasesByRoot = options.pathAliases ?? new Map<string, readonly AbsolutePathAlias[]>()
+  const ns: ResolverNamespace = {
+    key: file => fileKey((file as WorkspaceResolverFile).rootId, file.path),
+    prefix: file => `${(file as WorkspaceResolverFile).rootId}:`,
+    rootId: file => (file as WorkspaceResolverFile).rootId,
+    resolveImport: (file, specifier, language) => {
+      const input = file as WorkspaceResolverFile
+      const ref = universe.fromKey(input.rootId, input.path)
+      if (ref === undefined) return undefined
+      const target = resolveWorkspaceImport(ref, specifier, language, universe, packages, aliasesByRoot.get(input.rootId) ?? [])
+      return target === undefined ? undefined : fileKey(target.rootId, target.relPath)
+    },
+    resolveJavaImport: (file, specifier) => {
+      const input = file as WorkspaceResolverFile
+      const ref = universe.fromKey(input.rootId, input.path)
+      return ref === undefined ? [] : workspaceJavaTargets(ref, specifier, universe)
+    },
+  }
+  return resolveCore(files, now, [], ns)
+}
+
+/**
+ * Resolve a name to exactly one declaration, or `undefined` per rule 4 — shared by call resolution
 /**
  * Resolve a name to exactly one declaration, or `undefined` per rule 4 — shared by call resolution
  * (against the workspace-wide, any-kind `nameIndex`) and `extends`/`implements` resolution
@@ -730,6 +949,9 @@ function resolveName(
   allowWorkspaceWide = true,
   argumentCount?: number,
   parameterCounts?: ReadonlyMap<string, number>,
+  callerRootId?: string,
+  nodeRootById?: ReadonlyMap<string, string>,
+  allowCrossRootUnique = true,
 ): string | undefined {
   const pick = (candidates: readonly GraphNode[]): string | undefined => {
     if (candidates.length === 1) return candidates[0]!.id
@@ -757,5 +979,13 @@ function resolveName(
   }
   if (!allowWorkspaceWide) return undefined
   const workspaceWide = nameIndex.get(calleeName) ?? []
-  return workspaceWide.length === 1 ? workspaceWide[0]?.id : undefined
+  if (workspaceWide.length === 1) {
+    const only = workspaceWide[0]!
+    if (!allowCrossRootUnique && callerRootId !== undefined && nodeRootById !== undefined
+      && nodeRootById.get(only.id) !== callerRootId) return undefined
+    return only.id
+  }
+  if (callerRootId === undefined || nodeRootById === undefined) return undefined
+  const sameRoot = workspaceWide.filter(node => nodeRootById.get(node.id) === callerRootId)
+  return sameRoot.length === 0 ? undefined : pick(sameRoot)
 }

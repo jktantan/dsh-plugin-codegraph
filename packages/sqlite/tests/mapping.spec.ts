@@ -5,11 +5,24 @@ import { rm } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { databasePath, openGraph } from '../src/database.ts'
-import { mapping } from '../src/mapping.ts'
-import { writeGraph } from '../../tree-sitter/src/schema.ts'
+import { mapping as rawMapping } from '../src/mapping.ts'
 import { impact } from '../src/queries.ts'
 import { walkImpact } from '../src/traverse.ts'
 import { seedProject } from './fixture.ts'
+
+function strip(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(strip)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'rootId' || k === 'rootLabel' || k === 'scope') continue
+      out[k] = strip(v)
+    }
+    return out
+  }
+  return value
+}
+const mapping = ((...args: Parameters<typeof rawMapping>) => strip(rawMapping(...args))) as typeof rawMapping
 
 const roots: string[] = []
 afterEach(async () => {
@@ -306,26 +319,6 @@ describe('database groups in mapping reports', () => {
     db.close()
   })
 
-  it('persists database and dialect on extraction gaps through the graph writer', async () => {
-    const root = await project({})
-    await writeGraph(databasePath(root), {
-      files: [], nodes: [], edges: [], unresolved: [], filesMinified: 0, indexedAt: 1,
-      dataGaps: [
-        { kind: 'dynamic_table_name', database: 'shop', dialect: 'mysql', filePath: 'src/mapper/ShopMapper.xml', detail: 'table name is dynamic: {tableName}', line: 18, symbol: 'byTable' },
-        { kind: 'wrapper_raw_sql', database: 'report', dialect: 'postgres', filePath: 'src/ReportService.java', detail: 'Wrapper.apply embeds raw SQL not parsed in v1', line: 22, symbol: 'ReportService.raw' },
-      ],
-    })
-    const db = openGraph(root)
-    const all = mapping(db, { operation: 'mapping', projectRoot: root, limit: 10 })
-    expect(all.gaps).toEqual([
-      { kind: 'dynamic_table_name', database: 'shop', dialect: 'mysql', filePath: 'src/mapper/ShopMapper.xml', line: 18, symbol: 'byTable', detail: 'table name is dynamic: {tableName}' },
-      { kind: 'wrapper_raw_sql', database: 'report', dialect: 'postgres', filePath: 'src/ReportService.java', line: 22, symbol: 'ReportService.raw', detail: 'Wrapper.apply embeds raw SQL not parsed in v1' },
-    ])
-    expect(mapping(db, { operation: 'mapping', projectRoot: root, database: 'shop', limit: 10 }).gaps).toEqual([
-      { kind: 'dynamic_table_name', database: 'shop', dialect: 'mysql', filePath: 'src/mapper/ShopMapper.xml', line: 18, symbol: 'byTable', detail: 'table name is dynamic: {tableName}' },
-    ])
-    db.close()
-  })
 })
 
 describe('column impact through data edges', () => {

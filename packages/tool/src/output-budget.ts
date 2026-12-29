@@ -25,7 +25,7 @@ export interface OutputBudgetLimits {
 /** Which cap made the answer too large. */
 export type OutputBudgetReason = 'render' | 'json' | 'both'
 
-type BudgetedOperation = 'search' | 'callers' | 'callees' | 'impact' | 'changed' | 'tests' | 'files' | 'outline' | 'unresolved' | 'explore' | 'context' | 'overview'
+type BudgetedOperation = 'search' | 'callers' | 'callees' | 'impact' | 'changed' | 'tests' | 'files' | 'outline' | 'unresolved' | 'explore' | 'context' | 'overview' | 'config'
 type BudgetedValue = Extract<CodegraphQueryValue, { operation: BudgetedOperation }>
 type AnyRecord = Record<string, any>
 type Step = (value: BudgetedValue, omitted: Set<string>) => BudgetedValue | undefined
@@ -346,6 +346,14 @@ function makeSteps(value: BudgetedValue, limits: OutputBudgetLimits, reason: Out
         stripStep('signature', 'signatures'),
       )
       break
+    case 'config':
+      steps.push(
+        (current, omitted) => trimList(current, (current as AnyRecord).keys, 'keys', omitted, limits, reason, (base, kept) => ({ ...base, keys: kept, truncated: true } as BudgetedValue)),
+        (current, omitted) => trimList(current, (current as AnyRecord).unmatched_references, 'unmatched_references', omitted, limits, reason, (base, kept) => ({ ...base, unmatched_references: kept, unmatched_references_truncated: true } as BudgetedValue)),
+        (current, omitted) => trimList(current, (current as AnyRecord).sources, 'sources', omitted, limits, reason, (base, kept) => ({ ...base, sources: kept, sources_truncated: true } as BudgetedValue)),
+        (current, omitted) => trimList(current, (current as AnyRecord).gaps, 'gaps', omitted, limits, reason, (base, kept) => ({ ...base, gaps: kept, gaps_truncated: true } as BudgetedValue)),
+      )
+      break
     case 'overview':
       steps.push(
         (current, omitted) => trimList(current, (current as AnyRecord).hubs, 'hubs', omitted, limits, reason, (base, kept) => ({ ...base, hubs: kept, hubs_truncated: true } as BudgetedValue)),
@@ -370,6 +378,7 @@ function isBudgeted(value: CodegraphQueryValue): value is BudgetedValue {
     case 'explore':
     case 'context':
     case 'overview':
+    case 'config':
       return true
     default:
       return false

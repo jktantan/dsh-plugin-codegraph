@@ -40,6 +40,7 @@
 import { loadGitignore } from './gitignore.ts'
 import type { GitignoreRule } from './gitignore.ts'
 import { isExcluded } from './walk.ts'
+import { nestedRootPrefixes } from './workspace-ids.ts'
 
 /**
  * One resolved filesystem target — the opaque identity `ctx.fs` hands back and every other fs call
@@ -130,8 +131,10 @@ const SYNC_FAILURE_LIMIT = 3
 
 /** Configuration a watcher needs to run: scope, timing, and the sync it drives. */
 export interface WatchConfig {
-  /** Absolute path of the workspace root to watch. */
+  /** Absolute path of the workspace root to watch (the first root when `roots` is given). */
   readonly root: string
+  /** Optional ordered multi-root list; all roots share the directory/entry caps and one sync callback. */
+  readonly roots?: readonly string[]
   /** Directory/file segment names never watched, mirroring the indexer's own exclusion. */
   readonly exclude: readonly string[]
   /** Also exclude whatever the project root's `.gitignore` names, matching the indexer's own scope. */
@@ -198,7 +201,16 @@ interface EntryStamp {
  */
 export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher {
   const excluded = new Set(config.exclude)
-  let gitignoreRules: readonly GitignoreRule[] = []
+  const rootPaths = (): readonly string[] => config.roots !== undefined && config.roots.length > 0 ? config.roots : [config.root]
+  const multiRoot = (): boolean => rootPaths().length > 1
+  const dirKey = (rootIndex: number, relativePath: string): string => multiRoot() ? `${String(rootIndex)}\u0000${relativePath}` : relativePath
+  const reportedPath = (rootIndex: number, relativePath: string): string => multiRoot() ? `${rootPaths()[rootIndex] ?? ''}/${relativePath}` : relativePath
+  /** Per-root gitignore rules, loaded once per start(). */
+  let rootGitignore: readonly (readonly GitignoreRule[])[] = []
+  /** Per-root relative prefixes owned by a deeper listed root; those subtrees belong to that root's watch. */
+  let rootSkipPrefixes: readonly (readonly string[])[] = []
+  const isNestedRootPath = (rootIndex: number, relativePath: string): boolean =>
+    (rootSkipPrefixes[rootIndex] ?? []).some(prefix => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
   /** Project-relative paths of the directories currently watched. */
   const watchedDirs = new Set<string>()
   /**
@@ -423,11 +435,14 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    *   the change therefore cannot be attributed at all.
    */
   async function listAndWatchChildren(
+    rootIndex: number,
     relativePath: string,
     target: WatchTarget,
     gen: number,
     signal: AbortSignal,
   ): Promise<string[] | undefined> {
+    const key = dirKey(rootIndex, relativePath)
+    const gitignoreRules = rootGitignore[rootIndex] ?? []
     let entries: readonly WatchDirEntry[]
     try {
       entries = await fs.listDir(target, signal)
@@ -436,32 +451,33 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
       // direct entries, so the caller rebuilds rather than assuming nothing changed.
       return undefined
     }
-    const previous = snapshots.get(relativePath)
+    const previous = snapshots.get(key)
     const next = new Map<string, EntryStamp>()
     const changed: string[] = []
     let files = 0
     for (const entry of entries) {
       const childPath = relativePath === '' ? entry.name : `${relativePath}/${entry.name}`
       const isDirectory = entry.type === 'directory'
+      if (isNestedRootPath(rootIndex, childPath)) continue
       // Same predicate, same arguments, that the walk applies to the same entry: `exclude` plus the
       // project's `.gitignore`, so what is watched and what is indexed cannot drift apart.
       if (isExcluded(entry.name, childPath, isDirectory, excluded, gitignoreRules)) continue
       next.set(entry.name, { type: entry.type, version: entry.version, size: entry.size })
-      if (previous !== undefined && !sameEntry(previous.get(entry.name), entry)) changed.push(childPath)
-      if (isDirectory) await watchDirectory(childPath, entry.target, gen, signal)
+      if (previous !== undefined && !sameEntry(previous.get(entry.name), entry)) changed.push(reportedPath(rootIndex, childPath))
+      if (isDirectory) await watchDirectory(rootIndex, childPath, entry.target, gen, signal)
       else if (entry.type === 'file') files += 1
     }
     if (previous !== undefined) {
       for (const name of previous.keys()) {
         if (next.has(name)) continue
-        changed.push(relativePath === '' ? name : `${relativePath}/${name}`)
+        changed.push(reportedPath(rootIndex, relativePath === '' ? name : `${relativePath}/${name}`))
       }
     }
     // The directory's own watch was counted where it was installed; its direct files are counted
     // here, and as a delta against the previous listing — a re-listing must adjust the budget, not
     // add the same files a second time.
-    installedEntries += files - (dirFileCounts.get(relativePath) ?? 0)
-    dirFileCounts.set(relativePath, files)
+    installedEntries += files - (dirFileCounts.get(key) ?? 0)
+    dirFileCounts.set(key, files)
     // A directory or file created after this session started can push the tree past the entry budget
     // the pre-check cleared; refusing it here is why that budget bounds a live watcher and not only
     // the tree as it looked at startup.
@@ -472,7 +488,7 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
     // A teardown mid-listing means this snapshot describes a session that no longer exists; keeping
     // it would let the next session diff against stale state.
     if (!live(gen)) return undefined
-    snapshots.set(relativePath, next)
+    snapshots.set(key, next)
     return changed
   }
 
@@ -488,11 +504,11 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @param gen - the generation this re-listing belongs to.
    * @param signal - cancels the work.
    */
-  async function refreshDirectory(relativePath: string, target: WatchTarget, gen: number, signal: AbortSignal): Promise<void> {
+  async function refreshDirectory(key: string, rootIndex: number, relativePath: string, target: WatchTarget, gen: number, signal: AbortSignal): Promise<void> {
     try {
       for (;;) {
-        dirtyDirs.delete(relativePath)
-        const changed = await listAndWatchChildren(relativePath, target, gen, signal)
+        dirtyDirs.delete(key)
+        const changed = await listAndWatchChildren(rootIndex, relativePath, target, gen, signal)
         if (!live(gen)) return
         if (changed === undefined) {
           // Nothing could be attributed, so the change itself is the only fact available: rebuild.
@@ -504,10 +520,10 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
         // An empty diff schedules nothing on purpose: that is how a change to an excluded entry —
         // the graph directory's own writes included — stops here instead of retriggering the rebuild that
         // wrote it.
-        if (!dirtyDirs.has(relativePath)) return
+        if (!dirtyDirs.has(key)) return
       }
     } finally {
-      refreshing.delete(relativePath)
+      refreshing.delete(key)
     }
   }
 
@@ -520,6 +536,8 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @param error - the backend's error report, when the notification is not a change.
    */
   function onDirectoryEvent(
+    key: string,
+    rootIndex: number,
     relativePath: string,
     target: WatchTarget,
     gen: number,
@@ -531,12 +549,12 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
       return
     }
     if (!live(gen)) return
-    if (refreshing.has(relativePath)) {
-      dirtyDirs.add(relativePath)
+    if (refreshing.has(key)) {
+      dirtyDirs.add(key)
       return
     }
-    refreshing.add(relativePath)
-    void refreshDirectory(relativePath, target, gen, signal)
+    refreshing.add(key)
+    void refreshDirectory(key, rootIndex, relativePath, target, gen, signal)
   }
 
   /**
@@ -549,23 +567,24 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @param gen - the generation this watch belongs to.
    * @param signal - cancels initialization.
    */
-  async function watchDirectory(relativePath: string, target: WatchTarget, gen: number, signal: AbortSignal): Promise<void> {
-    if (!live(gen) || watchedDirs.has(relativePath)) return
+  async function watchDirectory(rootIndex: number, relativePath: string, target: WatchTarget, gen: number, signal: AbortSignal): Promise<void> {
+    const key = dirKey(rootIndex, relativePath)
+    if (!live(gen) || watchedDirs.has(key)) return
     if (watchedDirs.size >= config.maxWatchedDirectories) {
       degrade({ code: 'WATCH_LIMIT_EXCEEDED' })
       return
     }
     // Reserved before the await below, so two notifications for the same new directory cannot
     // initialize two watches on it.
-    watchedDirs.add(relativePath)
+    watchedDirs.add(key)
     let dispose: () => Promise<void>
     try {
-      dispose = await fs.watch(target, (error?: Error) => onDirectoryEvent(relativePath, target, gen, signal, error), signal)
+      dispose = await fs.watch(target, (error?: Error) => onDirectoryEvent(key, rootIndex, relativePath, target, gen, signal, error), signal)
     } catch (error) {
       // A failure that lands after teardown is a canceled initialization, not evidence about the
       // backend — teardown already cleared the reservation, so there is nothing to undo here.
       if (!live(gen)) return
-      watchedDirs.delete(relativePath)
+      watchedDirs.delete(key)
       handleInstallFailure(error)
       return
     }
@@ -579,7 +598,7 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
     // This directory's own OS watch is the `1` half of `1 + direct files`, counted at the moment the
     // watch is actually adopted — a backend whose initialization failed never gets here.
     installedEntries += 1
-    await listAndWatchChildren(relativePath, target, gen, signal)
+    await listAndWatchChildren(rootIndex, relativePath, target, gen, signal)
   }
 
   /**
@@ -605,16 +624,18 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @returns the in-scope directory count and direct-file count, both at most one past their cap.
    */
   async function countInScopeCost(
-    root: WatchTarget,
+    roots: readonly { readonly rootIndex: number; readonly target: WatchTarget }[],
     limits: { readonly maxDirectories: number; readonly maxEntries: number },
     gen: number,
     signal: AbortSignal,
   ): Promise<{ readonly directories: number; readonly files: number }> {
     let directories = 0
     let files = 0
-    const pending: { readonly relativePath: string; readonly target: WatchTarget }[] = [
-      { relativePath: '', target: root },
-    ]
+    const pending: { readonly rootIndex: number; readonly relativePath: string; readonly target: WatchTarget }[] = []
+    for (let index = roots.length - 1; index >= 0; index -= 1) {
+      const root = roots[index]
+      if (root !== undefined) pending.push({ rootIndex: root.rootIndex, relativePath: '', target: root.target })
+    }
     while (pending.length > 0) {
       if (!live(gen)) return { directories, files }
       // `noUncheckedIndexedAccess` cannot see the length check above; `pop()` on a non-empty stack
@@ -637,11 +658,13 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
         if (!live(gen)) return { directories, files }
         continue
       }
+      const gitignoreRules = rootGitignore[current.rootIndex] ?? []
       for (const entry of entries) {
         const childPath = current.relativePath === '' ? entry.name : `${current.relativePath}/${entry.name}`
         const isDirectory = entry.type === 'directory'
+        if (isNestedRootPath(current.rootIndex, childPath)) continue
         if (isExcluded(entry.name, childPath, isDirectory, excluded, gitignoreRules)) continue
-        if (isDirectory) pending.push({ relativePath: childPath, target: entry.target })
+        if (isDirectory) pending.push({ rootIndex: current.rootIndex, relativePath: childPath, target: entry.target })
         else if (entry.type === 'file') files += 1
       }
     }
@@ -655,9 +678,9 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @returns the resolved root target, or undefined when it cannot be resolved (or the session ended
    *   while resolving it).
    */
-  async function resolveRoot(gen: number, signal: AbortSignal): Promise<WatchTarget | undefined> {
+  async function resolveRoot(rootPath: string, gen: number, signal: AbortSignal): Promise<WatchTarget | undefined> {
     try {
-      const target = await fs.resolve(config.root, { signal })
+      const target = await fs.resolve(rootPath, { signal })
       return live(gen) ? target : undefined
     } catch {
       // A root that cannot be resolved is not a watch failure to report: the index that started this
@@ -680,11 +703,19 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
    * @param signal - cancels the work.
    */
   async function startWatching(gen: number, signal: AbortSignal): Promise<void> {
-    gitignoreRules = config.respectGitignore ? await loadGitignore(config.root) : []
+    const paths = rootPaths()
+    rootGitignore = await Promise.all(paths.map(async path => config.respectGitignore ? await loadGitignore(path) : []))
+    rootSkipPrefixes = paths.map(path => nestedRootPrefixes(path, paths.map((other, index) => ({ rootId: String(index), path: other }))))
     if (!live(gen)) return
-    const root = await resolveRoot(gen, signal)
-    if (root === undefined) return
-    const cost = await countInScopeCost(root, {
+    const resolved: { readonly rootIndex: number; readonly target: WatchTarget }[] = []
+    for (let index = 0; index < paths.length; index += 1) {
+      const path = paths[index]
+      if (path === undefined) continue
+      const target = await resolveRoot(path, gen, signal)
+      if (target !== undefined) resolved.push({ rootIndex: index, target })
+    }
+    if (!live(gen) || resolved.length === 0) return
+    const cost = await countInScopeCost(resolved, {
       maxDirectories: config.maxWatchedDirectories,
       maxEntries: config.maxWatchedEntries,
     }, gen, signal)
@@ -697,7 +728,7 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
       degrade({ code: 'WATCH_COST_EXCEEDED' })
       return
     }
-    await watchDirectory('', root, gen, signal)
+    for (const root of resolved) await watchDirectory(root.rootIndex, '', root.target, gen, signal)
     // Only an arm pass that ended undegraded is worth recording as "watching": the counterpart fact is
     // what lets a caller who saw a degradation from an earlier session clear it.
     if (live(gen)) config.onWatching?.()

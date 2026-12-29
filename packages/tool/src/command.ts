@@ -13,9 +13,16 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { CodegraphStatusResult } from '@jktantan/dsh-plugin-codegraph-service'
+import type {
+  CodegraphScope, CodegraphScopeInfo, CodegraphStatusResult,
+} from '@jktantan/dsh-plugin-codegraph-service'
+import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots } from '@jktantan/dsh-plugin-codegraph-service'
+import type { SessionScopeResolution } from '@jktantan/dsh-plugin-codegraph-service'
 import { engineUsageText, engineValue } from './engine-usage.ts'
-import { formatIndexedAt, readIndexFailureFile, readIndexStatus, sessionIdOf, workspaceOf } from './status-hint.ts'
+import {
+  formatIndexedAt, readIndexFailureFileAt, readIndexStatusAt, readSidecarPaths,
+  sessionIdOf, workspaceOf,
+} from './status-hint.ts'
 import { recordCommandRun } from './command-log.ts'
 
 /** Command name, without the leading slash. */
@@ -65,7 +72,11 @@ export interface CommandInvocation {
   /** The receiving agent: its session's id keys the prompt's command memory; its header names the workspace. */
   readonly agent?: {
     readonly id?: unknown
-    readonly session?: { readonly id?: unknown; readonly header?: { readonly cwd?: unknown } }
+    readonly session?: {
+      readonly id?: unknown
+      readonly header?: { readonly cwd?: unknown; readonly origin?: unknown }
+      readonly snapshotEvents?: () => readonly unknown[]
+    }
   }
   /** UI request cancellation, forwarded to every graph call. */
   readonly signal?: AbortSignal
@@ -155,9 +166,80 @@ async function runCommand(ctx: Context, invocation: CommandInvocation): Promise<
  * @param invocation - the accepted command line and its context.
  * @returns the settled result.
  */
-async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Promise<CommandResult> {
+/** A command target derived from the receiving session, never from a separate user flag. */
+interface CommandTarget {
+  readonly scope: CodegraphScope
+}
+
+interface CommandSessionScopeApi {
+  pinnedSessionScope?(sessionId: string): SessionScopeResolution | undefined
+  resolveSessionScope?(session: Record<string, unknown>): SessionScopeResolution
+}
+
+/**
+ * Resolve the invocation's workspace the same way the model-facing tools do: a pinned multi-root
+ * scope wins for this turn, otherwise the session is resolved against the workspace registry.
+ * Anything unbound falls back to the session's cwd single-root v4 graph, preserving its exact path.
+ */
+function resolveCommandTarget(ctx: Context, invocation: CommandInvocation): CommandTarget | undefined {
   const root = workspaceOf(invocation.agent)
-  if (root === undefined) {
+  if (root === undefined) return undefined
+  const sessionId = sessionIdOf(invocation.agent)
+  const session = invocation.agent?.session
+  const getter = (ctx as unknown as { get?: (key: string) => unknown }).get
+  const codegraph = (typeof getter === 'function' ? getter.call(ctx, 'codegraph') : undefined) as CommandSessionScopeApi | undefined
+  const fallback = (): CommandTarget => ({ scope: scopeForRoots([root], resolveWorkspaceStoreDir(process.env)) })
+  if (sessionId === undefined || codegraph === undefined) return fallback()
+  try {
+    let resolution = codegraph.pinnedSessionScope?.(sessionId)
+    if (resolution === undefined && typeof codegraph.resolveSessionScope === 'function' && typeof session?.snapshotEvents === 'function') {
+      const input: Record<string, unknown> = { id: sessionId, cwd: root, session }
+      const origin = session?.header?.origin
+      if (origin === 'subagent' || origin === 'side' || origin === 'rewind') input['origin'] = origin
+      resolution = codegraph.resolveSessionScope(input)
+    }
+    if (resolution !== undefined && resolution.reason !== 'too-large') return { scope: resolution.scope }
+    if (resolution?.reason === 'too-large') return undefined
+  } catch {
+    // A scope lookup is advisory for a human command; fall back to the unambiguous cwd scope.
+  }
+  return fallback()
+}
+
+/**
+ * Render the multi-root identity line and one coverage entry per root. Shared by status, index and
+ * files so a person always sees which graph and roots an answer describes.
+ */
+function workspaceLines(scope: CodegraphScope, info?: CodegraphScopeInfo): string[] {
+  const roots: readonly {
+    rootId: string
+    label: string
+    path: string
+    coverage: 'indexed' | 'unindexed' | 'unavailable'
+    filesIndexed?: number
+    unavailableReason?: string
+  }[] = info?.roots ?? scope.roots.map(path => {
+    const id = rootId(path)
+    const labels = rootLabels([{ rootId: id, path }])
+    return { rootId: id, label: labels.get(id) ?? path, path, coverage: 'unindexed' as const }
+  })
+  const lines = [`工作区图谱 ${scope.graphId}（${roots.length} 个根${info?.partial === true ? '，部分覆盖' : ''}）：`]
+  for (const entry of roots) {
+    const files = entry.coverage === 'indexed' && typeof entry.filesIndexed === 'number'
+      ? `，${entry.filesIndexed} 文件`
+      : ''
+    const reason = entry.unavailableReason === undefined ? '' : `（${entry.unavailableReason}）`
+    lines.push(`  - [${entry.label}] ${entry.path} <${entry.rootId}> [${entry.coverage}${files}]${reason}`)
+  }
+  if (info?.partial === true) {
+    lines.push('注意：部分根未被索引或不可用；以上数字与遍历结果只是可用根的下界。')
+  }
+  return lines
+}
+
+async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Promise<CommandResult> {
+  const target = resolveCommandTarget(ctx, invocation)
+  if (target === undefined) {
     return { kind: 'error', text: '这个命令需要会话工作区：请在一个绑定了工作区的会话里运行' }
   }
   const trimmed = invocation.rawInput.trim()
@@ -167,11 +249,11 @@ async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Pro
   try {
     switch (subcommand) {
       case 'status':
-        return await statusCommand(ctx, root, invocation.signal)
+        return await statusCommand(ctx, target, invocation.signal)
       case 'index':
-        return await indexCommand(ctx, root, invocation.signal)
+        return await indexCommand(ctx, target, invocation.signal)
       case 'files':
-        return await filesCommand(ctx, root, rest.join(' '), invocation.signal)
+        return await filesCommand(ctx, target, rest.join(' '), invocation.signal)
       default:
         return { kind: 'error', text: `未知的子命令 "${subcommand}"。${COMMAND_USAGE}` }
     }
@@ -192,18 +274,40 @@ async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Pro
  * @param signal - stops the check and the query.
  * @returns one status line, or how to build the missing index.
  */
-async function statusCommand(ctx: Context, root: string, signal?: AbortSignal): Promise<CommandResult> {
-  const failure = readIndexFailureFile(root)
+async function statusCommand(ctx: Context, target: CommandTarget, signal?: AbortSignal): Promise<CommandResult> {
+  return workspaceStatusCommand(ctx, target.scope, signal)
+}
+
+/** The /codegraph status answer for a session's unified graph scope. */
+async function workspaceStatusCommand(ctx: Context, scope: CodegraphScope, signal?: AbortSignal): Promise<CommandResult> {
+  const paths = readSidecarPaths(scope)
+  const failure = readIndexFailureFileAt(paths)
   const lastFailure = failure === undefined
     ? ''
     : `\n上次索引尝试（${failure.source}）失败：${failure.message}。可以跑 /${COMMAND_NAME} index 重试。`
-  if (!(await ctx.codegraph.available(root, signal))) {
-    return { kind: 'success', text: `这个工作区还没有索引：${root}。先跑 /${COMMAND_NAME} index${lastFailure}` }
+  let result: Awaited<ReturnType<typeof ctx.codegraph.query>>
+  try {
+    result = await ctx.codegraph.query({ operation: 'status', scope }, signal)
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined
+    if (code !== 'CODEGRAPH_UNAVAILABLE') return { kind: 'error', text: String(error) }
+    const lines = workspaceLines(scope)
+    return { kind: 'success', text: `${lines.join('\n')}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}\n（${String(error)}）` }
   }
-  const result = await ctx.codegraph.query({ operation: 'status', projectRoot: root }, signal)
-  const engine = readIndexStatus(root)?.engine
+  const status = result as unknown as CodegraphStatusResult & { readonly indexed?: boolean; readonly scope?: unknown }
+  const rawScope = status.scope
+  const info = typeof rawScope === 'object' && rawScope !== null && (rawScope as { kind?: unknown }).kind === 'graph'
+    ? rawScope as CodegraphScopeInfo
+    : undefined
+  const header = workspaceLines(scope, info).join('\n')
+  if (status.indexed === false) {
+    return { kind: 'success', text: `${header}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}` }
+  }
+  const engine = readIndexStatusAt(paths)?.engine
   const engineLine = engine === undefined ? '' : `\n${engineUsageText(engineValue(engine), 'zh')}`
-  return { kind: 'success', text: `${statusLine(result)}${engineLine}${lastFailure}` }
+  return { kind: 'success', text: `${header}\n${statusLine(status)}${engineLine}${lastFailure}` }
 }
 
 /**
@@ -222,41 +326,73 @@ function statusLine(result: CodegraphStatusResult): string {
  * Unlike the model-facing tool this never moves to a background job: a human ran a command and is
  * waiting for its answer, and the command plane has no `job_output` equivalent to read later.
  * @param ctx - the plugin context carrying `codegraph`.
- * @param root - the session workspace root.
+ * @param target - the resolved single root or multi-root workspace scope.
  * @param signal - stops the run.
  * @returns the completed run's summary line.
  */
-async function indexCommand(ctx: Context, root: string, signal?: AbortSignal): Promise<CommandResult> {
-  const report = await ctx.codegraph.index(root, signal)
+async function indexCommand(ctx: Context, target: CommandTarget, signal?: AbortSignal): Promise<CommandResult> {
+  const scope = target.scope
+  const report = await ctx.codegraph.index(scope, signal)
+  let info: CodegraphScopeInfo | undefined
+  try {
+    const status = await ctx.codegraph.query({ operation: 'status', scope }, signal)
+    const rawScope = (status as unknown as { scope?: unknown }).scope
+    if (typeof rawScope === 'object' && rawScope !== null && (rawScope as { kind?: unknown }).kind === 'graph') {
+      info = rawScope as CodegraphScopeInfo
+    }
+  } catch {
+    // The build already succeeded; the identity header without coverage details is still accurate.
+  }
+  const header = workspaceLines(scope, info).join('\n')
   const engine = report.engine === undefined ? '' : `\n${engineUsageText(engineValue(report.engine), 'zh')}`
-  return { kind: 'success', text: `已重建：${report.filesIndexed} 文件 / ${report.nodeCount} 符号${engine}` }
+  const partial = info?.partial === true ? '（部分根可用）' : ''
+  return { kind: 'success', text: `${header}\n已重建 ${scope.graphId}：${report.filesIndexed} 文件 / ${report.nodeCount} 符号${partial}${engine}` }
 }
 
 /**
  * List indexed files matching a pattern, capped at one screenful.
  * @param ctx - the plugin context carrying `codegraph`.
- * @param root - the session workspace root.
+ * @param target - the resolved single root or multi-root workspace scope.
  * @param pattern - the caller's pattern; may be a substring or glob, as the store defines it.
  * @param signal - stops the query.
  * @returns the matching files, or why the request is unusable.
  */
 async function filesCommand(
   ctx: Context,
-  root: string,
+  target: CommandTarget,
   pattern: string,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   if (pattern === '') return { kind: 'error', text: `files 需要一个 pattern。${COMMAND_USAGE}` }
-  const result = await ctx.codegraph.query(
-    { operation: 'files', projectRoot: root, pattern, limit: MAX_COMMAND_FILES },
-    signal,
-  )
-  if (result.files.length === 0) {
-    return { kind: 'success', text: `没有匹配 ${pattern} 的已索引文件` }
+  const scope = target.scope
+  const ids = scope.roots.map(path => rootId(path))
+  const labels = rootLabels(scope.roots.map((path, index) => ({ rootId: ids[index]!, path })))
+  const found: { label: string; path: string; language: string; nodeCount: number }[] = []
+  let total = 0
+  let info: CodegraphScopeInfo | undefined
+  for (const [index, path] of scope.roots.entries()) {
+    const id = ids[index]!
+    const result = await ctx.codegraph.query(
+      { operation: 'files', scope, root: id, pattern, limit: MAX_COMMAND_FILES },
+      signal,
+    )
+    const rawScope = (result as unknown as { scope?: unknown }).scope
+    if (info === undefined && typeof rawScope === 'object' && rawScope !== null && (rawScope as { kind?: unknown }).kind === 'graph') {
+      info = rawScope as CodegraphScopeInfo
+    }
+    total += result.total
+    for (const file of result.files) {
+      found.push({ label: labels.get(id) ?? path, path: file.path, language: file.language, nodeCount: file.nodeCount })
+    }
   }
-  const lines = result.files.map(file => `${file.path}  ${file.language}  ${file.nodeCount} 声明`)
+  const lines = workspaceLines(scope, info)
+  if (found.length === 0) {
+    return { kind: 'success', text: `${lines.join('\n')}\n没有匹配 ${pattern} 的已索引文件` }
+  }
+  found.sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path))
+  const shown = found.slice(0, MAX_COMMAND_FILES)
   return {
     kind: 'success',
-    text: `匹配 ${pattern} 的已索引文件（显示 ${result.files.length} / ${result.total}）：\n${lines.join('\n')}`,
+    text: `${lines.join('\n')}\n匹配 ${pattern} 的已索引文件（显示 ${shown.length} / ${total}）：\n${shown.map(file => `[${file.label}] ${file.path}  ${file.language}  ${file.nodeCount} 声明`).join('\n')}`,
   }
 }

@@ -106,7 +106,7 @@ export interface ScoredNode {
 
 /** A stable identity for one declaration across separate searches. */
 function nodeKey(node: CodegraphNode): string {
-  return `${node.filePath}:${node.startLine}:${node.qualifiedName}`
+  return `${node.rootId ?? ''}:${node.filePath}:${node.startLine}:${node.qualifiedName}`
 }
 
 /**
@@ -142,6 +142,10 @@ export function mergeByHits(batches: readonly (readonly CodegraphNode[])[], limi
 export interface FileGroup {
   /** The file, relative to the project root. */
   readonly path: string
+  /** Root provenance for a workspace graph item. */
+  readonly rootId?: string
+  /** Display label of that root. */
+  readonly rootLabel?: string
   /** The matched declarations in that file. */
   readonly nodes: CodegraphNode[]
   /** One-based first line spanned by {@link nodes}. */
@@ -161,12 +165,15 @@ export interface FileGroup {
  * @returns the groups, best-ranked file first.
  */
 export function groupByFile(nodes: readonly CodegraphNode[], maxFiles: number): FileGroup[] {
-  const groups = new Map<string, { path: string; nodes: CodegraphNode[]; startLine: number; endLine: number }>()
+  const groups = new Map<string, { path: string; rootId?: string; rootLabel?: string; nodes: CodegraphNode[]; startLine: number; endLine: number }>()
   for (const node of nodes) {
-    const existing = groups.get(node.filePath)
+    const key = `${node.rootId ?? ''}\u0000${node.filePath}`
+    const existing = groups.get(key)
     if (existing === undefined) {
-      groups.set(node.filePath, {
+      groups.set(key, {
         path: node.filePath,
+        ...node.rootId === undefined ? {} : { rootId: node.rootId },
+        ...node.rootLabel === undefined ? {} : { rootLabel: node.rootLabel },
         nodes: [node],
         startLine: node.startLine,
         endLine: node.endLine,

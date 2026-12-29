@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { formatIndexedAt, indexStatusHint, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from '../src/status-hint.ts'
+import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 
 const roots: string[] = []
 
@@ -18,6 +19,27 @@ async function workspace(files: Record<string, string> = {}): Promise<string> {
     await writeFile(join(root, path), text)
   }
   return root
+}
+
+/** The unified graph store directory and root label the prompt hint reads for one workspace. */
+function graphTarget(root: string): { directory: string; label: string } {
+  const scope = scopeForRoots([root], resolveWorkspaceStoreDir(process.env))
+  const ids = scope.roots.map(path => rootId(path))
+  const labels = rootLabels(scope.roots.map((path, index) => ({ rootId: ids[index]!, path })))
+  return {
+    directory: workspaceGraphPaths(scope.storeDir, scope.graphId).directory,
+    label: labels.get(ids[0]!) ?? scope.roots[0]!,
+  }
+}
+
+/** Write sidecars into the unified workspace graph store the prompt hint reads. */
+async function writeGraphFiles(root: string, files: Record<string, string>): Promise<void> {
+  const { directory } = graphTarget(root)
+  for (const [path, text] of Object.entries(files)) {
+    const target = join(directory, path)
+    await mkdir(join(target, '..'), { recursive: true })
+    await writeFile(target, text)
+  }
 }
 
 const STATUS = {
@@ -128,47 +150,50 @@ describe('indexStatusHint', () => {
   })
 
   it('reports only stable availability from the summary', async () => {
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace()
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(STATUS) })
     expect(indexStatusHint(root)).toBe(
-      `A code graph is available for ${root}. Call codegraph status for counts, freshness and engine details.`,
+      `A code graph for ${graphTarget(root).label} is available. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
   it('keeps the prompt text unchanged when only counts, age or engine usage change', async () => {
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify(STATUS) })
+    const root = await workspace()
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(STATUS) })
     const before = indexStatusHint(root)
-    await writeFile(
-      join(root, '.codegraph/status.json'),
-      JSON.stringify({ ...STATUS, indexedAt: STATUS.indexedAt + 60_000, nodeCount: 9, edgeCount: 10, filesMinified: 0, engine: ENGINE }),
-    )
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify({ ...STATUS, indexedAt: STATUS.indexedAt + 60_000, nodeCount: 9, edgeCount: 10, filesMinified: 0, engine: ENGINE }),
+    })
     expect(indexStatusHint(root)).toBe(before)
     expect(before).not.toContain(String(STATUS.nodeCount))
     expect(before).not.toContain('Extraction engine')
   })
 
   it('uses the same availability sentence for an index without a summary', async () => {
-    const withGraph = await workspace({ '.codegraph/codegraph.db': '' })
+    const withGraph = await workspace()
+    await writeGraphFiles(withGraph, { 'codegraph.db': '' })
     expect(indexStatusHint(withGraph)).toBe(
-      `A code graph is available for ${withGraph}. Call codegraph status for counts, freshness and engine details.`,
+      `A code graph for ${graphTarget(withGraph).label} is available. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
   it('says so plainly when nothing has been indexed', async () => {
     const empty = await workspace()
     expect(indexStatusHint(empty)).toBe(
-      `No code graph exists for ${empty} yet. Call codegraph_index once to build one; queries fail until then.`,
+      `No code graph exists for ${graphTarget(empty).label} yet. Call codegraph_index once to build one; queries fail until then.`,
     )
   })
 
   it('appends a watcher degradation to the availability line instead of replacing it', async () => {
     // "The graph exists" and "nothing refreshes it" are both facts about this workspace; a prompt
     // line that dropped either half would mislead about the graph or about the editing loop.
-    const root = await workspace({
-      '.codegraph/status.json': JSON.stringify({ ...STATUS, filesMinified: 0 }),
-      '.codegraph/watch-state.json': JSON.stringify(WATCH),
+    const root = await workspace()
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify({ ...STATUS, filesMinified: 0 }),
+      'watch-state.json': JSON.stringify(WATCH),
     })
     const hint = indexStatusHint(root)
-    expect(hint).toContain(`A code graph is available for ${root}.`)
+    expect(hint).toContain(`A code graph for ${graphTarget(root).label} is available.`)
     expect(hint).toContain('Live rebuilding is NOT running')
     expect(hint).toContain('WATCH_COST_EXCEEDED')
   })

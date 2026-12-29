@@ -15,13 +15,21 @@
 
 import type { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from './brand.ts'
 import type { IndexEngineUsage } from './status.ts'
+import type { CodegraphScope } from './workspace.ts'
+import type { WorkspaceGcResult } from './workspace-store.ts'
+import type {
+  PinnedWorkspaceGraph,
+  SessionScopeEvent,
+  SessionScopeInput,
+  SessionScopeResolution,
+} from './session-scope.ts'
 
 /**
  * One symbol in the graph: a declaration site with its position, modifiers, and documentation. Every
  * field except the optional ones is present for every node the store returns; a store normalizes a
  * missing durable value to the empty array or `false` rather than surfacing null.
  */
-export interface CodegraphNode {
+export interface CodegraphNode extends CodegraphRootInfo {
   /** Opaque store-assigned identity; pass it back verbatim to follow an edge. */
   readonly id: CodegraphNodeId
   /** Declaration category, e.g. `function`, `class`, `interface`. See `NODE_KINDS`. */
@@ -110,7 +118,7 @@ export interface CodegraphRelation {
 }
 
 /** One indexed file and the extraction outcome recorded for it. */
-export interface CodegraphFile {
+export interface CodegraphFile extends CodegraphRootInfo {
   /** File path relative to the project root. */
   readonly path: string
   /** Detected source language. See `LANGUAGES`. */
@@ -138,7 +146,7 @@ export type CodegraphFileIssueReason =
   | 'parse_error'
 
 /** One path the last indexing run skipped, excluded, or parsed with errors. */
-export interface CodegraphFileIssue {
+export interface CodegraphFileIssue extends CodegraphRootInfo {
   /** Project-relative file path; directory exclusions end with `/`. */
   readonly path: string
   readonly reason: CodegraphFileIssueReason
@@ -166,6 +174,9 @@ export interface CodegraphTraceHop {
 export interface CodegraphImpactSite {
   /** Project-relative file of the edge's source declaration — the dependent that was reached. */
   readonly file: string
+  /** Workspace root provenance of {@link file} in a schema-v5 graph. */
+  readonly rootId?: string
+  readonly rootLabel?: string
   /** One-based line of the relationship's site, when the indexer recorded one. */
   readonly line?: number
   /** Zero-based column of the relationship's site, when the indexer recorded one. */
@@ -196,14 +207,21 @@ export type CodegraphOperation =
   | 'review'
   | 'explain'
   | 'mapping'
+  | 'config'
 
 /**
  * Fields every request carries. `projectRoot` selects which indexed project the query runs against
  * and is always caller-supplied: a store never falls back to a process working directory.
  */
 export interface CodegraphRequestBase {
-  /** Absolute path of the indexed project root to query. */
-  readonly projectRoot: string
+  /** Absolute path of a one-root target (compatibility alias for roots: [projectRoot]). */
+  readonly projectRoot?: string
+  /** Root set of the graph target; normalized by the service into a scope. Mutually exclusive with projectRoot. */
+  readonly roots?: readonly string[]
+  /** Optional rootId or unique root label filter/locator inside a workspace graph. */
+  readonly root?: string
+  /** Normalized scope attached by the service (providers rely on it). */
+  readonly scope?: CodegraphScope
 }
 
 /**
@@ -336,6 +354,8 @@ export interface CodegraphChangedRequest extends CodegraphRequestBase {
   readonly operation: 'changed'
   /** Explicit changed paths; when omitted the store derives them (git diff or stale indexed files). */
   readonly files?: readonly string[]
+  /** Per-root changed paths in a schema-v5 workspace graph; mutually exclusive with {@link files}. */
+  readonly workspaceFiles?: readonly CodegraphWorkspaceChangedFile[]
   /** How the changed paths were obtained, echoed by the result. */
   readonly source?: 'git' | 'files'
   /** Optional path filter for the affected declarations. */
@@ -356,6 +376,13 @@ export interface CodegraphReviewFile {
   readonly spans: readonly CodegraphReviewSpan[]
 }
 
+/** One workspace-root-scoped changed file in a schema-v5 changed request. */
+export interface CodegraphWorkspaceChangedFile {
+  readonly rootId: string
+  readonly path: string
+  readonly spans?: readonly CodegraphReviewSpan[]
+}
+
 /**
  * Review context for changed hunks: only declarations intersecting the supplied new-side spans,
  * their direct production callers, reachable indexed tests and a compact risk summary. The diff
@@ -363,8 +390,10 @@ export interface CodegraphReviewFile {
  */
 export interface CodegraphReviewRequest extends CodegraphRequestBase {
   readonly operation: 'review'
-  /** Changed files with their hunk-derived new-side spans; files with no spans match no symbols. */
-  readonly files: readonly CodegraphReviewFile[]
+  /** Changed files with their hunk-derived new-side spans; files with no spans match no symbols. Required for single-root requests. */
+  readonly files?: readonly CodegraphReviewFile[]
+  /** Per-root changed files with spans in a schema-v5 workspace graph. */
+  readonly workspaceFiles?: readonly (CodegraphReviewFile & { readonly rootId: string })[]
   /** Optional path filter for files and affected declarations. */
   readonly path?: string
   readonly depth: number
@@ -416,6 +445,20 @@ export interface CodegraphMappingRequest extends CodegraphRequestBase {
 }
 
 /**
+ * Read-only Spring configuration facts: YAML key definitions, trusted Java binding sites,
+ * unmatched references and extraction gaps. No configuration values are stored or returned.
+ */
+export interface CodegraphConfigRequest extends CodegraphRequestBase {
+  readonly operation: 'config'
+  /** Exact key, or a complete segment/index prefix when it ends at a segment boundary. */
+  readonly key?: string
+  /** Restrict to project-relative file or directory; keys retain all their definitions. */
+  readonly path?: string
+  /** Largest number of rows returned independently by each top-level list. */
+  readonly limit: number
+}
+
+/**
  * Read-only architecture overview aggregated from the resolved graph. Module figures are directory
  * groupings, not architectural boundaries; every dependency count is a count of resolved edges and
  * a missing edge is never evidence that no dependency exists.
@@ -452,9 +495,10 @@ export type CodegraphRequest =
   | CodegraphReviewRequest
   | CodegraphExplainRequest
   | CodegraphMappingRequest
+  | CodegraphConfigRequest
 
 /** Matching declarations, ordered by the store's relevance ranking. */
-export interface CodegraphSearchResult {
+export interface CodegraphSearchResult extends CodegraphScopedResult {
   readonly kind: 'search'
   /** Matching nodes, most relevant first. */
   readonly nodes: readonly CodegraphNode[]
@@ -470,7 +514,7 @@ export interface CodegraphSearchResult {
  * ordinary answer rather than a failure, and `ambiguous`/`candidates` tell the two apart. A store
  * never breaks a tie by file path: that would send the caller to edit an arbitrary file.
  */
-export interface CodegraphNodeResult {
+export interface CodegraphNodeResult extends CodegraphScopedResult {
   readonly kind: 'node'
   /** The resolved declaration, or `null` when the name matches nothing or is ambiguous. */
   readonly node: CodegraphNode | null
@@ -487,7 +531,7 @@ export interface CodegraphNodeResult {
 }
 
 /** Callers or callees of one symbol, discriminated by which direction was queried. */
-export interface CodegraphRelationsResult {
+export interface CodegraphRelationsResult extends CodegraphScopedResult {
   readonly kind: 'callers' | 'callees'
   /** The symbol the relations were resolved against, or `null` when nothing matched or the name is ambiguous. */
   readonly subject: CodegraphNode | null
@@ -564,7 +608,7 @@ export interface CodegraphRisk {
 }
 
 /** Everything a change to one symbol can reach, ordered by increasing hop distance. */
-export interface CodegraphImpactResult {
+export interface CodegraphImpactResult extends CodegraphScopedResult {
   readonly kind: 'impact'
   /** The symbol the walk started from, or `null` when nothing matched or the name is ambiguous. */
   readonly subject: CodegraphNode | null
@@ -587,7 +631,7 @@ export interface CodegraphImpactResult {
 }
 
 /** One changed file mapped to indexed declarations. */
-export interface CodegraphChangedFile {
+export interface CodegraphChangedFile extends CodegraphRootInfo {
   readonly path: string
   /** Whether the file exists in this index; false distinguishes new/untracked/excluded paths. */
   readonly indexed: boolean
@@ -596,7 +640,7 @@ export interface CodegraphChangedFile {
 }
 
 /** Impact of the current workspace changes, grouped by test and production entries. */
-export interface CodegraphChangedResult {
+export interface CodegraphChangedResult extends CodegraphScopedResult {
   readonly kind: 'changed'
   readonly source: 'git' | 'files' | 'staleness'
   /** Changed files in the order supplied or discovered. */
@@ -615,7 +659,7 @@ export interface CodegraphChangedResult {
 }
 
 /** One changed file with only the declarations that intersect its changed hunks. */
-export interface CodegraphReviewFileResult {
+export interface CodegraphReviewFileResult extends CodegraphRootInfo {
   readonly path: string
   readonly indexed: boolean
   readonly isTest?: boolean
@@ -625,7 +669,7 @@ export interface CodegraphReviewFileResult {
 }
 
 /** Diff-aware review facts. `entries` are direct production callers; `tests` are reachable tests. */
-export interface CodegraphReviewResult {
+export interface CodegraphReviewResult extends CodegraphScopedResult {
   readonly kind: 'review'
   readonly files: readonly CodegraphReviewFileResult[]
   /** Direct production callers (distance 1), capped by the request limit. */
@@ -643,7 +687,7 @@ export interface CodegraphReviewResult {
 }
 
 /** Tests that depend on one declaration, walking the same incoming edges as `impact`. */
-export interface CodegraphTestsResult {
+export interface CodegraphTestsResult extends CodegraphScopedResult {
   readonly kind: 'tests'
   readonly subject: CodegraphNode | null
   readonly tests: readonly CodegraphImpactEntry[]
@@ -661,7 +705,7 @@ export interface CodegraphTestsResult {
  * and `testCallers`/`testCallees` are `null` (unknown), never an empty list that claims there are none.
  * `tests` is likewise `null` when the graph lacks test metadata. No source bytes are read here.
  */
-export interface CodegraphExplainResult {
+export interface CodegraphExplainResult extends CodegraphScopedResult {
   readonly kind: 'explain'
   readonly subject: CodegraphNode | null
   readonly ambiguous: boolean
@@ -697,6 +741,9 @@ export interface CodegraphColumnFieldMapping {
   readonly line: number
   /** How the mapping was derived: annotation, convention, or resultMap. */
   readonly source: string
+  /** Workspace root provenance in a schema-v5 graph. */
+  readonly rootId?: string
+  readonly rootLabel?: string
 }
 
 /** One SQL column and every mapped entity field. */
@@ -717,6 +764,9 @@ export interface CodegraphTableEntityMapping {
   readonly line: number
   /** How the mapping was derived: annotation or convention. */
   readonly source: string
+  /** Workspace root provenance in a schema-v5 graph. */
+  readonly rootId?: string
+  readonly rootLabel?: string
 }
 
 /** One SQL table with its mapped entities and columns. */
@@ -746,10 +796,113 @@ export interface CodegraphMappingGap {
   /** Related source symbol (method, entity, fragment), when known. */
   readonly symbol?: string
   readonly detail: string
+  /** Workspace root provenance when the gap belongs to one root (v5 graphs only). */
+  readonly rootId?: string
+  readonly rootLabel?: string
+}
+
+/** The ten allowed extraction-gap kinds for the Spring configuration bridge. */
+export type CodegraphConfigGapKind =
+  | 'config_start_file_skipped'
+  | 'config_import_unsupported'
+  | 'config_import_outside_workspace'
+  | 'config_import_missing'
+  | 'config_import_excluded'
+  | 'config_limit_exceeded'
+  | 'yaml_parse_error'
+  | 'yaml_unsupported_construct'
+  | 'config_binding_unsupported'
+  | 'config_placeholder_unsupported'
+
+/** Where a Spring configuration source entered discovery. */
+export interface CodegraphConfigSourceOrigin {
+  readonly kind: 'start' | 'import' | 'location' | 'additional-location'
+  readonly declaredBy?: {
+    readonly filePath: string
+    readonly line: number
+    readonly column: number
+  }
+}
+
+/** One YAML source read or attempted by configuration discovery. */
+export interface CodegraphConfigSource extends CodegraphRootInfo {
+  readonly path: string
+  readonly origins: readonly CodegraphConfigSourceOrigin[]
+  readonly status: 'indexed' | 'partial' | 'failed'
+}
+
+/** One YAML key definition position; never carries the configured value. */
+export interface CodegraphConfigDefinition extends CodegraphRootInfo {
+  readonly filePath: string
+  readonly line: number
+  readonly column: number
+  readonly document: number
+  readonly fileProfile?: string
+  readonly onProfile?: readonly string[]
+}
+
+/** One resolved Java binding site for a configuration key. */
+export interface CodegraphConfigBinding extends CodegraphRootInfo {
+  readonly source: CodegraphNode
+  readonly filePath: string
+  readonly line: number
+  readonly column: number
+  readonly bindingKind: 'value' | 'configuration-properties'
+  readonly match: 'exact' | 'prefix'
+  readonly lookup: string
+}
+
+/** One configuration key with every definition and matched Java binding. */
+export interface CodegraphConfigKey extends CodegraphRootInfo {
+  readonly key: string
+  readonly node: CodegraphNode
+  readonly definitions: readonly CodegraphConfigDefinition[]
+  readonly bindings: readonly CodegraphConfigBinding[]
+}
+
+/** A valid Java binding whose lookup matched no configuration key. */
+export interface CodegraphUnmatchedConfigReference extends CodegraphRootInfo {
+  readonly source: CodegraphNode
+  readonly filePath: string
+  readonly line: number
+  readonly column: number
+  readonly bindingKind: 'value' | 'configuration-properties'
+  readonly lookup: string
+}
+
+/** One recorded Spring configuration extraction gap. */
+export interface CodegraphConfigGap extends CodegraphRootInfo {
+  readonly kind: CodegraphConfigGapKind
+  readonly filePath?: string
+  readonly line?: number
+  readonly column?: number
+  readonly detail: string
+}
+
+/** The Spring configuration report, with four independently bounded top-level lists. */
+export interface CodegraphConfigResult extends CodegraphScopedResult {
+  readonly kind: 'config'
+  readonly available: boolean
+  readonly reason?: 'config-not-indexed'
+  readonly coverage?: 'complete' | 'partial'
+  readonly key?: string
+  readonly path?: string
+  readonly sources: readonly CodegraphConfigSource[]
+  readonly totalSources: number
+  readonly sourcesTruncated: boolean
+  readonly keys: readonly CodegraphConfigKey[]
+  readonly totalKeys: number
+  readonly truncated: boolean
+  readonly unmatchedReferences: readonly CodegraphUnmatchedConfigReference[]
+  readonly totalUnmatchedReferences: number
+  readonly unmatchedReferencesTruncated: boolean
+  readonly gaps: readonly CodegraphConfigGap[]
+  readonly totalGaps: number
+  readonly gapsTruncated: boolean
 }
 
 /** The mapping report; read-only and bounded in table count. */
-export interface CodegraphMappingResult {
+export interface CodegraphMappingResult extends CodegraphScopedResult {
   readonly kind: 'mapping'
   /** Normalized symbol filter, or omitted when reporting every table. */
   readonly symbol?: string
@@ -766,7 +919,7 @@ export interface CodegraphMappingResult {
 }
 
 /** Directed paths between two symbols; an empty `paths` means no static path was found. */
-export interface CodegraphTraceResult {
+export interface CodegraphTraceResult extends CodegraphScopedResult {
   readonly kind: 'trace'
   /** The origin declaration, or `null` when nothing matched or the origin name is ambiguous. */
   readonly from: CodegraphNode | null
@@ -783,7 +936,7 @@ export interface CodegraphTraceResult {
 }
 
 /** Every declaration in one file, in source order. */
-export interface CodegraphOutlineResult {
+export interface CodegraphOutlineResult extends CodegraphScopedResult, CodegraphRootInfo {
   readonly kind: 'outline'
   /** Normalized project-relative path that was outlined. */
   readonly file: string
@@ -800,7 +953,7 @@ export interface CodegraphOutlineResult {
  * the position or when several equally tight declarations tie for innermost; `ambiguous` and
  * `candidates` tell the two apart.
  */
-export interface CodegraphSymbolAtResult {
+export interface CodegraphSymbolAtResult extends CodegraphScopedResult {
   readonly kind: 'symbol_at'
   /** The innermost declaration containing the position, or `null` when none or ambiguous. */
   readonly symbol: CodegraphNode | null
@@ -811,7 +964,7 @@ export interface CodegraphSymbolAtResult {
 }
 
 /** One call site the indexer recorded as unresolved. */
-export interface CodegraphUnresolvedSite {
+export interface CodegraphUnresolvedSite extends CodegraphRootInfo {
   /** Project-relative file containing the unresolved call. */
   readonly file: string
   /** Name the indexer tried and failed to resolve. */
@@ -836,7 +989,7 @@ export interface CodegraphUnresolvedSite {
  * the read side of the indexer's "favor a missing edge over a wrong one" rule: an empty relation
  * answer is not proof no call exists when sites remain unresolved.
  */
-export interface CodegraphUnresolvedResult {
+export interface CodegraphUnresolvedResult extends CodegraphScopedResult {
   readonly kind: 'unresolved'
   /** Sites matching the filter, likely-internal gaps first. */
   readonly sites: readonly CodegraphUnresolvedSite[]
@@ -849,7 +1002,7 @@ export interface CodegraphUnresolvedResult {
 }
 
 /** Indexed files matching the request's filters. */
-export interface CodegraphFilesResult {
+export interface CodegraphFilesResult extends CodegraphScopedResult {
   readonly kind: 'files'
   /** Matching files, ordered by path. */
   readonly files: readonly CodegraphFile[]
@@ -866,8 +1019,10 @@ export interface CodegraphFilesResult {
 }
 
 /** Index size, language coverage, and the format version the store read. */
-export interface CodegraphStatusResult {
+export interface CodegraphStatusResult extends CodegraphScopedResult {
   readonly kind: 'status'
+  /** False only when a workspace graph has not been built yet; classic v4 status always answers with an index. */
+  readonly indexed?: boolean
   /** Absolute path of the indexed project root. */
   readonly projectRoot: string
   /** Number of indexed files. */
@@ -906,6 +1061,9 @@ export interface CodegraphStatusResult {
 export interface CodegraphOverviewModule {
   /** Directory grouping derived from file paths (for example `packages/tool`); `.` is the repository root. */
   readonly module: string
+  /** Workspace root provenance for a schema-v5 module; omitted for single-root graphs. */
+  readonly rootId?: string
+  readonly rootLabel?: string
   /** Indexed files in the module within the chosen scope. */
   readonly files: number
   /** Indexed non-file declarations in the module within the chosen scope. */
@@ -951,6 +1109,9 @@ export interface CodegraphOverviewHub {
   readonly incomingCalls: number
   /** Resolved non-contains edges from this symbol whose target is in scope. */
   readonly outgoing: number
+  /** Workspace root provenance for a schema-v5 hub; omitted for single-root graphs and global SQL nodes. */
+  readonly rootId?: string
+  readonly rootLabel?: string
 }
 
 /** Test presence clues from the graph's own test metadata, never a coverage measurement. */
@@ -977,6 +1138,12 @@ export interface CodegraphOverviewResult {
   readonly testMetadata: boolean
   /** `production` when test code was excluded; `all` when it was included or cannot be distinguished. */
   readonly scope: 'production' | 'all'
+  /** Graph scope; named separately because `scope` is the production/test filter. */
+  readonly workspaceScope?: CodegraphScopeInfo
+  /** The single root a workspace overview was restricted to; omitted when all roots are included. */
+  readonly root?: { readonly rootId: string; readonly rootLabel: string }
+  /** Edges touching the selected root but crossing into another root or a global node, excluded from its internal counts. */
+  readonly crossRootEdgesExcluded?: number
   /** Total indexed files before any scope filter. */
   readonly graphFiles: number
   /** Total indexed nodes before any scope filter. */
@@ -1032,10 +1199,12 @@ export type CodegraphResult =
   | CodegraphReviewResult
   | CodegraphExplainResult
   | CodegraphMappingResult
+  | CodegraphConfigResult
 
 /** The result member a given request produces, so `query()` narrows without a caller-side cast. */
 export type CodegraphResultFor<R extends CodegraphRequest> =
-  R extends CodegraphSearchRequest ? CodegraphSearchResult
+  R extends CodegraphConfigRequest ? CodegraphConfigResult
+    : R extends CodegraphSearchRequest ? CodegraphSearchResult
     : R extends CodegraphNodeRequest ? CodegraphNodeResult
       : R extends CodegraphCallersRequest | CodegraphCalleesRequest ? CodegraphRelationsResult
         : R extends CodegraphImpactRequest ? CodegraphImpactResult
@@ -1067,7 +1236,7 @@ export interface CodegraphStoreProvider {
    * @param signal - aborts the availability check.
    * @returns true when {@link query} can serve this root.
    */
-  indexes(projectRoot: string, signal?: AbortSignal): Promise<boolean>
+  indexes(target: string | CodegraphScope, signal?: AbortSignal): Promise<boolean>
   /**
    * Answer one query against the store's index.
    * @param request - the normalized query, with every bound already resolved by the caller.
@@ -1125,6 +1294,45 @@ export interface CodegraphIndexReport {
   readonly languages: readonly { readonly language: string; readonly fileCount: number }[]
   /** Which extractor(s) this run actually used; absent for an indexer that records no engine data. */
   readonly engine?: IndexEngineUsage
+  /** Graph identity of the unified target. */
+  readonly graphId?: string
+  /** Per-root coverage for a workspace build. */
+  readonly roots?: readonly WorkspaceRootCoverage[]
+  /** True when at least one listed root was unavailable during the build. */
+  readonly partial?: boolean
+}
+
+export interface WorkspaceRootCoverage {
+  readonly rootId: string
+  readonly label: string
+  readonly path: string
+  readonly coverage: 'indexed' | 'unindexed' | 'unavailable'
+  readonly unavailableReason?: 'missing' | 'unreadable'
+  readonly filesIndexed?: number
+}
+
+export interface CodegraphScopeInfo {
+  readonly kind: 'graph'
+  readonly graphId: string
+  /** True when the result was served by the read-only legacy v4 adapter. */
+  readonly legacy: boolean
+  /** True when no unified graph exists but at least one root carries a readable legacy v4 graph. */
+  readonly legacyAvailable?: boolean
+  readonly roots: readonly WorkspaceRootCoverage[]
+  readonly partial: boolean
+}
+
+/** Root provenance carried by a workspace-graph item. Absent on a single-root v4 graph. */
+export interface CodegraphRootInfo {
+  /** Root id (`r-…`) within the workspace graph. */
+  readonly rootId?: string
+  /** Display label of that root in the workspace graph. */
+  readonly rootLabel?: string
+}
+
+/** Top-level workspace scope carried by every schema-v5 query result. */
+export interface CodegraphScopedResult {
+  readonly scope?: CodegraphScopeInfo
 }
 
 /**
@@ -1141,14 +1349,14 @@ export interface CodegraphIndexer {
    * @param signal - aborts the check.
    * @returns true when {@link index} can run against this root.
    */
-  canIndex(projectRoot: string, signal?: AbortSignal): Promise<boolean>
+  canIndex(target: string | CodegraphScope, signal?: AbortSignal): Promise<boolean>
   /**
    * Build or refresh the graph, replacing whatever was there.
    * @param projectRoot - absolute path of the project root to index.
    * @param signal - aborts the run.
    * @returns a summary of what the run produced.
    */
-  index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport>
+  index(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport>
 }
 
 /** `ctx.codegraph`: the store registry, the indexer registry, and the query entry point. */
@@ -1165,6 +1373,24 @@ export interface CodegraphService {
    * @returns a disposer releasing the reservation; disposed with the calling fiber.
    */
   registerIndexer(provider: CodegraphIndexer): () => void
+  /** Resolve a session's graph target without recording a pin. */
+  resolveSessionScope(session: SessionScopeInput): SessionScopeResolution
+  /** Resolve and record a session's target for the current turn. */
+  pinSessionScope(session: SessionScopeInput): SessionScopeResolution
+  /** Read the session's current pin; undefined means the caller resolves freshly. */
+  pinnedSessionScope(sessionId: string): SessionScopeResolution | undefined
+  /** Drop a session's pin and release its workspace-graph reference. */
+  releaseSessionScope(sessionId: string): void
+  /** Install the lifecycle hooks once; called automatically when the service loads. */
+  attachSessionScopeHooks(): () => void
+  /** Subscribe to pin/release events for workspace watcher managers. */
+  subscribeSessionScope(listener: (event: SessionScopeEvent) => void): () => void
+  /** Workspace graphs currently referenced by pinned sessions. */
+  pinnedWorkspaceGraphs(): readonly PinnedWorkspaceGraph[]
+  /** Effective deployment-level limits shared by the tree-sitter workspace runtime. */
+  workspaceStoreOptions(): { readonly storeDir: string; readonly maxWorkspaceRoots: number; readonly maxWorkspaceGraphs: number; readonly workspaceGraphTtlMs: number; readonly autoIndexMaxFiles: number }
+  /** Delete expired or least-recently-used unclaimed v5 workspace graphs; never touches v4 roots. */
+  gcWorkspaceGraphs(protectedGraphIds?: Iterable<string>, now?: number): Promise<WorkspaceGcResult>
   /**
    * Whether any registered store already claims `projectRoot`, without opening it. Lets a caller
    * distinguish "not indexed" from "query failed" without catching {@link query}'s error.
@@ -1172,14 +1398,14 @@ export interface CodegraphService {
    * @param signal - aborts the check.
    * @returns true when {@link query} can serve this root right now.
    */
-  available(projectRoot: string, signal?: AbortSignal): Promise<boolean>
+  available(target: string | CodegraphScope, signal?: AbortSignal): Promise<boolean>
   /**
    * Run the single indexer that claims `projectRoot`.
    * @param projectRoot - absolute path of the project root to index.
    * @param signal - aborts the run.
    * @returns the report the indexer produced.
    */
-  index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport>
+  index(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport>
   /**
    * Route one query to the store that indexes `request.projectRoot`.
    * @param request - the normalized query.

@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- **Unified multi-root workspace graphs for DSH 0.4:** every new graph, for one root or many, uses schema v5 and is stored under `$DSH_HOME/codegraph/workspaces/<graphId>/` (fallback `~/.dsh/codegraph/workspaces`; override with `workspaceStoreDir`), with nothing written inside source roots. A session bound to a workspace environment indexes its normalized, deduplicated, sorted directory set; reordering roots keeps the graph id, while adding or removing a root selects a new one. Environment changes take effect at the first step of the next turn and are pinned for that turn. The new `root` selector scopes listing operations, `project_path` selects a one-root unified target, and every result reports top-level `scope` plus per-item `root_id`/`root_label`. Cross-root resolution links physical paths and each root's own tsconfig/jsconfig aliases, workspace packages, unique Java imports and shared SQL entities without guessing on ambiguity.
+- **Spring YAML configuration bridge (`config`):** the twentieth read-only `codegraph` operation reports explicit Spring configuration keys, their definitions, Java `@Value`/`@ConfigurationProperties` bindings, unmatched references and bounded extraction gaps, without storing values. Keys and bindings are isolated per root; YAML sources are discovered separately from code files and never enter `files`, `changed` or `review`. The runtime now depends on `yaml@2.9.1` (pure JavaScript).
+- **Per-graph runtime lifecycle and storage hygiene:** background and explicit indexing share one in-flight build per graph, auto-indexing shares one file budget across roots, watchers are reference-counted per graph with shared directory/entry caps, and the workspace store garbage-collects unused graph directories by TTL/LRU (30 days, eight graphs).
+
+### Changed
+
+- **Breaking on-disk layout (schema v5):** new graphs are root-namespaced unified graphs with `graph_roots`, `workspace_meta`, `sg_root_stats`, root-scoped code/file/config tables and SQL table/column nodes shared by database identity. Each graph directory holds `codegraph.db`, `status.json`, `last-error.json`, `watch-state.json`, `cache/extractions.json`, `manifest.json` and `.graph.lock`.
+- **Atomic full rewrite replaces in-place refresh:** `writeGraph` builds the complete unified graph in a temporary SQLite database in one transaction, validates it and atomically renames it over `codegraph.db`; the old incremental writer and graph-build worker are removed. Edges are re-resolved over the whole graph on every run, while per-root file extractions remain cached by content identity.
+- **Legacy schema-v4 graphs are read-only compatible:** `.codegraph/codegraph.db` and pre-rename `.structgraph/structgraph.db` stay untouched and are read through an isolated adapter only for a one-root target whose unified graph is absent. A rebuild (explicit, auto-index, watcher or panel) writes the unified graph, which then wins; old directories are not deleted or migrated in place. Multi-root targets never read or federate legacy graphs. The external `codegraph` CLI reads and writes only `.codegraph/`, so it cannot see a unified graph.
+- **Session-scoped tool, command and panel targets:** all surfaces resolve a session's workspace graph through the same scope contract. Relation queries (`callers`, `callees`, `impact`, `trace`, `context`, `explain`) traverse all roots and are not pruned by `root`; `changed`/`review` run git per root and merge results. Legacy `config` queries report `available: false` with `config-not-indexed` until rebuilt.
+- **Documentation and package metadata:** READMEs and package descriptions now describe unified schema v5, multi-root workspaces, the `config` operation and the twenty-operation tool surface.
+
+### Upgrade notes
+
+- No workspace index needs to be deleted. An existing legacy schema-v4 graph remains readable for a single-root target and the next build or session auto-index creates the unified graph; legacy files are left in place and may be removed manually afterwards.
+- A workspace environment containing several roots starts unindexed (or reports `legacyAvailable: true` when a root carries an old graph) and needs one `codegraph_index` build. Make `$DSH_HOME/codegraph/workspaces` writable or set `workspaceStoreDir` to a writable directory.
+- Legacy schema-v4 graphs do not contain the Spring configuration tables; rebuild once before using `config` on them. YAML edits are picked up on the next rebuild, not by the watcher or `changed`/`review`.
+- The `codegraph` tool accepts `project_path` only as a one-root target and it is mutually exclusive with `root`. Existing single-root prompt/command usage continues to work; consumers that read tool JSON may now see `scope`, `root_id` and `root_label` fields.
+
 ## [0.7.1] - 2026-12-27
 
 ### Fixed

@@ -108,6 +108,7 @@ describe('query worker selection', () => {
     expect(shouldOffloadQuery(SEARCH_REQUEST, 1024)).toBe(false)
     expect(shouldOffloadQuery(SEARCH_REQUEST, 4 * 1024 * 1024)).toBe(true)
     expect(shouldOffloadQuery(SEARCH_REQUEST, 10, 10)).toBe(true)
+    expect(shouldOffloadQuery({ operation: 'config', projectRoot: '/repo', limit: 5 }, 4 * 1024 * 1024)).toBe(true)
   })
 })
 
@@ -123,10 +124,12 @@ describe('the query worker loop', () => {
     attachQueryWorker(port)
     port.emit('message', { id: 1, config: CONFIG, request: { operation: 'status', projectRoot: root } })
     port.emit('message', { id: 2, config: CONFIG, request: { operation: 'search', projectRoot: root, query: 'main', limit: 5 } })
-    await waitFor(() => responses.length === 2)
+    port.emit('message', { id: 3, config: CONFIG, request: { operation: 'config', projectRoot: root, limit: 5 } })
+    await waitFor(() => responses.length === 3)
     expect(responses).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 1, ok: true, result: expect.objectContaining({ kind: 'status' }) }),
       expect.objectContaining({ id: 2, ok: true, result: expect.objectContaining({ kind: 'search' }) }),
+      expect.objectContaining({ id: 3, ok: true, result: expect.objectContaining({ kind: 'config', available: false, reason: 'config-not-indexed' }) }),
     ]))
   })
 
@@ -341,7 +344,7 @@ describe('the store with large graphs', () => {
     installQueryWorkerConstructorForTests(FakeWorker)
     const ctx = await mount()
     const result = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
-    expect(result).toEqual({ kind: 'search', nodes: [], total: 0, truncated: false })
+    expect(result).toMatchObject({ kind: 'search', nodes: [], total: 0, truncated: false })
     expect(FakeWorker.instances).toHaveLength(1)
     const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
     expect(summary).toMatchObject({ kind: 'status' })

@@ -10,11 +10,11 @@ minimumReleaseAgeExclude:
   - '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu'
   - '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu'
   - '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc'
-  - '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64@0.7.1'
-  - '@jktantan/dsh-plugin-codegraph-indexer-darwin-x64@0.7.1'
-  - '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu@0.7.1'
-  - '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu@0.7.1'
-  - '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc@0.7.1'
+  - '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64@0.8.0'
+  - '@jktantan/dsh-plugin-codegraph-indexer-darwin-x64@0.8.0'
+  - '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu@0.8.0'
+  - '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu@0.8.0'
+  - '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc@0.8.0'
 onlyBuiltDependencies:
   - koffi
   - '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64'

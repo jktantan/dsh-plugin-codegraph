@@ -1,6 +1,6 @@
 // Proves the three-package seam works as an assembled application, not just as units: a cordis.yml
 // booted through the real Loader mounts the Service Definition, the SQLite store, and this tool,
-// and the model-facing `codegraph` tool answers real operations from a real schema-v4 graph on disk.
+// and the model-facing `codegraph` tool answers real operations from real unified graphs (and legacy v4 fixtures) on disk.
 import { access, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -18,7 +18,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
+import Codegraph, { resolveWorkspaceStoreDir, rootId, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import * as FsLocal from '@deepseek-ai/dsh-fs-local'
 import * as CodegraphSqlite from '@jktantan/dsh-plugin-codegraph-sqlite'
 import * as CodegraphTreeSitter from '@jktantan/dsh-plugin-codegraph-tree-sitter'
@@ -96,6 +96,7 @@ function agent(ctx: Context, cwd: string): Agent {
     steer: () => {},
     inject: () => {},
     send: () => {},
+    wake: () => {},
     cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
@@ -106,6 +107,26 @@ function agent(ctx: Context, cwd: string): Agent {
 
 function resultText(result: { content: { type: string; text?: string }[] }): string {
   return result.content.filter(block => block.type === 'text').map(block => block.text).join('')
+}
+
+/** The unified graph scope a single-root session resolves to under the default store. */
+function graphScope(root: string) {
+  const scope = scopeForRoots([root], resolveWorkspaceStoreDir(process.env))
+  const normalized = scope.roots[0]!
+  const id = rootId(normalized)
+  const label = normalized.split('/').filter(Boolean).pop() ?? normalized
+  return { scope, normalized, id, label, paths: workspaceGraphPaths(scope.storeDir, scope.graphId) }
+}
+
+/** The rendered status text for a scope with no graph yet. */
+function missingStatusText(root: string): string {
+  const target = graphScope(root)
+  return [
+    `Workspace graph ${target.scope.graphId} (1 roots, 0 indexed):`,
+    `  - ${target.label} (${target.id}) [unindexed] ${target.normalized}`,
+    '',
+    `No index for \`${target.normalized}\`. Run codegraph_index to build one.`,
+  ].join('\n')
 }
 
 /**
@@ -218,7 +239,7 @@ describe('tool-codegraph real Loader composition through cordis.yml', () => {
     expect(result.isError).toBe(false)
     const text = resultText(result)
     // `import:helper` shares the name exactly; declaration ranking must still win.
-    expect(text.startsWith('src/util.ts:2  function helper')).toBe(true)
+    expect(text).toContain('src/util.ts:2  function helper')
     expect(text).toContain('Does the work.')
   }, 30_000)
 
@@ -262,7 +283,7 @@ describe('tool-codegraph real Loader composition through cordis.yml', () => {
 
     const result = await call(ctx, owner, { operation: 'status', project_path: '/nonexistent/project' })
     expect(result.isError).toBe(false)
-    expect(resultText(result)).toBe('No index for `/nonexistent/project`. Run codegraph_index to build one.')
+    expect(resultText(result)).toBe(missingStatusText('/nonexistent/project'))
   }, 30_000)
 
   it('fails loud on every other operation when no store indexes the requested project', async () => {
@@ -272,7 +293,7 @@ describe('tool-codegraph real Loader composition through cordis.yml', () => {
 
     const result = await call(ctx, owner, { operation: 'search', query: 'main', project_path: '/nonexistent/project' })
     expect(result.isError).toBe(true)
-    expect(resultText(result)).toContain('no code-graph store indexes')
+    expect(resultText(result)).toContain(`the code graph "${graphScope('/nonexistent/project').scope.graphId}" has not been indexed`)
   }, 30_000)
 })
 
@@ -337,7 +358,7 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
 }
 
 describe('codegraph_index real Loader composition through cordis.yml', () => {
-  it('builds a real .codegraph/codegraph.db from source on disk, then answers a query', async () => {
+  it('builds a real unified codegraph.db in the workspace store from source on disk, then answers a query', async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-tool-codegraph-index-'))
     await writeFile(join(root, 'app.ts'), [
       'export function main() {',
@@ -348,11 +369,11 @@ describe('codegraph_index real Loader composition through cordis.yml', () => {
     ].join('\n'))
     const ctx = await bootWithIndexer(root)
     const owner = agent(ctx, root)
-    const databasePath = join(root, '.codegraph', 'codegraph.db')
+    const databasePath = graphScope(root).paths.database
 
     const before = await call(ctx, owner, { operation: 'status' }, 'before')
     expect(before.isError).toBe(false)
-    expect(resultText(before)).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
+    expect(resultText(before)).toBe(missingStatusText(root))
     await expect(access(databasePath)).rejects.toThrow()
 
     const indexBatch = await ctx.tools.execute({

@@ -7,7 +7,7 @@ import { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
 import { databasePath, openGraph } from '../src/database.ts'
 import { changed, files, impact, outline, status, symbolAt, tests as testsQuery, unresolved } from '../src/queries.ts'
 import { walkImpact } from '../src/traverse.ts'
-import { seedProject } from './fixture.ts'
+import { legacyRootStamp, legacyScope, seedProject } from './fixture.ts'
 
 const roots: string[] = []
 
@@ -22,7 +22,7 @@ async function project(seed: Parameters<typeof seedProject>[0]): Promise<string>
 }
 
 const AT = (root: string) => ({ projectRoot: root })
-const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: string, depth: number) =>
+const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: CodegraphNodeId, depth: number) =>
   walkImpact(db, origin, depth, 100)
 
 const TARGET_SEED = {
@@ -81,6 +81,7 @@ describe('unresolved call sites', () => {
     const db = openGraph(root)
     expect(unresolved(db, { operation: 'unresolved', ...AT(root), limit: 10 })).toEqual({
       kind: 'unresolved', sites: [], total: 0, truncated: false, likelyInternalTotal: 0,
+      scope: legacyScope(root, 0),
     })
     db.close()
   })
@@ -98,9 +99,11 @@ describe('unresolved call sites', () => {
     expect(result.truncated).toBe(false)
     expect(result.sites[0]).toEqual({
       file: 'src/a.ts', name: 'missing', source: 'fn:a', line: 3, column: 0, likelyExternal: false,
+      ...legacyRootStamp(root),
     })
     expect(result.sites[1]).toEqual({
       file: 'src/b.ts', name: 'gone', source: 'fn:b', likelyExternal: false,
+      ...legacyRootStamp(root),
     })
     db.close()
   })
@@ -159,9 +162,12 @@ describe('malformed and legacy durable rows', () => {
     const db = openGraph(root)
     expect(outline(db, { operation: 'outline', ...AT(root), file: '.', limit: 5 })).toEqual({
       kind: 'outline', file: '', nodes: [], total: 0, truncated: false,
+      scope: legacyScope(root, 3),
+      ...legacyRootStamp(root),
     })
     expect(symbolAt(db, { operation: 'symbol_at', ...AT(root), file: './', line: 1 })).toEqual({
       kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [],
+      scope: legacyScope(root, 3),
     })
     db.close()
   })
@@ -192,7 +198,7 @@ describe('malformed and legacy durable rows', () => {
     write.close()
     const db = openGraph(root)
     const listed = files(db, { operation: 'files', ...AT(root), limit: 10 })
-    expect(listed.issues).toEqual([{ path: 'src/null.ts', reason: 'excluded', detail: '', indexed: false }])
+    expect(listed.issues).toEqual([{ path: 'src/null.ts', reason: 'excluded', detail: '', indexed: false, ...legacyRootStamp(root) }])
     db.close()
   })
 

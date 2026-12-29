@@ -33,7 +33,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 
 两个工具，刻意分开。
 
-### `codegraph` —— 十九个只读操作
+### `codegraph` —— 二十个只读操作
 
 | 操作 | 回答 | 必填 |
 |---|---|---|
@@ -44,6 +44,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `callees` | 它调用了谁？ | `symbol` |
 | `impact` | 改动它可能到达什么？ | `symbol` |
 | `mapping` | SQL 表 ↔ 实体映射（按库组）：每列的实体与字段、只读不匹配报告和提取缺口 | — |
+| `config` | Spring YAML 配置键及引用它们的 Java 绑定：来源、定义、绑定、未匹配引用与提取缺口；不保存配置值 | — |
 | `changed` | 工作区改动触及哪些符号和测试？ | — |
 | `tests` | 哪些索引测试依赖这个符号？ | `symbol` |
 | `trace` | 一个符号如何到达另一个？ | `from`、`to` |
@@ -57,7 +58,7 @@ agent 改代码前会先问结构问题，而它常用的工具要么答不好�
 | `overview` | 目录模块、跨模块边族、枢纽符号和测试线索 | — |
 | `review` | 按 hunk 匹配的未提交 diff：相交声明、紧凑直接调用者、可达索引测试和风险 | — |
 
-`mapping` 是图中 MyBatis/MyBatis-Plus、JPA 与 Spring Data JPA 数据层的只读视图。索引会提取独立的 `.sql` 迁移、Java SQL 注解、XML mapper（`namespace`、statement、`resultMap`、`sql`/`include`）、MyBatis-Plus `@TableName`/`@TableId`/`@TableField` 实体映射，以及同方法内的 Wrapper 调用；带 `@Entity` 的 Java 类按 JPA 注解或命名约定映射表/列，直接继承标准 Spring Data 仓库接口的 Java 接口会为派生查询和 `@Query` 生成 statement 及其表/列读写边。每个被提取的 SQL 或 Spring Data 来源（`.sql` 文件、XML mapper，或 SQL 注解、Wrapper、Spring Data 仓库方法所在的 Java 文件）都解析出一个逻辑**库组**（`database`）和一种**方言**（`mysql`、`postgres` 或 `generic`）。表与列成为带库组命名空间的节点——`table:<database>:<table>` 与 `column:<database>:<table>.<column>`——因此两个库组可以同时拥有 `users` 而不会合并；`defines`、`reads`、`writes`、`maps` 边只连接同一库组内的节点，`reads`/`writes` 边 metadata 记录 `database` 与 `dialect`。实体类与字段仍是单个代码节点；多个库组的 mapper 引用同一实体时，每个库组各自建立到本库表/列的 `maps` 边与表映射。实体/字段注解、XML `resultMap` 列与 Wrapper 字符串列会按物化所在库组的方言规范化名称：`postgres` 库组中双引号标识符保留原大小写（连写双引号反转义为一个引号）而未加引号值折为小写，`mysql`/`generic` 库组保持 v1 小写规范形式——因此被不同方言库组引用的同一实体在各库组分别映射到各自的表/列身份。表节点的 `name` 与 `qualifiedName` 保持裸表名；列节点的 `name` 保持裸列名，`qualifiedName` 仍是 v1 形态 `column:<table>.<column>`（不含库组段）——库组只通过节点 id 与查询结果字段体现，不写进 `qualifiedName`。`mapping` 把这些数据汇总为带 `database` 的表、实体、列、映射字段、问题（`sql_column_without_entity`、`entity_column_without_ddl`，当前只带 `database`）和显式 `gaps`（已知时带 `database` 与 `dialect`）；可用 `symbol` 只查看某张表、某列或某个实体，用 `database` 把表、问题与缺口限定到一个库组，用 `limit` 限制返回的表数。不传 `database` 时按库组、表名与 id 排序返回所有库组，同名 symbol 命中多个库组时逐表列出。`impact` 与 `trace` 会沿 `reads`/`writes` 边遍历，这些数据层边不会跨库组；但 `calls`、`imports`、`references` 等普通代码边不受库组限制，所以反向遍历仍可能经过 mapper 方法继续到达其调用者。动态或无法解析的片段会记为缺口，而不是猜出边；Spring 配置桥、通用 XML/YAML、视图/存储过程/触发器仍不在范围内。SQL 与 XML mapper 不受代码 `languages` 配置限制，`.java` 文件仍遵守该配置。
+`mapping` 是图中 MyBatis/MyBatis-Plus、JPA 与 Spring Data JPA 数据层的只读视图。索引会提取独立的 `.sql` 迁移、Java SQL 注解、XML mapper（`namespace`、statement、`resultMap`、`sql`/`include`）、MyBatis-Plus `@TableName`/`@TableId`/`@TableField` 实体映射，以及同方法内的 Wrapper 调用；带 `@Entity` 的 Java 类按 JPA 注解或命名约定映射表/列，直接继承标准 Spring Data 仓库接口的 Java 接口会为派生查询和 `@Query` 生成 statement 及其表/列读写边。每个被提取的 SQL 或 Spring Data 来源（`.sql` 文件、XML mapper，或 SQL 注解、Wrapper、Spring Data 仓库方法所在的 Java 文件）都解析出一个逻辑**库组**（`database`）和一种**方言**（`mysql`、`postgres` 或 `generic`）。表与列成为带库组命名空间的节点——`table:<database>:<table>` 与 `column:<database>:<table>.<column>`——因此两个库组可以同时拥有 `users` 而不会合并；`defines`、`reads`、`writes`、`maps` 边只连接同一库组内的节点，`reads`/`writes` 边 metadata 记录 `database` 与 `dialect`。实体类与字段仍是单个代码节点；多个库组的 mapper 引用同一实体时，每个库组各自建立到本库表/列的 `maps` 边与表映射。实体/字段注解、XML `resultMap` 列与 Wrapper 字符串列会按物化所在库组的方言规范化名称：`postgres` 库组中双引号标识符保留原大小写（连写双引号反转义为一个引号）而未加引号值折为小写，`mysql`/`generic` 库组保持 v1 小写规范形式——因此被不同方言库组引用的同一实体在各库组分别映射到各自的表/列身份。表节点的 `name` 与 `qualifiedName` 保持裸表名；列节点的 `name` 保持裸列名，`qualifiedName` 仍是 v1 形态 `column:<table>.<column>`（不含库组段）——库组只通过节点 id 与查询结果字段体现，不写进 `qualifiedName`。`mapping` 把这些数据汇总为带 `database` 的表、实体、列、映射字段、问题（`sql_column_without_entity`、`entity_column_without_ddl`，当前只带 `database`）和显式 `gaps`（已知时带 `database` 与 `dialect`）；可用 `symbol` 只查看某张表、某列或某个实体，用 `database` 把表、问题与缺口限定到一个库组，用 `limit` 限制返回的表数。不传 `database` 时按库组、表名与 id 排序返回所有库组，同名 symbol 命中多个库组时逐表列出。`impact` 与 `trace` 会沿 `reads`/`writes` 边遍历，这些数据层边不会跨库组；但 `calls`、`imports`、`references` 等普通代码边不受库组限制，所以反向遍历仍可能经过 mapper 方法继续到达其调用者。动态或无法解析的片段会记为缺口，而不是猜出边；通用 XML/YAML、视图/存储过程/触发器仍不在范围内。SQL 与 XML mapper 不受代码 `languages` 配置限制，`.java` 文件仍遵守该配置。
 
 **SQL 方言与库组（`sqlDatabases`）。** 在 `codegraph-tree-sitter` 插件行的配置（`packages/tree-sitter/src/index.ts` 的 `Config`）中设置。`sqlDatabases` 是按顺序求值的 `{ database, dialect, include }` 规则数组；`defaultDatabase` 指定兜底库组（默认 `default`）。`include` 的每一项都是相对 workspace 的 POSIX 路径 glob（`*`、`?` 不跨 `/`，`**` 跨目录，`**/` 也可匹配零层目录），匹配来源自身相对 workspace 的路径。常规的 `exclude` 与 `.gitignore` 过滤仍会先执行，因此被排除或被忽略的来源不会进入 SQL 路由；`include` 只对通过文件扫描的来源生效。数组中第一条有模式命中的规则生效；未命中任何规则的来源归入 `defaultDatabase`，并按 `generic` 解析。
 
@@ -94,6 +95,16 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 派生查询支持 `find/read/get/query/search/stream/count/exists` 与 `delete/remove` 前缀、属性比较/组合操作符和 `OrderBy`：读操作按条件与排序属性读取列，`delete/remove` 写表并读取条件列；未知属性记录 `spring_data_unknown_property` 且不产生该属性边，无法静态解析的派生查询记录 gap 且不建 statement。`@Query` 支持 JPQL 的 `SELECT`、`UPDATE`、`DELETE`（单实体与别名、`WHERE`/`ORDER BY`/`GROUP BY`/`HAVING`、基础表达式/函数与参数），按读写语义生成表/列边；`nativeQuery = true` 复用当前库组的 SQL 方言适配器。JPQL 中的 `JOIN`、子查询、集合成员、未知或歧义实体/属性等记录 gap，并为整条语句保持零数据边（声明方法的 statement 与 `calls` 边仍保留）；非常量 `@Query`（包括显式给出但并非字面量 `true`/`false` 的 `nativeQuery` 标志）记录 `spring_query_constant` 且不建 statement，`@Query`（包括 `nativeQuery = true`）中的 SpEL `#{...}` 记录 `spring_query_dynamic` 且不建 statement。相关缺口随库组/方言记录，kind 以 `jpql_`、`spring_data_`、`entity_`、`repository_` 等前缀区分。完整 JPA 继承映射、`@AttributeOverride` 展平、隐式连接列、原生 SQL 的 Spring 占位符、动态 Specification/QBE/Querydsl/Criteria、继承 CRUD 方法自动合成与 schema 变更不在本期内。
 
+**Spring 配置（`config`）。** 索引器在工作区内发现 `application*.yml`、`application*.yaml`、`bootstrap*.yml`、`bootstrap*.yaml`，并沿其中字面量 `file:` 形式的 `spring.config.import`、`spring.config.location`、`spring.config.additional-location` 追踪落在工作区内的 YAML（相对 `file:` 路径按工作区根解析）。YAML 按 1.2 `core` schema 解析，只记录显式写出的键（含序列下标及列表/映射容器路径），不保存值或注释。键建模为 `config_key` 节点（`language` 为 `yaml`），定义带文件、位置、文档序号与可选 profile 标签；本次索引的 Java 源码中，`@Value` 的精确键和 `@ConfigurationProperties` 的 relaxed binding 前缀生成 provenance 为 `spring-config` 的 `references` 边，未命中任何键的绑定作为“未匹配引用”返回而不是缺口。不计算 profile 优先级、工作区外导入、classpath/URL/目录/通配符/占位符位置、类型转换、默认值或运行时解析，通用 YAML/XML 索引不在范围内。YAML 不进入 `files` 表或 `files` 查询结果，因此 `changed`/`review` 在下一次重建前看不到对它们的修改。提取有上限（默认 256 个来源、读取 8 MiB、导入深度 8、嵌套 64、访问 200,000 个节点、50,000 条键定义）；语法错误、不支持的结构和超限记录为单独存储的配置缺口，并将 `coverage` 标为 `partial`，不猜测键。`config` 接受 `key`（以点或序列路径为前缀，仅筛选 `keys`）、`path`（相对工作区的 POSIX 文件或目录前缀，筛选来源、未匹配引用、缺口，以及定义或绑定文件命中的键）和 `limit`；四个列表各自独立受 `limit` 限制并分别标记截断，总数不变。`search`/`node`/`impact`/`trace` 同样能看到键节点与绑定边。缺少配置表的 schema v4 旧图返回 `available: false`、`reason: "config-not-indexed"`，重建后即可获得。
+
+### 工作区图谱与多根工作区（DSH 0.4）
+
+DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根的情形。所有新图——无论单根还是多根——统一使用 schema-v5 格式，存放在 `$DSH_HOME/codegraph/workspaces/<graphId>/`（未设置时回退 `~/.dsh/codegraph/workspaces`，可用 `workspaceStoreDir` 覆盖）。不存在单独的单根格式、写入器或查询路径：单根目标与多根目标走同一套统一写入器与根命名空间。当会话仍绑定在该工作区环境、且 cwd 是环境列出的目录之一时，图身份由环境目录集合规范化、去重、排序后计算；否则会话回退到按 cwd 的统一单根图。环境变化在下一轮第一步生效，轮内保持固定；仅重排目录不改变图 id，增删目录会切换到新图。源码根内不写入任何插件文件。旧 schema-v4 图（`.codegraph/`，或旧 `.structgraph/`）通过只读适配层保留读取，维持原有节点 id；下一次构建或 auto-index 会重建升级，不会原地迁移或删除旧图。多根目标从不读取或联邦旧图；只要任一根存在旧图，`status` 就会报告 `legacyAvailable: true`。
+
+每个图目录包含 `codegraph.db`、`status.json`、`last-error.json`、`watch-state.json`、`cache/extractions.json` 与 `manifest.json`。尚未建立的图在 `status` 上返回 `indexed: false`，并把每根标为 `coverage: "unindexed"`；其他操作在 `codegraph_index` 构建前会失败。所有结果——单根、多根或旧图——顶层都带 `scope`（`kind: "graph"`、`graphId`、`legacy`，可选 `legacyAvailable`、各根 `coverage: indexed | unindexed | unavailable` 与 `partial`），每条结果用 `root_id`/`root_label` 标明来源根；单根的人类可读渲染省略根前缀，旧图会提示重建升级。工具接受可选的 `root` 选择器（根 id 或标签）用于限定作用域操作；`project_path` 选择该单根的统一图，并与 `root` 互斥。裸路径与 pattern 默认按 cwd 根解析，除非给出 `root`；同名符号出现在多个根时返回候选而不是猜测。关系查询（`callers`、`callees`、`impact`、`trace`、`context`、`explain`）遍历所有根，`root` 不会裁剪它们；`changed`/`review` 逐根运行 git 并合并结果。
+
+跨根解析按物理路径连接文件：相对导入可用，各根自己的 `tsconfig.json`/`jsconfig.json` 别名也生效；根 `package.json` 的 `exports`/`main` 声明的 workspace 包名（条件 `types`/`import`/`default`/`require`）可跨根解析；Java import 先同根、再仅在跨根唯一时解析；SQL 逻辑表/列按名称跨根共享。歧义会记为未解析而不是猜测。Spring YAML `config` 事实按根存储（键与绑定边带根身份），v1 不会把一根里的 Java 引用绑定到另一根的 YAML 键。统一 schema 始终创建并校验全部四张配置表；缺少这些表的旧 v4 图返回 `available: false`（`config-not-indexed`），重建即升级。
+
 `overview` 是一张不读源码的导览图，适合先看清全局再下钻：它把文件按目录归类为模块（`packages/<name>`、`apps/<name>` 及类似顶层分组），把跨模块边分别计为 calls、imports、references、type_of 与 other，并按入边数量把符号排成枢纽。当图里记录了测试元数据时，默认范围是生产代码，测试存在线索单独汇报；这些是图边，不是覆盖率。缺少该元数据的图会返回 `scope: "all"`、`tests: null`，并在结果里明确说明。模块和枢纽各有独立的截断标志与总数，被截断的列表不会被误读为完整。这个操作不读源码，在挑选符号或改动之前调用是安全的。
 
 `explain` 是一次调用版的 `node` → `callers` → `callees` → `tests`：给定符号（有歧义时用 `path` 限定），返回主体位置、签名与 docstring（主体 docstring 默认开启，邻居 docstring 需显式传 `include_docstrings: true`）、分为生产和测试两组的直接调用者与被调用者、可达索引测试，以及与 `impact` 同口径的紧凑 `risk`。每个列表都带总数和截断标志，默认最多 5 条（`limit` 可提高）。名字有歧义时只列候选并提示传 `path`，绝不猜符号。缺少 `test_nodes`/`test_files` 的图返回 `test_metadata: false`、测试分组为 `null`、由测试派生的风险计数也为 `null`，不会写成 0。简报附带“仅限图”的提醒：调用者/被调用者只统计已解析的直接 `calls` 边（不含 references、imports 或 instantiates），动态调用、未解析调用和外部调用者可能缺失；没有索引测试到达某个符号，并不能证明它没有测试。它不读源码，也不生成 LLM 摘要。
@@ -108,13 +119,13 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 大的 `review` 答案默认会收敛为 review 简报，避免庞大的未提交 diff 淹没模型上下文。返回的值受两个硬字符预算约束：`reviewBriefRenderChars`（默认 12,000，渲染文本）和 `reviewBriefJsonChars`（默认 24,000，PTC 程序收到的 JSON）。本来就装得下的小答案原样返回；否则每个变更文件都保留摘要行、`symbols_total`/`spans_total` 以及索引/测试标志；只在两个预算仍装得下时恢复高信号细节——每文件大约两个相交声明、最多三个 hunk 并共享 2,500 字符源码预算、最多五个直接调用者、三个可达测试、五条 skipped/untracked 路径。被裁剪的列表保留原始总数，并设置 `truncated`/`symbols_truncated`/`spans_truncated`；被简报裁掉的 hunk 源码标记 `source_omitted: "brief"`，答案标记 `brief: true`。如果连全部文件的摘要骨架都超出预算，不会隐藏任何变更文件：`brief_budget_exceeded: true` 表明无法满足预算目标。传 `full: true` 可取回简报前的完整细节（仍受 `limit`、`include_symbols` 和 `path` 约束），或用 `path`、`limit`、`include_symbols` 收窄；`changed` 不受影响。
 
-列表型查询也受两个硬输出预算约束：`outputBudgetRenderChars`（默认 12,000，渲染文本）和 `outputBudgetJsonChars`（默认 24,000，PTC 程序收到的 JSON）。覆盖 `search`、`callers`、`callees`、`impact`、`changed`、`tests`、`files`、`outline`、`unresolved`、`explore`、`context` 和 `overview`。本来就装得下的答案原样返回；更大的答案按固定顺序裁剪——docstring 与签名、调用点源码和路径、每文件符号列表、多余文件，最后是源码尾部——同时保留所有总数与截断标志。答案带 `truncated_by: "budget"`、`budget_reason`（`render`、`json` 或 `both`）和列出被缩短内容的 `budget_omitted`；如果剩下的骨架仍超出预算，`budget_exceeded: true` 会明说，且不会隐藏总数。被省略的列表和源码会说明原本有多少条、如何取回：传 `full: true` 跳过通用裁剪（仍受 `limit`、`include_symbols`、`path` 与源码上限约束），在配置里提高 `outputBudgetRenderChars`/`outputBudgetJsonChars`，或用 `limit`、`path`、`max_source_files`、`max_source_chars` 收窄。`status`、`node`、`trace`、`symbol_at`、`review` 和 `explain` 不在通用预算内（`review` 与 `explain` 有自己的简报预算）。
+列表型查询也受两个硬输出预算约束：`outputBudgetRenderChars`（默认 12,000，渲染文本）和 `outputBudgetJsonChars`（默认 24,000，PTC 程序收到的 JSON）。覆盖 `search`、`callers`、`callees`、`impact`、`changed`、`tests`、`files`、`outline`、`unresolved`、`explore`、`context`、`overview` 和 `config`（`config` 的 `keys`、`unmatched_references`、`sources`、`gaps` 四个列表各自独立裁剪，并保留总数和截断标志）。本来就装得下的答案原样返回；更大的答案按固定顺序裁剪——docstring 与签名、调用点源码和路径、每文件符号列表、多余文件，最后是源码尾部——同时保留所有总数与截断标志。答案带 `truncated_by: "budget"`、`budget_reason`（`render`、`json` 或 `both`）和列出被缩短内容的 `budget_omitted`；如果剩下的骨架仍超出预算，`budget_exceeded: true` 会明说，且不会隐藏总数。被省略的列表和源码会说明原本有多少条、如何取回：传 `full: true` 跳过通用裁剪（仍受 `limit`、`include_symbols`、`path` 与源码上限约束），在配置里提高 `outputBudgetRenderChars`/`outputBudgetJsonChars`，或用 `limit`、`path`、`max_source_files`、`max_source_chars` 收窄。`status`、`node`、`trace`、`symbol_at`、`review` 和 `explain` 不在通用预算内（`review` 与 `explain` 有自己的简报预算）。
 
-**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果写入 `.codegraph/cache/extractions.json`（已有旧工作区使用 `.codegraph/cache/extractions.json`）；下一次运行——再次调用 `codegraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；数据库本身也会刷新：带有本版本完整加速结构的较大图走原地行级差异写入，而首次、较小、旧版或外部图仍先在临时文件中全量重建再重命名（见下文）。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此原地写入只是把完整重解后的行做差异落盘，绝不累积“每文件增量边补丁”。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
+**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果按 `(rootId, 根相对路径)` 写入统一图目录下的 `cache/extractions.json`（`$DSH_HOME/codegraph/workspaces/<graphId>/`）；下一次运行——再次调用 `codegraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；数据库本身由统一写入器整体替换（在临时数据库中单事务构建、校验后原子重命名覆盖 `codegraph.db`，见下文）。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此写入器重建的是完整重解后的行，绝不累积“每文件增量边补丁”。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
 
 **大工作区在后台建索引。** `codegraph_index` 根据上一次运行的摘要估算任务：文件数达到或超过 `backgroundIndexThreshold` 时，它把运行交给宿主的任务注册表并立刻返回 job id，而不是把一次工具调用挂起几分钟。用 `job_output <id>` 读报告，用 `job_kill <id>` 停止。小工作区继续走同步路径，常见情况不付任务往返开销。可用 `backgroundIndex: true` 或 `false` 覆盖估算。
 
-**新会话启动时就有索引。** 当 agent 为某个工作区创建，而该工作区的图不存在、不可读或比 `autoRefreshAfterMs`（默认十分钟）更旧时，插件会启动一次普通后台构建——不是宿主任务——让第一个结构问题已经有图可查，同时不阻塞会话创建，也不会多出 agent 唤醒通知；图还新鲜就不重建，并在本进程尚未监听时重新挂上 watcher。刷新窗口内重复打开会话以及已在进行的构建都会去重。自动运行会跳过候选源文件超过 `autoIndexMaxFiles`（默认 8,000）的工作区，在 `autoIndexTimeoutMs`（默认 15 分钟）时中止，并把失败记录到 `last-error.json` 供 `status` 查看；由插件卸载引起的中止不会记作工作区失败。更大的工作区仍用显式的 `codegraph_index` 建图。
+**新会话启动时就有索引。** 当 agent 为某个工作区创建，而该工作区的统一图不存在、不可读或比 `autoRefreshAfterMs`（默认十分钟）更旧时，插件会启动一次普通后台构建——不是宿主任务——让第一个结构问题已经有图可查，同时不阻塞会话创建，也不会多出 agent 唤醒通知；图还新鲜就不重建，并在本进程尚未监听时重新挂上 watcher。统一图缺失会触发构建，因此自动把旧 schema-v4 根升级到统一格式。刷新窗口内重复打开会话以及已在进行的构建都会去重。自动运行会跳过所有根候选源文件合计超过 `autoIndexMaxFiles`（默认 8,000）的工作区，在 `autoIndexTimeoutMs`（默认 15 分钟）时中止，并把失败记录到该图的 `last-error.json` 供 `status` 查看；由插件卸载引起的中止不会记作工作区失败。更大的工作区仍用显式的 `codegraph_index` 建图。
 
 **中文任务描述也能得到英文候选。** `context` 按标识符重叠排序，而中文写的任务没有任何标识符——在一个 React 管理后台工作区实测，「修改报表页的分页与筛选参数」原本什么都不返回。现在内置词表把常见中文开发词映射到标识符候选（报表 → `report`，分页 → `page`/`pageSize`/`pagination`，筛选 → `filter`/`search`，……），并排在字面词之后追加；同一个任务现在会先命中 `report`、`page`、`filter`、`param`。`contextSynonyms` 可按部署扩展词表。
 
@@ -130,32 +141,15 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 ## 工作区布局与 `codegraph` CLI 互操作
 
-本插件使用 **schema 版本 4**，这是 [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) 首创的格式。自己拥有的文件按工作区由一条规则决定：
+本插件对所有新图（1..N 个根）使用**唯一的统一 schema-v5 格式**，并拥有自己的磁盘布局。图存放在 `$DSH_HOME/codegraph/workspaces/<graphId>/`（未设置时回退 `~/.dsh/codegraph/workspaces`，可用 `workspaceStoreDir` 覆盖），源码根内不写入任何文件，只读根也可以索引。`graphId` 由规范化、去重、排序后的根集合计算，因此单个目录只是 1 个根的情形，与多根图共用同一格式、写入器、节点 id 命名空间（`<rootId>:<baseId>`）和查询路径。
 
-- **已有 `.codegraph/` 目录：** 整套规范布局保持不变——`.codegraph/codegraph.db`、`status.json`、`last-error.json`、`watch-state.json` 和 `cache/extractions.json`。不迁移任何东西，也不往 `.structgraph/` 写。
-- **已有 `.structgraph/` 目录（更名前插件 0.6.x 的旧布局）：** 原地保留整套旧布局——`.structgraph/structgraph.db`、`status.json`、`last-error.json`、`watch-state.json` 和 `cache/extractions.json`。无需迁移、无需复制数据库、无需重建即可继续查询。
-- **两者都不存在：** 插件使用 `.codegraph/codegraph.db` 以及 `.codegraph/` 下同名的附属文件。新工作区使用这套布局。
+每个图目录包含 `codegraph.db`、`status.json`、`last-error.json`、`watch-state.json`、`cache/extractions.json`、`manifest.json` 和 `.graph.lock`。`codegraph.db` 是 schema v5（`workspace_meta.schema_version = 5`、`format = 'codegraph-workspace-v1'`、`PRAGMA user_version = 5`）；每张图都会创建全部表与加速结构、两个外部内容 FTS 表（`nodes_fts`、`nodes_trigram`）及各自的 INSERT/UPDATE/DELETE 触发器、`sg_graph_stats`/`sg_root_stats`、`graph_roots` 以及四张 `config_*` 表。`writeGraph` 在临时数据库中单事务构建整图、校验后原子重命名覆盖 `codegraph.db`，不原地刷新。所有查询结果顶层都带 `scope`（`kind: "graph"`、`graphId`、`legacy`，可选 `legacyAvailable`、各根 coverage 与 `partial`），每项带 `rootId`/`rootLabel`（工具的机器 JSON 使用 `root_id`/`root_label`）；单根的人类可读渲染省略根前缀。
 
-三种情况存的都是同一份 schema-v4 图；schema 版本没有变化，不需要升级数据库。如果 `.codegraph/` 与 `.structgraph/` 同时存在，以 `.codegraph/` 为准。外部 `codegraph` CLI 读写 `.codegraph/codegraph.db`，所以 `.codegraph/` 工作区可直接共享；已有 `.codegraph/` 目录里的 CLI 索引两个工具都能读。新的 `.codegraph/` 工作区不会被那个 CLI 自动发现——这里的兼容是在格式层面保住已有工作区，而不是共用默认路径。CLI 不读取旧的 `.structgraph/` 布局。
+**旧 schema-v4 图只读兼容。** 已有的 `.codegraph/codegraph.db` 或更名前 `.structgraph/structgraph.db`（两者并存时 `.codegraph/` 优先）保持原样，仅当目标只有 1 个根且统一图缺失时，才经隔离的适配层读取。结果带 `scope.legacy: true` 和合成根；旧文件绝不迁移、重写、加锁或删除。任何重建——显式 `codegraph_index`、会话 auto-index、watcher 触发重建或面板重建——都会在 store 中写入新的统一图，之后统一图优先；auto-index 把统一图缺失视为需要构建，因此下一次会话会自动升级旧根。缺少四张配置表的旧 v4 图仍返回 `available: false`（`config-not-indexed`），重建后即可用。多根目标从不读取或联邦旧图；`status` 在任一根存在旧图时报告 `legacyAvailable: true` 以便重建升级。
 
-**可选的读加速与原地刷新。** schema 版本仍为 4，原有 v4 表和列的含义不变。节点不少于 1,000 个或边不少于 5,000 条的图，会在写入方的事务里额外得到原有的六个二级索引：`nodes(qualified_name)`、`nodes(name)`、`nodes(lower(name))`、`nodes(file_path, start_line, start_column)`、`edges(source, kind)` 和 `edges(target, kind)`；再加两个未解析引用表达式索引（`idx_unresolved_order`、`idx_unresolved_scope_order`），以及覆盖 `nodes(name, qualified_name)` 的 FTS5 trigram 表 `nodes_trigram`。外部内容表 `nodes_fts` 与 `nodes_trigram` 都由 INSERT/UPDATE/DELETE 触发器维护。每个新图还带一行 `sg_graph_stats` 汇总，供状态和未解析计数使用。更小的图只保留主键索引。
-
-这些对象都是增量添加的：没有它们的旧版或外部 schema-v4 图仍可完整查询，答案与排序不变。缺失或损坏的汇总会回退到原来的 `COUNT`/`GROUP BY`，而不是报告零。`search` 只在以下条件全满足时使用 trigram：`nodes_trigram` 存在、查询是至少三个字符的 ASCII、且有界探测最多命中 2,048 个候选；这些候选先由原有的 `lower(name)`/`lower(qualified_name) LIKE` 谓词复核，再与 `nodes_fts` 取并集。短查询、非 ASCII 查询、宽泛查询和旧图仍走原来的扫描，因此 trigram 分词器更宽的 Unicode 大小写折叠绝不会扩大结果集。无路径范围的 `unresolved` 与风险计数读取经过校验的汇总字段；限定范围的未解析查询使用表达式索引。
-
-更早的查询索引基准测试在 Apple silicon 开发机上测过一次（本次未重跑）：129 文件图（1,819 个节点）的写入耗时 p50 为 226 → 279 ms，文件大小 3.73 → 4.98 MB；`callers` 冷查询 5.17 → 1.68 ms，`changed` 49.6 → 13.5 ms。1,000 个合成文件时写入 813 → 942 ms、文件 14.2 → 20.6 MB；10,000 个文件时 7.40 → 8.87 s、149 → 217 MB。这些数字早于下文的读加速器。
-
-**大图刷新只写差异，但仍全局重解。** 对于达到上述规模门槛、由本版本写入并带有全部加速标记、`edges`/`unresolved_refs`/`data_gaps` 的 id 连续且节点 id 与文件路径唯一的图，`writeGraph` 会在一个 `BEGIN IMMEDIATE` 事务（busy timeout 5 秒）里打开现有数据库原地做行级差异：节点按 id 增删改（触发器维护两个 FTS 表），更新有变化的文件、问题与测试归属，并只替换按发现顺序连续的密集表中变化的后缀，保留原有 id 并同步 `sqlite_sequence`。和上文一样，边仍会在每次运行时经全图解析得到；存储层只是对解析结果做差异落盘。首次、小图、旧版或外部图，或缺少任一必需标记的图，仍走原来的临时文件重建再原子重命名。改动前遇到锁忙或校验失败会回退到该路径；校验后发生错误则回滚并向上抛出，旧图与 `status.json` 保持不变。只有原地提交成功后才写 `status.json`。
-
-本次在开发机（Windows；Node 24.23.0 / SQLite 3.54.1）上用存储层合成基准测试：10,000 文件、80,000 节点、150,000 边、100,000 条未解析引用、500 条文件问题，输入已预解析，不包含解析遍历。它用本修订版运行三次，与未修改代码的基准运行对照。第一次全量构建（含加速器）为 6.31–6.82 s，之前为 5.90–6.02 s；数据库大小为 110,170,112 字节，之前为 86,298,624 字节（+27.7%）。第一次原地刷新（一个节点的 docstring/updatedAt 加一条变化调用的边）耗时 5.82–6.87 s，这一轮没有明确收益；随后一次同等规模的差异刷新为 1.65–2.21 s，而旧代码的全量重建为 5.92–8.39 s。冷启动的选择性 `search` 从 63.63 ms 降到 7.17–7.64 ms，不带范围的 `unresolved` 从 36.17 ms 降到 2.19–2.48 ms，限定目录的 `unresolved` 从 50.89 ms 降到 11.71–12.04 ms，纯 SQL 的 `status` 从 14.62 ms 降到 5.19–5.74 ms。命中超过候选上限、回退原扫描的宽泛 `search` 为 174.21–175.94 ms，对照 167.30 ms（慢约 3–5%）；`node` 与 `callers` 的冷查询仍约在 3–4 ms。记录到的八个查询结果快照全部与基线相同。计时含打开图连接；这里只测存储层，不含解析或提取。仓库中更早的 Apple silicon 基准仅作历史记录。
+**`codegraph` CLI 只看得到 `.codegraph/`。** 外部 CLI 读写 `.codegraph/codegraph.db`；它已有的 `.codegraph/` 图仍可通过旧图适配层只读查询，而本插件的新图不再写在那里，所以 CLI 看不到统一图，也不会自动发现新统一图。升级后旧的 `.codegraph/` 与 `.structgraph/` 目录仍保留，可手动删除。缺少读加速器或汇总的旧 v4 图会回退到原有的 `COUNT`/`GROUP BY`/`LIKE` 查询，而不是报告零；统一图始终携带这些对象。
 
 **`status` 的 stat 阶段不占数据库连接。** status 先从 SQLite 读出计数、语言汇总、索引时间与文件问题汇总，随即关闭连接，再做任何文件系统 mtime 检查。新鲜度检查异步分批进行，每批 16 个文件，检查数受 `maxStalenessChecks`（默认 2,000）限制。当图的已索引文件数超过该上限时，`staleFileCountTruncated: true` 表明 `staleFileCount` 只是下界。其他所有存储操作都是同步的，结果一产生就归还连接。在耗时工作前释放连接，也让 Windows 上的重建能替换数据库文件，而不会因为句柄被占用失败。
-
-这意味着：
-
-- **已经在用 `codegraph` CLI？** 它的 `.codegraph/` 索引直接沿用。挂上插件，完全不用再跑 `codegraph_index`，直接查。
-- **已有 `.codegraph/` 工作区由本插件索引？** CLI 仍能读取：不迁移，也没有第二个数据库。
-- **从 `@jktantan/dsh-plugin-structgraph` 升级？** 0.6.x 索引过的工作区升级后直接原地读取 `.structgraph/structgraph.db`；schema 仍是 v4，无需删除或重建。若要统一到规范 `.codegraph/` 布局，删除 `.structgraph/` 目录并跑一次 `codegraph_index`（或在会话开始时让自动建图完成），之后外部 CLI 也能读取新图。
-- **新工作区？** 插件写 `.codegraph/codegraph.db`。用 `codegraph_index` 保持它最新；如果需要 CLI 自动发现，就在插件首次建图前用 CLI 创建 `.codegraph/`。
 
 ## 为什么不直接调用 CLI
 
@@ -163,7 +157,7 @@ XML `select`/`insert`/`update`/`delete` 上的语句级 `databaseId` 只覆盖�
 
 - **不用再装第二样东西。** 调用 CLI 意味着宿主 `PATH` 上要有那个二进制，还得是插件真正测过的版本——多一个安装步骤，多一条两边版本漂移的途径。在这里 `npm install` 就是全部，索引器和存储在进程内运行。
 - **工具更少，不是更多。** 每个工具的 schema 每一轮都在系统提示词里，不管那一轮用不用。给每个 CLI 子命令配一个专用工具，每一轮的开销都会比这里暴露的两个工具更大——`codegraph` 的 `operation` 字段是分发，不是妥协。
-- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边仍在每次运行时全图解析（较大图可以把完整重解后的行原地做差异写入 SQLite，但绝不会只补进变化文件自己的边）。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
+- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边仍在每次运行时全图解析；随后统一写入器在一个事务中把完整图写入临时 SQLite 数据库并原子重命名到位，绝不会只补进变化文件自己的边。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
 
 ## 语言覆盖
 
@@ -192,7 +186,9 @@ Vue 单文件组件（`.vue`）复用已有的 JavaScript、JSX、TypeScript 和
 
 ReScript（`.res`、`.resi`）加载随包携带的 `tree-sitter-rescript.wasm`，来源为 `tree-sitter-wasm@2.0.5`（ABI 15；来源与校验和见 [`packages/tree-sitter/grammars/tree-sitter-wasm.PROVENANCE.md`](packages/tree-sitter/grammars/tree-sitter-wasm.PROVENANCE.md)，上游 MIT 许可保留在 `tree-sitter-rescript.LICENSE.md`）。模块（含嵌套模块）提取为 `namespace`，类型绑定为 `type_alias`，记录字段为 `field`，变体构造器为 `enum_member`，异常为 `error`，`external` 声明为 `function`，模块级 `let` 绑定在函数体时提取为 `function`、否则为 `variable`；局部 `let`、解构模式、记录字面量字段和装饰器不提取。调用覆盖裸值调用、模块限定调用、成员表达式调用以及管道中的调用表达式（无括号的 `->` 不算调用）。`open`、`include` 与 `include module type of` 记录为通配导入引用：解析器把模块路径首段映射到唯一命名的已索引 `Name.res`，同一目录没有实现时才回退到 `Name.resi`；模块缺失或同名模块出现在多个目录时不产生边，嵌套模块和别名不解析。通配导入从不绑定裸被调用名；裸调用仍按通常的同文件/工作区唯一规则解析。ReScript 没有逐声明导出关键字，所以 `isExported` 为 false。随包携带的 ReScript 语法对顶层 `let x = 1` 这类形状无论结尾有没有换行都能正常解析；源码文本仍原样传入，解析错误走正常的解析错误路径。ReScript 提取只在 JS 引擎中运行，Rust 插件仍只覆盖原来的四种 ECMAScript 语言和 Java。
 
-**存储受格式约束，而不是受语言约束**：`codegraph` CLI 在旧 `.codegraph/` 工作区构建的 schema-v4 图仍可完整查询，即使包含本索引器不解析的语言。上表之外的语言，可以在这样的工作区用 CLI 建索引，再通过本插件查询。
+YAML 与 XML 不是本索引器的代码语言。YAML 只由上述 Spring 配置桥读取；XML 只在包含 `<mapper>` 的 MyBatis mapper 中读取；两者都不会被通用 tree-sitter 提取器解析，也不会出现在 `files` 中。外部构建的旧 schema-v4 图仍可按如下方式查询。
+
+**存储受格式约束，而不是受语言约束**：`codegraph` CLI 在 `.codegraph/` 工作区构建的旧 schema-v4 图仍可完整只读查询（仅限单根目标），即使包含本索引器不解析的语言。新的统一图只能由本索引器构建，语言覆盖范围即上表。
 
 Lua 使用随仓库自带的上游 v0.5.0 语法包构建（MIT；源码、校验和以及自带原因见 [`packages/tree-sitter/grammars/`](packages/tree-sitter/grammars/tree-sitter-lua.PROVENANCE.md)）。它的字符串字面量 `require` 参数会记为导入引用，但当前解析器不会把它们映射到已索引的 Lua 文件；Lua 提取目前只在 JS 引擎中运行。
 
@@ -205,7 +201,7 @@ Bash（`.sh`、`.bash`）使用随仓库自带的上游 v0.25.1 语法包构建�
 三件事让图无需吩咐也能保持最新：
 
 - **新会话启动时就有较新的索引。** 在从未索引、或索引已超过十分钟的工作区打开会话，插件会启动一次后台构建。这次刷新也会在宿主重启后重启文件监视器，因为监视要等一次成功索引建立基线后才开始；没有它，重启后的宿主会一直停留在上一进程的旧图上。
-- **默认开启监视。** 每个范围内的目录都通过宿主的文件系统 seam 被监视，去抖后的改动触发重建。空改动集不会调度任何工作，所以插件自己写 `.codegraph/`（或旧布局的 `.codegraph/`）永远不会造成循环重建。
+- **默认开启监视。** 每个范围内的目录都通过宿主的文件系统 seam 被监视，去抖后的改动触发重建。空改动集不会调度任何工作，所以插件自己写图存储目录（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）永远不会造成循环重建。
 - **重建只解析有变化的文件。** 每次运行保存每文件提取结果；下次按 mtime+size（`cacheVerify: 'hash'` 时按 SHA-256）确认并复用。在早前 337 文件工作区基准中（本次未重测），首次运行 **991 ms**，重复运行 **45 ms**——一次编辑后的 watcher 重建，除了改的那个文件，其余复用成本与此差不多。
 
 另有两件事让它保持*正确*而不仅仅是保持较新：提交进仓库的构建产物（例如签入的 `dist/` 目录）按形态跳过，其混淆名称不会污染解析；大工作区在显式运行 `codegraph_index` 时转入后台任务，而不是占着一次工具调用。会话启动时的自动索引有边界：候选文件超过 `autoIndexMaxFiles`（默认 8,000）会跳过，超过 `autoIndexTimeoutMs`（默认 15 分钟）会中止，并把失败记录给 `status`。
@@ -234,7 +230,7 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 | **大工作区后台建图** | 显式运行超过约 1000 个文件时转为 `ctx.jobs` 任务 | 这里未测 |
 | **提交的构建产物** | 按形态跳过（`.min.`，或平均行长 > 500 字符） | 这里未测 |
 | **语言** | 23 个自带语法包 | 40+，包含 ArkTS、Svelte、Terraform |
-| **磁盘格式** | schema v4，位于 `.codegraph/codegraph.db`；更名前 `.structgraph/` 工作区原地继续用 `.structgraph/structgraph.db` | schema v4，位于 `.codegraph/codegraph.db`（源头） |
+| **磁盘格式** | 统一 schema v5，位于 `$DSH_HOME/codegraph/workspaces/<graphId>/`；`.codegraph/`/`.structgraph/` 里的旧 schema-v4 图保持只读兼容但不再写入 | schema v4，位于 `.codegraph/codegraph.db`（源头） |
 
 本插件增加的不是一张更好的图，而是把同一张图送到 DSH 能用的地方：没有第二个进程、没有 MCP 管道、模型免费读到状态、人也有命令和界面。
 
@@ -276,7 +272,7 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 同一个索引上的两个人用界面，不想问模型时用：
 
 - **`/codegraph [status|index|files <pattern>]`** —— 汇报当前工作区索引、重建它，或列出已索引文件。`status` 是默认子命令。
-- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **刷新索引**，首次建图前还有 **建立图谱**。数据来自插件自己的 `/dsh-plugin-codegraph/api/state?root=<abs path>` 与 `/api/reindex` 接口，只读所选布局的 `status.json`（`<root>/.codegraph/status.json`，旧布局为 `<root>/.structgraph/status.json`）和 `last-error.json`，不暴露任意文件。它取代了旧的 **设置 → 代码图谱** 标签页及手动路径输入。
+- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **刷新索引**，首次建图前还有 **建立图谱**。数据来自插件自己的 `/dsh-plugin-codegraph/api/state?sessionId=<id>` 与 `/api/reindex` 接口；`/state?root=<abs path>` 作为显式单根目标保留，遵循同一状态规则（统一图优先，缺失时可只读旧 v4）。它们只读统一 store 中该图的 `status.json` 和 `last-error.json`（旧 v4 只读时读旧位置），不暴露任意文件，也不向源码根写入。它取代了旧的 **设置 → 代码图谱** 标签页及手动路径输入。
 
 ## 安装
 
@@ -302,7 +298,7 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 这是一次破坏性的包更名。先从 DSH profile（`dsh.profile.bundles` 列表或 Plugin Hub 界面）移除旧 bundle，再用上面的命令安装 `@jktantan/dsh-plugin-codegraph`。如果 profile 的 `cordis.patch.yml` 按旧行 id 或名称覆盖过配置（`structgraph-root`、`structgraph`、`structgraph-sqlite`、`structgraph-tree-sitter`、`structgraph-tool`、`structgraph-panel`），要改成上面的 `codegraph-*` id；提示词或工具说明里的 `structgraph`/`structgraph_index` 也要换成 `codegraph`/`codegraph_index`。
 
-不需要删除或重建任何工作区索引：`.codegraph/` 与更名前 `.structgraph/` 布局里的 schema-v4 图都能原地读取（见[工作区布局](#工作区布局与-codegraph-cli-互操作)）。若想把旧 `.structgraph/` 工作区迁到规范的 `.codegraph/` 布局，删除 `.structgraph/` 后跑一次 `codegraph_index` 即可。
+不需要删除任何工作区索引：`.codegraph/` 与更名前 `.structgraph/` 布局里的 schema-v4 图都能通过只读适配层原地读取（见[工作区布局](#工作区布局与-codegraph-cli-互操作)），下一次构建或 auto-index 会把目标升级为 `$DSH_HOME/codegraph/workspaces/<graphId>/` 下的统一图。旧的 `.codegraph/` 或 `.structgraph/` 文件保持原样，升级后可手动删除。
 
 根锚点是 DSH Plugin Hub 按 bundle 包名匹配的入口，请保持启用。五个插件行是普通 profile 条目：插件列表里逐条显示，可以在 profile 的 `cordis.patch.yml` 里按行 id 分别启用、停用或调参——例如 tree-sitter 的 `languages`/`engine`，或 tool 的 `maxLimit`。bundle 的 ESM 入口 `lib/host.js` 只是这个 no-op 锚点，不挂载、也不拥有这五个插件。
 
@@ -323,7 +319,7 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 ## 已知限制
 
-- **默认开启监视，并且走宿主文件系统 seam。** 一次成功的 `codegraph_index` 会自动开始监视该根目录：每个范围内目录一个 watch，通过 `ctx.fs.watch` 打开而非直接 `node:fs`，所以后端在另一执行世界提供的工作区会在它真正所在的地方被监视。seam 的变更回调不带文件名，因此重建靠重新列举被监视目录并与上次快照做差集；空差集不调度任何工作，避免索引器自己写图目录（默认为 `.codegraph/`，旧布局为 `.structgraph/`）引发无限重建。后端不能监视时会降级为显式索引并记录原因，而不是让插件失败；`watch: false` 可完全改为显式索引。WSL2 内核监视从 Windows 宿主挂载进来的路径（`/mnt/<drive>/...`）时默认关闭，因为 inotify 不能可靠投递这种挂载上的事件；`CODEGRAPH_FORCE_WATCH=1` 和 `CODEGRAPH_NO_WATCH=1` 可双向覆盖默认。无论是否开启监视，`status` 都会直接 stat 文件系统，报告有多少已索引文件已经陈旧（已修改或已删除），让调用方分清可信索引和漂移索引。
+- **默认开启监视，并且走宿主文件系统 seam。** 一次成功的 `codegraph_index` 会自动开始监视目标的各个根：每个范围内目录一个 watch，通过 `ctx.fs.watch` 打开而非直接 `node:fs`，所以后端在另一执行世界提供的工作区会在它真正所在的地方被监视。seam 的变更回调不带文件名，因此重建靠重新列举被监视目录并与上次快照做差集；空差集不调度任何工作，避免索引器自己写图存储（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）引发无限重建。后端不能监视时会降级为显式索引并记录原因，而不是让插件失败；`watch: false` 可完全改为显式索引。WSL2 内核监视从 Windows 宿主挂载进来的路径（`/mnt/<drive>/...`）时默认关闭，因为 inotify 不能可靠投递这种挂载上的事件；`CODEGRAPH_FORCE_WATCH=1` 和 `CODEGRAPH_NO_WATCH=1` 可双向覆盖默认。无论是否开启监视，`status` 都会直接 stat 文件系统，报告有多少已索引文件已经陈旧（已修改或已删除），让调用方分清可信索引和漂移索引。
 - **Git hooks 与 worktree 检测只以库函数形式提供** —— `installGitHooks`/`uninstallGitHooks`（安装 `post-checkout`/`post-merge`/`post-commit`/`post-rewrite` 钩子来执行你选择的命令，适用于不能实时监视的环境），以及 `detectWorktree`（判断根目录是否为链接的 git worktree，并找到主仓库位置）。它们都没有接入插件加载流程，也没有暴露为模型可见的工具：`.git/hooks/*` 是共享的环境状态，不属于本包，安装钩子留给调用方自己的初始化脚本，绝不自动安装。
 - **排除规则会合并内置目录与项目自己的 `.gitignore`。** 落在 `node_modules`/`dist`/`build`/`coverage` 之外的构建产物（比如 TypeScript 项目编译出的 `lib`）通常也会被 gitignore，若与源码一起索引，调用解析就会面对两个同名声明并任意选择。只理解 gitignore 语法的实用子集——不支持 `**`、字符类或子目录 `.gitignore` 文件。可用 `respectGitignore: false` 关闭。
 - **已提交的构建产物按形态排除，不靠 `.gitignore`。** 有些部署提交 `dist/` 让服务器直接从仓库提供服务，于是它既不被 gitignore，也不在 `exclude` 里。这些文件仍是打包器产物：早前在本机采样的一个工作区里，25 个这类文件贡献了图中 90% 的声明、86% 的边和 92% 的未解析调用点（图中另有 335 个源码文件），它们的混淆单字母名与真实符号冲突，使唯一名称规则拒绝本可解析的调用。`skipMinified`（默认开启）跳过路径中含 `.min.` 段、或平均行长超过 500 字符的文件——约是手写源码所见最宽平均值的 7 倍——并以 `files_minified` 报告数量。这是启发式，不是构建系统集成：把产物目录写进 `exclude` 才精确；`skipMinified: false` 可以强行索引它们。
@@ -335,7 +331,7 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 本项目 fork 自 [dsh-plugin-codegraph](https://github.com/CC19990113/dsh-plugin-codegraph)（CC ZHAO，MIT）。原版权声明 `Copyright (c) 2026 CC ZHAO` 与 MIT 许可文本完整保留在 [LICENSE](LICENSE)；本 fork 的修改与新增部分版权归 jktantan（Copyright (c) 2026 jktantan），两项版权声明在 [LICENSE](LICENSE) 中并存，本 fork 以同一 MIT 许可分发。
 
-磁盘图格式——位于 `.codegraph/codegraph.db` 的 schema 版本 4——源自 [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph)（MIT），一个为 AI agent 打造、本地优先的代码智能工具。本插件有意采用该格式：已有 `.codegraph/` 工作区保持两个工具都能读取，新工作区使用 `.codegraph/`，更名前的 `.structgraph/` 工作区原地继续可读。这里的索引器、存储与工具都是对照 DeepSeek Harness 插件模型独立实现的。
+旧的磁盘图格式——位于 `.codegraph/codegraph.db` 的 schema 版本 4——源自 [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph)（MIT），一个为 AI agent 打造、本地优先的代码智能工具。已有的 `.codegraph/` 图与更名前的 `.structgraph/` 图都通过只读兼容层原地可读；所有新图使用本插件自己的统一 schema v5，存放在 `$DSH_HOME/codegraph/workspaces/<graphId>/`。这里的索引器、存储与工具都是对照 DeepSeek Harness 插件模型独立实现的。
 
 构建于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 与 [Cordis](https://github.com/cordiverse/cordis)。
 

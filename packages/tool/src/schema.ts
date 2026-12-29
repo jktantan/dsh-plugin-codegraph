@@ -34,6 +34,7 @@ const QUERY_OPERATIONS = [
   'context',
   'overview',
   'mapping',
+  'config',
   'review',
   'explain',
 ] as const
@@ -43,6 +44,58 @@ export const CODEGRAPH_OPERATIONS = [...QUERY_OPERATIONS, 'index'] as const
 
 /** One operation name. */
 export type CodegraphToolOperation = (typeof CODEGRAPH_OPERATIONS)[number]
+
+/** Root provenance attached to an item in a schema-v5 workspace graph. */
+const ROOT_STAMP = {
+  root_id: { type: 'string' },
+  root_label: { type: 'string' },
+} as const
+
+/** Per-root git availability summary for workspace changed/review. */
+const GIT_ROOT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    root_id: { type: 'string', required: true },
+    root_label: { type: 'string', required: true },
+    path: { type: 'string', required: true },
+    available: { type: 'boolean', required: true },
+    reason: { type: 'string', enum: ['git_unavailable'] },
+    files: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+/** Workspace scope carried by every schema-v5 query result. */
+const WORKSPACE_SCOPE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true, const: 'graph' },
+    graphId: { type: 'string', required: true },
+    legacy: { type: 'boolean', required: true },
+    legacyAvailable: { type: 'boolean' },
+    partial: { type: 'boolean', required: true },
+    roots: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          rootId: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          path: { type: 'string', required: true },
+          coverage: { type: 'string', required: true, enum: ['indexed', 'unindexed', 'unavailable'] },
+          unavailableReason: { type: 'string', enum: ['missing', 'unreadable'] },
+          filesIndexed: { type: 'integer' },
+        },
+      },
+    },
+  },
+} as const
+
+/** Legacy overview filter scope, retained beside the v5 workspace scope. */
+const SYMBOL_SCOPE = { type: 'string', enum: ['production', 'all'] } as const
 
 /** The model-facing projection of one declaration. */
 const SYMBOL = {
@@ -60,6 +113,7 @@ const SYMBOL = {
     is_test: { type: 'boolean' },
     signature: { type: 'string' },
     docstring: { type: 'string' },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -103,6 +157,7 @@ const IMPACT_SITE = {
     path: { type: 'string', required: true },
     line: { type: 'integer' },
     column: { type: 'integer' },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -132,6 +187,7 @@ const FILE = {
     size: { type: 'integer', required: true },
     symbol_count: { type: 'integer', required: true },
     is_test: { type: 'boolean' },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -144,6 +200,7 @@ const FILE_ISSUE = {
     reason: { type: 'string', required: true },
     detail: { type: 'string', required: true },
     indexed: { type: 'boolean', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -158,6 +215,7 @@ const CHANGED_FILE = {
     symbols: { type: 'array', required: true, items: SYMBOL },
     symbols_total: { type: 'integer', required: true },
     symbols_truncated: { type: 'boolean', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -198,6 +256,7 @@ const REVIEW_HUNK = {
     code_start_line: { type: 'integer' },
     code_truncated: { type: 'boolean' },
     source_omitted: { type: 'string', enum: ['deletion_only', 'budget', 'unreadable', 'brief'] },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -208,6 +267,7 @@ const REVIEW_SKIP = {
   properties: {
     path: { type: 'string', required: true },
     reason: { type: 'string', required: true, enum: ['binary', 'rename', 'deleted', 'hunkless', 'unparsed'] },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -237,6 +297,7 @@ const EXPLORED_FILE = {
     code_start_line: { type: 'integer' },
     truncated: { type: 'boolean', required: true },
     source_omitted: { type: 'string', enum: ['test', 'generated', 'budget', 'output_budget'] },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -250,6 +311,7 @@ const MAPPING_FIELD = {
     path: { type: 'string', required: true },
     line: { type: 'integer', required: true },
     source: { type: 'string', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -293,6 +355,7 @@ const MAPPING_ISSUE = {
     line: { type: 'integer' },
     symbol: { type: 'string' },
     detail: { type: 'string', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -308,9 +371,116 @@ const MAPPING_GAP = {
     line: { type: 'integer' },
     symbol: { type: 'string' },
     detail: { type: 'string', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
+/** Where one Spring configuration YAML source entered discovery. */
+const CONFIG_ORIGIN = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true, enum: ['start', 'import', 'location', 'additional-location'] },
+    declared_by: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string', required: true },
+        line: { type: 'integer', required: true },
+        column: { type: 'integer', required: true },
+      },
+    },
+  },
+} as const
+
+/** One YAML source read or attempted by configuration discovery. */
+const CONFIG_SOURCE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', required: true },
+    origins: { type: 'array', required: true, items: CONFIG_ORIGIN },
+    status: { type: 'string', required: true, enum: ['indexed', 'partial', 'failed'] },
+    ...ROOT_STAMP,
+  },
+} as const
+
+/** One key definition position. Configuration values are never stored. */
+const CONFIG_DEFINITION = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', required: true },
+    line: { type: 'integer', required: true },
+    column: { type: 'integer', required: true },
+    document: { type: 'integer', required: true },
+    file_profile: { type: 'string' },
+    on_profile: { type: 'array', items: { type: 'string' } },
+    ...ROOT_STAMP,
+  },
+} as const
+
+/** One resolved Java annotation binding site for a configuration key. */
+const CONFIG_BINDING = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    source: { ...SYMBOL, required: true },
+    path: { type: 'string', required: true },
+    line: { type: 'integer', required: true },
+    column: { type: 'integer', required: true },
+    binding_kind: { type: 'string', required: true, enum: ['value', 'configuration-properties'] },
+    match: { type: 'string', required: true, enum: ['exact', 'prefix'] },
+    lookup: { type: 'string', required: true },
+    ...ROOT_STAMP,
+  },
+} as const
+
+/** One configuration key with all definitions and matched Java bindings. */
+const CONFIG_KEY = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    key: { type: 'string', required: true },
+    node: { ...SYMBOL, required: true },
+    definitions: { type: 'array', required: true, items: CONFIG_DEFINITION },
+    bindings: { type: 'array', required: true, items: CONFIG_BINDING },
+    ...ROOT_STAMP,
+  },
+} as const
+
+/** A valid Java binding whose lookup matched no configuration key. */
+const CONFIG_UNMATCHED = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    source: { ...SYMBOL, required: true },
+    path: { type: 'string', required: true },
+    line: { type: 'integer', required: true },
+    column: { type: 'integer', required: true },
+    binding_kind: { type: 'string', required: true, enum: ['value', 'configuration-properties'] },
+    lookup: { type: 'string', required: true },
+    ...ROOT_STAMP,
+  },
+} as const
+
+/** One recorded Spring configuration extraction gap. */
+const CONFIG_GAP = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', required: true, enum: [
+      'config_start_file_skipped', 'config_import_unsupported', 'config_import_outside_workspace',
+      'config_import_missing', 'config_import_excluded', 'config_limit_exceeded', 'yaml_parse_error',
+      'yaml_unsupported_construct', 'config_binding_unsupported', 'config_placeholder_unsupported',
+    ] },
+    path: { type: 'string' },
+    line: { type: 'integer' },
+    column: { type: 'integer' },
+    detail: { type: 'string', required: true },
+    ...ROOT_STAMP,
+  },
+} as const
 /** A nullable symbol: the honest answer when a requested name matches no declaration. */
 const MAYBE_SYMBOL = { required: true, oneOf: [{ type: 'null' }, SYMBOL] } as const
 
@@ -420,6 +590,7 @@ const UNRESOLVED_SITE = {
     name: { type: 'string', required: true },
     source: { type: 'string', required: true },
     likely_external: { type: 'boolean', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -442,6 +613,7 @@ const OVERVIEW_MODULE = {
     in_references: { type: 'integer', required: true },
     in_type_of: { type: 'integer', required: true },
     in_other: { type: 'integer', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -460,6 +632,7 @@ const OVERVIEW_HUB = {
     incoming: { type: 'integer', required: true },
     incoming_calls: { type: 'integer', required: true },
     outgoing: { type: 'integer', required: true },
+    ...ROOT_STAMP,
   },
 } as const
 
@@ -492,12 +665,13 @@ function member<const O extends CodegraphToolOperation, const P extends Record<s
   return {
     type: 'object',
     additionalProperties: false,
-    properties: {
-      operation: { type: 'string', required: true, const: operation },
-      project_path: { type: 'string', required: true },
-      ...properties,
-    },
-  } as const
+  properties: {
+    operation: { type: 'string', required: true, const: operation },
+    project_path: { type: 'string', required: true },
+    scope: WORKSPACE_SCOPE,
+    ...properties,
+  },
+} as const
 }
 
 /** The `oneOf` members of the query tool's value, discriminated by `operation`. */
@@ -582,6 +756,7 @@ const QUERY_OUTPUT_MEMBERS = [
     member('changed', {
       source: { type: 'string', required: true },
       files: { type: 'array', required: true, items: CHANGED_FILE },
+      git_roots: { type: 'array', items: GIT_ROOT },
       affected: { type: 'array', required: true, items: AFFECTED },
       ambiguous: { type: 'boolean', required: true },
       production_count: { type: 'integer', required: true },
@@ -714,7 +889,17 @@ const QUERY_OUTPUT_MEMBERS = [
     }),
     member('overview', {
       test_metadata: { type: 'boolean', required: true },
-      scope: { type: 'string', required: true, enum: ['production', 'all'] },
+      scope: { required: true, oneOf: [SYMBOL_SCOPE, WORKSPACE_SCOPE] },
+      symbol_scope: SYMBOL_SCOPE,
+      root: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root_id: { type: 'string', required: true },
+          root_label: { type: 'string', required: true },
+        },
+      },
+      cross_root_edges_excluded: { type: 'integer' },
       graph_files: { type: 'integer', required: true },
       graph_nodes: { type: 'integer', required: true },
       graph_edges: { type: 'integer', required: true },
@@ -744,10 +929,32 @@ const QUERY_OUTPUT_MEMBERS = [
       gaps: { type: 'array', required: true, items: MAPPING_GAP },
       freshness: FRESHNESS,
     }),
+    member('config', {
+      available: { type: 'boolean', required: true },
+      reason: { type: 'string', enum: ['config-not-indexed'] },
+      coverage: { type: 'string', enum: ['complete', 'partial'] },
+      key: { type: 'string' },
+      path: { type: 'string' },
+      sources: { type: 'array', required: true, items: CONFIG_SOURCE },
+      total_sources: { type: 'integer', required: true },
+      sources_truncated: { type: 'boolean', required: true },
+      keys: { type: 'array', required: true, items: CONFIG_KEY },
+      total_keys: { type: 'integer', required: true },
+      truncated: { type: 'boolean', required: true },
+      unmatched_references: { type: 'array', required: true, items: CONFIG_UNMATCHED },
+      total_unmatched_references: { type: 'integer', required: true },
+      unmatched_references_truncated: { type: 'boolean', required: true },
+      gaps: { type: 'array', required: true, items: CONFIG_GAP },
+      total_gaps: { type: 'integer', required: true },
+      gaps_truncated: { type: 'boolean', required: true },
+      ...BUDGET,
+      freshness: FRESHNESS,
+    }),
     member('review', {
       mode: { type: 'string', required: true, enum: ['hunks', 'changed'] },
       fallback_reason: { type: 'string', enum: ['git_unavailable', 'empty_diff', 'no_hunks'] },
       source: { type: 'string', required: true },
+      git_roots: { type: 'array', items: GIT_ROOT },
       files: { type: 'array', required: true, items: REVIEW_FILE },
       hunks: { type: 'array', required: true, items: REVIEW_HUNK },
       hunks_total: { type: 'integer', required: true },
@@ -786,6 +993,7 @@ const INDEX_OUTPUT_MEMBERS = [
     member('index', {
       status: { type: 'string', required: true, const: 'started' },
       job_id: { type: 'string', required: true },
+      scope: WORKSPACE_SCOPE,
     }),
     member('index', {
       files_indexed: { type: 'integer', required: true },
@@ -797,6 +1005,7 @@ const INDEX_OUTPUT_MEMBERS = [
       unresolved_likely_internal_count: { type: 'integer', required: true },
       languages: { type: 'array', required: true, items: LANGUAGE_COUNT },
       engine: ENGINE_USAGE,
+      scope: WORKSPACE_SCOPE,
     }),
 ] as const
 
@@ -824,6 +1033,10 @@ export const CODEGRAPH_PARAMETERS = {
     type: 'string',
     description: 'Symbol, table/column or entity name for node/callers/callees/impact/tests/explain/mapping.',
   },
+  key: {
+    type: 'string',
+    description: 'Exact configuration key prefix filter for config (matches whole segment or index boundaries).',
+  },
   database: {
     type: 'string',
     description: 'Logical database group filter for mapping; omitted reports every group.',
@@ -840,7 +1053,7 @@ export const CODEGRAPH_PARAMETERS = {
   to: { type: 'string', description: 'Trace target symbol (trace).' },
   path: {
     type: 'string',
-    description: 'Project-relative file/dir; narrows ambiguous lookups (including explain) and filters search/explore/files/unresolved/changed/review.',
+    description: 'Project-relative file/dir; narrows ambiguous lookups (including explain) and filters search/explore/files/unresolved/changed/review; config filters configuration facts by file or directory.',
   },
   from_path: { type: 'string', description: 'Project-relative trace origin path.' },
   to_path: { type: 'string', description: 'Project-relative trace destination path.' },
@@ -850,7 +1063,7 @@ export const CODEGRAPH_PARAMETERS = {
   pattern: { type: 'string', description: 'Path glob filter (files), e.g. src/pages/*.tsx.' },
   kind: { type: 'string', description: 'Declaration kind filter (search).' },
   language: { type: 'string', description: 'Language filter (search).' },
-  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list.' },
+  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list; config caps each of its four top-level lists independently and must be a positive integer.' },
   depth: { type: 'number', description: 'Traversal hops (impact/changed/review/tests/trace/explain).' },
   include_code: { type: 'boolean', description: 'Include source for node (explore/context read source by default).' },
   include_docstrings: {
@@ -879,6 +1092,10 @@ export const CODEGRAPH_PARAMETERS = {
     type: 'string',
     description: 'Absolute path of another indexed project; defaults to the workspace.',
   },
+  root: {
+    type: 'string',
+    description: 'Workspace root selector (root id or display label) within a multi-root session graph; cannot be combined with project_path. For search/files/overview/config it restricts the query to that root; relation operations use it only to qualify relative paths and still traverse all roots.',
+  },
 } as const
 
 /**
@@ -890,6 +1107,10 @@ export const CODEGRAPH_INDEX_PARAMETERS = {
   project_path: {
     type: 'string',
     description: 'Absolute path of the project to index; defaults to the workspace.',
+  },
+  root: {
+    type: 'string',
+    description: 'Workspace root selector (root id or label) validated against a multi-root session graph; indexing always refreshes the whole session graph.',
   },
 } as const
 

@@ -13,7 +13,7 @@ import { openGraph } from '../src/database.ts'
 import { impact, node, outline, relations, search, symbolAt, trace } from '../src/queries.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
 import type { ImpactWalk, TraceWalk } from '../src/traverse.ts'
-import { seedProject } from './fixture.ts'
+import { legacyRootStamp, legacyScope, seedProject } from './fixture.ts'
 import type { Seed } from './fixture.ts'
 
 /**
@@ -297,7 +297,7 @@ describe('path-scoped symbol operations', () => {
     const b = impact(db, { operation: 'impact', projectRoot: root, symbol: 'parse', path: 'src/b.ts', depth: 2, limit: 10 }, impactWalk)
     expect(b.subject?.id).toBe('b:parse')
     expect(b.entries.map(entry => entry.node.id)).toEqual(['b:callerB'])
-    expect(b.entries[0]?.site).toEqual({ file: 'src/b.ts', line: 14, column: 6 })
+    expect(b.entries[0]?.site).toEqual({ file: 'src/b.ts', line: 14, column: 6, ...legacyRootStamp(root) })
   })
 
   it('scopes each trace endpoint separately with fromPath and toPath', () => {
@@ -463,7 +463,7 @@ describe('symbol at a position', () => {
 
   it('returns null when no declaration spans the position', () => {
     // Line 1 is only inside the file node, which is not a declaration.
-    expect(at('src/a.ts', 1)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [] })
+    expect(at('src/a.ts', 1)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [], scope: legacyScope(root, 6) })
     expect(at('src/a.ts', 13).symbol).toBeNull()
     expect(at('src/a.ts', 30).symbol).toBeNull()
   })
@@ -510,7 +510,7 @@ describe('symbol at a position', () => {
     expect(result.candidates.map(candidate => candidate.id)).toEqual(['dup:x', 'dup:y'])
     expect(at('src/dup.ts', 2, 0).ambiguous).toBe(true)
     expect(at('src/dup.ts', 4, 1).ambiguous).toBe(true)
-    expect(at('src/dup.ts', 4, 2)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [] })
+    expect(at('src/dup.ts', 4, 2)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [], scope: legacyScope(root, 6) })
   })
 
   it('reports ambiguity for partially overlapping ranges and resolves outside the overlap', () => {
@@ -525,7 +525,7 @@ describe('symbol at a position', () => {
   })
 
   it('answers a position in an unknown file with an empty result', () => {
-    expect(at('src/nope.ts', 3)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [] })
+    expect(at('src/nope.ts', 3)).toEqual({ kind: 'symbol_at', symbol: null, ambiguous: false, candidates: [], scope: legacyScope(root, 6) })
   })
 })
 
@@ -542,12 +542,12 @@ describe('impact keeps the call site and the reachable route', () => {
     expect(result.truncated).toBe(false)
     const [direct, transitive] = result.entries
     expect(direct?.edge).toEqual({ source: 'a:parse', target: 'a:leaf', kind: 'calls', line: 9, column: 4 })
-    expect(direct?.site).toEqual({ file: 'src/a.ts', line: 9, column: 4 })
+    expect(direct?.site).toEqual({ file: 'src/a.ts', line: 9, column: 4, ...legacyRootStamp(root) })
     expect(direct?.path.map(hop => hop.node.id)).toEqual(['a:leaf', 'a:parse'])
     expect(direct?.path[0]?.edge).toBeUndefined()
     expect(direct?.path[1]?.edge).toEqual({ source: 'a:parse', target: 'a:leaf', kind: 'calls', line: 9, column: 4 })
     expect(transitive?.edge).toEqual({ source: 'a:callerA', target: 'a:parse', kind: 'calls', line: 15, column: 4 })
-    expect(transitive?.site).toEqual({ file: 'src/a.ts', line: 15, column: 4 })
+    expect(transitive?.site).toEqual({ file: 'src/a.ts', line: 15, column: 4, ...legacyRootStamp(root) })
     expect(transitive?.path.map(hop => hop.node.id)).toEqual(['a:leaf', 'a:parse', 'a:callerA'])
     expect(transitive?.path[1]?.edge).toEqual({ source: 'a:parse', target: 'a:leaf', kind: 'calls', line: 9, column: 4 })
     expect(transitive?.path[2]?.edge).toEqual({ source: 'a:callerA', target: 'a:parse', kind: 'calls', line: 15, column: 4 })
@@ -566,7 +566,7 @@ describe('impact keeps the call site and the reachable route', () => {
     expect(result.subject?.id).toBe('util:helper')
     const byNode = new Map<string, (typeof result.entries)[number]>(result.entries.map(entry => [entry.node.id, entry]))
     expect([...byNode.keys()].sort()).toEqual(['a:callerA', 'b:callerB'])
-    expect(byNode.get('a:callerA')?.site).toEqual({ file: 'src/a.ts', line: 17, column: 4 })
+    expect(byNode.get('a:callerA')?.site).toEqual({ file: 'src/a.ts', line: 17, column: 4, ...legacyRootStamp(root) })
     expect(byNode.get('a:callerA')?.path.map(hop => hop.node.id)).toEqual(['util:helper', 'a:callerA'])
     expect(byNode.get('b:callerB')?.path.map(hop => hop.node.id)).toEqual(['util:helper', 'b:callerB'])
     expect(byNode.get('b:callerB')?.path[1]?.edge).toMatchObject({ source: 'b:callerB', target: 'util:helper', kind: 'calls' })

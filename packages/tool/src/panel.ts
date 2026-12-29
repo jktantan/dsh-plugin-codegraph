@@ -19,12 +19,15 @@
  * @module @jktantan/dsh-plugin-codegraph-tool/panel
  */
 
-import { existsSync, statSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
-import type { IndexFailureFile, IndexStatusFile } from '@jktantan/dsh-plugin-codegraph-service'
-import { readIndexFailureFile, readIndexStatus } from './status-hint.ts'
+import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type {
+  CodegraphScope, CodegraphScopeInfo, IndexFailureFile, IndexStatusFile, IndexWatchStateFile,
+} from '@jktantan/dsh-plugin-codegraph-service'
+import type { SessionScopeInput, SessionScopeResolution } from '@jktantan/dsh-plugin-codegraph-service'
+import { readIndexFailureFileAt, readIndexStatusAt, readWatchStateAt } from './status-hint.ts'
 
 /** Path prefix every panel route lives under. The browser client hardcodes the same string. */
 export const PANEL_ROUTE_PREFIX = '/dsh-plugin-codegraph/api'
@@ -128,6 +131,32 @@ export interface PanelStateResponse {
   readonly failure: IndexFailureFile | null
 }
 
+/**
+ * A `GET /state?sessionId=…` answer for a session bound to a multi-root workspace graph. Unlike the
+ * single-root response this can describe an index that does not exist yet (`indexed:false`), so the
+ * panel can offer a first build without inventing counts.
+ */
+export interface PanelWorkspaceStateResponse {
+  /** This answer carries data. */
+  readonly ok: true
+  /** The session's primary root, echoed only after the session itself was authorized. */
+  readonly root: string
+  /** The resolved graph scope, one coverage entry per root. */
+  readonly scope: CodegraphScopeInfo
+  /** Whether a unified graph exists for the scope. */
+  readonly indexed: boolean
+  /** The persisted summary, or `null` before the first build. */
+  readonly status: IndexStatusFile | null
+  /** Files the store found modified or missing, or `null` when freshness is unknown. */
+  readonly staleFileCount: number | null
+  /** Whether the stale count is a lower bound. */
+  readonly staleFileCountTruncated: boolean
+  /** The newest recorded indexing failure, or `null`. */
+  readonly failure: IndexFailureFile | null
+  /** Watch state when the graph is being watched, or `null`. */
+  readonly watch: IndexWatchStateFile | null
+}
+
 /** A `POST /reindex` answer: one indexing run finished. */
 export interface PanelReindexResponse {
   /** The rebuild finished. */
@@ -153,6 +182,7 @@ export type PanelMessageKey =
   | 'panel.unknownEndpoint'
   | 'panel.requestFailed'
   | 'panel.invalidRoot'
+  | 'panel.sessionUnavailable'
   | 'panel.stateUnreadable'
   | 'panel.stateLegacy'
   | 'panel.stateMissing'
@@ -196,7 +226,7 @@ export interface PanelErrorResponse {
 }
 
 /** Any JSON body these routes can write. */
-type PanelBody = PanelStateResponse | PanelReindexResponse | PanelErrorResponse
+type PanelBody = PanelWorkspaceStateResponse | PanelReindexResponse | PanelErrorResponse
 
 /** One route's decision: an HTTP status plus the JSON body describing it. */
 interface RouteResult {
@@ -263,6 +293,18 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
     const route = url.pathname.slice(PANEL_ROUTE_PREFIX.length).replace(/\/+$/u, '')
     const method = (req.method ?? 'GET').toUpperCase()
     if (route === '/state' && method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId')
+      if (sessionId !== null) {
+        // A session-scoped request is authorized by the session itself (its live pin, or a live agent
+        // resolved now). Client-supplied roots are ignored so a crafted root cannot redirect it.
+        const target = resolvePanelSession(ctx, sessionId)
+        if (target === undefined || target === 'invalid') {
+          respond(res, sessionUnavailable())
+          return
+        }
+        respond(res, await workspaceStateResult(ctx, target.scope, target.root))
+        return
+      }
       // The composer entry supplies the active session's workspace itself. There is no server-side
       // fallback to "some open session": that could describe a workspace other than the one whose
       // stats row was clicked. A request without a root is a client defect, not a guessable default.
@@ -271,7 +313,9 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
         respond(res, invalidRoot())
         return
       }
-      respond(res, await stateResult(ctx, root))
+      // Explicit root requests describe the one-root unified graph for that path.
+      const scope = scopeForRoot(ctx, root)
+      respond(res, await workspaceStateResult(ctx, scope, root))
       return
     }
     if (route === '/reindex' && method === 'POST') {
@@ -284,61 +328,155 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
   }
 }
 
+/** The agent registry face needed to find a live session by id. */
+interface PanelAgentRegistry {
+  get?(id: string): { readonly session?: {
+    readonly id?: string
+    readonly header?: { readonly cwd?: string; readonly origin?: string }
+    readonly snapshotEvents?: () => readonly unknown[]
+  } } | undefined
+}
+
+interface PanelSessionScopeApi {
+  pinnedSessionScope?(sessionId: string): SessionScopeResolution | undefined
+  resolveSessionScope?(session: SessionScopeInput & { readonly session?: unknown }): SessionScopeResolution
+}
+
+/** Resolve one browser-supplied session id to an authorized panel target, or a generic refusal. */
+type PanelSessionTarget =
+  | { readonly scope: CodegraphScope; readonly root: string }
+  | 'invalid'
+
+function panelService<T>(ctx: Context, name: string): T | undefined {
+  const getter = (ctx as unknown as { get?: (key: string) => unknown }).get
+  const fromGetter = typeof getter === 'function' ? getter.call(ctx, name) : undefined
+  if (fromGetter !== undefined) return fromGetter as T
+  return (ctx as unknown as Record<string, unknown>)[name] as T | undefined
+}
+
 /**
- * Read the workspace's persisted indexing summary, its freshness, and its last failure.
- *
- * The sidecar stays the source of the displayed counts: it is what this installation's indexer last
- * wrote, engine telemetry included. Freshness is the one field the sidecar lacks — only a store can
- * compare the indexed mtimes with the filesystem — so `ctx.codegraph.query` supplies it. A store
- * that cannot answer leaves the count as `null`, never as zero, while the rest of the summary stays
- * useful.
- * @param ctx - the plugin context carrying `codegraph`.
- * @param root - an already validated absolute workspace root.
- * @returns the status answer, or the failure that explains why there is none.
+ * Resolve a session id through the same rules the tools use: the pinned scope wins for the current
+ * turn, otherwise a live agent's session is resolved on the fly. Unknown or inaccessible ids yield
+ * no target, and the response never carries a root path for them.
  */
-async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
-  const failure = readIndexFailureFile(root) ?? null
-  const status = readIndexStatus(root)
-  if (status !== undefined) {
-    let staleFileCount: number | null = null
-    let staleFileCountTruncated = false
+function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTarget | undefined {
+  const sessionId = rawSessionId.trim()
+  if (sessionId === '' || sessionId.includes('\0') || sessionId.length > 512) return undefined
+  const codegraph = panelService<PanelSessionScopeApi>(ctx, 'codegraph')
+  const agents = panelService<PanelAgentRegistry>(ctx, 'agents')
+  const agent = agents?.get?.(sessionId)
+  const session = agent?.session
+  const live = session !== undefined
+  let resolution: SessionScopeResolution | undefined = codegraph?.pinnedSessionScope?.(sessionId)
+  if (resolution === undefined && session !== undefined && typeof codegraph?.resolveSessionScope === 'function' && typeof session.snapshotEvents === 'function') {
     try {
-      const current = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
-      staleFileCount = current.staleFileCount
-      staleFileCountTruncated = current.staleFileCountTruncated
+      resolution = codegraph.resolveSessionScope({
+        id: typeof session.id === 'string' ? session.id : sessionId,
+        ...(typeof session.header?.cwd === 'string' ? { cwd: session.header.cwd } : {}),
+        ...(session.header?.origin === 'subagent' || session.header?.origin === 'side' || session.header?.origin === 'rewind' ? { origin: session.header.origin } : {}),
+        session,
+      })
     } catch {
-      // The sidecar still describes the last completed build. "Freshness unknown" is a weaker
-      // answer than failing the whole status card, and is rendered as a placeholder, not as zero.
-    }
-    return {
-      code: 200,
-      body: { ok: true, root, status, staleFileCount, staleFileCountTruncated, failure },
+      // A session whose events cannot be read is treated like an unknown one: refuse rather than guess a root.
+      return undefined
     }
   }
-  const paths = graphPaths(root)
-  if (existsSync(paths.status)) {
-    // The file is there but the read or the shape check rejected it: corrupt, truncated, or written by
-    // something other than an indexer. A rebuild is the only repair the status entry can offer.
-    return {
-      code: 400,
-      body: {
-        ok: false, root, reason: 'unreadable', message: '索引状态文件无法解析，先跑一次 codegraph_index 重建',
-        messageKey: 'panel.stateUnreadable', failure,
-      },
-    }
+  if (resolution === undefined) {
+    // Non-agent sessions still have a pin once their agent event fired; an entirely unknown id has none.
+    if (!live || typeof session?.header?.cwd !== 'string') return undefined
+    return { scope: scopeForRoot(ctx, session.header.cwd), root: session.header.cwd }
   }
-  const legacy = existsSync(paths.database)
+  if (resolution.reason === 'too-large') return 'invalid'
+  const scope: CodegraphScope = resolution.scope
+  const root = typeof session?.header?.cwd === 'string' && scope.roots.includes(session.header.cwd)
+    ? session.header.cwd
+    : scope.roots[0]
+  return root === undefined ? undefined : { scope, root }
+}
+
+/** The effective store directory, honoring the service's own deployment config. */
+function scopeForRoot(ctx: Context, root: string): CodegraphScope {
+  const codegraph = panelService<{ workspaceStoreOptions?: () => { storeDir: string } }>(ctx, 'codegraph')
+  const storeDir = codegraph?.workspaceStoreOptions?.().storeDir ?? resolveWorkspaceStoreDir(process.env)
+  return scopeForRoots([root], storeDir)
+}
+
+/** Build a scope report before a graph exists (or when only the sidecar answered). */
+function fallbackScopeInfo(scope: CodegraphScope, coverage: 'indexed' | 'unindexed'): CodegraphScopeInfo {
+  const ids = scope.roots.map(path => rootId(path))
+  const labels = rootLabels(scope.roots.map((path, index) => ({ rootId: ids[index]!, path })))
+  return {
+    kind: 'graph',
+    graphId: scope.graphId,
+    legacy: false,
+    roots: scope.roots.map((path, index) => ({
+      rootId: ids[index]!,
+      label: labels.get(ids[index]!) ?? path,
+      path,
+      coverage,
+    })),
+    partial: false,
+  }
+}
+
+/** The answer a session id that does not name a live, scoped session gets; it never names a path. */
+function sessionUnavailable(): RouteResult {
   return {
     code: 404,
     body: {
       ok: false,
+      message: '会话不存在或当前进程无法访问该会话',
+      messageKey: 'panel.sessionUnavailable',
+    },
+  }
+}
+
+/**
+ * Answer GET /state for a session bound to a multi-root workspace graph.
+ * The v5 sidecars live at the workspace store path, never under a source root.
+ */
+async function workspaceStateResult(ctx: Context, scope: CodegraphScope, root: string): Promise<RouteResult> {
+  const paths = workspaceGraphPaths(scope.storeDir, scope.graphId)
+  const statusSidecar = readIndexStatusAt(paths)
+  const failure = readIndexFailureFileAt(paths) ?? null
+  const watch = readWatchStateAt(paths) ?? null
+  let current: Record<string, unknown> | undefined
+  let indexed = false
+  let staleFileCount: number | null = null
+  let staleFileCountTruncated = false
+  try {
+    const answer = await ctx.codegraph.query({ operation: 'status', scope })
+    current = answer as unknown as Record<string, unknown>
+    indexed = current['indexed'] === true || (statusSidecar !== undefined && current['indexed'] !== false)
+    if (typeof current['staleFileCount'] === 'number') staleFileCount = current['staleFileCount']
+    staleFileCountTruncated = current['staleFileCountTruncated'] === true
+  } catch (error) {
+    if (statusSidecar === undefined) {
+      return {
+        code: 500,
+        body: { ok: false, root, message: String(error), messageKey: 'panel.requestFailed', diagnostic: String(error) },
+      }
+    }
+    indexed = true
+  }
+  const queryScope = current?.['scope']
+  const scopeInfo = typeof queryScope === 'object' && queryScope !== null && (queryScope as { kind?: unknown }).kind === 'graph'
+    ? queryScope as CodegraphScopeInfo
+    : fallbackScopeInfo(scope, indexed ? 'indexed' : 'unindexed')
+  const status = statusSidecar ?? null
+  const effectiveIndexed = indexed && (status !== null || staleFileCount !== null || current?.['indexed'] === true)
+  return {
+    code: 200,
+    body: {
+      ok: true,
       root,
-      reason: legacy ? 'legacy' : 'missing',
-      message: legacy
-        ? '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建'
-        : '这个工作区还没有索引，先跑一次 codegraph_index',
-      messageKey: legacy ? 'panel.stateLegacy' : 'panel.stateMissing',
+      scope: effectiveIndexed ? { ...scopeInfo, partial: (queryScope as CodegraphScopeInfo | undefined)?.partial ?? scopeInfo.partial } : scopeInfo,
+      indexed: effectiveIndexed,
+      status: effectiveIndexed ? status : null,
+      staleFileCount: effectiveIndexed ? staleFileCount : null,
+      staleFileCountTruncated: effectiveIndexed ? staleFileCountTruncated : false,
       failure,
+      watch,
     },
   }
 }
@@ -356,14 +494,27 @@ async function stateResult(ctx: Context, root: string): Promise<RouteResult> {
 async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResult> {
   const read = await readJsonBody(req)
   if (!read.ok) return { code: 400, body: { ok: false, message: read.message, messageKey: read.messageKey } }
-  const root = workspaceRoot(rootField(read.value))
-  if (root === undefined) return invalidRoot()
-  if (activeReindexes.has(root)) {
+  const sessionId = sessionIdField(read.value)
+  let target: { readonly key: string; readonly root: string; readonly scope: CodegraphScope } | undefined
+  if (sessionId !== undefined) {
+    if (rootField(read.value) !== undefined) {
+      return { code: 400, body: { ok: false, message: 'root 与 sessionId 只能提供一个', messageKey: 'panel.invalidRoot' } }
+    }
+    const resolved = resolvePanelSession(ctx, sessionId)
+    if (resolved === undefined || resolved === 'invalid') return sessionUnavailable()
+    target = { key: `graph:${resolved.scope.graphId}`, root: resolved.root, scope: resolved.scope }
+  } else {
+    const root = workspaceRoot(rootField(read.value))
+    if (root === undefined) return invalidRoot()
+    const scope = scopeForRoot(ctx, root)
+    target = { key: `graph:${scope.graphId}`, root, scope }
+  }
+  if (activeReindexes.has(target.key)) {
     return { code: 409, body: { ok: false, message: '这个工作区正在重建', messageKey: 'panel.reindexBusy' } }
   }
-  activeReindexes.add(root)
+  activeReindexes.add(target.key)
   try {
-    const report = await ctx.codegraph.index(root)
+    const report = await ctx.codegraph.index(target.scope)
     return {
       code: 200,
       body: {
@@ -379,7 +530,7 @@ async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResu
       body: { ok: false, message: String(error), messageKey: 'panel.reindexFailed', diagnostic: String(error) },
     }
   } finally {
-    activeReindexes.delete(root)
+    activeReindexes.delete(target.key)
   }
 }
 
@@ -412,6 +563,13 @@ async function readJsonBody(req: PanelRequest): Promise<BodyResult> {
 function rootField(body: unknown): unknown {
   if (typeof body !== 'object' || body === null) return undefined
   return (body as Record<string, unknown>).root
+}
+
+/** The `sessionId` member of a parsed request body, when it is a string. */
+function sessionIdField(body: unknown): string | undefined {
+  if (typeof body !== 'object' || body === null) return undefined
+  const value = (body as Record<string, unknown>).sessionId
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
 /**

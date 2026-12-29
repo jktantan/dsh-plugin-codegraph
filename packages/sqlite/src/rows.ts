@@ -12,6 +12,12 @@ import type { CodegraphEdge, CodegraphFile, CodegraphNode } from '@jktantan/dsh-
 /** One `nodes` row as `node:sqlite` returns it, before validation. */
 export type NodeRow = Record<string, unknown>
 
+/** Root provenance attached to a workspace-graph row; omitted for classic single-root rows. */
+export interface RootStamp {
+  readonly rootId: string
+  readonly rootLabel: string
+}
+
 /**
  * Read a required text column.
  * @param row - the raw row.
@@ -110,7 +116,7 @@ function stringArray(row: NodeRow, column: string, what: string): readonly strin
  * @param row - the raw row, selected with every `nodes` column present.
  * @returns the validated node record.
  */
-export function toNode(row: NodeRow): CodegraphNode {
+export function toNode(row: NodeRow, root?: RootStamp): CodegraphNode {
   const what = 'a graph node'
   const id = text(row, 'id', what)
   const named = `graph node "${id}"`
@@ -118,6 +124,7 @@ export function toNode(row: NodeRow): CodegraphNode {
   const signature = optionalText(row, 'signature', named)
   const visibility = optionalText(row, 'visibility', named)
   return {
+    ...root === undefined ? {} : { rootId: root.rootId, rootLabel: root.rootLabel },
     id: CodegraphNodeId(id),
     kind: text(row, 'kind', named),
     name: text(row, 'name', named),
@@ -185,10 +192,11 @@ export function toEdge(row: NodeRow): CodegraphEdge {
  * @param row - the raw row, selected with every `files` column present.
  * @returns the validated file record.
  */
-export function toFile(row: NodeRow): CodegraphFile {
+export function toFile(row: NodeRow, root?: RootStamp): CodegraphFile {
   const path = text(row, 'path', 'an indexed file')
   const named = `indexed file "${path}"`
   return {
+    ...root === undefined ? {} : { rootId: root.rootId, rootLabel: root.rootLabel },
     path,
     language: text(row, 'language', named),
     size: integer(row, 'size', named),

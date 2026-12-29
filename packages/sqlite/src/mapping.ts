@@ -16,7 +16,9 @@ import type {
   CodegraphTableMapping,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import { toEdge, toNode } from './rows.ts'
-import type { NodeRow } from './rows.ts'
+import type { NodeRow, RootStamp } from './rows.ts'
+import { readWorkspaceContext, withWorkspaceScope } from './workspace.ts'
+import type { WorkspaceContext } from './workspace.ts'
 import { NODE_COLUMNS } from './sql.ts'
 
 const EDGE_COLUMNS = 'e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind, e.line AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata'
@@ -50,8 +52,15 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   return typeof row?.c === 'number' && row.c > 0
 }
 
-function nodeById(db: DatabaseSync, id: string): NodeRow | undefined {
-  return db.prepare('SELECT ' + NODE_COLUMNS + ' FROM nodes n WHERE n.id = ?').get(id) as NodeRow | undefined
+function nodeById(db: DatabaseSync, id: string, withRoot: boolean): NodeRow | undefined {
+  const columns = withRoot ? `${NODE_COLUMNS}, n.root_id AS root_id` : NODE_COLUMNS
+  return db.prepare('SELECT ' + columns + ' FROM nodes n WHERE n.id = ?').get(id) as NodeRow | undefined
+}
+
+function rowStamp(workspace: WorkspaceContext | undefined, row: NodeRow): RootStamp | undefined {
+  if (workspace === undefined) return undefined
+  const root = row['root_id']
+  return typeof root === 'string' ? workspace.stamp(root) : undefined
 }
 
 function edgesFrom(db: DatabaseSync, sql: string, ...params: string[]): ReturnType<typeof toEdge>[] {
@@ -66,6 +75,11 @@ function edgesFrom(db: DatabaseSync, sql: string, ...params: string[]): ReturnTy
  * @returns mapping tables, missing-mapping issues, and recorded extraction gaps.
  */
 export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): CodegraphMappingResult {
+  const workspace = readWorkspaceContext(db, request.scope)
+  const selectedRoot = workspace?.resolve(request.root)
+  const withRoot = workspace !== undefined
+  const rootClause = selectedRoot === undefined ? '' : ' AND n.root_id = ?'
+  const rootParams = selectedRoot === undefined ? [] : [selectedRoot]
   const limit = Math.max(0, Math.floor(request.limit))
   const symbol = request.symbol?.trim()
   const needle = symbol === undefined || symbol === '' ? undefined : symbol.toLowerCase()
@@ -91,12 +105,13 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
       }
     }
     // A column can be named order_status, t_order.order_status, or its full node id.
-    const columnMatches = db.prepare('SELECT ' + NODE_COLUMNS + " FROM nodes n WHERE n.kind = 'column' AND (lower(n.name) = ? OR lower(n.qualified_name) = ? OR lower(n.id) = ?)").all(needle, needle, needle) as NodeRow[]
+    const matchColumns = withRoot ? `${NODE_COLUMNS}, n.root_id AS root_id` : NODE_COLUMNS
+    const columnMatches = db.prepare('SELECT ' + matchColumns + " FROM nodes n WHERE n.kind = 'column' AND (lower(n.name) = ? OR lower(n.qualified_name) = ? OR lower(n.id) = ?)" + rootClause).all(needle, needle, needle, ...rootParams) as NodeRow[]
     for (const row of columnMatches) {
       for (const edge of edgesFrom(db, tableEdgeQuery, toNode(row).id)) matchedIds.add(edge.source)
     }
     // An entity class name narrows to the table(s) its maps edge points at.
-    const entityMatches = db.prepare('SELECT ' + NODE_COLUMNS + ' FROM nodes n WHERE lower(n.name) = ? OR lower(n.qualified_name) = ? OR lower(n.id) = ?').all(needle, needle, needle) as NodeRow[]
+    const entityMatches = db.prepare('SELECT ' + matchColumns + ' FROM nodes n WHERE (lower(n.name) = ? OR lower(n.qualified_name) = ? OR lower(n.id) = ?)' + rootClause).all(needle, needle, needle, ...rootParams) as NodeRow[]
     for (const row of entityMatches) {
       for (const edge of edgesFrom(db, targetEdgeQuery, toNode(row).id)) matchedIds.add(edge.target)
     }
@@ -107,7 +122,7 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
   const issues: CodegraphMappingGap[] = []
   const nodeCache = new Map<string, NodeRow | undefined>()
   const node = (id: string): NodeRow | undefined => {
-    if (!nodeCache.has(id)) nodeCache.set(id, nodeById(db, id))
+    if (!nodeCache.has(id)) nodeCache.set(id, nodeById(db, id, withRoot))
     return nodeCache.get(id)
   }
   for (const entry of selected) {
@@ -117,28 +132,47 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
     for (const row of entityEdges) {
       const raw = node(row.source)
       if (raw === undefined) continue
-      const source = toNode(raw)
+      if (workspace !== undefined && selectedRoot !== undefined && raw['root_id'] !== selectedRoot) continue
+      const source = toNode(raw, rowStamp(workspace, raw))
       if (source.kind === 'table' || source.kind === 'column') continue
-      entities.push({ entityId: source.id, entityName: source.name, qualifiedName: source.qualifiedName, filePath: source.filePath, line: source.startLine, source: row.metadata?.source ?? 'unknown' })
+      entities.push({
+        entityId: source.id, entityName: source.name, qualifiedName: source.qualifiedName, filePath: source.filePath, line: source.startLine, source: row.metadata?.source ?? 'unknown',
+        ...(workspace === undefined ? {} : rowStamp(workspace, raw) ?? {}),
+      })
     }
-    const columnRows = db.prepare('SELECT ' + NODE_COLUMNS + " FROM nodes n JOIN edges e ON e.target = n.id AND e.kind = 'defines' WHERE e.source = ? AND n.kind = 'column' GROUP BY n.id ORDER BY n.name, n.id").all(table.id) as NodeRow[]
+    if (workspace !== undefined && !workspace.legacy) {
+      entities.sort((left, right) => compareText(left.rootId ?? '', right.rootId ?? '') || compareText(left.filePath, right.filePath) || left.line - right.line || compareText(left.entityId, right.entityId))
+    }
+    const columnRows = db.prepare('SELECT ' + (withRoot ? `${NODE_COLUMNS}, n.root_id AS root_id` : NODE_COLUMNS) + " FROM nodes n JOIN edges e ON e.target = n.id AND e.kind = 'defines' WHERE e.source = ? AND n.kind = 'column' GROUP BY n.id ORDER BY n.name, n.id").all(table.id) as NodeRow[]
     const columns: CodegraphColumnMapping[] = []
-    for (const column of columnRows.map(toNode)) {
+    for (const columnRaw of columnRows) {
+      const column = toNode(columnRaw)
       const fieldEdges = edgesFrom(db, 'SELECT ' + EDGE_COLUMNS + " FROM edges e WHERE e.target = ? AND e.kind = 'maps' ORDER BY e.id", column.id)
       const fields: CodegraphColumnFieldMapping[] = []
+      const fieldStamps = new Map<string, RootStamp | undefined>()
+      let hasMappedFieldAnywhere = false
       for (const edge of fieldEdges) {
         const rawField = node(edge.source)
         if (rawField === undefined) continue
-        const field = toNode(rawField)
-        fields.push({ fieldId: field.id, fieldName: field.name, qualifiedName: field.qualifiedName, filePath: field.filePath, line: field.startLine, source: edge.metadata?.source ?? 'unknown' })
+        hasMappedFieldAnywhere = true
+        if (workspace !== undefined && selectedRoot !== undefined && rawField['root_id'] !== selectedRoot) continue
+        const stamp = rowStamp(workspace, rawField)
+        const field = toNode(rawField, stamp)
+        fieldStamps.set(field.id, stamp)
+        fields.push({ fieldId: field.id, fieldName: field.name, qualifiedName: field.qualifiedName, filePath: field.filePath, line: field.startLine, source: edge.metadata?.source ?? 'unknown', ...stamp ?? {} })
+      }
+      if (workspace !== undefined && !workspace.legacy) {
+        fields.sort((left, right) => compareText(left.rootId ?? '', right.rootId ?? '') || compareText(left.filePath, right.filePath) || left.line - right.line || compareText(left.fieldId, right.fieldId))
       }
       const hasDdl = column.decorators.includes('ddl')
       columns.push({ column: column.name, columnId: column.id, hasDdl, fields })
       if (fields.length === 0) {
-        issues.push({ kind: 'sql_column_without_entity', database: entry.database, table: table.name, column: column.name, filePath: column.filePath, line: column.startLine, detail: 'SQL column ' + table.name + '.' + column.name + ' has no mapped entity field' })
+        if (workspace === undefined || selectedRoot === undefined || !hasMappedFieldAnywhere) {
+          issues.push({ kind: 'sql_column_without_entity', database: entry.database, table: table.name, column: column.name, filePath: column.filePath, line: column.startLine, detail: 'SQL column ' + table.name + '.' + column.name + ' has no mapped entity field', ...(workspace === undefined ? {} : rowStamp(workspace, columnRaw) ?? {}) })
+        }
       } else if (!hasDdl) {
         for (const field of fields) {
-          issues.push({ kind: 'entity_column_without_ddl', database: entry.database, table: table.name, column: column.name, filePath: field.filePath, line: field.line, symbol: field.qualifiedName, detail: 'Entity field ' + field.qualifiedName + ' maps to ' + table.name + '.' + column.name + ', which has no DDL definition' })
+          issues.push({ kind: 'entity_column_without_ddl', database: entry.database, table: table.name, column: column.name, filePath: field.filePath, line: field.line, symbol: field.qualifiedName, detail: 'Entity field ' + field.qualifiedName + ' maps to ' + table.name + '.' + column.name + ', which has no DDL definition', ...(fieldStamps.get(field.fieldId) ?? {}) })
         }
       }
     }
@@ -154,13 +188,18 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
     const selectedColumns = ['kind', 'file_path', 'detail', 'line', 'symbol']
     if (gapColumns.has('database')) selectedColumns.push('database')
     if (gapColumns.has('dialect')) selectedColumns.push('dialect')
-    const gapRows = db.prepare('SELECT ' + selectedColumns.join(', ') + ' FROM data_gaps ORDER BY id').all() as Record<string, unknown>[]
+    if (gapColumns.has('root_id')) selectedColumns.push('root_id')
+    const gapRows = db.prepare('SELECT ' + selectedColumns.join(', ') + ((workspace === undefined || workspace.legacy) ? ' FROM data_gaps ORDER BY id' : " FROM data_gaps ORDER BY COALESCE(root_id, ''), file_path, line, id")).all() as Record<string, unknown>[]
     for (const row of gapRows) {
       if (typeof row['kind'] !== 'string' || typeof row['file_path'] !== 'string' || typeof row['detail'] !== 'string') continue
       const rawDatabase = row['database']
       const gapDatabase = typeof rawDatabase === 'string' && rawDatabase !== '' ? rawDatabase : undefined
       if (databaseNeedle !== undefined && (gapDatabase === undefined || gapDatabase.toLowerCase() !== databaseNeedle)) continue
+      const rawGapRoot = row['root_id']
+      const gapRootId = typeof rawGapRoot === 'string' ? rawGapRoot : undefined
+      if (workspace !== undefined && selectedRoot !== undefined && gapRootId !== undefined && gapRootId !== selectedRoot) continue
       const dialect = isSqlDialect(row['dialect']) ? row['dialect'] : undefined
+      const gapStamp = gapRootId === undefined ? undefined : workspace?.stamp(gapRootId)
       gaps.push({
         kind: row['kind'],
         ...gapDatabase === undefined ? {} : { database: gapDatabase },
@@ -169,10 +208,11 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
         detail: row['detail'],
         ...typeof row['line'] === 'number' ? { line: row['line'] } : {},
         ...typeof row['symbol'] === 'string' ? { symbol: row['symbol'] } : {},
+        ...(gapStamp ?? {}),
       })
     }
   }
-  return {
+  const result: CodegraphMappingResult = {
     kind: 'mapping',
     ...symbol === undefined || symbol === '' ? {} : { symbol },
     ...database === undefined ? {} : { database },
@@ -182,4 +222,5 @@ export function mapping(db: DatabaseSync, request: CodegraphMappingRequest): Cod
     issues,
     gaps,
   }
+  return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }

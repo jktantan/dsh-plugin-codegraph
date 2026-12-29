@@ -41,6 +41,16 @@ export interface SymbolView {
   readonly is_test?: boolean
   readonly signature?: string
   readonly docstring?: string
+  readonly root_id?: string
+  readonly root_label?: string
+}
+
+/** Root provenance fields shared by every workspace item projection. */
+export function rootStamp(value: { readonly rootId?: string; readonly rootLabel?: string }): { root_id?: string; root_label?: string } {
+  return {
+    ...value.rootId === undefined ? {} : { root_id: value.rootId },
+    ...value.rootLabel === undefined ? {} : { root_label: value.rootLabel },
+  }
 }
 
 /**
@@ -64,6 +74,7 @@ export function toSymbol(node: CodegraphNode, limits: ProjectionLimits): SymbolV
     ...node.docstring === undefined || limits.includeDocstrings === false
       ? {}
       : { docstring: clip(node.docstring, limits.maxDocstringChars) },
+    ...rootStamp(node),
   }
 }
 
@@ -89,6 +100,8 @@ export interface ImpactSiteView {
   readonly path: string
   readonly line?: number
   readonly column?: number
+  readonly root_id?: string
+  readonly root_label?: string
 }
 
 /**
@@ -148,6 +161,7 @@ export function toAffected(
       path: site?.file ?? entry.node.filePath,
       ...site?.line === undefined ? {} : { line: site.line },
       ...site?.column === undefined ? {} : { column: site.column },
+      ...rootStamp(site ?? {}),
     },
     route: hops.map((hop, index) => toHop(hop, limits, index === 0
       ? undefined

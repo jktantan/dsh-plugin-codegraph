@@ -8,6 +8,7 @@ import Codegraph, {
   EDGE_KINDS,
   LANGUAGES,
   NODE_KINDS,
+  normalizeRootPath,
 } from '../src/index.ts'
 import type { CodegraphIndexer, CodegraphIndexReport, CodegraphRequest, CodegraphStoreProvider } from '../src/index.ts'
 
@@ -28,7 +29,7 @@ const STATUS = {
 function stubStore(id: string, roots: readonly string[]): CodegraphStoreProvider {
   return {
     id: CodegraphStoreId(id),
-    indexes: (projectRoot: string) => Promise.resolve(roots.includes(projectRoot)),
+    indexes: (target: string | { roots: readonly string[] }) => Promise.resolve(roots.map(root => normalizeRootPath(root)).includes(normalizeRootPath(typeof target === 'string' ? target : target.roots[0]!))),
     query: ((request: CodegraphRequest) =>
       Promise.resolve({ ...STATUS, projectRoot: `${id}:${request.projectRoot}` })) as CodegraphStoreProvider['query'],
   }
@@ -48,7 +49,7 @@ describe('codegraph seam', () => {
     ctx.codegraph.registerStore(stubStore('a', ['/repo']))
     ctx.codegraph.registerStore(stubStore('b', ['/other']))
     const result = await ctx.codegraph.query(STATUS_REQUEST)
-    expect(result.projectRoot).toBe('a:/repo')
+    expect(result.projectRoot).toBe(`a:${normalizeRootPath('/repo')}`)
   })
 
   it('forwards the caller signal to store selection and query', async () => {
@@ -62,8 +63,37 @@ describe('codegraph seam', () => {
     })
     const signal = new AbortController().signal
     await ctx.codegraph.query(STATUS_REQUEST, signal)
-    expect(indexes).toHaveBeenCalledWith('/repo', signal)
-    expect(query).toHaveBeenCalledWith(STATUS_REQUEST, signal)
+    expect(indexes).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
+    expect(query).toHaveBeenCalledWith(expect.objectContaining({ operation: 'status', projectRoot: normalizeRootPath('/repo'), scope: expect.objectContaining({ roots: [normalizeRootPath('/repo')] }) }), signal)
+  })
+
+  it('routes a roots request as a workspace scope with a resolved storeDir', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Codegraph, { workspaceStoreDir: '/store' })
+    let seen: unknown
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('ws'),
+      indexes: (target: unknown) => { seen = target; return Promise.resolve(true) },
+      query: (async (request: CodegraphRequest) => ({
+        ...STATUS,
+        projectRoot: request.projectRoot ?? '',
+        kind: 'status' as const,
+      })) as CodegraphStoreProvider['query'],
+    })
+    const result = await ctx.codegraph.query({ operation: 'status', roots: ['/b', '/a', '/a'] } as CodegraphRequest)
+    const expected = [normalizeRootPath('/a'), normalizeRootPath('/b')].sort()
+    expect(seen).toMatchObject({ roots: expected, storeDir: '/store' })
+    expect(result.scope).toMatchObject({ kind: 'graph', roots: expected.map(path => ({ path })) })
+  })
+
+  it('rejects projectRoot together with roots and an empty roots array', async () => {
+    const ctx = await seam()
+    await expect(ctx.codegraph.query({ operation: 'status', projectRoot: '/a', roots: ['/b'] } as CodegraphRequest))
+      .rejects.toMatchObject({ code: 'CODEGRAPH_INVALID_REQUEST' })
+    await expect(ctx.codegraph.query({ operation: 'status', roots: [] } as CodegraphRequest))
+      .rejects.toMatchObject({ code: 'CODEGRAPH_INVALID_REQUEST' })
+    await expect(ctx.codegraph.query({ operation: 'status' } as CodegraphRequest))
+      .rejects.toMatchObject({ code: 'CODEGRAPH_ROOT_REQUIRED' })
   })
 
   it('rejects an empty store id without publishing anything', async () => {
@@ -138,9 +168,9 @@ describe('codegraph seam', () => {
 function stubIndexer(id: string, roots: readonly string[]): CodegraphIndexer {
   return {
     id: CodegraphIndexerId(id),
-    canIndex: (projectRoot: string) => Promise.resolve(roots.includes(projectRoot)),
-    index: (projectRoot: string) => Promise.resolve({
-      projectRoot: `${id}:${projectRoot}`,
+    canIndex: (target: string | { roots: readonly string[] }) => Promise.resolve(roots.map(root => normalizeRootPath(root)).includes(normalizeRootPath(typeof target === 'string' ? target : target.roots[0]!))),
+    index: (target: string | { roots: readonly string[] }) => Promise.resolve({
+      projectRoot: `${id}:${typeof target === 'string' ? target : target.roots[0]}`,
       filesIndexed: 1,
       filesSkipped: 0,
       filesMinified: 0,
@@ -160,7 +190,7 @@ describe('codegraph indexer registry', () => {
     ctx.codegraph.registerIndexer(stubIndexer('a', ['/repo']))
     ctx.codegraph.registerIndexer(stubIndexer('b', ['/other']))
     const report = await ctx.codegraph.index('/repo')
-    expect(report.projectRoot).toBe('a:/repo')
+    expect(report.projectRoot).toBe(`a:${normalizeRootPath('/repo')}`)
   })
 
   it('forwards the caller signal to indexer selection and the run', async () => {
@@ -181,8 +211,8 @@ describe('codegraph indexer registry', () => {
     ctx.codegraph.registerIndexer({ id: CodegraphIndexerId('spy'), canIndex, index })
     const signal = new AbortController().signal
     await ctx.codegraph.index('/repo', signal)
-    expect(canIndex).toHaveBeenCalledWith('/repo', signal)
-    expect(index).toHaveBeenCalledWith('/repo', signal)
+    expect(canIndex).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
+    expect(index).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
   })
 
   it('rejects an empty indexer id without publishing anything', async () => {
@@ -274,6 +304,6 @@ describe('codegraph availability', () => {
     })
     const signal = new AbortController().signal
     await ctx.codegraph.available('/repo', signal)
-    expect(indexes).toHaveBeenCalledWith('/repo', signal)
+    expect(indexes).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
   })
 })

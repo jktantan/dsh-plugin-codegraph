@@ -8,6 +8,12 @@ export interface PathAlias {
   readonly targets: readonly string[]
 }
 
+/** One compilerOptions.paths entry with absolute target paths (multi-root resolution). */
+export interface AbsolutePathAlias {
+  readonly pattern: string
+  readonly targets: readonly string[]
+}
+
 interface RawConfig {
   readonly extends?: string | readonly string[]
   readonly compilerOptions?: {
@@ -144,6 +150,33 @@ export function loadPathAliases(projectRoot: string): PathAlias[] {
       if (rel === '' || rel.startsWith('../')) continue
       normalized.push(rel)
     }
+    if (normalized.length > 0) aliases.push({ pattern, targets: normalized })
+  }
+  return aliases
+}
+/**
+ * Load effective path aliases with absolute targets. Each root's config is read on its own; an
+ * `extends` chain may leave the root, and targets/baseUrl are resolved relative to the declaring
+ * config. Multi-root resolution maps these physical targets through the file universe.
+ */
+export function loadAbsolutePathAliases(projectRoot: string): AbsolutePathAlias[] {
+  const file = ['tsconfig.json', 'jsconfig.json']
+    .map(name => join(projectRoot, name))
+    .find(candidate => existsSync(candidate))
+  if (file === undefined) return []
+  const layers: ConfigLayer[] = []
+  loadLayers(file, new Set(), layers)
+  let pathsLayer: ConfigLayer | undefined
+  let baseLayer: ConfigLayer | undefined
+  for (const layer of layers) {
+    if (layer.paths !== undefined) pathsLayer = layer
+    if (layer.baseUrl !== undefined) baseLayer = layer
+  }
+  if (pathsLayer === undefined) return []
+  const baseDir = baseLayer === undefined ? pathsLayer.dir : resolve(baseLayer.dir, baseLayer.baseUrl as string)
+  const aliases: AbsolutePathAlias[] = []
+  for (const [pattern, targets] of Object.entries(pathsLayer.paths as Record<string, readonly string[]>)) {
+    const normalized = targets.map(target => resolve(baseDir, target))
     if (normalized.length > 0) aliases.push({ pattern, targets: normalized })
   }
   return aliases

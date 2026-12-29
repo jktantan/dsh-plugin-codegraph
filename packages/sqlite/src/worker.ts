@@ -9,7 +9,7 @@
 import { Worker } from 'node:worker_threads'
 import { rootGate, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphRequest, CodegraphResultFor } from '@jktantan/dsh-plugin-codegraph-service'
-import { GraphPool } from './database.ts'
+import { GraphPool, gateKeyForRequest } from './database.ts'
 import { runStoreQuery } from './run.ts'
 import type { StoreWorkerConfig } from './run.ts'
 
@@ -142,7 +142,7 @@ export class QueryWorkerPool {
   /** Run one query on a worker, waiting for a free slot when both are busy. */
   query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
     if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
-    return rootGate.read(request.projectRoot, () => {
+    return rootGate.read(gateKeyForRequest(request), () => {
       if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
       return this.enqueue(request)
     })

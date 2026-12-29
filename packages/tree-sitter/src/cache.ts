@@ -172,7 +172,11 @@ function isCachedFile(value: unknown): value is CachedFile {
  * @returns the cached extractions keyed by project-relative path, empty when none can be trusted.
  */
 export async function readParseCache(fs: ParseCacheFileSystem, projectRoot: string): Promise<Map<string, CachedFile>> {
-  const cachePath = graphPaths(projectRoot).cache
+  return readParseCacheAt(fs, graphPaths(projectRoot).cache)
+}
+
+/** Load a parse cache document from an explicit path (v5 workspace graphs keep it under the graph store). */
+export async function readParseCacheAt(fs: ParseCacheFileSystem, cachePath: string): Promise<Map<string, CachedFile>> {
   let raw: string
   try {
     const target = await fs.resolve(cachePath)
@@ -235,21 +239,34 @@ export async function writeParseCache(
   projectRoot: string,
   files: readonly ExtractedFile[],
 ): Promise<void> {
+  await writeParseCacheAt(fs, graphPaths(projectRoot).cache, parseCacheEntries(files))
+}
+
+function parseCacheEntries(files: readonly ExtractedFile[]): Map<string, CachedFile> {
+  const entries = new Map<string, CachedFile>()
+  for (const file of files) {
+    entries.set(file.path, {
+      modifiedAt: file.modifiedAt,
+      size: file.size,
+      contentHash: file.contentHash,
+      lineCount: file.lineCount,
+      language: file.language,
+      extraction: file.extraction,
+      ...file.parseError === true ? { parseError: true } : {},
+    })
+  }
+  return entries
+}
+
+/** Publish an explicit cache document at `cachePath`; failures are swallowed like the v4 writer. */
+export async function writeParseCacheAt(
+  fs: ParseCacheFileSystem,
+  cachePath: string,
+  entries: ReadonlyMap<string, CachedFile>,
+): Promise<void> {
   try {
-    const entries: Record<string, CachedFile> = {}
-    for (const file of files) {
-      entries[file.path] = {
-        modifiedAt: file.modifiedAt,
-        size: file.size,
-        contentHash: file.contentHash,
-        lineCount: file.lineCount,
-        language: file.language,
-        extraction: file.extraction,
-        ...file.parseError === true ? { parseError: true } : {},
-      }
-    }
-    const document: ParseCacheDocument = { cacheVersion: EXTRACTION_CACHE_VERSION, files: entries }
-    const target = await fs.resolve(graphPaths(projectRoot).cache)
+    const document: ParseCacheDocument = { cacheVersion: EXTRACTION_CACHE_VERSION, files: Object.fromEntries(entries) }
+    const target = await fs.resolve(cachePath)
     await fs.writeText(target, JSON.stringify(document))
   } catch {
     // See above: an unusable cache location only means the next run parses everything again.

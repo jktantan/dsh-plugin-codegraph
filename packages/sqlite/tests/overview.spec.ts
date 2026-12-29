@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { databasePath, openGraph } from '../src/database.ts'
 import { overview } from '../src/queries.ts'
-import { seedProject } from './fixture.ts'
+import { legacyRootStamp, seedProject } from './fixture.ts'
 
 const roots: string[] = []
 
@@ -73,21 +73,21 @@ describe('overview', () => {
       unresolvedTotal: null, unresolvedLikelyInternal: null,
     })
     expect(result.modules).toEqual([
-      { module: 'packages/tool', files: 2, symbols: 2, exported: 1,
-        outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 1, outOther: 0,
-        inCalls: 0, inImports: 0, inReferences: 1, inTypeOf: 0, inOther: 0 },
-      { module: '.', files: 1, symbols: 1, exported: 0,
+      { module: '.', files: 1, symbols: 1, exported: 0, ...legacyRootStamp(root),
         outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 1,
         inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 1, inOther: 0 },
-      { module: 'apps/web', files: 1, symbols: 1, exported: 0,
+      { module: 'apps/web', files: 1, symbols: 1, exported: 0, ...legacyRootStamp(root),
         outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0,
         inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 1 },
-      { module: 'crates/indexer-rust', files: 1, symbols: 1, exported: 1,
+      { module: 'crates/indexer-rust', files: 1, symbols: 1, exported: 1, ...legacyRootStamp(root),
         outCalls: 0, outImports: 0, outReferences: 1, outTypeOf: 0, outOther: 0,
         inCalls: 0, inImports: 1, inReferences: 0, inTypeOf: 0, inOther: 0 },
-      { module: 'packages/sqlite', files: 1, symbols: 1, exported: 0,
+      { module: 'packages/sqlite', files: 1, symbols: 1, exported: 0, ...legacyRootStamp(root),
         outCalls: 0, outImports: 1, outReferences: 0, outTypeOf: 0, outOther: 0,
         inCalls: 1, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0 },
+      { module: 'packages/tool', files: 2, symbols: 2, exported: 1, ...legacyRootStamp(root),
+        outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 1, outOther: 0,
+        inCalls: 0, inImports: 0, inReferences: 1, inTypeOf: 0, inOther: 0 },
     ])
     expect(result.hubs.map(hub => [hub.name, hub.incoming, hub.incomingCalls, hub.outgoing])).toEqual([
       ['alpha', 2, 1, 2],
@@ -101,6 +101,7 @@ describe('overview', () => {
     expect(result.hubs[0]).toEqual({
       name: 'alpha', qualifiedName: 'alpha', kind: 'function', filePath: 'packages/tool/src/a.ts',
       startLine: 1, exported: true, incoming: 2, incomingCalls: 1, outgoing: 2,
+      ...legacyRootStamp(root),
     })
     db.close()
   })

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { rootId as rootIdOf, rootLabels, scopeForRoots } from '@jktantan/dsh-plugin-codegraph-service'
 import { DATABASE_RELATIVE_PATH } from '../src/database.ts'
 
 /** The subset of schema v4 the store reads, verbatim in structure from the format it targets. */
@@ -183,4 +184,34 @@ export async function seedProject(seed: Seed): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-'))
   await writeGraphAt(root, seed)
   return root
+}
+
+/**
+ * The root stamp the legacy v4 read-only adapter attaches to every projected row.
+ * @param root - the project root the fixture graph lives in.
+ */
+export function legacyRootStamp(root: string): { rootId: string; rootLabel: string } {
+  const scope = scopeForRoots([root], '')
+  const path = scope.roots[0]!
+  const rootId = rootIdOf(path)
+  return { rootId, rootLabel: rootLabels([{ rootId, path }]).get(rootId) ?? path }
+}
+
+/**
+ * The exact scope report a single-root legacy v4 graph returns with every query result.
+ * @param root - the project root the fixture graph lives in.
+ * @param filesIndexed - how many file rows the fixture graph holds.
+ */
+export function legacyScope(root: string, filesIndexed: number): Record<string, unknown> {
+  const scope = scopeForRoots([root], '')
+  const path = scope.roots[0]!
+  const rootId = rootIdOf(path)
+  const label = rootLabels([{ rootId, path }]).get(rootId) ?? path
+  return {
+    kind: 'graph',
+    graphId: scope.graphId,
+    legacy: true,
+    roots: [{ rootId, label, path, coverage: 'indexed', filesIndexed }],
+    partial: false,
+  }
 }

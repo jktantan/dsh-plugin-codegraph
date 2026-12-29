@@ -430,7 +430,7 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
     expect(toneOf(tree)).toBe('muted')
     app.flushEffects()
-    expect(fetchMock.calls[0].url).toBe(API + '/state?root=' + encodeURIComponent('/tmp/工程 a'))
+    expect(fetchMock.calls[0].url).toBe(API + '/state?sessionId=session-1')
     expect(fetchMock.calls[0].init).toBeUndefined()
 
     await settle()
@@ -443,8 +443,10 @@ describe('会话底部图谱状态胶囊', () => {
 
   it('会话工作区切换后按新的 cwd 重新读取', async () => {
     const app = setup({ cwd: '/tmp/a' })
-    const fetchMock = makeFetch((url) => {
-      if (url.includes(encodeURIComponent('/tmp/b'))) return jsonResponse(okBody({ ...STATUS, nodeCount: 50 }))
+    let calls = 0
+    const fetchMock = makeFetch(() => {
+      calls += 1
+      if (calls > 1) return jsonResponse(okBody({ ...STATUS, nodeCount: 50 }))
       return jsonResponse(okBody())
     })
     app.sandbox.fetch = fetchMock.fn
@@ -455,8 +457,8 @@ describe('会话底部图谱状态胶囊', () => {
     tree = app.render()
     app.flushEffects()
     expect(fetchMock.calls.map((call) => call.url)).toEqual([
-      API + '/state?root=' + encodeURIComponent('/tmp/a'),
-      API + '/state?root=' + encodeURIComponent('/tmp/b'),
+      API + '/state?sessionId=session-1',
+      API + '/state?sessionId=session-1',
     ])
     await settle()
     tree = app.render()
@@ -777,7 +779,7 @@ describe('刷新索引与建立图谱', () => {
     expect(posts).toHaveLength(1)
     expect(posts[0].init.method).toBe('POST')
     expect(posts[0].init.headers['content-type']).toBe('application/json')
-    expect(JSON.parse(posts[0].init.body)).toEqual({ root: '/tmp/ws' })
+    expect(JSON.parse(posts[0].init.body)).toEqual({ sessionId: 'session-1' })
   })
 
   it('刷新索引失败：保留错误、重读失败记录，显示红色失败并允许重试', async () => {
@@ -838,7 +840,7 @@ describe('刷新索引与建立图谱', () => {
 
     const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
     expect(posts).toHaveLength(1)
-    expect(JSON.parse(posts[0].init.body)).toEqual({ root: '/tmp/ws' })
+    expect(JSON.parse(posts[0].init.body)).toEqual({ sessionId: 'session-1' })
   })
 
   it('建立图谱失败：显示失败原因、重读失败记录，胶囊变红并可再次尝试', async () => {

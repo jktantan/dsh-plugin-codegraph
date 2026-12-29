@@ -4,6 +4,8 @@
 import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import type { WorkspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 
 /**
  * Write a project directory holding the given files.
@@ -30,4 +32,22 @@ export async function writeProject(files: Record<string, string>): Promise<strin
 export async function writeDirectoryLink(linkPath: string): Promise<void> {
   const target = await mkdtemp(join(tmpdir(), 'dsh-codegraph-link-'))
   await symlink(target, linkPath, process.platform === 'win32' ? 'junction' : undefined)
+}
+
+/**
+ * Create an isolated central workspace-graph store for one test, so v5 graphs never land in the
+ * real $DSH_HOME store or in a source root.
+ * @returns the absolute temporary store directory.
+ */
+export async function workspaceStore(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'dsh-codegraph-store-'))
+}
+
+/**
+ * Resolve the central v5 graph paths for one root inside an isolated store.
+ * @param root - the absolute project root.
+ * @param store - the store directory from {@link workspaceStore}.
+ */
+export function graphPaths(root: string, store: string): WorkspaceGraphPaths {
+  return workspaceGraphPaths(store, scopeForRoots([root], store).graphId)
 }

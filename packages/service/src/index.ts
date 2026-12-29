@@ -1,5 +1,6 @@
 /**
- * Service Definition for the code-graph capability seam (`ctx.codegraph`): a graph-store provider
+ * Service Definition for the code-graph capability seam (`ctx.codegraph`), including multi-root
+ * workspace scopes: a graph-store provider
  * registry and per-query, order-independent selection over the normalized graph queries —
  * search, node, callers, callees, impact, trace, outline, symbol_at, unresolved, changed, tests,
  * overview, files, and status — plus a separate graph-indexer
@@ -31,9 +32,89 @@ import type {
   CodegraphService,
   CodegraphStoreProvider,
 } from './types.ts'
+import type { CodegraphScope } from './workspace.ts'
+import type {
+  EnvironmentProjectionHandle,
+  EnvironmentProjectionState,
+  PinnedWorkspaceGraph,
+  SessionLifecycleContext,
+  SessionProjectionRegistryPort,
+  SessionScopeEvent,
+  SessionScopeInput,
+  SessionScopeResolution,
+  WorkspaceRegistryPort,
+} from './session-scope.ts'
+import {
+  SessionScopePins,
+  environmentProjectionDefinition,
+  resolveSessionScope as resolveSessionScopeFor,
+  sessionScopeDependencies,
+} from './session-scope.ts'
+import {
+  normalizeRoots,
+  resolveRootSelector,
+  scopeForRoots,
+  rootId,
+  rootLabels,
+  resolveWorkspaceStoreDir,
+} from './workspace.ts'
+import { gcWorkspaceGraphs as runWorkspaceGc, touchLastUsed } from './workspace-store.ts'
+import type { WorkspaceGcResult } from './workspace-store.ts'
 
 export { assertNever } from './assert.ts'
+export {
+  normalizeRootPath,
+  normalizeRoots,
+  resolveRootSelector,
+  resolveWorkspaceStoreDir,
+  rootId,
+  rootLabels,
+  scopeForRoots,
+  workspaceGraphId,
+  workspaceGraphPaths,
+} from './workspace.ts'
+export type {
+  CodegraphScope,
+  WorkspaceGraphPaths,
+  WorkspaceRootRef,
+} from './workspace.ts'
 export { RootGate, rootGate } from './root-gate.ts'
+export {
+  gcWorkspaceGraphs,
+  isTrustedWorkspaceManifest,
+  readManifest,
+  touchLastUsed,
+  WORKSPACE_MANIFEST_FILENAME,
+  WORKSPACE_MANIFEST_FORMAT,
+  writeManifestAtomic,
+} from './workspace-store.ts'
+export type {
+  WorkspaceGcFailure,
+  WorkspaceGcOptions,
+  WorkspaceGcResult,
+  WorkspaceManifest,
+  WorkspaceManifestRoot,
+  WorkspaceStoreFs,
+} from './workspace-store.ts'
+export {
+  environmentProjectionDefinition,
+  parseEnvironmentProjectionState,
+  resolveSessionScope,
+  SessionScopePins,
+  sessionScopeDependencies,
+} from './session-scope.ts'
+export type {
+  EnvironmentProjectionHandle,
+  EnvironmentProjectionState,
+  PinnedWorkspaceGraph,
+  SessionLifecycleContext,
+  SessionProjectionRegistryPort,
+  SessionScopeEvent,
+  SessionScopeInput,
+  SessionScopeReason,
+  SessionScopeResolution,
+  WorkspaceRegistryPort,
+} from './session-scope.ts'
 export {
   DATABASE_FILENAME,
   DATABASE_RELATIVE_PATH,
@@ -49,7 +130,7 @@ export {
 } from './layout.ts'
 export type { GraphLayout, GraphPaths } from './layout.ts'
 export { INDEX_FAILURE_RELATIVE_PATH, INDEX_STATUS_RELATIVE_PATH, INDEX_WATCH_STATE_RELATIVE_PATH } from './status.ts'
-export type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexWatchStateFile } from './status.ts'
+export type { IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexStatusWorkspaceScope, IndexWatchStateFile } from './status.ts'
 export { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from './brand.ts'
 export type {
   SqlDialect,
@@ -63,6 +144,16 @@ export type {
   CodegraphReviewSpan,
   CodegraphReviewFileResult,
   CodegraphChangedResult,
+  CodegraphConfigBinding,
+  CodegraphConfigDefinition,
+  CodegraphConfigGap,
+  CodegraphConfigGapKind,
+  CodegraphConfigKey,
+  CodegraphConfigRequest,
+  CodegraphConfigResult,
+  CodegraphConfigSource,
+  CodegraphConfigSourceOrigin,
+  CodegraphUnmatchedConfigReference,
   CodegraphEdge,
   CodegraphExplainRequest,
   CodegraphExplainResult,
@@ -119,6 +210,8 @@ export type {
   CodegraphUnresolvedRequest,
   CodegraphUnresolvedResult,
   CodegraphUnresolvedSite,
+  CodegraphScopeInfo,
+  WorkspaceRootCoverage,
 } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -134,6 +227,31 @@ declare module '@deepseek-ai/cordis' {
  * `CODEGRAPH_NO_INDEXER`, …) that callers route on instead of parsing `message`.
  */
 export class CodegraphError extends HarnessError {}
+
+export interface CodegraphConfig {
+  /** Deployment-level root for v5 workspace graphs. Defaults to $DSH_HOME/codegraph/workspaces. */
+  readonly workspaceStoreDir?: string
+  /** Maximum roots accepted in one workspace scope (default 8); larger scopes fail loudly. */
+  readonly maxWorkspaceRoots?: number
+  /** Maximum unprotected v5 workspace graphs kept by GC (default 8). */
+  readonly maxWorkspaceGraphs?: number
+  /** Age after which an unprotected workspace graph becomes garbage (default 30 days). */
+  readonly workspaceGraphTtlMs?: number
+  /** Shared candidate-file cap for automatic multi-root indexing (default 8000). */
+  readonly autoIndexMaxFiles?: number
+}
+
+export const DEFAULT_MAX_WORKSPACE_ROOTS = 8
+export const DEFAULT_MAX_WORKSPACE_GRAPHS = 8
+export const DEFAULT_WORKSPACE_GRAPH_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const DEFAULT_AUTO_INDEX_MAX_FILES = 8000
+export interface WorkspaceStoreOptions {
+  readonly storeDir: string
+  readonly maxWorkspaceRoots: number
+  readonly maxWorkspaceGraphs: number
+  readonly workspaceGraphTtlMs: number
+  readonly autoIndexMaxFiles: number
+}
 
 /**
  * The declaration categories the on-disk graph format defines. A store may return a kind absent from
@@ -166,6 +284,7 @@ export const NODE_KINDS = [
   'export',
   'route',
   'component',
+  'config_key',
 ] as const
 
 /**
@@ -233,9 +352,196 @@ export const LANGUAGES = [
 export class Codegraph extends Service implements CodegraphService {
   private readonly stores = new Map<CodegraphStoreId, CodegraphStoreProvider>()
   private readonly indexers = new Map<CodegraphIndexerId, CodegraphIndexer>()
+  private readonly workspaceConfig: CodegraphConfig
+  private readonly sessionPins = new SessionScopePins()
+  private environmentProjection: EnvironmentProjectionHandle | undefined
+  private sessionHooksAttached = false
+  private readonly lastUsageTouch = new Map<string, number>()
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: CodegraphConfig = {}) {
     super(ctx, 'codegraph')
+    this.workspaceConfig = config
+    this.attachSessionScopeHooks()
+    this.ctx.effect(() => () => {
+      const projection = this.environmentProjection
+      this.environmentProjection = undefined
+      if (projection !== undefined) void projection.dispose()
+      this.sessionPins.clear()
+    }, 'codegraph.sessionProjection')
+  }
+
+  /** Install the host-only `codegraph/environment` projection once its optional service is available. */
+  protected async [Service.init](): Promise<void> {
+    this.attachSessionScopeHooks()
+    const registry = this.service<SessionProjectionRegistryPort>('sessionProjections')
+    if (registry !== undefined) {
+      await this.registerEnvironmentProjection(registry)
+      return
+    }
+    this.ctx.inject(['sessionProjections'], (child) => {
+      const provided = (child as unknown as { get(name: string): unknown }).get('sessionProjections') as SessionProjectionRegistryPort | undefined
+      if (provided !== undefined) void this.registerEnvironmentProjection(provided)
+    })
+  }
+
+  private async registerEnvironmentProjection(registry: SessionProjectionRegistryPort): Promise<void> {
+    try {
+      const handle = await registry.register(environmentProjectionDefinition())
+      this.environmentProjection = handle
+    } catch {
+      // An unavailable/duplicate optional projection must never prevent the tools from loading;
+      // resolution then falls back to the workspace registry's default environment.
+    }
+  }
+
+  private service<T>(name: string): T | undefined {
+    return (this.ctx as unknown as { get(name: string): unknown }).get(name) as T | undefined
+  }
+
+  private workspaceRegistry(): WorkspaceRegistryPort | undefined {
+    return this.service<WorkspaceRegistryPort>('workspaceRegistry')
+  }
+
+  private environmentProjectionState(session: SessionScopeInput): EnvironmentProjectionState | undefined {
+    try {
+      return this.environmentProjection?.stateOf(session.session ?? session)
+    } catch {
+      return undefined
+    }
+  }
+
+  private sessionEnvironment(): ReturnType<typeof sessionScopeDependencies> {
+    return sessionScopeDependencies({
+      registry: () => this.workspaceRegistry(),
+      projectionState: session => this.environmentProjectionState(session),
+      ...(this.workspaceConfig.workspaceStoreDir === undefined ? {} : { workspaceStoreDir: this.workspaceConfig.workspaceStoreDir }),
+      maxWorkspaceRoots: this.workspaceConfig.maxWorkspaceRoots ?? DEFAULT_MAX_WORKSPACE_ROOTS,
+    })
+  }
+
+  /** Resolve a session's graph target without writing any pin state. */
+  resolveSessionScope(session: SessionScopeInput): SessionScopeResolution {
+    return resolveSessionScopeFor(session, this.sessionEnvironment())
+  }
+
+  /** Resolve and record a session's target for the current turn. */
+  pinSessionScope(session: SessionScopeInput): SessionScopeResolution {
+    return this.sessionPins.pin(session.id, this.resolveSessionScope(session))
+  }
+
+  /** Read the current pin, or undefined when the caller must resolve freshly. */
+  pinnedSessionScope(sessionId: string): SessionScopeResolution | undefined {
+    return this.sessionPins.get(sessionId)
+  }
+
+  /** Drop one session's pin and release its graph reference. */
+  releaseSessionScope(sessionId: string): void {
+    this.sessionPins.release(sessionId)
+  }
+
+  /** Subscribe to pin/release events for the workspace watcher manager. */
+  subscribeSessionScope(listener: (event: SessionScopeEvent) => void): () => void {
+    return this.sessionPins.subscribe(listener)
+  }
+
+  /** Workspace graphs currently referenced by pinned sessions. */
+  pinnedWorkspaceGraphs(): readonly PinnedWorkspaceGraph[] {
+    return this.sessionPins.activeGraphs()
+  }
+
+  /** Install lifecycle hooks once; called automatically when the service loads. */
+  attachSessionScopeHooks(): () => void {
+    if (this.sessionHooksAttached) return () => {}
+    this.sessionHooksAttached = true
+    const lifecycle = this.ctx as unknown as SessionLifecycleContext
+    const inputOf = (agent: unknown): SessionScopeInput | undefined => {
+      const value = agent as { id?: unknown; session?: { id?: unknown; header?: { id?: unknown; cwd?: unknown; origin?: unknown } } } | undefined
+      const session = value?.session
+      if (session === undefined || session === null) return undefined
+      const id = typeof session.id === 'string' ? session.id : typeof session.header?.id === 'string' ? session.header.id : undefined
+      if (id === undefined) return undefined
+      return {
+        id,
+        ...(typeof session.header?.cwd === 'string' ? { cwd: session.header.cwd } : {}),
+        ...(typeof session.header?.origin === 'string' ? { origin: session.header.origin } : {}),
+        session,
+      }
+    }
+    const sessionIdOf = (session: unknown): string | undefined => {
+      const value = session as { id?: unknown; header?: { id?: unknown } } | undefined
+      if (typeof value?.id === 'string') return value.id
+      return typeof value?.header?.id === 'string' ? value.header.id : undefined
+    }
+    lifecycle.on('agent/created', (payload: { agent?: unknown }) => {
+      const input = inputOf(payload?.agent)
+      if (input !== undefined) this.pinSessionScope(input)
+      return undefined
+    })
+    lifecycle.on('agent/pre-step', async (payload: { agent?: unknown; step?: unknown }, next: () => Promise<unknown>) => {
+      if (payload?.step === 1) {
+        const input = inputOf(payload.agent)
+        if (input !== undefined) this.pinSessionScope(input)
+      }
+      return await next()
+    })
+    lifecycle.on('agent/disposed', (payload: { agent?: unknown }) => {
+      const agent = payload?.agent as { id?: unknown; session?: unknown } | undefined
+      const id = sessionIdOf(agent?.session) ?? (typeof agent?.id === 'string' ? agent.id : undefined)
+      if (id !== undefined) this.releaseSessionScope(id)
+    })
+    lifecycle.on('session/disposed', (session: unknown) => {
+      const id = sessionIdOf(session)
+      if (id !== undefined) this.releaseSessionScope(id)
+    })
+    return () => {}
+  }
+
+  private resolveStoreDir(): string {
+    return this.workspaceConfig.workspaceStoreDir ?? resolveWorkspaceStoreDir(process.env)
+  }
+
+  /** Effective deployment-level limits shared by the tree-sitter workspace runtime. */
+  workspaceStoreOptions(): WorkspaceStoreOptions {
+    return {
+      storeDir: this.resolveStoreDir(),
+      maxWorkspaceRoots: this.workspaceConfig.maxWorkspaceRoots ?? DEFAULT_MAX_WORKSPACE_ROOTS,
+      maxWorkspaceGraphs: this.workspaceConfig.maxWorkspaceGraphs ?? DEFAULT_MAX_WORKSPACE_GRAPHS,
+      workspaceGraphTtlMs: this.workspaceConfig.workspaceGraphTtlMs ?? DEFAULT_WORKSPACE_GRAPH_TTL_MS,
+      autoIndexMaxFiles: this.workspaceConfig.autoIndexMaxFiles ?? DEFAULT_AUTO_INDEX_MAX_FILES,
+    }
+  }
+
+  /** Delete expired or least-recently-used unclaimed v5 workspace graphs; never touches v4 roots. */
+  async gcWorkspaceGraphs(protectedGraphIds: Iterable<string> = [], now: number = Date.now()): Promise<WorkspaceGcResult> {
+    const options = this.workspaceStoreOptions()
+    return runWorkspaceGc({
+      base: options.storeDir,
+      protectedGraphIds,
+      now,
+      ttlMs: options.workspaceGraphTtlMs,
+      maxGraphs: options.maxWorkspaceGraphs,
+    })
+  }
+
+  private noteWorkspaceQuery(scope: CodegraphScope | undefined): void {
+    if (scope === undefined) return
+    const now = Date.now()
+    const last = this.lastUsageTouch.get(scope.graphId)
+    if (last !== undefined && now - last < 60 * 60 * 1000) return
+    this.lastUsageTouch.set(scope.graphId, now)
+    void touchLastUsed(scope.storeDir, scope.graphId, now).catch(() => undefined)
+  }
+
+  private scopeFromRoots(inputRoots: readonly string[]): CodegraphScope {
+    if (!Array.isArray(inputRoots) || inputRoots.length === 0) {
+      throw new CodegraphError('a workspace scope requires at least one root', 'CODEGRAPH_INVALID_REQUEST')
+    }
+    const roots = normalizeRoots(inputRoots)
+    const maxRoots = this.workspaceConfig.maxWorkspaceRoots ?? DEFAULT_MAX_WORKSPACE_ROOTS
+    if (roots.length > maxRoots) {
+      throw new CodegraphError(`workspace has ${roots.length} roots, exceeding maxWorkspaceRoots=${maxRoots}`, 'CODEGRAPH_WORKSPACE_TOO_LARGE')
+    }
+    return scopeForRoots(roots, this.resolveStoreDir())
   }
 
   registerStore(provider: CodegraphStoreProvider): () => void {
@@ -276,61 +582,132 @@ export class Codegraph extends Service implements CodegraphService {
     return () => void dispose()
   }
 
-  async available(projectRoot: string, signal?: AbortSignal): Promise<boolean> {
+  private normalizeScope(scope: CodegraphScope): CodegraphScope {
+    const maxRoots = this.workspaceConfig.maxWorkspaceRoots ?? DEFAULT_MAX_WORKSPACE_ROOTS
+    if (!Array.isArray(scope.roots) || scope.roots.length === 0) {
+      throw new CodegraphError('a workspace scope requires at least one root', 'CODEGRAPH_INVALID_REQUEST')
+    }
+    const roots = normalizeRoots(scope.roots)
+    if (roots.length > maxRoots) {
+      throw new CodegraphError(`workspace has ${roots.length} roots, exceeding maxWorkspaceRoots=${maxRoots}`, 'CODEGRAPH_WORKSPACE_TOO_LARGE')
+    }
+    const storeDir = this.workspaceConfig.workspaceStoreDir ?? scope.storeDir ?? this.resolveStoreDir()
+    return scopeForRoots(roots, storeDir)
+  }
+
+  private normalizeTarget(target: string | CodegraphScope): string | CodegraphScope {
+    if (typeof target === 'string') {
+      if (target.trim() === '') throw new CodegraphError('projectRoot must be a non-empty absolute path', 'CODEGRAPH_ROOT_REQUIRED')
+      return scopeForRoots([target], this.resolveStoreDir())
+    }
+    return this.normalizeScope(target)
+  }
+
+  private describeTarget(target: string | CodegraphScope): string {
+    return typeof target === 'string' ? target : `graph ${target.graphId}`
+  }
+
+  private scopeRequest(request: CodegraphRequest): CodegraphRequest {
+    const hasRoots = request.roots !== undefined
+    if (hasRoots && request.projectRoot !== undefined) {
+      throw new CodegraphError('projectRoot and roots are mutually exclusive', 'CODEGRAPH_INVALID_REQUEST')
+    }
+    let scope: CodegraphScope
+    if (request.scope !== undefined) scope = this.normalizeScope(request.scope)
+    else if (hasRoots) scope = this.scopeFromRoots(request.roots as readonly string[])
+    else {
+      if (typeof request.projectRoot !== 'string' || request.projectRoot.trim() === '') {
+        throw new CodegraphError('a query requires projectRoot or roots', 'CODEGRAPH_ROOT_REQUIRED')
+      }
+      scope = scopeForRoots([request.projectRoot], this.resolveStoreDir())
+    }
+    const root = scope.roots[0]!
+    let selectedRoot = request.root
+    if (selectedRoot !== undefined) {
+      const refs = scope.roots.map(path => ({ rootId: rootId(path), path, label: '' }))
+      const labels = rootLabels(refs.map(ref => ({ rootId: ref.rootId, path: ref.path })))
+      const withLabels = refs.map(ref => ({ ...ref, label: labels.get(ref.rootId) ?? ref.rootId }))
+      const resolved = resolveRootSelector(withLabels, selectedRoot)
+      if (resolved === null) throw new CodegraphError(`root selector "${selectedRoot}" is ambiguous`, 'CODEGRAPH_ROOT_AMBIGUOUS')
+      if (resolved === undefined) throw new CodegraphError(`root selector "${selectedRoot}" does not match a workspace root`, 'CODEGRAPH_ROOT_REQUIRED')
+      selectedRoot = resolved
+    }
+    return {
+      ...request,
+      projectRoot: root,
+      roots: [...scope.roots],
+      ...(selectedRoot !== undefined ? { root: selectedRoot } : {}),
+      scope,
+    } as CodegraphRequest
+  }
+
+  async available(target: string | CodegraphScope, signal?: AbortSignal): Promise<boolean> {
+    const normalized = this.normalizeTarget(target)
     const candidates = [...this.stores.values()]
-    const claims = await Promise.all(candidates.map(store => store.indexes(projectRoot, signal)))
+    const claims = await Promise.all(candidates.map(store => store.indexes(normalized, signal)))
     return claims.some(Boolean)
   }
 
-  async index(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexReport> {
-    const indexer = await this.selectIndexer(projectRoot, signal)
-    return indexer.index(projectRoot, signal)
+  async index(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport> {
+    const normalized = this.normalizeTarget(target)
+    const indexer = await this.selectIndexer(normalized, signal)
+    return indexer.index(normalized, signal)
   }
 
   async query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>> {
-    return (await this.select(request.projectRoot, signal)).query(request, signal)
+    const normalized = this.scopeRequest(request) as R
+    const scope = normalized.scope!
+    const target: CodegraphScope = scope
+    const result = await (await this.select(target, signal)).query(normalized, signal)
+    this.noteWorkspaceQuery(scope)
+    if (result !== null && typeof result === 'object' && !('scope' in result)) {
+      return { ...(result as object), scope: this.scopeInfo(scope) } as unknown as CodegraphResultFor<R>
+    }
+    return result
   }
 
-  /**
-   * The one store that indexes `projectRoot`. Every registered store is asked concurrently, so the
-   * answer does not depend on registration order; zero and several claimants both throw.
-   * @param projectRoot - absolute path of the project root to route to.
-   * @param signal - aborts the availability checks.
-   * @returns the single claiming store.
-   */
-  private async select(projectRoot: string, signal?: AbortSignal): Promise<CodegraphStoreProvider> {
+  private scopeInfo(scope: { graphId: string; roots: readonly string[] }): { kind: 'graph'; graphId: string; legacy: false; roots: { rootId: string; label: string; path: string; coverage: 'indexed' | 'unindexed' | 'unavailable' }[]; partial: boolean } {
+    const labels = rootLabels(scope.roots.map(path => ({ rootId: rootId(path), path })))
+    return {
+      kind: 'graph',
+      graphId: scope.graphId,
+      legacy: false,
+      roots: scope.roots.map(path => {
+        const id = rootId(path)
+        return { rootId: id, label: labels.get(id) ?? path, path, coverage: 'indexed' as const }
+      }),
+      partial: false,
+    }
+  }
+
+  private async select(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphStoreProvider> {
+    const label = this.describeTarget(target)
     const candidates = [...this.stores.values()]
-    const claims = await Promise.all(candidates.map(store => store.indexes(projectRoot, signal)))
+    const claims = await Promise.all(candidates.map(store => store.indexes(target, signal)))
     const claimants = candidates.filter((_, index) => claims[index])
     const [only, rival] = claimants
     if (only === undefined) {
-      throw new CodegraphError(`no code-graph store indexes "${projectRoot}"`, 'CODEGRAPH_UNAVAILABLE')
+      throw new CodegraphError(`no code-graph store indexes "${label}"`, 'CODEGRAPH_UNAVAILABLE')
     }
     if (rival !== undefined) {
       const ids = claimants.map(store => store.id).join(', ')
-      throw new CodegraphError(`several code-graph stores index "${projectRoot}": ${ids}`, 'CODEGRAPH_CONFLICT')
+      throw new CodegraphError(`several code-graph stores index "${label}": ${ids}`, 'CODEGRAPH_CONFLICT')
     }
     return only
   }
 
-  /**
-   * The one indexer that claims `projectRoot`. Every registered indexer is asked concurrently, so the
-   * answer does not depend on registration order; zero and several claimants both throw.
-   * @param projectRoot - absolute path of the project root to index.
-   * @param signal - aborts the availability checks.
-   * @returns the single claiming indexer.
-   */
-  private async selectIndexer(projectRoot: string, signal?: AbortSignal): Promise<CodegraphIndexer> {
+  private async selectIndexer(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexer> {
+    const label = this.describeTarget(target)
     const candidates = [...this.indexers.values()]
-    const claims = await Promise.all(candidates.map(indexer => indexer.canIndex(projectRoot, signal)))
+    const claims = await Promise.all(candidates.map(indexer => indexer.canIndex(target, signal)))
     const claimants = candidates.filter((_, index) => claims[index])
     const [only, rival] = claimants
     if (only === undefined) {
-      throw new CodegraphError(`no code-graph indexer can index "${projectRoot}"`, 'CODEGRAPH_NO_INDEXER')
+      throw new CodegraphError(`no code-graph indexer can index "${label}"`, 'CODEGRAPH_NO_INDEXER')
     }
     if (rival !== undefined) {
       const ids = claimants.map(indexer => indexer.id).join(', ')
-      throw new CodegraphError(`several code-graph indexers can index "${projectRoot}": ${ids}`, 'CODEGRAPH_CONFLICT')
+      throw new CodegraphError(`several code-graph indexers can index "${label}": ${ids}`, 'CODEGRAPH_CONFLICT')
     }
     return only
   }

@@ -72,6 +72,24 @@ export interface IndexStatusFile {
    * from an older run stays readable as a valid summary without inventing an engine result.
    */
   readonly engine?: IndexEngineUsage
+  /** Root coverage of a unified graph; absent from old v4 sidecars read by the legacy adapter. */
+  readonly scope?: IndexStatusWorkspaceScope
+}
+
+/** Root coverage persisted beside a unified graph, structurally the public scope info. */
+export interface IndexStatusWorkspaceScope {
+  readonly kind: 'graph'
+  readonly graphId: string
+  readonly legacy: boolean
+  readonly roots: readonly {
+    readonly rootId: string
+    readonly label: string
+    readonly path: string
+    readonly coverage: 'indexed' | 'unindexed' | 'unavailable'
+    readonly unavailableReason?: 'missing' | 'unreadable'
+    readonly filesIndexed?: number
+  }[]
+  readonly partial: boolean
 }
 
 /**

@@ -264,6 +264,49 @@ function overviewValue(count = 4) {
   }
 }
 
+function configValue(count = 2) {
+  return {
+    operation: 'config',
+    project_path: '/repo',
+    available: true,
+    coverage: 'complete',
+    sources: Array.from({ length: count }, (_, index) => ({
+      path: `src/main/resources/application-${index}.yml`,
+      origins: [{ kind: 'start' }],
+      status: 'indexed',
+    })),
+    total_sources: count,
+    sources_truncated: false,
+    keys: Array.from({ length: count }, (_, index) => {
+      const java = sym(`set${index}`)
+      return {
+        key: `app.key${index}`,
+        node: sym(`app.key${index}`, { kind: 'config_key', language: 'yaml' }),
+        definitions: [{ path: `src/main/resources/application-${index}.yml`, line: 1, column: 0, document: 0 }],
+        bindings: [{
+          source: java,
+          path: 'src/main/java/App.java', line: 3, column: 2,
+          binding_kind: 'value', match: 'exact', lookup: `app.key${index}`,
+        }],
+      }
+    }),
+    total_keys: count,
+    truncated: false,
+    unmatched_references: Array.from({ length: count }, (_, index) => ({
+      source: sym(`missing${index}`),
+      path: 'src/main/java/App.java', line: 9, column: 2,
+      binding_kind: 'configuration-properties', lookup: `app.missing${index}`,
+    })),
+    total_unmatched_references: count,
+    unmatched_references_truncated: false,
+    gaps: Array.from({ length: count }, (_, index) => ({
+      kind: 'yaml_parse_error', path: `src/main/resources/application-${index}.yml`, line: 4, column: 0, detail: 'YAML parse failed',
+    })),
+    total_gaps: count,
+    gaps_truncated: false,
+  }
+}
+
 describe('output budget', () => {
   it('returns a fitting answer unchanged and leaves non-budgeted operations alone', () => {
     const small = { ...searchValue(1), symbols: [sym('only')] }
@@ -288,6 +331,7 @@ describe('output budget', () => {
       ['explore', exploreValue(), ['files[].source', 'files', 'docstrings', 'signatures']],
       ['context', contextValue(), ['call-site source', 'files[].source', 'related', 'entry_points', 'files', 'docstrings', 'signatures']],
       ['overview', overviewValue(), ['hubs', 'modules']],
+      ['config', configValue(), ['keys', 'unmatched_references', 'sources', 'gaps']],
     ]
     for (const [operation, value, omitted] of cases) {
       const result = apply(value)
@@ -301,6 +345,23 @@ describe('output budget', () => {
       expect(text, operation).toContain('Trimmed: ' + omitted.join(', ') + '.')
       expect(text, operation).toContain('Budget exceeded:')
     }
+  })
+
+  it('trims each config list independently and preserves its totals and truncation flags', () => {
+    const trimmed = apply(configValue(3)) as Any
+    expect(trimmed.keys).toHaveLength(1)
+    expect(trimmed.unmatched_references).toHaveLength(1)
+    expect(trimmed.sources).toHaveLength(1)
+    expect(trimmed.gaps).toHaveLength(1)
+    expect(trimmed.total_keys).toBe(3)
+    expect(trimmed.total_unmatched_references).toBe(3)
+    expect(trimmed.total_sources).toBe(3)
+    expect(trimmed.total_gaps).toBe(3)
+    expect(trimmed.truncated).toBe(true)
+    expect(trimmed.unmatched_references_truncated).toBe(true)
+    expect(trimmed.sources_truncated).toBe(true)
+    expect(trimmed.gaps_truncated).toBe(true)
+    expect(trimmed.budget_omitted).toEqual(['keys', 'unmatched_references', 'sources', 'gaps'])
   })
 
   it('chooses render, json or both independently and handles empty omission lists', () => {
@@ -360,7 +421,7 @@ describe('output budget', () => {
     const testOmitted = { ...exploredFile(1, null), source_omitted: 'test' }
     const originalFiles = [original.files[0], testOmitted, original.files[2]]
     const source = { ...original, files: originalFiles }
-    const omitted = { ...originalFiles[2], code: null, source_omitted: 'output_budget', truncated: true }
+    const omitted: Any = { ...originalFiles[2], code: null, source_omitted: 'output_budget', truncated: true }
     delete omitted.code_start_line
     const candidate = {
       ...source,
@@ -419,7 +480,7 @@ describe('output budget', () => {
     expect(result.budget_omitted).not.toContain('files[].symbols')
     expect(result.budget_exceeded).toBe(true)
 
-    const noIssues = { ...filesValue(2, 0) }
+    const noIssues: Any = { ...filesValue(2, 0) }
     delete noIssues.issues
     const filesResult = apply(noIssues)
     expect(filesResult.budget_omitted).toEqual(['files'])

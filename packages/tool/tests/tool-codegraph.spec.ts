@@ -15,7 +15,7 @@ import ToolRuntime, { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Codegraph, { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId } from '@jktantan/dsh-plugin-codegraph-service'
+import Codegraph, { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId, normalizeRootPath, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphIndexReport, CodegraphNode, CodegraphRequest, CodegraphStoreProvider } from '@jktantan/dsh-plugin-codegraph-service'
 import * as ToolCodegraph from '../src/index.ts'
 import { callTitle, projectRoot } from '../src/index.ts'
@@ -34,7 +34,7 @@ import type { PanelConfig, PanelRequest, PanelRoute } from '../src/panel.ts'
 import { expandTerms, ZH_SYNONYMS } from '../src/zh-synonyms.ts'
 import { toAffected, toHop, toRelation, toSymbol } from '../src/projection.ts'
 import { clearCommandRuns, commandRunHint, recordCommandRun } from '../src/command-log.ts'
-import { renderCodegraph } from '../src/render.ts'
+import { renderCodegraph as renderCodegraphTyped } from '../src/render.ts'
 import { CODEGRAPH_PARAMETERS } from '../src/schema.ts'
 import type { CodegraphToolValue } from '../src/schema.ts'
 import { readSlice } from '../src/source.ts'
@@ -57,6 +57,11 @@ vi.mock('../src/structure-hint.ts', async importOriginal => {
 
 const roots: string[] = []
 let context: Context | undefined
+
+/** Render one fixture value; fixtures intentionally cover legacy and partial shapes the schema no longer types. */
+function renderCodegraph(value: unknown): string {
+  return renderCodegraphTyped(value as CodegraphToolValue)
+}
 
 /** Engine usage in the snake-case shape every model-facing tool returns. */
 const ENGINE = {
@@ -81,6 +86,35 @@ async function workspace(files: Record<string, string> = {}): Promise<string> {
     await writeFile(join(root, path), text)
   }
   return root
+}
+
+/** The unified scope a session's cwd resolves to in this process. */
+function scopeOf(root: string) {
+  return scopeForRoots([root], resolveWorkspaceStoreDir(process.env))
+}
+
+/** The unified graph store paths for one root. */
+function graphPathsOf(root: string) {
+  const scope = scopeOf(root)
+  return workspaceGraphPaths(scope.storeDir, scope.graphId)
+}
+
+/** The root label the unified scope reports for one root. */
+function labelOf(root: string): string {
+  const path = normalizeRootPath(root)
+  const id = rootId(path)
+  return rootLabels([{ rootId: id, path }]).get(id) ?? path
+}
+
+/** Write one sidecar file under the root's unified graph store, creating its directory.
+ *  A unified store always carries a database beside its sidecars; touch the marker so readers that
+ *  fall back to legacy v4 sidecars when the unified database is absent choose this store. */
+async function writeGraphFile(root: string, file: string, text: string): Promise<void> {
+  const paths = graphPathsOf(root)
+  const target = join(paths.directory, file)
+  await mkdir(join(target, '..'), { recursive: true })
+  if (file !== 'codegraph.db') await writeFile(paths.database, '', { flag: 'a' })
+  await writeFile(target, text)
 }
 
 
@@ -162,7 +196,7 @@ describe('model-facing projection', () => {
       .toMatchObject({ via: 'calls', site_line: 9, site_count: 3 })
     const placeless = { source: CodegraphNodeId('a'), target: CodegraphNodeId('b'), kind: 'contains' }
     expect(toRelation({ node: graphNode(), edge: placeless, siteCount: 1 }, LIMITS).site_line).toBeUndefined()
-    expect(toAffected({ node: graphNode(), distance: 2, via: 'references' }, LIMITS))
+    expect(toAffected({ node: graphNode(), distance: 2, via: 'references' } as unknown as Parameters<typeof toAffected>[0], LIMITS))
       .toMatchObject({ distance: 2, via: 'references' })
     expect(toHop({ node: graphNode(), edge }, LIMITS)).toMatchObject({ via: 'calls', site_line: 9 })
     expect(toHop({ node: graphNode() }, LIMITS).via).toBeUndefined()
@@ -173,8 +207,8 @@ describe('model-facing projection', () => {
     const snippet = { site_path: 'a.ts', site_code: 'x', site_code_truncated: true }
     expect(toRelation({ node: graphNode(), edge, siteCount: 1 }, LIMITS, snippet).site_code_truncated).toBe(true)
     expect(toRelation({ node: graphNode(), edge, siteCount: 1 }, LIMITS, { ...snippet, site_code_truncated: false }).site_code_truncated).toBe(false)
-    expect(toAffected({ node: graphNode(), distance: 1, via: 'calls' }, LIMITS, snippet).site_code_truncated).toBe(true)
-    expect(toAffected({ node: graphNode(), distance: 1, via: 'calls' }, LIMITS, { ...snippet, site_code_truncated: false }).site_code_truncated).toBe(false)
+    expect(toAffected({ node: graphNode(), distance: 1, via: 'calls' } as unknown as Parameters<typeof toAffected>[0], LIMITS, snippet).site_code_truncated).toBe(true)
+    expect(toAffected({ node: graphNode(), distance: 1, via: 'calls' } as unknown as Parameters<typeof toAffected>[0], LIMITS, { ...snippet, site_code_truncated: false }).site_code_truncated).toBe(false)
     expect(toHop({ node: graphNode(), edge }, LIMITS, snippet).site_code_truncated).toBe(true)
     expect(toHop({ node: graphNode(), edge }, LIMITS, { ...snippet, site_code_truncated: false }).site_code_truncated).toBe(false)
   })
@@ -343,7 +377,7 @@ describe('result rendering', () => {
   const relation = { ...symbol, via: 'calls', site_line: 4, site_count: 2 }
   const base = { project_path: '/repo' }
 
-  it.each<[string, CodegraphToolValue, RegExp]>([
+  it.each<[string, unknown, RegExp]>([
     ['an empty search', { ...base, operation: 'search', symbols: [], total: 0, truncated: false }, /No declaration matches/],
     ['a capped search', { ...base, operation: 'search', symbols: [symbol], total: 4, truncated: true }, /\(1 of 4 shown\)/],
     ['an uncapped search', { ...base, operation: 'search', symbols: [symbol], total: 1, truncated: false }, /\(1\)/],
@@ -982,9 +1016,9 @@ describe('call labelling and workspace resolution', () => {
 
   it('prefers an explicit project path over the session workspace', () => {
     const exec = { agent: { session: { header: { cwd: '/session' } } } } as never
-    expect(projectRoot({ operation: 'status', project_path: '/explicit' }, exec)).toBe('/explicit')
-    expect(projectRoot({ operation: 'status', project_path: '   ' }, exec)).toBe('/session')
-    expect(projectRoot({ operation: 'status' }, exec)).toBe('/session')
+    expect(projectRoot({ operation: 'status', project_path: '/explicit' }, exec)).toBe(normalizeRootPath('/explicit'))
+    expect(projectRoot({ operation: 'status', project_path: '   ' }, exec)).toBe(normalizeRootPath('/session'))
+    expect(projectRoot({ operation: 'status' }, exec)).toBe(normalizeRootPath('/session'))
   })
 
   it('refuses to guess a workspace when neither is available', () => {
@@ -1071,7 +1105,7 @@ describe('the tool plugin', () => {
     },
   }
   const healthyStatus = (root: string): Record<string, unknown> => ({
-    kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+    kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 1, nodeCount: 1, edgeCount: 0,
     languages: [], formatVersion: 4, indexedAt: 1, staleFileCount: 0, staleFileCountTruncated: false,
   })
   const seen: CodegraphRequest[] = []
@@ -1123,10 +1157,12 @@ describe('the tool plugin', () => {
     ctx.codegraph.registerIndexer({
       id: CodegraphIndexerId('stub-indexer'),
       canIndex: () => Promise.resolve(true),
-      index: options.index ?? ((projectRoot) => {
+      index: (target, signal) => {
+        const projectRoot = typeof target === 'string' ? target : target.roots[0]!
+        if (options.index !== undefined) return options.index(projectRoot, signal)
         indexed.push(projectRoot)
         return Promise.resolve({ ...indexReport, projectRoot })
-      }),
+      },
     })
     await ctx.plugin(ToolCodegraph, config)
     return ctx
@@ -1242,7 +1278,7 @@ describe('the tool plugin', () => {
 
     // Building the index is useful but is not a query, so the first code action still asks the model
     // to use codegraph, and the delivered exploration stage is not repeated.
-    await callIndex(ctx, owner, { project_path: root }, 'wiring-index')
+    await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-index')
     const afterIndex = await recorded.preMessages(owner.id)
     expect(afterIndex).toHaveLength(2)
     expect(reminderText(afterIndex)).toContain('开始查代码前')
@@ -1251,7 +1287,7 @@ describe('the tool plugin', () => {
 
     // A real codegraph call before the first edit means the edit impact reminder is already
     // satisfied; after the edit only the refresh stage is due.
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-status')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-status')
     recorded.runResult(owner.id, 'edit')
     const afterEdit = await recorded.preMessages(owner.id)
     expect(afterEdit).toHaveLength(2)
@@ -1268,7 +1304,7 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: indexOnly.id, ctx: only.scope } })
     only.runResult(indexOnly.id, 'edit')
     expect(reminderText(await only.preMessages(indexOnly.id))).toContain('修改代码前')
-    await callIndex(ctx, indexOnly, { project_path: root }, 'wiring-only-index')
+    await callIndex(ctx, indexOnly, { project_path: normalizeRootPath(root) }, 'wiring-only-index')
     const stillDue = await only.preMessages(indexOnly.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1278,8 +1314,8 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: rechecked.id, ctx: full.scope } })
     full.runResult(rechecked.id, 'edit')
     expect(reminderText(await full.preMessages(rechecked.id))).toContain('修改代码前')
-    await callIndex(ctx, rechecked, { project_path: root }, 'wiring-full-index')
-    await call(ctx, rechecked, { operation: 'status', project_path: root }, 'wiring-full-query')
+    await callIndex(ctx, rechecked, { project_path: normalizeRootPath(root) }, 'wiring-full-index')
+    await call(ctx, rechecked, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-full-query')
     expect(await full.preMessages(rechecked.id)).toHaveLength(1)
   })
 
@@ -1292,7 +1328,7 @@ describe('the tool plugin', () => {
     const recorded = recordingScope()
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
-    const failed = await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-failed-query')
+    const failed = await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-failed-query')
     expect(failed.isError).toBe(true)
     recorded.runResult(owner.id, 'read')
     const reminded = await recorded.preMessages(owner.id)
@@ -1311,9 +1347,9 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const failed = await callIndex(ctx, owner, { project_path: root }, 'wiring-failed-index')
+    const failed = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-failed-index')
     expect(failed.isError).toBe(true)
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-failed-index')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-failed-index')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1331,7 +1367,7 @@ describe('the tool plugin', () => {
       return { kind: 'block', feedback: [{ type: 'text', text: 'blocked by policy' }] }
     })
 
-    const blocked = await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-blocked-query')
+    const blocked = await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-blocked-query')
     expect(blocked.isError).toBe(true)
     expect(seen.map(request => request.operation)).toContain('status')
     recorded.runResult(owner.id, 'read')
@@ -1354,10 +1390,10 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const blocked = await callIndex(ctx, owner, { project_path: root }, 'wiring-blocked-index')
+    const blocked = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-blocked-index')
     expect(blocked.isError).toBe(true)
-    expect(indexed).toEqual([root])
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-blocked-index')
+    expect(indexed).toEqual([normalizeRootPath(root)])
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-blocked-index')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1373,13 +1409,13 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-completed-job')
+    const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-completed-job')
     expect(started.isError).toBe(false)
     expect((started as unknown as { value?: { job_id?: unknown } }).value?.job_id).toBe('job-1')
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
     expect((await hooks.done).status).toBe('completed')
 
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-job-completed')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-job-completed')
     const settled = await recorded.preMessages(owner.id)
     expect(settled).toHaveLength(1)
     expect(reminderText(settled)).not.toContain('文件已改动')
@@ -1398,11 +1434,11 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-failed-job')
+    const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-failed-job')
     expect(started.isError).toBe(false)
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
     expect((await hooks.done).status).toBe('failed')
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-job-failed')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-job-failed')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1423,11 +1459,11 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const blocked = await callIndex(ctx, owner, { project_path: root }, 'wiring-blocked-job')
+    const blocked = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-blocked-job')
     expect(blocked.isError).toBe(true)
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
     expect((await hooks.done).status).toBe('completed')
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-blocked-job')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-blocked-job')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1444,7 +1480,7 @@ describe('the tool plugin', () => {
     ctx.on('tools/post-execute', async (exec, _result, next) => {
       if (exec.callId !== rewriteId) return next()
       const report = {
-        operation: 'index', project_path: root, files_indexed: 2, files_skipped: 1, files_minified: 3,
+        operation: 'index', project_path: normalizeRootPath(root), files_indexed: 2, files_skipped: 1, files_minified: 3,
         symbol_count: 5, edge_count: 3, unresolved_count: 1, unresolved_likely_internal_count: 1,
         languages: [{ language: 'typescript', file_count: 2 }],
       }
@@ -1456,21 +1492,21 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-rewritten-background')
+    const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-rewritten-background')
     expect(started.isError).toBe(false)
-    expect(valueOf(started)).toMatchObject({ operation: 'index', project_path: root, files_indexed: 2 })
+    expect(valueOf(started)).toMatchObject({ operation: 'index', project_path: normalizeRootPath(root), files_indexed: 2 })
     expect(valueOf(started).status).toBeUndefined()
     expect(registry.started).toHaveLength(1)
 
     // The final value looks finished, but only the started job can finish this refresh.
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-background')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-rewritten-background')
     const beforeDone = await recorded.preMessages(owner.id)
     expect(beforeDone).toHaveLength(2)
     expect(reminderText(beforeDone)).toContain('文件已改动')
 
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
     expect((await hooks.done).status).toBe('completed')
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-job-done')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-rewritten-job-done')
     expect(await recorded.preMessages(owner.id)).toHaveLength(1)
   })
 
@@ -1483,21 +1519,21 @@ describe('the tool plugin', () => {
     const rewriteId = ToolCallId('wiring-rewritten-sync')
     ctx.on('tools/post-execute', async (exec, _result, next) => {
       if (exec.callId !== rewriteId) return next()
-      const startedShape = { operation: 'index', project_path: root, status: 'started', job_id: 'rewritten-job' }
+      const startedShape = { operation: 'index', project_path: normalizeRootPath(root), status: 'started', job_id: 'rewritten-job' }
       expect(validateJsonSchemaValue(ctx.tools.get('codegraph_index')!.output.schema, startedShape, 'value')).toEqual([])
       return { kind: 'accept', value: startedShape }
     })
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const completed = await callIndex(ctx, owner, { project_path: root }, 'wiring-rewritten-sync')
+    const completed = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-rewritten-sync')
     expect(completed.isError).toBe(false)
     expect(valueOf(completed)).toMatchObject({ status: 'started', job_id: 'rewritten-job' })
-    expect(indexed).toEqual([root])
+    expect(indexed).toEqual([normalizeRootPath(root)])
 
     // The body ran synchronously to completion; a policy relabelling its value cannot turn it into
     // an unfinished background job that waits for a job id that will never settle.
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-rewritten-sync')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-rewritten-sync')
     expect(await recorded.preMessages(owner.id)).toHaveLength(1)
   })
 
@@ -1511,14 +1547,14 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-immediate-job')
+    const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-immediate-job')
     expect(started.isError).toBe(false)
     expect(valueOf(started)).toMatchObject({ status: 'started', job_id: 'job-1' })
     // The producer began inside jobs.start, before the tool even learnt its job id.
     expect(registry.startedHooks).toHaveLength(1)
     expect((await registry.startedHooks[0]!.done).status).toBe('completed')
 
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-after-immediate-job')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-immediate-job')
     expect(await recorded.preMessages(owner.id)).toHaveLength(1)
   })
 
@@ -1532,13 +1568,13 @@ describe('the tool plugin', () => {
 
     recorded.runResult(owner.id, 'edit')
     expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
-    const started = await callIndex(ctx, owner, { project_path: root }, 'wiring-started-index')
+    const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-started-index')
     expect(started.isError).toBe(false)
     expect(registry.started).toHaveLength(1)
 
     // Merely handing the rebuild to a background job has not refreshed the graph yet. A query that
     // follows does not satisfy the post-edit lookup-against-refreshed-graph requirement.
-    await call(ctx, owner, { operation: 'status', project_path: root }, 'wiring-query-while-indexing')
+    await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-while-indexing')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
     expect(reminderText(stillDue)).toContain('文件已改动')
@@ -1555,7 +1591,7 @@ describe('the tool plugin', () => {
       model: {} as Agent['model'],
       inbox: {} as Agent['inbox'],
       status: 'idle', ctx: scope.ctx,
-      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, wake: () => {}, cancel() {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
@@ -1604,16 +1640,16 @@ describe('the tool plugin', () => {
     type Member = { properties?: Record<string, { const?: string }> }
     const queryMembers = (querySchema as unknown as { oneOf: Member[] }).oneOf
     const indexMembers = (indexSchema as unknown as { oneOf: Member[] }).oneOf
-    expect(queryMembers).toHaveLength(19)
+    expect(queryMembers).toHaveLength(20)
     expect(queryMembers.every(member => member.properties?.operation?.const !== 'index')).toBe(true)
     expect(indexMembers).toHaveLength(2)
     expect(indexMembers.every(member => member.properties?.operation?.const === 'index')).toBe(true)
-    expect(ToolCodegraph.CODEGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(19)
+    expect(ToolCodegraph.CODEGRAPH_QUERY_OUTPUT_SCHEMA.oneOf).toHaveLength(20)
     expect(ToolCodegraph.CODEGRAPH_INDEX_OUTPUT_SCHEMA.oneOf).toHaveLength(2)
-    expect(ToolCodegraph.CODEGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(21)
-    const queryValue = { operation: 'status', project_path: root, indexed: false }
+    expect(ToolCodegraph.CODEGRAPH_OUTPUT_SCHEMA.oneOf).toHaveLength(22)
+    const queryValue = { operation: 'status', project_path: normalizeRootPath(root), indexed: false }
     const indexValue = {
-      operation: 'index', project_path: root, files_indexed: 1, files_skipped: 0, files_minified: 0,
+      operation: 'index', project_path: normalizeRootPath(root), files_indexed: 1, files_skipped: 0, files_minified: 0,
       symbol_count: 1, edge_count: 0, unresolved_count: 0, unresolved_likely_internal_count: 0, languages: [],
     }
     expect(validateJsonSchemaValue(querySchema!, queryValue)).toEqual([])
@@ -1636,7 +1672,7 @@ describe('the tool plugin', () => {
     const owner = await agent(ctx, root)
     const result = await callIndex(ctx, owner, {})
     expect(result.isError).toBe(false)
-    expect(indexed).toEqual([root])
+    expect(indexed).toEqual([normalizeRootPath(root)])
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
     expect(text).toContain('Indexed')
     expect(text).toContain('2 files indexed, 1 skipped, 3 generated files left out')
@@ -1647,24 +1683,23 @@ describe('the tool plugin', () => {
     const ctx = await mount(root)
     const result = await callIndex(ctx, undefined, { project_path: '/elsewhere' }, 'explicit')
     expect(result.isError).toBe(false)
-    expect(indexed).toEqual(['/elsewhere'])
+    expect(indexed).toEqual([normalizeRootPath('/elsewhere')])
   })
 
   it('tells the model the workspace index state on every prompt assembly', async () => {
-    const root = await workspace({
-      '.codegraph/status.json': JSON.stringify({
-        indexedAt: Date.UTC(2026, 10, 3, 1, 57),
-        filesIndexed: 12, filesMinified: 3, nodeCount: 40, edgeCount: 30,
-        unresolvedCount: 5, unresolvedLikelyInternalCount: 2,
-      }),
-    })
+    const root = await workspace()
+    await writeGraphFile(root, 'status.json', JSON.stringify({
+      indexedAt: Date.UTC(2026, 10, 3, 1, 57),
+      filesIndexed: 12, filesMinified: 3, nodeCount: 40, edgeCount: 30,
+      unresolvedCount: 5, unresolvedLikelyInternalCount: 2,
+    }))
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
     const assembly = await ctx.systemPrompt.assemble({ session: owner.session })
     const section = assembly.sections.find(entry => entry.name === 'tool:codegraph')
     expect(section?.text).toContain('Use codegraph for structural questions')
     expect(section?.text).toContain(
-      `A code graph is available for ${root}. Call codegraph status for counts, freshness and engine details.`,
+      `A code graph for ${labelOf(root)} is available. Call codegraph status for counts, freshness and engine details.`,
     )
   })
 
@@ -1858,10 +1893,8 @@ describe('the tool plugin', () => {
     const indexResult = await callIndex(ctx, owner, {})
     expect(indexResult.isError ? undefined : indexResult.value).not.toHaveProperty('freshness')
 
-    const degradedRoot = await workspace({
-      'app.ts': 'function main() {}\n',
-      '.codegraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1 }),
-    })
+    const degradedRoot = await workspace({ 'app.ts': 'function main() {}\n' })
+    await writeGraphFile(degradedRoot, 'watch-state.json', JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1 }))
     const degradedCtx = await mount(degradedRoot, { updateCheck: false }, {
       answers: { status: { ...status, staleFileCount: 0, staleFileCountTruncated: false } },
     })
@@ -1894,7 +1927,7 @@ describe('the tool plugin', () => {
       operation: 'search', freshness: { rebuilding: true },
     })
     expect(resultText(during)).toContain('[graph freshness] An index rebuild is in progress')
-    release({ ...indexReport, projectRoot: root })
+    release({ ...indexReport, projectRoot: normalizeRootPath(root) })
     await pending
     const after = await call(ctx, owner, { operation: 'search', query: 'main' }, 'after-rebuild')
     expect(after.isError ? undefined : after.value).toMatchObject({
@@ -1913,49 +1946,47 @@ describe('the tool plugin', () => {
   })
 
   it('attaches the recorded failure to a status answer for a root a store does claim', async () => {
-    const root = await workspace({
-      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
-    })
+    const root = await workspace()
+    await writeGraphFile(root, 'last-error.json', JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }))
     const ctx = await mount(root)
     const result = await call(ctx, await agent(ctx, root), { operation: 'status' }, 'failed-but-indexed')
     expect(result.isError).toBe(false)
     // A usable graph plus a failed refresh is its own state: both halves travel in one answer.
     expect(result.isError ? undefined : result.value).toMatchObject({
       operation: 'status',
-      project_path: root,
+      project_path: normalizeRootPath(root),
       indexed: true,
       last_failure: { failed_at: 7, message: 'watch rebuild failed', source: 'watch' },
     })
   })
 
   it('reports a degraded watcher in `status` and stays quiet while watching runs', async () => {
-    const root = await workspace({
-      '.codegraph/watch-state.json': JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 }),
-    })
+    const root = await workspace()
+    await writeGraphFile(root, 'watch-state.json', JSON.stringify({ watching: false, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 }))
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
     const degraded = await call(ctx, owner, { operation: 'status' }, 'watch-degraded')
     expect(degraded.isError ? undefined : degraded.value).toMatchObject({
       operation: 'status',
-      project_path: root,
+      project_path: normalizeRootPath(root),
       watch: { degraded: true, code: 'WATCH_COST_EXCEEDED', at: 1_700_000_000_000 },
     })
 
     // Once watching is running the field disappears rather than turning into `degraded: false`:
     // "watching is on" is what every caller already assumes, and only the exception is worth bytes.
-    await writeFile(join(root, '.codegraph/watch-state.json'), JSON.stringify({ watching: true, at: 1_700_000_000_001 }))
+    await writeGraphFile(root, 'watch-state.json', JSON.stringify({ watching: true, at: 1_700_000_000_001 }))
     const running = await call(ctx, owner, { operation: 'status' }, 'watch-running')
     expect(running.isError ? undefined : running.value).not.toHaveProperty('watch')
 
     // A record without a reason still reports the degradation; only the quoted code is missing.
-    await writeFile(join(root, '.codegraph/watch-state.json'), JSON.stringify({ watching: false, at: 1_700_000_000_002 }))
+    await writeGraphFile(root, 'watch-state.json', JSON.stringify({ watching: false, at: 1_700_000_000_002 }))
     const bare = await call(ctx, owner, { operation: 'status' }, 'watch-bare')
     expect(bare.isError ? undefined : bare.value).toMatchObject({
       watch: { degraded: true, at: 1_700_000_000_002 },
     })
   })
 
-  it('exposes persisted engine usage in status and omits it for a legacy sidecar', async () => {
+  it('exposes persisted engine usage in status and omits it when the summary has none', async () => {
     const summary = {
       indexedAt: 1, filesIndexed: 2, filesMinified: 0, nodeCount: 5, edgeCount: 3,
       unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
@@ -1964,7 +1995,8 @@ describe('the tool plugin', () => {
       requested: 'auto', actual: 'mixed', nativeFiles: 4,
       fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 },
     }
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify({ ...summary, engine }) })
+    const root = await workspace()
+    await writeGraphFile(root, 'status.json', JSON.stringify({ ...summary, engine }))
     const ctx = await mount(root)
     const owner = await agent(ctx, root)
     const current = await call(ctx, owner, { operation: 'status' }, 'engine-status')
@@ -1973,7 +2005,7 @@ describe('the tool plugin', () => {
     expect(current.content.map(block => block.type === 'text' ? block.text : '').join(''))
       .toContain('Extraction engine: requested auto, actual mixed; Rust extracted 4 files, JavaScript fallback 3 files (native unavailable 1, declined 2).')
 
-    await writeFile(join(root, '.codegraph/status.json'), JSON.stringify(summary))
+    await writeGraphFile(root, 'status.json', JSON.stringify(summary))
     const legacy = await call(ctx, owner, { operation: 'status' }, 'engine-status-legacy')
     expect(legacy.isError).toBe(false)
     expect(legacy.isError ? undefined : legacy.value).not.toHaveProperty('engine')
@@ -2095,7 +2127,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false })
     const owner = await agent(ctx, root)
     expect((await call(ctx, owner, { operation: 'status' })).isError).toBe(false)
-    expect((await callIndex(ctx, owner, { project_path: root })).isError).toBe(false)
+    expect((await callIndex(ctx, owner, { project_path: normalizeRootPath(root) })).isError).toBe(false)
   })
 
   interface FakeJobHandle {
@@ -2149,13 +2181,13 @@ describe('the tool plugin', () => {
 
   /** A workspace whose last run left a status sidecar, which is what `'auto'` sizes it by. */
   async function sizedWorkspace(filesIndexed: number): Promise<string> {
-    return workspace({
-      '.codegraph/status.json': JSON.stringify({
-        indexedAt: Date.UTC(2026, 10, 3, 1, 57),
-        filesIndexed, filesMinified: 0, nodeCount: 5, edgeCount: 3,
-        unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
-      }),
-    })
+    const root = await workspace()
+    await writeGraphFile(root, 'status.json', JSON.stringify({
+      indexedAt: Date.UTC(2026, 10, 3, 1, 57),
+      filesIndexed, filesMinified: 0, nodeCount: 5, edgeCount: 3,
+      unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
+    }))
+    return root
   }
 
   /** The text blocks one tool result carries, joined as the model reads them. */
@@ -2339,11 +2371,15 @@ describe('the tool plugin', () => {
       expect(result.isError).toBe(false)
       expect(git.specs).toHaveLength(2)
       expect(seen.find(request => request.operation === 'changed')).toMatchObject({
-        operation: 'changed', projectRoot: root,
-        files: ['src/a.ts', 'tests/a.spec.ts', 'src/new.ts'], source: 'git', depth: 3, limit: 7,
+        operation: 'changed', projectRoot: normalizeRootPath(root),
+        workspaceFiles: [
+          { rootId: rootId(normalizeRootPath(root)), path: 'src/a.ts' },
+          { rootId: rootId(normalizeRootPath(root)), path: 'src/new.ts' },
+          { rootId: rootId(normalizeRootPath(root)), path: 'tests/a.spec.ts' },
+        ], source: 'git', depth: 3, limit: 7,
       })
       expect(result.isError ? undefined : result.value).toMatchObject({
-        operation: 'changed', project_path: root, source: 'git',
+        operation: 'changed', project_path: normalizeRootPath(root), source: 'git',
         production_count: 1, test_count: 1, total: 2, truncated: false,
         files: [
           { path: 'src/a.ts', indexed: true, symbols: [{ name: 'edited' }] },
@@ -2398,7 +2434,7 @@ describe('the tool plugin', () => {
       const result = await call(ctx, await agent(ctx, root), { operation: 'changed' })
       expect(result.isError).toBe(false)
       const request = seen.find(entry => entry.operation === 'changed')
-      expect(request).toMatchObject({ operation: 'changed', projectRoot: root, depth: 2, limit: 20 })
+      expect(request).toMatchObject({ operation: 'changed', projectRoot: normalizeRootPath(root), depth: 2, limit: 20 })
       expect(request).not.toHaveProperty('files')
       expect(result.isError ? undefined : result.value).toMatchObject({
         operation: 'changed', source: 'staleness', files: [], affected: [], production_count: 0, test_count: 0,
@@ -2436,10 +2472,10 @@ describe('the tool plugin', () => {
       const result = await call(ctx, await agent(ctx, root), { operation: 'tests', symbol: 'main', path: 'src', depth: 3, limit: 9 })
       expect(result.isError).toBe(false)
       expect(seen.find(entry => entry.operation === 'tests')).toMatchObject({
-        operation: 'tests', projectRoot: root, symbol: 'main', path: 'src', depth: 3, limit: 9,
+        operation: 'tests', projectRoot: normalizeRootPath(root), symbol: 'main', path: 'src', depth: 3, limit: 9,
       })
       expect(result.isError ? undefined : result.value).toMatchObject({
-        operation: 'tests', project_path: root, symbol: { name: 'main' },
+        operation: 'tests', project_path: normalizeRootPath(root), symbol: { name: 'main' },
         tests: [{
           name: 'testCaller', path: 'tests/a.spec.ts', is_test: true, via: 'calls', distance: 2,
           site: { path: 'tests/a.spec.ts', line: 1, column: 2 }, site_code: 'testCaller()',
@@ -2468,7 +2504,7 @@ describe('the tool plugin', () => {
             issueTotal: 3, issuesTruncated: true,
           },
           status: {
-            kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+            kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 1, nodeCount: 1, edgeCount: 0,
             languages: [{ language: 'typescript', fileCount: 1 }], formatVersion: 4, indexedAt: 2,
             staleFileCount: 0, staleFileCountTruncated: false,
             fileIssueCount: 3, fileIssueCounts: { excluded: 1, parse_error: 1, too_large: 1 },
@@ -2479,10 +2515,10 @@ describe('the tool plugin', () => {
       const files = await call(ctx, owner, { operation: 'files', path: 'src', limit: 2 }, 'files-issues')
       expect(files.isError).toBe(false)
       expect(seen.find(entry => entry.operation === 'files')).toMatchObject({
-        operation: 'files', projectRoot: root, path: 'src', limit: 2,
+        operation: 'files', projectRoot: normalizeRootPath(root), path: 'src', limit: 2,
       })
       expect(files.isError ? undefined : files.value).toMatchObject({
-        operation: 'files', project_path: root, total: 1, truncated: false,
+        operation: 'files', project_path: normalizeRootPath(root), total: 1, truncated: false,
         files: [{ path: 'src/app.ts', language: 'typescript', size: 12, symbol_count: 1 }],
         issues: [
           { path: 'assets/big.bin', reason: 'too_large', detail: 'file exceeds 1 MiB', indexed: false },
@@ -2747,10 +2783,10 @@ describe('the tool plugin', () => {
         subprocess: git.port, answers: { review: reviewAnswer },
       })
       const result = await call(ctx, await agent(ctx, root), { operation: 'review', depth: 2, limit: 10 })
-      expect(result.isError).toBe(false)
+      expect(result.isError, JSON.stringify(result)).toBe(false)
       const value = result.isError ? undefined : result.value as Record<string, any>
       expect(value).toMatchObject({
-        operation: 'review', project_path: root, mode: 'hunks', source: 'git',
+        operation: 'review', project_path: normalizeRootPath(root), mode: 'hunks', source: 'git',
         hunks_total: 5, hunks_truncated: false, symbols_total: 1, symbols_truncated: false,
         production_count: 1, test_count: 1, total: 1, truncated: false,
         skipped: [{ path: 'img.png', reason: 'binary' }], skipped_total: 1, skipped_truncated: false,
@@ -2758,13 +2794,13 @@ describe('the tool plugin', () => {
       })
       expect(value?.hunks).toMatchObject([
         { path: 'src/a.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: 'line1', code_start_line: 1 },
-        { path: 'src/missing.ts', source_omitted: 'unreadable' },
+        { path: 'src/b.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: 'b', code_start_line: 1 },
         { path: 'src/deleted.ts', source_omitted: 'deletion_only' },
+        { path: 'src/missing.ts', source_omitted: 'unreadable' },
         { path: 'src/new.ts', code_start_line: 1, code_truncated: true },
-        { path: 'src/b.ts', source_omitted: 'budget' },
       ])
-      expect(value?.hunks[3].code).toHaveLength(5)
-      expect(value?.hunks[3]).not.toHaveProperty('source_omitted')
+      expect(value?.hunks[4].code).toHaveLength(4)
+      expect(value?.hunks[4]).not.toHaveProperty('source_omitted')
       expect(value?.files[1]).toMatchObject({ path: 'src/new.ts', indexed: false, symbols: [], symbols_total: 0, symbols_truncated: false })
       expect(value?.affected[0]).toMatchObject({ name: 'prodCaller', distance: 1 })
       expect(value?.affected[0].site_code).toBeUndefined()
@@ -2776,22 +2812,21 @@ describe('the tool plugin', () => {
         unresolved_likely_internal: 3,
       })
       const reviewRequest = seen.find(request => request.operation === 'review')
-      expect(reviewRequest).toMatchObject({ operation: 'review', projectRoot: root, depth: 2, limit: 10 })
-      expect((reviewRequest as { files?: unknown }).files).toEqual([
-        { path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
-        { path: 'src/missing.ts', spans: [{ start: 1, end: 1 }] },
-        { path: 'src/deleted.ts', spans: [{ start: 1, end: 1 }] },
-        { path: 'src/new.ts', spans: [{ start: 1, end: 1 }] },
-        { path: 'src/b.ts', spans: [{ start: 1, end: 1 }] },
+      expect(reviewRequest).toMatchObject({ operation: 'review', projectRoot: normalizeRootPath(root), depth: 2, limit: 10 })
+      expect((reviewRequest as { workspaceFiles?: unknown }).workspaceFiles).toEqual([
+        { rootId: rootId(normalizeRootPath(root)), path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
+        { rootId: rootId(normalizeRootPath(root)), path: 'src/missing.ts', spans: [{ start: 1, end: 1 }] },
+        { rootId: rootId(normalizeRootPath(root)), path: 'src/deleted.ts', spans: [{ start: 1, end: 1 }] },
+        { rootId: rootId(normalizeRootPath(root)), path: 'src/new.ts', spans: [{ start: 1, end: 1 }] },
+        { rootId: rootId(normalizeRootPath(root)), path: 'src/b.ts', spans: [{ start: 1, end: 1 }] },
       ])
       const text = resultText(result)
-      expect(text).toContain(`Review for ${root} (hunk-matched; zero-context new-side line spans):`)
+      expect(text).toContain(`Review for ${normalizeRootPath(root)} (hunk-matched; zero-context new-side line spans):`)
       expect(text).toContain('Hunks (5):')
       expect(text).toContain('src/a.ts  old 1+1 -> new 1+1')
       expect(text).toContain('    (hunk source unavailable: the file could not be read)')
       expect(text).toContain('    (deletion-only hunk; anchored at new-side deletion point line 1; matching may hit an adjacent declaration)')
       expect(text).toContain('    (hunk source truncated; narrow the review or raise max_source_chars)')
-      expect(text).toContain('    (hunk source omitted: source budget spent; narrow the review or raise max_source_chars)')
       expect(text).toContain('Intersecting declarations: 1 across 2 files.')
       expect(text).toContain('Direct production callers (1):')
       expect(text).toContain('Reachable indexed tests (1):')
@@ -2882,7 +2917,7 @@ describe('the tool plugin', () => {
       expect(emptyValue).not.toHaveProperty('risk')
       expect(emptyGit.specs).toHaveLength(2)
       expect(seen.find(request => request.operation === 'changed')).toMatchObject({
-        operation: 'changed', projectRoot: emptyRoot, files: [], source: 'git',
+        operation: 'changed', projectRoot: normalizeRootPath(emptyRoot), workspaceFiles: [], source: 'git',
       })
       const emptyText = resultText(emptyResult)
       expect(emptyText).toContain('Review fallback (empty_diff): precise hunk matching was unavailable, so this uses whole-file changed semantics and is NOT hunk-matched.')
@@ -2920,8 +2955,10 @@ describe('the tool plugin', () => {
       expect((listValue.files as { spans: unknown[] }[])[0].spans).toEqual([])
       const listRequest = seen.filter(request => request.operation === 'changed').at(-1)
       expect(listRequest).toMatchObject({
-        operation: 'changed', projectRoot: listRoot, source: 'git',
-        files: [...skippedPaths, ...untrackedPaths],
+        operation: 'changed', projectRoot: normalizeRootPath(listRoot), source: 'git',
+        workspaceFiles: [...skippedPaths, ...untrackedPaths]
+          .sort((a, b) => a.localeCompare(b, 'en'))
+          .map(path => ({ rootId: rootId(normalizeRootPath(listRoot)), path })),
       })
       const listText = resultText(listResult)
       expect(listText).toContain('Review fallback (no_hunks):')
@@ -2954,9 +2991,9 @@ describe('the tool plugin', () => {
         untracked: [], untracked_total: null, untracked_truncated: false,
       })
       expect(failValue.risk).toMatchObject({ test_metadata: false, unresolved_likely_internal: null })
-      expect(failGit.specs).toHaveLength(2)
+      expect(failGit.specs).toHaveLength(1)
       const failRequest = seen.filter(request => request.operation === 'changed').at(-1)
-      expect(failRequest).toMatchObject({ operation: 'changed', projectRoot: failRoot })
+      expect(failRequest).toMatchObject({ operation: 'changed', projectRoot: normalizeRootPath(failRoot) })
       expect(failRequest).not.toHaveProperty('files')
       expect(failRequest).not.toHaveProperty('source')
       const failText = resultText(failResult)
@@ -3002,8 +3039,8 @@ describe('the tool plugin', () => {
       })
       expect((prefixValue.hunks as { path: string }[]).map(hunk => hunk.path)).toEqual(['src/a.ts'])
       expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
-        operation: 'review', projectRoot: root, path: './src/',
-        files: [{ path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
+        operation: 'review', projectRoot: normalizeRootPath(root), path: './src/',
+        workspaceFiles: [{ rootId: rootId(normalizeRootPath(root)), path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
       })
       const prefixText = resultText(prefix)
       expect(prefixText).toContain('  src/a.ts  old 1+1 -> new 1+1')
@@ -3015,9 +3052,9 @@ describe('the tool plugin', () => {
       const allValue = valueOf(all)
       expect(allValue).toMatchObject({ hunks_total: 2, skipped_total: 1, untracked_total: 3 })
       expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
-        files: [
-          { path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
-          { path: 'tests/a.spec.ts', spans: [{ start: 1, end: 1 }] },
+        workspaceFiles: [
+          { rootId: rootId(normalizeRootPath(root)), path: 'src/a.ts', spans: [{ start: 1, end: 1 }] },
+          { rootId: rootId(normalizeRootPath(root)), path: 'tests/a.spec.ts', spans: [{ start: 1, end: 1 }] },
         ],
       })
 
@@ -3025,7 +3062,7 @@ describe('the tool plugin', () => {
       const exactValue = valueOf(exact)
       expect(exactValue).toMatchObject({ hunks_total: 1, skipped_total: 0, untracked: ['src/a.ts'], untracked_total: 1 })
       expect(seen.filter(request => request.operation === 'review').at(-1)).toMatchObject({
-        path: 'src/a.ts', files: [{ path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
+        path: 'src/a.ts', workspaceFiles: [{ rootId: rootId(normalizeRootPath(root)), path: 'src/a.ts', spans: [{ start: 1, end: 1 }] }],
       })
     })
 
@@ -3072,7 +3109,6 @@ describe('the tool plugin', () => {
       ].join('\n') + '\n'
       const git = gitPort([
         { text: diff }, { text: '' },
-        { text: diff }, { text: '' },
       ])
       const ctx = await mount(root, { updateCheck: false }, { subprocess: git.port, answers: { changed: changedAnswer } })
       const owner = await agent(ctx, root)
@@ -3093,7 +3129,7 @@ describe('the tool plugin', () => {
       })
       expect((fullValue.files as { symbols: unknown[] }[])[0]?.symbols).toHaveLength(12)
       expect(seen.filter(request => request.operation === 'changed').at(-1)).toMatchObject({
-        operation: 'changed', projectRoot: root, path: 'src', files: ['src/img.png'], source: 'git',
+        operation: 'changed', projectRoot: normalizeRootPath(root), path: 'src', workspaceFiles: [{ rootId: rootId(normalizeRootPath(root)), path: 'src/img.png' }], source: 'git',
       })
       const fullText = resultText(full)
       expect(fullText).toContain('Affected by these changes (2):')
@@ -3238,10 +3274,10 @@ describe('the tool plugin', () => {
       expect(registry.started[0]?.spec).toMatchObject({
         owner: owner.id,
         kind: 'codegraph-index',
-        label: `codegraph index ${root}`,
+        label: `codegraph index ${scopeOf(root).graphId}`,
       })
       const text = resultText(result)
-      expect(text).toContain(`Indexing ${root} in the background as job job-1.`)
+      expect(text).toContain(`Indexing ${normalizeRootPath(root)} in the background as job job-1.`)
       expect(text).toContain('job_output job-1')
     })
 
@@ -3251,7 +3287,7 @@ describe('the tool plugin', () => {
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
       await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
-      expect(indexed).toEqual([root])
+      expect(indexed).toEqual([normalizeRootPath(root)])
     })
 
     it('indexes synchronously when no earlier run has sized the workspace', async () => {
@@ -3260,7 +3296,7 @@ describe('the tool plugin', () => {
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
       await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
-      expect(indexed).toEqual([root])
+      expect(indexed).toEqual([normalizeRootPath(root)])
     })
 
     it('decides "auto" by the configured threshold', async () => {
@@ -3286,14 +3322,14 @@ describe('the tool plugin', () => {
       const ctx = await mount(root, { backgroundIndex: false }, { jobs: registry.jobs })
       await callIndex(ctx, await agent(ctx, root), {})
       expect(registry.started).toHaveLength(0)
-      expect(indexed).toEqual([root])
+      expect(indexed).toEqual([normalizeRootPath(root)])
     })
 
     it('indexes synchronously when the composition has no jobs service', async () => {
       const root = await sizedWorkspace(5000)
       const ctx = await mount(root)
       await callIndex(ctx, await agent(ctx, root), {})
-      expect(indexed).toEqual([root])
+      expect(indexed).toEqual([normalizeRootPath(root)])
     })
 
     it('falls back to a synchronous run when the registry refuses the registration', async () => {
@@ -3302,7 +3338,7 @@ describe('the tool plugin', () => {
       const ctx = await mount(root, undefined, { jobs: registry.jobs })
       const result = await callIndex(ctx, await agent(ctx, root), {})
       expect(result.isError).toBe(false)
-      expect(indexed).toEqual([root])
+      expect(indexed).toEqual([normalizeRootPath(root)])
       expect(resultText(result)).toContain('files indexed')
     })
 
@@ -3314,10 +3350,11 @@ describe('the tool plugin', () => {
       const job = registry.started[0] as RecordedJob
       const { output, progress, hooks } = driveJob(job)
       const outcome = await hooks.done
-      expect(progress).toEqual([`indexing ${root}`])
-      expect(output).toEqual([`Indexed ${root}: 2 files, 5 symbols, 3 relationships.\n`])
+      const label = `workspace ${scopeOf(root).graphId}`
+      expect(progress).toEqual([`indexing ${label}`])
+      expect(output).toEqual([`Indexed ${label}: 2 files, 5 symbols, 3 relationships.\n`])
       expect(outcome.status).toBe('completed')
-      expect(outcome.result).toContain(`Indexed ${root}:`)
+      expect(outcome.result).toContain(`Indexed ${normalizeRootPath(root)}:`)
       expect(outcome.result).toContain('2 files indexed, 1 skipped, 3 generated files left out.')
     })
 
@@ -3331,7 +3368,7 @@ describe('the tool plugin', () => {
       await callIndex(ctx, await agent(ctx, root), {})
       const { output, hooks } = driveJob(registry.started[0] as RecordedJob)
       const outcome = await hooks.done
-      expect(output).toEqual([`codegraph index failed for ${root}: stub exploded\n`])
+      expect(output).toEqual([`codegraph index failed for workspace ${scopeOf(root).graphId}: stub exploded\n`])
       expect(outcome).toEqual({ status: 'failed', detail: 'stub exploded' })
     })
 
@@ -3369,7 +3406,7 @@ describe('the tool plugin', () => {
       hooks.cancel('the model changed its mind')
       expect(await hooks.done).toEqual({ status: 'failed', detail: 'index aborted' })
       expect(seen?.aborted).toBe(true)
-      expect(output).toEqual([`codegraph index failed for ${root}: index aborted\n`])
+      expect(output).toEqual([`codegraph index failed for workspace ${scopeOf(root).graphId}: index aborted\n`])
     })
   })
 
@@ -3388,9 +3425,9 @@ describe('the tool plugin', () => {
     const first = callIndex(ctx, owner, {}, 'first')
     const second = callIndex(ctx, owner, {}, 'second')
     await vi.waitFor(() => expect(gates).toHaveLength(2))
-    gates[0]!.resolve({ ...indexReport, projectRoot: root })
+    gates[0]!.resolve({ ...indexReport, projectRoot: normalizeRootPath(root) })
     expect((await first).isError).toBe(false)
-    gates[1]!.resolve({ ...indexReport, projectRoot: root })
+    gates[1]!.resolve({ ...indexReport, projectRoot: normalizeRootPath(root) })
     expect((await second).isError).toBe(false)
   })
 
@@ -3632,7 +3669,7 @@ describe('the tool plugin', () => {
   it('omits healthy freshness from the answer and keeps a stale warning', async () => {
     const root = await workspace({ 'app.ts': 'export function main() {}\n' })
     const healthy = {
-      kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+      kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 1, nodeCount: 1, edgeCount: 0,
       languages: [{ language: 'typescript', fileCount: 1 }], formatVersion: 4, indexedAt: 1,
       staleFileCount: 0, staleFileCountTruncated: false,
     }
@@ -3645,7 +3682,7 @@ describe('the tool plugin', () => {
   it('keeps the freshness envelope when files changed since indexing', async () => {
     const root = await workspace({ 'app.ts': 'export function main() {}\n' })
     const stale = {
-      kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0,
+      kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 1, nodeCount: 1, edgeCount: 0,
       languages: [{ language: 'typescript', fileCount: 1 }], formatVersion: 4, indexedAt: 1,
       staleFileCount: 2, staleFileCountTruncated: false,
     }
@@ -3791,10 +3828,10 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, { answers: { overview: production, status: healthyStatus(root) } })
     const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'overview', limit: 2 }, 'overview-mapped')
-    expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, limit: 2 })
+    expect(seen.find(request => request.operation === 'overview')).toMatchObject({ operation: 'overview', projectRoot: normalizeRootPath(root), limit: 2 })
     const value = valueOf(result)
     expect(value).toMatchObject({
-      operation: 'overview', project_path: root, test_metadata: true, scope: 'production',
+      operation: 'overview', project_path: normalizeRootPath(root), test_metadata: true, symbol_scope: 'production',
       graph_files: 7, graph_nodes: 9, graph_edges: 12, files: 6, symbols: 6, exported: 2,
       module_total: 5, modules_truncated: true, hub_total: 6, hubs_truncated: true, limit: 2,
       unresolved_total: 3, unresolved_likely_internal: 1,
@@ -3809,7 +3846,7 @@ describe('the tool plugin', () => {
       { name: 'beta', qualified_name: 'src/b.ts:beta', kind: 'function', path: 'src/b.ts', line: 3, exported: false, incoming: 1, incoming_calls: 0, outgoing: 0 },
     ])
     const text = resultText(result)
-    expect(text).toContain(`Code graph overview for ${root}: 7 files, 9 nodes, 12 relationships.`)
+    expect(text).toContain(`Code graph overview for ${normalizeRootPath(root)}: 7 files, 9 nodes, 12 relationships.`)
     expect(text).toContain('Scope: production scope (test declarations excluded) — 6 files, 6 symbols, 2 exported.')
     expect(text).toContain('Test metadata is present; pass include_tests: true to include test code in modules and hubs.')
     expect(text).toContain('Modules by symbols (2 of 5 shown) (directory groups; cross-module edges only, contains excluded):')
@@ -3837,7 +3874,7 @@ describe('the tool plugin', () => {
     const result = await call(ctx, await agent(ctx, root), { operation: 'overview' }, 'overview-empty')
     const value = valueOf(result)
     expect(value).toMatchObject({
-      operation: 'overview', test_metadata: false, scope: 'all', tests: null,
+      operation: 'overview', test_metadata: false, symbol_scope: 'all', tests: null,
       unresolved_total: null, unresolved_likely_internal: null, modules: [], hubs: [],
     })
     const text = resultText(result)
@@ -3865,9 +3902,9 @@ describe('the tool plugin', () => {
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { overview: all, status: healthyStatus(root) } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'overview', include_tests: true }, 'overview-tests')
-    expect(seen.find(request => request.operation === 'overview')).toEqual({ operation: 'overview', projectRoot: root, includeTests: true, limit: 20 })
+    expect(seen.find(request => request.operation === 'overview')).toMatchObject({ operation: 'overview', projectRoot: normalizeRootPath(root), includeTests: true, limit: 20 })
     const value = valueOf(result)
-    expect(value).toMatchObject({ scope: 'all', modules_truncated: false, hubs_truncated: false })
+    expect(value).toMatchObject({ symbol_scope: 'all', modules_truncated: false, hubs_truncated: false })
     expect((value.hubs as { is_test?: boolean }[])[1]?.is_test).toBe(true)
     const text = resultText(result)
     expect(text).toContain('Scope: all declarations — 3 files, 5 symbols, 1 exported.')
@@ -4026,10 +4063,10 @@ describe('the tool plugin', () => {
     const owner = await agent(ctx, root)
     const result = await call(ctx, owner, { operation: 'explain', symbol: 'target', path: 'src/lib.ts', limit: 3 }, 'explain-mapped')
     expect(result.isError).toBe(false)
-    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'target', path: 'src/lib.ts', limit: 3 })
+    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: normalizeRootPath(root), symbol: 'target', path: 'src/lib.ts', limit: 3 })
     const value = valueOf(result) as Record<string, any>
     expect(value).toMatchObject({
-      operation: 'explain', project_path: root,
+      operation: 'explain', project_path: normalizeRootPath(root),
       symbol: { name: 'target', path: 'src/lib.ts', line: 3, signature: 'target(input: string): number', docstring: 'The target docs.' },
       ambiguous: false, test_metadata: true,
       callers_total: 1, callers_truncated: false, test_callers_total: 1, test_callers_truncated: false,
@@ -4085,7 +4122,7 @@ describe('the tool plugin', () => {
       status: healthyStatus(root),
     } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'explain', symbol: 'run' }, 'explain-ambiguous')
-    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: root, symbol: 'run' })
+    expect(seen.find(request => request.operation === 'explain')).toMatchObject({ operation: 'explain', projectRoot: normalizeRootPath(root), symbol: 'run' })
     const value = valueOf(result) as Record<string, any>
     expect(value).toMatchObject({
       operation: 'explain', symbol: null, ambiguous: true, candidates_total: 2, candidates_truncated: false,
@@ -4239,7 +4276,7 @@ describe('the tool plugin', () => {
     const changedValue = valueOf(changed)
     expect(changedValue.truncated_by).toBe('budget')
     expect(changedValue.budget_reason).toBe('both')
-    expect(changedValue.budget_omitted.length).toBeGreaterThan(0)
+    expect((changedValue.budget_omitted as unknown[]).length).toBeGreaterThan(0)
     expect(changedValue.total).toBe(4)
     expect(changedValue.files_total === undefined || changedValue.files_total === 4).toBe(true)
     expect((changedValue.files as unknown[]).length).toBeLessThanOrEqual(4)
@@ -4269,7 +4306,7 @@ describe('the tool plugin', () => {
     const context = await call(ctx, owner, { operation: 'context', task: 'main' }, 'context-budget')
     const contextValue = valueOf(context)
     expect(contextValue.truncated_by).toBe('budget')
-    expect(contextValue.budget_omitted.length).toBeGreaterThan(0)
+    expect((contextValue.budget_omitted as unknown[]).length).toBeGreaterThan(0)
     expect(resultText(context)).toContain('Output budget (both):')
     const contextFull = await call(ctx, owner, { operation: 'context', task: 'main', full: true }, 'context-full')
     const contextFullValue = valueOf(contextFull)
@@ -4296,10 +4333,10 @@ describe('the tool plugin', () => {
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', symbol: 'order_status' }, 'mapping-report')
-    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'order_status', limit: 20 })
+    expect(seen.find(request => request.operation === 'mapping')).toMatchObject({ operation: 'mapping', projectRoot: normalizeRootPath(root), symbol: 'order_status', limit: 20 })
     const value = valueOf(result)
     expect(value).toMatchObject({
-      operation: 'mapping', project_path: root, symbol: 'order_status', total_tables: 1, truncated: false,
+      operation: 'mapping', project_path: normalizeRootPath(root), symbol: 'order_status', total_tables: 1, truncated: false,
       tables: [
         {
           table: 't_order',
@@ -4317,7 +4354,7 @@ describe('the tool plugin', () => {
     // Graph-internal ids are not part of the model-facing projection.
     expect(JSON.stringify(value)).not.toContain('table:t_order')
     const text = resultText(result)
-    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching order_status (1):`)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${normalizeRootPath(root)} matching order_status (1):`)
     expect(text).toContain('table t_order')
     expect(text).toContain('    src/main/java/Order.java:1  Order  [annotation]')
     expect(text).toContain('      ← src/main/java/Order.java:7  com.shop.Order.status  [annotation]')
@@ -4350,10 +4387,10 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: mappingAnswer, status: healthyStatus(root) } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', symbol: 'users', database: 'report', limit: 5 }, 'mapping-database')
     expect(result.isError).toBe(false)
-    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, symbol: 'users', database: 'report', limit: 5 })
+    expect(seen.find(request => request.operation === 'mapping')).toMatchObject({ operation: 'mapping', projectRoot: normalizeRootPath(root), symbol: 'users', database: 'report', limit: 5 })
     const value = valueOf(result)
     expect(value).toMatchObject({
-      operation: 'mapping', project_path: root, symbol: 'users', database: 'report', total_tables: 1, truncated: false,
+      operation: 'mapping', project_path: normalizeRootPath(root), symbol: 'users', database: 'report', total_tables: 1, truncated: false,
       tables: [{
         database: 'report', table: 'users',
         entities: [{ name: 'ReportUser', qualified_name: 'com.report.ReportUser', path: 'src/ReportUser.java', line: 1, source: 'annotation' }],
@@ -4375,7 +4412,7 @@ describe('the tool plugin', () => {
     expect(untaggedGap).not.toHaveProperty('database')
     expect(untaggedGap).not.toHaveProperty('dialect')
     const text = resultText(result)
-    expect(text).toContain(`SQL table ↔ entity mapping for ${root} matching users for database report (1):`)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${normalizeRootPath(root)} matching users for database report (1):`)
     expect(text).toContain('table report.users')
     expect(text).toContain(`Mapping issues (1):\n  [sql_column_without_entity] (report) db/report.sql:4  SQL column users.report_only has no mapped entity field`)
     expect(text).toContain(`Data extraction gaps (2):\n  [unsupported_database_id] (report, postgres) src/mapper/ReportMapper.xml:7 findAll  unsupported databaseId: oracle`)
@@ -4391,12 +4428,12 @@ describe('the tool plugin', () => {
     }
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: truncated, status: healthyStatus(root) } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', limit: 1 }, 'mapping-truncated')
-    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, limit: 1 })
+    expect(seen.find(request => request.operation === 'mapping')).toMatchObject({ operation: 'mapping', projectRoot: normalizeRootPath(root), limit: 1 })
     const value = valueOf(result)
     expect(value).toMatchObject({ operation: 'mapping', total_tables: 3, truncated: true })
     expect(value.symbol).toBeUndefined()
     const text = resultText(result)
-    expect(text).toContain(`SQL table ↔ entity mapping for ${root} (1 of 3 shown):`)
+    expect(text).toContain(`SQL table ↔ entity mapping for ${normalizeRootPath(root)} (1 of 3 shown):`)
     expect(text).toContain('  entities: (none mapped)')
     expect(text).toContain('  columns: (none known)')
     expect(text).toContain('  (2 more tables not shown; raise limit for more, or pass symbol to narrow.)')
@@ -4406,7 +4443,7 @@ describe('the tool plugin', () => {
     const empty = { kind: 'mapping', symbol: 't_missing', tables: [], totalTables: 0, truncated: false, issues: [], gaps: [] }
     const emptyCtx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
     const emptyResult = await call(emptyCtx, await agent(emptyCtx, root), { operation: 'mapping', symbol: 't_missing' }, 'mapping-empty')
-    expect(resultText(emptyResult)).toContain(`No indexed SQL tables matching t_missing in ${root}.`)
+    expect(resultText(emptyResult)).toContain(`No indexed SQL tables matching t_missing in ${normalizeRootPath(root)}.`)
   })
 
   it('shows the active database filter in empty mapping reports', async () => {
@@ -4415,9 +4452,9 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, { answers: { mapping: empty, status: healthyStatus(root) } })
     const result = await call(ctx, await agent(ctx, root), { operation: 'mapping', database: 'report' }, 'mapping-empty-database')
     expect(result.isError).toBe(false)
-    expect(seen.find(request => request.operation === 'mapping')).toEqual({ operation: 'mapping', projectRoot: root, database: 'report', limit: 20 })
-    expect(valueOf(result)).toMatchObject({ operation: 'mapping', project_path: root, database: 'report', tables: [], total_tables: 0 })
-    expect(resultText(result)).toContain(`No indexed SQL tables for database report in ${root}.`)
+    expect(seen.find(request => request.operation === 'mapping')).toMatchObject({ operation: 'mapping', projectRoot: normalizeRootPath(root), database: 'report', limit: 20 })
+    expect(valueOf(result)).toMatchObject({ operation: 'mapping', project_path: normalizeRootPath(root), database: 'report', tables: [], total_tables: 0 })
+    expect(resultText(result)).toContain(`No indexed SQL tables for database report in ${normalizeRootPath(root)}.`)
   })
 
   it('leaves small queries untrimmed under the default output budgets', async () => {
@@ -4456,12 +4493,22 @@ describe('status against a root no store claims', () => {
       model: {} as Agent['model'],
       inbox: {} as Agent['inbox'],
       status: 'idle', ctx: scope.ctx,
-      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, wake: () => {}, cancel() {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
     ctx.agents.enter(value)
     return value
+  }
+
+  /** The text a single-root unindexed status renders: graph scope block plus the missing-index line. */
+  function unindexedStatusText(root: string, suffix?: string): string {
+    const scope = scopeOf(root)
+    const path = normalizeRootPath(root)
+    const id = rootId(path)
+    const label = labelOf(root)
+    const body = `No index for \`${path}\`. Run codegraph_index to build one.${suffix === undefined ? '' : `\n${suffix}`}`
+    return `Workspace graph ${scope.graphId} (1 roots, 0 indexed):\n  - ${label} (${id}) [unindexed] ${path}\n\n${body}`
   }
 
   it('answers indexed:false rather than failing when nothing claims the root', async () => {
@@ -4474,17 +4521,16 @@ describe('status against a root no store claims', () => {
       arguments: { operation: 'status' },
       agent: owner(ctx, root),
     })
-    expect(result.isError).toBe(false)
+    expect(result.isError, JSON.stringify(result)).toBe(false)
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
-    expect(text).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
+    expect(text).toBe(unindexedStatusText(root))
   })
 
   it('explains a workspace with no index by the failure recorded beside it', async () => {
-    const root = await workspace({
-      '.codegraph/last-error.json': JSON.stringify({
+    const root = await workspace()
+    await writeGraphFile(root, 'last-error.json', JSON.stringify({
         failedAt: 1_793_842_027_787, message: 'UNIQUE constraint failed: nodes.id', source: 'tool',
-      }),
-    })
+      }))
     const ctx = await mountWithoutStore(root)
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
@@ -4498,12 +4544,12 @@ describe('status against a root no store claims', () => {
     // stays camelCase so the two sides agree with everything else that reads it.
     expect(result.isError ? undefined : result.value).toMatchObject({
       operation: 'status',
-      project_path: root,
+      project_path: normalizeRootPath(root),
       indexed: false,
       last_failure: { failed_at: 1_793_842_027_787, message: 'UNIQUE constraint failed: nodes.id', source: 'tool' },
     })
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
-    expect(text).toContain('The last indexing attempt (tool) failed: UNIQUE constraint failed: nodes.id.')
+    expect(text).toBe(unindexedStatusText(root, 'The last indexing attempt (tool) failed: UNIQUE constraint failed: nodes.id. Run codegraph_index to retry.'))
   })
 
   it.each([
@@ -4514,7 +4560,8 @@ describe('status against a root no store claims', () => {
     ['whose message is not text', JSON.stringify({ failedAt: 1, message: 2, source: 'auto' })],
     ['naming an unknown source', JSON.stringify({ failedAt: 1, message: 'boom', source: 'manual' })],
   ])('ignores a failure record that is %s', async (_label, content) => {
-    const root = await workspace({ '.codegraph/last-error.json': content })
+    const root = await workspace()
+    await writeGraphFile(root, 'last-error.json', content)
     const ctx = await mountWithoutStore(root)
     const result = await executeTool(ctx, {
       signal: new AbortController().signal,
@@ -4527,7 +4574,7 @@ describe('status against a root no store claims', () => {
     expect(result.isError).toBe(false)
     expect(result.isError ? undefined : result.value).not.toHaveProperty('last_failure')
     const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
-    expect(text).toBe(`No index for \`${root}\`. Run codegraph_index to build one.`)
+    expect(text).toBe(unindexedStatusText(root))
   })
 })
 
@@ -4592,7 +4639,7 @@ describe('answers a store returns when nothing resolves', () => {
       model: {} as Agent['model'],
       inbox: {} as Agent['inbox'],
       status: 'idle', ctx: scope.ctx,
-      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, wake: () => {}, cancel() {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
@@ -4677,7 +4724,7 @@ describe('the last shapes a trace answer can take', () => {
       id: CodegraphStoreId('no-origin'),
       indexes: () => Promise.resolve(true),
       query: (() =>
-        Promise.resolve({ kind: 'trace', from: null, to: graphNode(), paths: [] })) as CodegraphStoreProvider['query'],
+        Promise.resolve({ kind: 'trace', from: null, to: graphNode(), paths: [] })) as unknown as CodegraphStoreProvider['query'],
     })
     await ctx.plugin(ToolCodegraph)
     const scope = ctx.plugin(() => {})
@@ -4688,7 +4735,7 @@ describe('the last shapes a trace answer can take', () => {
       model: {} as Agent['model'],
       inbox: {} as Agent['inbox'],
       status: 'idle', ctx: scope.ctx,
-      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, wake: () => {}, cancel() {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
@@ -4966,6 +5013,32 @@ function stateUrl(root: string): string {
   return `${PANEL_ROUTE_PREFIX}/state?root=${encodeURIComponent(root)}`
 }
 
+/** Create a workspace and write its unified-graph sidecars into the graph store. */
+async function panelWorkspace(files: Record<string, string> = {}): Promise<string> {
+  const root = await workspace()
+  for (const [name, text] of Object.entries(files)) await writeGraphFile(root, name, text)
+  return root
+}
+
+/** The scope block a single-root panel answer carries before/after the unified graph exists. */
+function panelScope(root: string, coverage: 'indexed' | 'unindexed'): Record<string, unknown> {
+  const scope = scopeOf(root)
+  const ids = scope.roots.map(path => rootId(path))
+  const labels = rootLabels(scope.roots.map((path, index) => ({ rootId: ids[index]!, path })))
+  return {
+    kind: 'graph',
+    graphId: scope.graphId,
+    legacy: false,
+    roots: scope.roots.map((path, index) => ({
+      rootId: ids[index]!,
+      label: labels.get(ids[index]!) ?? path,
+      path,
+      coverage,
+    })),
+    partial: false,
+  }
+}
+
 describe('the composer status routes', () => {
   it('registers one prefix route under the panel prefix and drops it on disposal', () => {
     const webServer = fakeWebServer()
@@ -4998,7 +5071,7 @@ describe('the composer status routes', () => {
   })
 
   it('requires an explicit root even when the host still knows an agent workspace', async () => {
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await panelWorkspace({ 'status.json': JSON.stringify(PANEL_STATUS) })
     const webServer = fakeWebServer()
     const host = stubHost({
       webServer,
@@ -5018,9 +5091,9 @@ describe('the composer status routes', () => {
 
   it('answers a workspace with its summary, freshness, and recorded failure', async () => {
     const failure = { failedAt: PANEL_STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
-    const root = await workspace({
-      '.codegraph/status.json': JSON.stringify(PANEL_STATUS),
-      '.codegraph/last-error.json': JSON.stringify(failure),
+    const root = await panelWorkspace({
+      'status.json': JSON.stringify(PANEL_STATUS),
+      'last-error.json': JSON.stringify(failure),
     })
     const calls: unknown[] = []
     const { route } = panelSubject({
@@ -5033,19 +5106,22 @@ describe('the composer status routes', () => {
     expect(answer.statusCode).toBe(200)
     expect(answer.headers['content-type']).toBe('application/json; charset=utf-8')
     expect(answer.headers['cache-control']).toBe('no-store')
-    expect(calls).toEqual([{ operation: 'status', projectRoot: root }])
+    expect(calls).toEqual([{ operation: 'status', scope: scopeOf(root) }])
     expect(panelBody(answer)).toEqual({
       ok: true,
       root,
+      scope: panelScope(root, 'indexed'),
+      indexed: true,
       status: PANEL_STATUS,
       staleFileCount: 4,
       staleFileCountTruncated: true,
       failure,
+      watch: null,
     })
   })
 
   it('keeps the summary usable when the store cannot answer freshness', async () => {
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await panelWorkspace({ 'status.json': JSON.stringify(PANEL_STATUS) })
     const { route } = panelSubject({
       async query() {
         throw new Error('store unavailable')
@@ -5056,15 +5132,18 @@ describe('the composer status routes', () => {
     expect(panelBody(answer)).toEqual({
       ok: true,
       root,
+      scope: panelScope(root, 'indexed'),
+      indexed: true,
       status: PANEL_STATUS,
       staleFileCount: null,
       staleFileCountTruncated: false,
       failure: null,
+      watch: null,
     })
   })
 
   it('tolerates a trailing slash on the route', async () => {
-    const root = await workspace({ '.codegraph/status.json': JSON.stringify(PANEL_STATUS) })
+    const root = await panelWorkspace({ 'status.json': JSON.stringify(PANEL_STATUS) })
     const { route } = panelSubject({})
     const answer = await invokePanel(route, panelRequest(`${PANEL_ROUTE_PREFIX}/state/?root=${encodeURIComponent(root)}`))
     expect(answer.statusCode).toBe(200)
@@ -5096,64 +5175,76 @@ describe('the composer status routes', () => {
     expect(answer.statusCode).toBe(400)
   })
 
-  it('tells the user how to create a missing index', async () => {
+  it('reports an unindexed workspace with the scope that is missing', async () => {
     const root = await workspace()
-    const { route } = panelSubject({})
+    const { route } = panelSubject({ async query() { return { indexed: false } } })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
-    expect(answer.statusCode).toBe(404)
+    expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
-      ok: false,
+      ok: true,
       root,
-      reason: 'missing',
-      message: '这个工作区还没有索引，先跑一次 codegraph_index',
-      messageKey: 'panel.stateMissing',
+      scope: panelScope(root, 'unindexed'),
+      indexed: false,
+      status: null,
+      staleFileCount: null,
+      staleFileCountTruncated: false,
       failure: null,
+      watch: null,
     })
   })
 
   it('passes the recorded failure along with an absent index', async () => {
     const failure = { failedAt: PANEL_STATUS.indexedAt, message: 'Error: no permission', source: 'tool' }
-    const root = await workspace({ '.codegraph/last-error.json': JSON.stringify(failure) })
-    const { route } = panelSubject({})
+    const root = await panelWorkspace({ 'last-error.json': JSON.stringify(failure) })
+    const { route } = panelSubject({ async query() { return { indexed: false } } })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
-    expect(answer.statusCode).toBe(404)
+    expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
-      ok: false,
+      ok: true,
       root,
-      reason: 'missing',
-      message: '这个工作区还没有索引，先跑一次 codegraph_index',
-      messageKey: 'panel.stateMissing',
+      scope: panelScope(root, 'unindexed'),
+      indexed: false,
+      status: null,
+      staleFileCount: null,
+      staleFileCountTruncated: false,
       failure,
+      watch: null,
     })
   })
 
-  it('distinguishes an index built before the summary sidecar existed', async () => {
-    const root = await workspace({ '.codegraph/codegraph.db': '' })
-    const { route } = panelSubject({})
+  it('reports an indexed graph that has no summary sidecar', async () => {
+    const root = await panelWorkspace({ 'codegraph.db': '' })
+    const { route } = panelSubject({ async query() { return { indexed: true } } })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
-    expect(answer.statusCode).toBe(404)
+    expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
-      ok: false,
+      ok: true,
       root,
-      reason: 'legacy',
-      message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建',
-      messageKey: 'panel.stateLegacy',
+      scope: panelScope(root, 'indexed'),
+      indexed: true,
+      status: null,
+      staleFileCount: null,
+      staleFileCountTruncated: false,
       failure: null,
+      watch: null,
     })
   })
 
-  it('answers 400 for a summary file it cannot parse', async () => {
-    const root = await workspace({ '.codegraph/status.json': '{ not json' })
-    const { route } = panelSubject({})
+  it('treats a summary file it cannot parse as absent', async () => {
+    const root = await panelWorkspace({ 'status.json': '{ not json' })
+    const { route } = panelSubject({ async query() { return { indexed: true } } })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
-    expect(answer.statusCode).toBe(400)
+    expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
-      ok: false,
+      ok: true,
       root,
-      reason: 'unreadable',
-      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建',
-      messageKey: 'panel.stateUnreadable',
+      scope: panelScope(root, 'indexed'),
+      indexed: true,
+      status: null,
+      staleFileCount: null,
+      staleFileCountTruncated: false,
       failure: null,
+      watch: null,
     })
   })
 
@@ -5191,10 +5282,10 @@ describe('the composer status routes', () => {
 
   it('rebuilds a workspace and reports what the run wrote', async () => {
     const root = await workspace()
-    const indexed: string[] = []
+    const indexed: unknown[] = []
     const { route } = panelSubject({
-      async index(projectRoot: string) {
-        indexed.push(projectRoot)
+      async index(scope: unknown) {
+        indexed.push(scope)
         return { filesIndexed: 2, nodeCount: 5 }
       },
     })
@@ -5202,7 +5293,7 @@ describe('the composer status routes', () => {
       route,
       panelRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', JSON.stringify({ root })),
     )
-    expect(indexed).toEqual([root])
+    expect(indexed).toEqual([scopeOf(root)])
     expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
       ok: true,
@@ -5386,20 +5477,46 @@ async function runCommand(
   })
 }
 
+/** The unified graph scope block a command prints for one root. */
+function commandHeader(root: string, coverage: 'indexed' | 'unindexed', files = 0): string {
+  const scope = scopeOf(root)
+  const path = normalizeRootPath(root)
+  const id = rootId(path)
+  const label = labelOf(root)
+  const count = coverage === 'indexed' ? `，${files} 文件` : ''
+  return `工作区图谱 ${scope.graphId}（1 个根）：\n  - [${label}] ${path} <${id}> [${coverage}${count}]`
+}
+
+/** The scope info a real unified status answer carries, for command request stubs. */
+function commandScope(root: string, coverage: 'indexed' | 'unindexed', files = 0): Record<string, unknown> {
+  const scope = scopeOf(root)
+  const path = normalizeRootPath(root)
+  const id = rootId(path)
+  const label = labelOf(root)
+  return {
+    kind: 'graph',
+    graphId: scope.graphId,
+    legacy: false,
+    partial: false,
+    roots: [{ rootId: id, label, path, coverage, ...coverage === 'indexed' ? { filesIndexed: files } : {} }],
+  }
+}
+
 describe('the /codegraph command', () => {
   it('surfaces the run to the next prompt assembly, which the command plane never reaches', async () => {
     const root = await workspace()
-    const subject = commandSubject({ available: () => Promise.resolve(true), query: () => Promise.resolve({
-      kind: 'status', projectRoot: root, fileCount: 2, nodeCount: 5, edgeCount: 3,
+    const subject = commandSubject({ query: () => Promise.resolve({
+      kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 2, nodeCount: 5, edgeCount: 3,
       languages: [], formatVersion: 4, indexedAt: Date.UTC(2026, 10, 3, 3, 0),
       staleFileCount: 0, staleFileCountTruncated: false,
+      scope: commandScope(root, 'indexed', 2),
     }) })
     const owner = commandOwner(root, 'session-command')
     const result = await runCommand(subject.definition(), 'status', { agent: owner })
     expect(result.kind).toBe('success')
     const hint = commandRunHint('session-command')
     expect(hint).toContain('the user ran /codegraph status')
-    expect(hint).toContain('已索引：2 文件')
+    expect(hint).toContain(`工作区图谱 ${scopeOf(root).graphId}`)
     expect(commandRunHint('agent-command')).toBe('')
   })
 
@@ -5431,48 +5548,47 @@ describe('the /codegraph command', () => {
     const root = await workspace()
     const calls: unknown[] = []
     const subject = commandSubject({
-      async available(projectRoot: string) {
-        calls.push(['available', projectRoot])
-        return true
-      },
       async query(request: unknown) {
         calls.push(['query', request])
         return {
-          kind: 'status', projectRoot: root, fileCount: 3, nodeCount: 9, edgeCount: 4, languages: [],
+          kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 3, nodeCount: 9, edgeCount: 4, languages: [],
           formatVersion: 4, indexedAt: Date.UTC(2026, 10, 3, 1, 57), staleFileCount: 0, staleFileCountTruncated: false,
-        }
-      },
-    })
-    const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
-    expect(result).toEqual({ kind: 'success', text: '已索引：3 文件 / 9 声明 / 4 关系（2026-11-03T01:57Z）' })
-    expect(calls).toEqual([['available', root], ['query', { operation: 'status', projectRoot: root }]])
-  })
-
-  it('adds engine usage to status before any recorded failure', async () => {
-    const root = await workspace({
-      '.codegraph/status.json': JSON.stringify({
-        indexedAt: Date.UTC(2026, 10, 3, 1, 57), filesIndexed: 3, filesMinified: 0, nodeCount: 9, edgeCount: 4,
-        unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
-        engine: {
-          requested: 'auto', actual: 'mixed', nativeFiles: 4,
-          fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 },
-        },
-      }),
-      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
-    })
-    const subject = commandSubject({
-      async available() { return true },
-      async query() {
-        return {
-          kind: 'status', projectRoot: root, fileCount: 3, nodeCount: 9, edgeCount: 4, languages: [],
-          formatVersion: 4, indexedAt: Date.UTC(2026, 10, 3, 1, 57), staleFileCount: 0, staleFileCountTruncated: false,
+          scope: commandScope(root, 'indexed', 3),
         }
       },
     })
     const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
     expect(result).toEqual({
       kind: 'success',
-      text: '已索引：3 文件 / 9 声明 / 4 关系（2026-11-03T01:57Z）'
+      text: `${commandHeader(root, 'indexed', 3)}\n已索引：3 文件 / 9 声明 / 4 关系（2026-11-03T01:57Z）`,
+    })
+    expect(calls).toEqual([['query', { operation: 'status', scope: scopeOf(root) }]])
+  })
+
+  it('adds engine usage to status before any recorded failure', async () => {
+    const root = await workspace()
+    await writeGraphFile(root, 'status.json', JSON.stringify({
+        indexedAt: Date.UTC(2026, 10, 3, 1, 57), filesIndexed: 3, filesMinified: 0, nodeCount: 9, edgeCount: 4,
+        unresolvedCount: 0, unresolvedLikelyInternalCount: 0,
+        engine: {
+          requested: 'auto', actual: 'mixed', nativeFiles: 4,
+          fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 },
+        },
+      }))
+    await writeGraphFile(root, 'last-error.json', JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }))
+    const subject = commandSubject({
+      async query() {
+        return {
+          kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 3, nodeCount: 9, edgeCount: 4, languages: [],
+          formatVersion: 4, indexedAt: Date.UTC(2026, 10, 3, 1, 57), staleFileCount: 0, staleFileCountTruncated: false,
+          scope: commandScope(root, 'indexed', 3),
+        }
+      },
+    })
+    const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
+    expect(result).toEqual({
+      kind: 'success',
+      text: `${commandHeader(root, 'indexed', 3)}\n已索引：3 文件 / 9 声明 / 4 关系（2026-11-03T01:57Z）`
         + '\n抽取引擎：请求 auto，实际 mixed；Rust 抽取 4 个文件，JavaScript 回退 3 个文件（原生不可用 1、解析拒绝 2）。'
         + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /codegraph index 重试。',
     })
@@ -5482,69 +5598,65 @@ describe('the /codegraph command', () => {
     const root = await workspace()
     const calls: string[] = []
     const subject = commandSubject({
-      async available() {
-        calls.push('available')
-        return true
-      },
       async query() {
         calls.push('query')
         return {
-          kind: 'status', projectRoot: root, fileCount: 1, nodeCount: 1, edgeCount: 0, languages: [],
+          kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 1, nodeCount: 1, edgeCount: 0, languages: [],
           formatVersion: 4, indexedAt: null, staleFileCount: 0, staleFileCountTruncated: false,
+          scope: commandScope(root, 'indexed', 1),
         }
       },
     })
     const result = await runCommand(subject.definition(), '   ', { agent: commandOwner(root) })
-    expect(result).toEqual({ kind: 'success', text: '已索引：1 文件 / 1 声明 / 0 关系（尚未记录索引时间）' })
-    expect(calls).toEqual(['available', 'query'])
+    expect(result).toEqual({
+      kind: 'success',
+      text: `${commandHeader(root, 'indexed', 1)}\n已索引：1 文件 / 1 声明 / 0 关系（尚未记录索引时间）`,
+    })
+    expect(calls).toEqual(['query'])
   })
 
   it('points an unindexed workspace at index instead of failing', async () => {
     const root = await workspace()
     let queried = false
     const subject = commandSubject({
-      async available() {
-        return false
-      },
       async query() {
         queried = true
-        return undefined
+        return { indexed: false, scope: commandScope(root, 'unindexed') }
       },
     })
     const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
-    expect(result).toEqual({ kind: 'success', text: `这个工作区还没有索引：${root}。先跑 /${COMMAND_NAME} index` })
-    expect(queried).toBe(false)
+    expect(result).toEqual({
+      kind: 'success',
+      text: `${commandHeader(root, 'unindexed')}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index`,
+    })
+    expect(queried).toBe(true)
   })
 
   it('names the recorded failure when there is no index to describe', async () => {
-    const root = await workspace({
-      '.codegraph/last-error.json': JSON.stringify({
+    const root = await workspace()
+    await writeGraphFile(root, 'last-error.json', JSON.stringify({
         failedAt: 1_793_842_027_787, message: 'UNIQUE constraint failed: nodes.id', source: 'auto',
-      }),
-    })
-    const subject = commandSubject({ async available() { return false } })
+      }))
+    const subject = commandSubject({ async query() { return { indexed: false } } })
     const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
     // The sidecar the tool's status answer reads is the same one a human at the composer needs: "no
     // index" and "an index that keeps failing" must not read as the same answer here either.
     expect(result).toEqual({
       kind: 'success',
-      text: `这个工作区还没有索引：${root}。先跑 /${COMMAND_NAME} index`
+      text: `${commandHeader(root, 'unindexed')}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index`
         + '\n上次索引尝试（auto）失败：UNIQUE constraint failed: nodes.id。可以跑 /codegraph index 重试。',
     })
   })
 
   it('adds the recorded failure to a workspace whose newest refresh broke', async () => {
-    const root = await workspace({
-      '.codegraph/last-error.json': JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }),
-    })
+    const root = await workspace()
+    await writeGraphFile(root, 'last-error.json', JSON.stringify({ failedAt: 7, message: 'watch rebuild failed', source: 'watch' }))
     const subject = commandSubject({
-      async available() {
-        return true
-      },
       async query() {
         return {
-          kind: 'status', projectRoot: root, fileCount: 2, nodeCount: 5, edgeCount: 3, languages: [],
+          kind: 'status', projectRoot: normalizeRootPath(root), fileCount: 2, nodeCount: 5, edgeCount: 3, languages: [],
           formatVersion: 4, indexedAt: Date.UTC(2026, 10, 3, 3, 0), staleFileCount: 0, staleFileCountTruncated: false,
+          scope: commandScope(root, 'indexed', 2),
         }
       },
     })
@@ -5552,23 +5664,23 @@ describe('the /codegraph command', () => {
     // A usable graph plus a failed newest attempt is its own state; the line describing the graph stays.
     expect(result).toEqual({
       kind: 'success',
-      text: '已索引：2 文件 / 5 声明 / 3 关系（2026-11-03T03:00Z）'
+      text: `${commandHeader(root, 'indexed', 2)}\n已索引：2 文件 / 5 声明 / 3 关系（2026-11-03T03:00Z）`
         + '\n上次索引尝试（watch）失败：watch rebuild failed。可以跑 /codegraph index 重试。',
     })
   })
 
-  it('surfaces a failed status query as the command error text', async () => {
+  it('reports a genuine status query failure as an error instead of a missing index', async () => {
     const root = await workspace()
     const subject = commandSubject({
-      async available() {
-        return true
-      },
       async query() {
         throw new Error('seam down')
       },
     })
     const result = await runCommand(subject.definition(), 'status', { agent: commandOwner(root) })
-    expect(result).toEqual({ kind: 'error', text: 'Error: seam down' })
+    expect(result).toEqual({
+      kind: 'error',
+      text: 'Error: seam down',
+    })
   })
 
   it('rebuilds the workspace and forwards cancellation to the indexer', async () => {
@@ -5576,17 +5688,21 @@ describe('the /codegraph command', () => {
     const controller = new AbortController()
     const calls: unknown[] = []
     const subject = commandSubject({
-      async index(projectRoot: string, signal: AbortSignal | undefined) {
-        calls.push([projectRoot, signal])
+      async index(scope: unknown, signal: AbortSignal | undefined) {
+        calls.push([scope, signal])
         return { filesIndexed: 2, nodeCount: 5 }
       },
+      async query() { return { scope: commandScope(root, 'indexed', 2) } },
     })
     const result = await runCommand(subject.definition(), 'index', {
       agent: commandOwner(root),
       signal: controller.signal,
     })
-    expect(result).toEqual({ kind: 'success', text: '已重建：2 文件 / 5 符号' })
-    expect(calls).toEqual([[root, controller.signal]])
+    expect(result).toEqual({
+      kind: 'success',
+      text: `${commandHeader(root, 'indexed', 2)}\n已重建 ${scopeOf(root).graphId}：2 文件 / 5 符号`,
+    })
+    expect(calls).toEqual([[scopeOf(root), controller.signal]])
   })
 
   it('adds engine usage to a rebuild report', async () => {
@@ -5601,11 +5717,12 @@ describe('the /codegraph command', () => {
           },
         }
       },
+      async query() { return { scope: commandScope(root, 'indexed', 2) } },
     })
     const result = await runCommand(subject.definition(), 'index', { agent: commandOwner(root) })
     expect(result).toEqual({
       kind: 'success',
-      text: '已重建：2 文件 / 5 符号\n抽取引擎：请求 rust，实际 rust；Rust 抽取 2 个文件，JavaScript 回退 0 个文件。',
+      text: `${commandHeader(root, 'indexed', 2)}\n已重建 ${scopeOf(root).graphId}：2 文件 / 5 符号\n抽取引擎：请求 rust，实际 rust；Rust 抽取 2 个文件，JavaScript 回退 0 个文件。`,
     })
   })
 
@@ -5638,9 +5755,11 @@ describe('the /codegraph command', () => {
     const result = await runCommand(subject.definition(), 'files *.ts', { agent: commandOwner(root) })
     expect(result).toEqual({
       kind: 'success',
-      text: '匹配 *.ts 的已索引文件（显示 2 / 5）：\nsrc/a.ts  typescript  2 声明\nsrc/b.ts  typescript  1 声明',
+      text: `${commandHeader(root, 'unindexed')}\n匹配 *.ts 的已索引文件（显示 2 / 5）：\n[${labelOf(root)}] src/a.ts  typescript  2 声明\n[${labelOf(root)}] src/b.ts  typescript  1 声明`,
     })
-    expect(requests).toEqual([{ operation: 'files', projectRoot: root, pattern: '*.ts', limit: 10 }])
+    expect(requests).toEqual([{
+      operation: 'files', scope: scopeOf(root), root: rootId(normalizeRootPath(root)), pattern: '*.ts', limit: 10,
+    }])
   })
 
   it('says so when nothing matches the pattern', async () => {
@@ -5651,7 +5770,10 @@ describe('the /codegraph command', () => {
       },
     })
     const result = await runCommand(subject.definition(), 'files *.rs', { agent: commandOwner(root) })
-    expect(result).toEqual({ kind: 'success', text: '没有匹配 *.rs 的已索引文件' })
+    expect(result).toEqual({
+      kind: 'success',
+      text: `${commandHeader(root, 'unindexed')}\n没有匹配 *.rs 的已索引文件`,
+    })
   })
 
   it('asks for a pattern when files is called without one', async () => {
