@@ -6,10 +6,18 @@
 import type { CodegraphScope } from './workspace.ts'
 import { normalizeRootPath, normalizeRoots, resolveWorkspaceStoreDir, scopeForRoots } from './workspace.ts'
 
+/** One registered workspace summary (the slice used for cwd fallback matching). */
+export interface WorkspacePort {
+  readonly id: string
+  readonly defaultEnvironmentId: string
+}
+
 /** The slice of `ctx.workspaceRegistry` this package reads, declared structurally. */
 export interface WorkspaceRegistryPort {
   get(id: string): { readonly id: string; readonly defaultEnvironmentId: string; readonly sessionIds: readonly string[] } | undefined
-  resolveBySession(sessionId: string): { readonly id: string; readonly defaultEnvironmentId: string } | undefined
+  resolveBySession(sessionId: string): WorkspacePort | undefined
+  /** All workspaces in registry order; used before a new session is attached. */
+  list?(): readonly WorkspacePort[]
   readonly environments: {
     get(id: string): { readonly resources: readonly { readonly kind: string; readonly path: string }[] } | undefined
   }
@@ -20,10 +28,12 @@ export interface SessionScopeInput {
   readonly id: string
   readonly cwd?: string
   readonly origin?: string
+  /** Parent session for subagents/messages, whose workspace graph this session shares. */
+  readonly parentSession?: string
   /** Optional live Session object for reading the plugin's own projection. */
   readonly session?: unknown
   /** Session header fields when the caller passes a Session-shaped object directly. */
-  readonly header?: { readonly cwd?: string; readonly origin?: string }
+  readonly header?: { readonly cwd?: string; readonly origin?: string; readonly parentSession?: string }
 }
 
 /** Why a session landed on its current target. */
@@ -122,28 +132,16 @@ function cwdScope(cwd: string | undefined, env: SessionScopeEnvironment): Codegr
  */
 export function resolveSessionScope(session: SessionScopeInput, env: SessionScopeEnvironment): SessionScopeResolution {
   const cwd = session.cwd ?? session.header?.cwd
-  const origin = session.origin ?? session.header?.origin
   const registry = env.registry()
   if (registry === undefined || cwd === undefined || cwd.trim() === '') {
     return { scope: cwdScope(cwd, env), reason: 'single', pinned: false }
   }
-  const projection = env.projectionState(session)
-  const recorded = projection?.environmentId ?? null
-  let environmentId: string | undefined
-  if (recorded !== null) {
-    environmentId = recorded
-  } else if (origin === 'subagent') {
+  const workspace = workspaceForSession(registry, session, cwd)
+  if (workspace === undefined) {
     return { scope: cwdScope(cwd, env), reason: 'unbound', pinned: false }
-  } else {
-    const resolved = registry.resolveBySession(session.id)
-    if (resolved === undefined) return { scope: cwdScope(cwd, env), reason: 'unbound', pinned: false }
-    environmentId = resolved.defaultEnvironmentId
   }
-  const workspace = registry.resolveBySession(session.id)
-  if (workspace === undefined || workspace.defaultEnvironmentId !== environmentId) {
-    return { scope: cwdScope(cwd, env), reason: 'unbound', environmentId, pinned: false }
-  }
-  if (registry.get(workspace.id) === undefined) {
+  const environmentId = workspace.defaultEnvironmentId
+  if (registry.get(workspace.id) === undefined || registry.get(workspace.id)?.defaultEnvironmentId !== environmentId) {
     return { scope: cwdScope(cwd, env), reason: 'unbound', environmentId, pinned: false }
   }
   const environment = registry.environments.get(environmentId)
@@ -163,6 +161,39 @@ export function resolveSessionScope(session: SessionScopeInput, env: SessionScop
     return { scope, reason: 'too-large', environmentId, pinned: false }
   }
   return { scope, graph: { graphId: scope.graphId }, reason: 'bound', environmentId, pinned: false }
+}
+
+/**
+ * Find the workspace that owns a session. A new session is attached to its workspace only *after*
+ * `agents.createSession` fires `agent/created`, so relying on `resolveBySession` alone made every
+ * first pin fall back to a single-root cwd graph (one stray graph per new session). Resolve by
+ * session, then by parent session, then by the workspace's default-environment directories: an
+ * exact main-directory match first, then any listed directory, both in registry order.
+ */
+function workspaceForSession(registry: WorkspaceRegistryPort, session: SessionScopeInput, cwd: string): WorkspacePort | undefined {
+  const direct = registry.resolveBySession(session.id)
+  if (direct !== undefined) return direct
+  const parentSession = session.parentSession ?? session.header?.parentSession
+  if (parentSession !== undefined) {
+    const parent = registry.resolveBySession(parentSession)
+    if (parent !== undefined) return parent
+  }
+  const candidates = registry.list?.()
+  if (candidates === undefined || candidates.length === 0) return undefined
+  const normalizedCwd = normalizeRootPath(cwd)
+  const environmentDirs = (workspace: WorkspacePort): string[] => {
+    const environment = registry.environments.get(workspace.defaultEnvironmentId)
+    if (environment === undefined) return []
+    return environment.resources.filter(resource => resource.kind === 'dir').map(resource => resource.path)
+  }
+  for (const workspace of candidates) {
+    const directories = environmentDirs(workspace)
+    if (directories.length > 0 && normalizeRootPath(directories[0]!) === normalizedCwd) return workspace
+  }
+  for (const workspace of candidates) {
+    if (normalizeRoots(environmentDirs(workspace)).includes(normalizedCwd)) return workspace
+  }
+  return undefined
 }
 
 /** Session pin store and graph reference counts. */

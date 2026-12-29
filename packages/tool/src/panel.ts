@@ -366,6 +366,7 @@ function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTa
   const agents = panelService<PanelAgentRegistry>(ctx, 'agents')
   const agent = agents?.get?.(sessionId)
   const session = agent?.session
+  const parentSession = (session?.header as { readonly parentSession?: unknown } | undefined)?.parentSession
   const live = session !== undefined
   let resolution: SessionScopeResolution | undefined = codegraph?.pinnedSessionScope?.(sessionId)
   if (resolution === undefined && session !== undefined && typeof codegraph?.resolveSessionScope === 'function' && typeof session.snapshotEvents === 'function') {
@@ -374,6 +375,7 @@ function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTa
         id: typeof session.id === 'string' ? session.id : sessionId,
         ...(typeof session.header?.cwd === 'string' ? { cwd: session.header.cwd } : {}),
         ...(session.header?.origin === 'subagent' || session.header?.origin === 'side' || session.header?.origin === 'rewind' ? { origin: session.header.origin } : {}),
+        ...(typeof parentSession === 'string' ? { parentSession } : {}),
         session,
       })
     } catch {

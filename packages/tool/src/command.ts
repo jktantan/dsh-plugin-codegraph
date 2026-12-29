@@ -196,6 +196,8 @@ function resolveCommandTarget(ctx: Context, invocation: CommandInvocation): Comm
       const input: Record<string, unknown> = { id: sessionId, cwd: root, session }
       const origin = session?.header?.origin
       if (origin === 'subagent' || origin === 'side' || origin === 'rewind') input['origin'] = origin
+      const parentSession = (session?.header as { readonly parentSession?: unknown } | undefined)?.parentSession
+      if (typeof parentSession === 'string') input['parentSession'] = parentSession
       resolution = codegraph.resolveSessionScope(input)
     }
     if (resolution !== undefined && resolution.reason !== 'too-large') return { scope: resolution.scope }

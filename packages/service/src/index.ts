@@ -455,7 +455,7 @@ export class Codegraph extends Service implements CodegraphService {
     this.sessionHooksAttached = true
     const lifecycle = this.ctx as unknown as SessionLifecycleContext
     const inputOf = (agent: unknown): SessionScopeInput | undefined => {
-      const value = agent as { id?: unknown; session?: { id?: unknown; header?: { id?: unknown; cwd?: unknown; origin?: unknown } } } | undefined
+      const value = agent as { id?: unknown; session?: { id?: unknown; header?: { id?: unknown; cwd?: unknown; origin?: unknown; parentSession?: unknown } } } | undefined
       const session = value?.session
       if (session === undefined || session === null) return undefined
       const id = typeof session.id === 'string' ? session.id : typeof session.header?.id === 'string' ? session.header.id : undefined
@@ -464,6 +464,7 @@ export class Codegraph extends Service implements CodegraphService {
         id,
         ...(typeof session.header?.cwd === 'string' ? { cwd: session.header.cwd } : {}),
         ...(typeof session.header?.origin === 'string' ? { origin: session.header.origin } : {}),
+        ...(typeof session.header?.parentSession === 'string' ? { parentSession: session.header.parentSession } : {}),
         session,
       }
     }

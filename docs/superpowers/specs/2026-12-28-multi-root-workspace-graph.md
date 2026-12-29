@@ -51,8 +51,8 @@
 
 - 用户/会话目标是规范化、去重、排序后的根路径列表 `roots[1..N]`（`normalizeRoots`）。图身份由排序后的根集合决定；环境列表重排不改变 graphId。
 - 工作区环境 `resources` 中 kind=`dir` 的路径列表（规范化、去重、排序）就是该工作区会话的候选根集合，不再剔除嵌套根：嵌套根仍进入图身份，但文件归属见 7.2。
-- **合格的工作区会话**：会话的记录/默认环境仍指向同一工作区默认环境；`workspaceRegistry.resolveBySession(session.id)` 仍归该工作区；工作区与环境存在；`session.header.cwd` 精确等于环境目录之一；根数 1..`maxWorkspaceRoots` → 目标根集合 = 环境目录集合。
-- **其它所有会话**：没有绑定环境、环境被删、工作区被删、会话重新归属、日志环境与默认不一致、cwd 不在列表中、subagent 尚无事件、或 workspaceRegistry 不可用 → 退化为**仅 cwd 的 1 根目标**（不是退化为 v4）。若 cwd 都不存在则沿用“需要工作区”的错误。
+- **合格的工作区会话**：工作区按 `resolveBySession(session.id)` → 父会话的 `resolveBySession(parentSession)` → `workspaceRegistry.list()` 的默认环境目录匹配（先主目录 `resources[0]` 精确相等，再任一目录包含 cwd；均按 registry 顺序）查找；工作区与环境存在；`session.header.cwd` 精确等于该工作区默认环境的目录之一；根数 1..`maxWorkspaceRoots` → 目标根集合 = 当前默认环境目录集合。DSH 在 `agent/created` 之后才 `workspace.attachSession`，子代理也尚未关联工作区，因此上述回退让新会话和子代理首次 pin 就直接使用工作区图，不先建 cwd 单根图。图谱只认工作区当前默认环境；日志记录的 `environment/change` 不参与选图，旧记录不能让同一工作区分裂出第二张图。
+- **其它所有会话**：workspaceRegistry 不可用、找不到工作区、工作区或默认环境被删、cwd 不在目录列表中 → 退化为**仅 cwd 的 1 根目标**（不是退化为 v4）。若 cwd 都不存在则沿用“需要工作区”的错误。
 - 环境根数超过 `maxWorkspaceRoots` → `CODEGRAPH_WORKSPACE_TOO_LARGE`，不裁剪、不静默退回单根。
 - 轮首固定：在 `agent/created` 与每轮首个 `agent/pre-step`（step===1）解析并 pin；轮内环境改写不切换；pin 记录 `{ graphId, roots, epoch }`。`agent/disposed` 或新 pin 释放旧引用。
 - 显式工具参数 `project_path` 选择一个**1 根目标** `[project_path]`，不套用会话环境，也不受 `root` 混用；它与 `root` 互斥。`root` 只是目标内的根选择/定位器（4.3）。
@@ -60,7 +60,7 @@
 ### 4.2 目标查询与保留字段
 
 - 工具、`/codegraph` 命令、panel 都使用唯一入口 `resolveSessionScope`/pin 获得目标；auto-index 使用同一目标；不得各自从 cwd 猜多根。
-- 子代理没有自己的 `environment/change` 时保守地只取 cwd 1 根；事件出现后按同一规则切换。该近似及 DSH 未来变更风险见第 15 节。
+- 子代理按父会话或 cwd 目录匹配共享父工作区图，无需等待自己的 `environment/change`。该私有注册表访问及 DSH 未来变更风险见第 15 节。
 - 会话 pin 的释放/替换、watcher 引用计数、后台构建取消均以 graphId 为键（第 10 节）。
 
 ### 4.3 统一 `CodegraphScope` 与请求
@@ -448,7 +448,7 @@ interface CodegraphScopeInfo {
 
 ### 14.4 会话、存储与生命周期
 
-1. 合格绑定环境且 cwd 在环境列表中：根数≥2 时使用环境全部根的统一图（含重排后 graphId 不变）；根数=1 或不合格/回退时使用 cwd 单根统一图；`>maxWorkspaceRoots` 明确报错；环境切换/目录变更在下一轮首步生效、轮内 pin 稳定；subagent 无事件时按既定保守规则。
+1. 合格工作区且 cwd 在默认环境目录中：使用该工作区默认环境全部根的统一图（含重排后 graphId 不变）；新会话尚未 attach、记录环境过期、父会话可用或子代理无事件时也得到同一个 graphId；根数=1 或不合格/回退时使用 cwd 单根统一图；`>maxWorkspaceRoots` 明确报错；环境目录变更在下一轮首步生效、轮内 pin 稳定。
 2. 目录增删生成新 graphId，旧图在无 pin/构建/watcher 后被 GC；GC 只删 store 内可信 `g-*`，不删源树文件、不删 v4 文件；`maxWorkspaceGraphs`/TTL/touchLastUsed 行为测试覆盖。
 3. 根缺失/不可读时构建发布 partial 图且 coverage `unavailable`；全部根缺失时无伪全量图；上限超限无部分图发布。read-only 根可成功构建。store 不可写时报错且不写源码根。
 
@@ -496,7 +496,7 @@ interface CodegraphScopeInfo {
 ### 15.2 明确假定
 
 - DSH 0.4.0-rc.1 的工作区/环境/会话行为与源码证据（第 3 节）在兼容版本范围内保持；若未来 DSH 提供有效根集合 API，可替换插件近似解析（事件、pin、图身份不变）。
-- 会话环境解析（`codegraph/environment` 投影或 `workspaceRegistry` 默认环境）能覆盖普通会话与已记录环境切换的会话；子代理在未记录环境时按单根处理是保守可接受的。
+- 会话作用域解析按会话、父会话与 `workspaceRegistry.list()` 的默认环境目录（主目录优先、registry 顺序）确定唯一工作区，并始终使用该工作区当前默认环境，不按日志记录分裂图谱；子代理无记录环境时仍共享父工作区图。
 - 插件可写 `$DSH_HOME` 或配置的 `workspaceStoreDir`；不可写时明确失败，不回落到源码根写。
 - 用户接受新构建不再生成 `.codegraph/`（外部 `codegraph` CLI 看不到统一图）这一功能取舍，换取单一格式与只读根支持。
 
