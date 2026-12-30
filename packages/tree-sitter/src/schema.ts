@@ -1,8 +1,8 @@
 /**
- * Unified schema-v5 graph writer facade. The old schema-v4 writer and its in-place incremental
- * path are gone; every new graph (one or many roots) is built by `writeWorkspaceGraph`. The
- * schema-v5 module owns DDL, validation and the atomic temp-file transaction; these helpers own
- * locking, rename retry and sidecar JSON writes.
+ * Unified schema-v5 graph writer facade. Every graph (one or many roots) is written by
+ * `writeWorkspaceGraph`; schema-v5 owns DDL, validation, the in-place transaction for an existing
+ * compatible graph, and the full temp-file transaction used for first builds and fallbacks. These
+ * helpers own locking, rename retry and sidecar JSON writes.
  * @module @jktantan/dsh-plugin-codegraph-tree-sitter/schema
  */
 export { WORKSPACE_SCHEMA_VERSION as SCHEMA_VERSION, writeWorkspaceGraph as writeGraph, isWorkspaceDatabaseV5, WORKSPACE_FORMAT } from './schema-v5.ts'

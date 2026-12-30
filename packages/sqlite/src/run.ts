@@ -61,7 +61,7 @@ export async function runStoreQuery<R extends CodegraphRequest>(
     const snapshot = readStatusSnapshot(pool, config, target)
     return await finishStatus(projectRoot, snapshot) as CodegraphResultFor<R>
   }
-  const db = pool.acquire(target.scope)
+  const db = pool.acquireTarget(target)
   const context = workspaceFor(db, request)
   try {
     switch (request.operation) {
@@ -118,7 +118,7 @@ export async function runStoreQuery<R extends CodegraphRequest>(
 
 /** Read status's SQLite-derived snapshot and close its connection before any await. */
 function readStatusSnapshot(pool: GraphPool, config: StoreQueryConfig, target: QueryTarget): StatusSnapshot {
-  const db = pool.acquire(target.scope)
+  const db = pool.acquireTarget(target)
   try {
     return prepareStatus(db, target.scope.roots[0] ?? '', config.maxStalenessChecks, target.scope)
   } finally {

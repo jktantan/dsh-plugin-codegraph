@@ -121,7 +121,48 @@ function placeholders(count: number): string {
 }
 
 /**
+ * Conservative bind-parameter ceiling across supported SQLite builds (older builds default to 999).
+ * A hop subtracts its fixed kind bindings from this before sizing each id chunk.
+ */
+const MAX_BIND_PARAMETERS = 999
+
+/** Prepared statements retained per connection, keyed by exact SQL shape. */
+const STATEMENT_CACHE_LIMIT = 64
+type PreparedStatement = ReturnType<DatabaseSync['prepare']>
+const statementCaches = new WeakMap<DatabaseSync, Map<string, PreparedStatement>>()
+
+/**
+ * Prepare once per connection and SQL shape, reusing the statement on later hops and queries.
+ * The cache is insertion-ordered and bounded so varying frontier sizes cannot retain statements
+ * without limit; an evicted statement is finalized by the driver once unreachable.
+ */
+function cachedStatement(db: DatabaseSync, sql: string): PreparedStatement {
+  let cache = statementCaches.get(db)
+  if (cache === undefined) {
+    cache = new Map()
+    statementCaches.set(db, cache)
+  }
+  const existing = cache.get(sql)
+  if (existing !== undefined) {
+    cache.delete(sql)
+    cache.set(sql, existing)
+    return existing
+  }
+  const statement = db.prepare(sql)
+  if (cache.size >= STATEMENT_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(sql, statement)
+  return statement
+}
+
+/**
  * Read one hop of neighbours.
+ *
+ * Large frontiers are split into bind-parameter-sized chunks, and each chunk query is prepared
+ * through the per-connection statement cache. Chunk results are merged by edge id so chunking
+ * cannot change first-arrival or shortest-path ordering.
  * @param db - the open graph connection.
  * @param ids - the frontier's node ids.
  * @param kinds - the edge kinds to follow.
@@ -134,17 +175,29 @@ function neighbours(
   kinds: readonly string[],
   reverse: boolean,
 ): Step[] {
+  if (ids.length === 0) return []
   const from = reverse ? 'target' : 'source'
-  const rows = db.prepare(
-    `SELECT e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind, e.line AS edge_line,
-              e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata
+  const chunkSize = Math.max(1, MAX_BIND_PARAMETERS - kinds.length)
+  const chunkCount = Math.ceil(ids.length / chunkSize)
+  const rows: Record<string, unknown>[] = []
+  for (let offset = 0; offset < ids.length; offset += chunkSize) {
+    const chunk = ids.slice(offset, offset + chunkSize)
+    const sql = `SELECT e.id AS edge_row_id, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
+              e.line AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata
        FROM edges e
-      WHERE e.${from} IN (${placeholders(ids.length)})
+      WHERE e.${from} IN (${placeholders(chunk.length)})
         AND e.kind IN (${placeholders(kinds.length)})
       -- Edge id is the stable discovery order: optional lookup indexes must not change
       -- which first arrival wins an impact route or how tied shortest paths are ordered.
-      ORDER BY e.id`,
-  ).all(...ids, ...kinds) as Record<string, unknown>[]
+      ORDER BY e.id`
+    const statement = cachedStatement(db, sql)
+    rows.push(...statement.all(...chunk, ...kinds) as Record<string, unknown>[])
+  }
+  if (chunkCount > 1) {
+    // Each chunk is already ordered, but concatenating them is not globally ordered: the frontier
+    // was split by node, not by edge id. Restore the single-scan edge order before discovery.
+    rows.sort((left, right) => Number(left.edge_row_id) - Number(right.edge_row_id))
+  }
   return rows.map((row) => {
     const edge = toEdge(row)
     return {

@@ -25,7 +25,7 @@ import type {
   CodegraphStoreProvider,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import type {} from '@jktantan/dsh-plugin-codegraph-service'
-import { GraphPool, databasePath, databaseExists, gateKeyForRequest, queryTarget } from './database.ts'
+import { GraphPool, databasePath, databaseExists, queryTarget } from './database.ts'
 import { runStoreQuery } from './run.ts'
 import { QueryWorkerPool, QueryWorkerUnavailableError, shouldOffloadQuery } from './worker.ts'
 
@@ -135,14 +135,14 @@ export function apply(ctx: Context, config: Config): void {
       }
       if (shouldOffloadQuery(request, databaseSize)) {
         try {
-          return await workerPool.query(request)
+          return await workerPool.query(request, target.gateKey)
         } catch (error) {
           // A worker that cannot start or dies mid-request must not make the graph unavailable: the
           // same request is retried inline, preserving the store's previous behaviour.
           if (!(error instanceof QueryWorkerUnavailableError)) throw error
         }
       }
-      return rootGate.read(gateKeyForRequest(request), () => runStoreQuery(pool, resolved, request))
+      return rootGate.read(target.gateKey, () => runStoreQuery(pool, resolved, request))
     },
   }
 

@@ -213,6 +213,17 @@ export class GraphPool {
     return this.acquireAt(requestTarget.key, requestTarget.path, open)
   }
 
+  /**
+   * Acquire the connection for a target already resolved by {@link queryTarget}, avoiding a second
+   * round of filesystem presence probes on every query.
+   */
+  acquireTarget(target: QueryTarget): DatabaseSync {
+    const open = target.legacy
+      ? () => openLegacyV4Graph(target.scope, target.path)
+      : () => openUnifiedGraph(target.scope, target.path)
+    return this.acquireAt(target.key, target.path, open)
+  }
+
   /** Acquire a unified graph connection for a scope (name kept for existing callers). */
   acquireWorkspace(scope: CodegraphScope): DatabaseSync {
     return this.acquire(scope)

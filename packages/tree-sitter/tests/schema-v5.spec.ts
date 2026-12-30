@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, copyFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -159,4 +159,184 @@ describe('schema v5 workspace writer', () => {
     await expect(writeWorkspaceGraph(dbPath, bad)).rejects.toThrow(/unknown root/)
     expect(await readdir(dir)).toEqual([])
   })
+
+  it('updates an existing v5 graph in place and matches a fresh full build', async () => {
+    const dir = await tempDir()
+    const dbPath = join(dir, 'codegraph.db')
+    const base = input({
+      nodes: [...input().nodes, node('r-aaa:src/index.ts:5:0', 'Old', 'src/index.ts', 'r-aaa')],
+    })
+    await writeWorkspaceGraph(dbPath, base)
+    const beforeFile = await stat(dbPath)
+    const beforeRows = openRows(dbPath, db => nodeRowsWithRowid(db))
+
+    const changed = input({
+      roots: [
+        { ...base.roots[0]! },
+        { ...base.roots[1]!, available: true, unavailableReason: undefined },
+      ],
+      files: [
+        { rootId: 'r-aaa', path: 'src/index.ts', contentHash: 'h1-changed', language: 'typescript', size: 12, modifiedAt: 3 },
+        { rootId: 'r-bbb', path: 'src/index.ts', contentHash: 'h2', language: 'typescript', size: 20, modifiedAt: 2 },
+        { rootId: 'r-bbb', path: 'src/new.ts', contentHash: 'h3', language: 'typescript', size: 5, modifiedAt: 4 },
+      ],
+      nodes: [
+        { ...base.nodes[0]! },
+        { ...base.nodes[1]!, name: 'BetaRenamed', qualifiedName: 'src/index.ts::BetaRenamed', docstring: 'updated doc', updatedAt: 2000 },
+        { ...base.nodes[2]! },
+        node('r-bbb:src/new.ts:1:0', 'Delta', 'src/new.ts', 'r-bbb', { updatedAt: 2000 }),
+      ],
+      edges: [
+        base.edges[0]!,
+        { ...base.edges[1]!, line: 7 },
+        { source: 'r-bbb:src/new.ts:1:0', target: 'r-aaa:src/index.ts:1:0', kind: 'calls', provenance: 'test' },
+      ],
+      unresolved: [
+        ...base.unresolved,
+        { rootId: 'r-aaa', source: 'r-aaa:src/index.ts:1:0', filePath: 'src/index.ts', calleeName: 'Other', line: 9, col: 1, likelyExternal: true },
+      ],
+      testFiles: [...base.testFiles!, { rootId: 'r-bbb', path: 'src/new.ts' }],
+      testNodes: [...base.testNodes!, 'r-bbb:src/new.ts:1:0'],
+      issues: [
+        { rootId: 'r-bbb', path: 'src/index.ts', reason: 'unsupported_language', detail: 'updated', indexed: true },
+        { rootId: 'r-aaa', path: 'src/index.ts', reason: 'too_large', detail: 'big', indexed: false },
+      ],
+      dataGaps: [
+        ...base.dataGaps!,
+        { rootId: null, kind: 'dynamic_sql', filePath: 'src/index.ts', detail: 'global', database: 'default', dialect: 'generic' },
+      ],
+      springConfig: {
+        sources: [...base.springConfig!.sources, { rootId: 'r-bbb', path: 'application.yml', origins: [{ kind: 'start' }], status: 'indexed' }],
+        definitions: [...base.springConfig!.definitions, { rootId: 'r-aaa', key: 'app.port', filePath: 'application.yml', line: 2, column: 0, document: 0 }],
+        references: [...base.springConfig!.references],
+        gaps: [...base.springConfig!.gaps],
+      },
+      indexedAt: 2000,
+    })
+    await writeWorkspaceGraph(dbPath, changed)
+    const afterFile = await stat(dbPath)
+    expect(afterFile.ino).toBe(beforeFile.ino)
+    expect(await readdir(dir)).toEqual(['codegraph.db'])
+
+    const freshDir = await tempDir()
+    const freshPath = join(freshDir, 'codegraph.db')
+    await writeWorkspaceGraph(freshPath, changed)
+    const freshDb = new DatabaseSync(freshPath, { readOnly: true })
+    try {
+      const db = new DatabaseSync(dbPath)
+      try {
+        expect(isWorkspaceDatabaseV5(db)).toBe(true)
+        expect((db.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
+        db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
+        db.exec("INSERT INTO nodes_trigram(nodes_trigram) VALUES('integrity-check')")
+        expect(snapshotTables(db)).toEqual(snapshotTables(freshDb))
+        expect(ftsIds(db, 'nodes_fts', 'Alpha')).toEqual(['r-aaa:src/index.ts:1:0'])
+        expect(ftsIds(db, 'nodes_fts', 'BetaRenamed')).toEqual(['r-bbb:src/index.ts:1:0'])
+        expect(ftsIds(db, 'nodes_fts', 'Delta')).toEqual(['r-bbb:src/new.ts:1:0'])
+        expect(ftsIds(db, 'nodes_fts', 'Old')).toEqual([])
+        expect(trigramIds(db, 'BetaRenamed')).toEqual(['r-bbb:src/index.ts:1:0'])
+        expect(trigramIds(db, 'Delta')).toEqual(['r-bbb:src/new.ts:1:0'])
+        const afterRows = nodeRowsWithRowid(db)
+        for (const [id, rowid] of beforeRows) {
+          if (id === 'r-aaa:src/index.ts:5:0') continue
+          expect(afterRows.get(id)).toBe(rowid)
+        }
+        const files = db.prepare('SELECT root_id, path, content_hash, node_count, indexed_at FROM files ORDER BY root_id, path').all() as Record<string, unknown>[]
+        expect(files).toEqual([
+          { root_id: 'r-aaa', path: 'src/index.ts', content_hash: 'h1-changed', node_count: 1, indexed_at: 2000 },
+          { root_id: 'r-bbb', path: 'src/index.ts', content_hash: 'h2', node_count: 1, indexed_at: 2000 },
+          { root_id: 'r-bbb', path: 'src/new.ts', content_hash: 'h3', node_count: 1, indexed_at: 2000 },
+        ])
+        const edges = db.prepare('SELECT id, line FROM edges ORDER BY id').all()
+        expect(edges).toEqual([{ id: 1, line: null }, { id: 2, line: 7 }, { id: 3, line: null }])
+        const counts = db.prepare('SELECT unresolved_total, file_issue_total FROM sg_graph_stats').get()
+        expect(counts).toEqual({ unresolved_total: 2, file_issue_total: 2 })
+      } finally { db.close() }
+    } finally { freshDb.close() }
+  })
+
+  it('skips unchanged node rows and their FTS work when only updated_at changes', async () => {
+    const dir = await tempDir()
+    const dbPath = join(dir, 'codegraph.db')
+    const base = input()
+    await writeWorkspaceGraph(dbPath, base)
+    const beforeFile = await stat(dbPath)
+    const beforeRows = openRows(dbPath, db => nodeRowsWithRowid(db))
+    await writeWorkspaceGraph(dbPath, input({
+      indexedAt: 2000,
+      nodes: base.nodes.map(row => ({ ...row, updatedAt: 5000 })),
+    }))
+    expect((await stat(dbPath)).ino).toBe(beforeFile.ino)
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(nodeRowsWithRowid(db)).toEqual(beforeRows)
+      expect(db.prepare('SELECT DISTINCT updated_at FROM nodes').all()).toEqual([{ updated_at: 1 }])
+      expect(db.prepare('SELECT DISTINCT indexed_at FROM files').all()).toEqual([{ indexed_at: 2000 }])
+    } finally { db.close() }
+  })
+
+  it('falls back to the atomic full rebuild when the existing graph is damaged', async () => {
+    const dir = await tempDir()
+    const dbPath = join(dir, 'codegraph.db')
+    await writeWorkspaceGraph(dbPath, input())
+    const beforeFile = await stat(dbPath)
+    const db = new DatabaseSync(dbPath)
+    try { db.exec('DROP TRIGGER nodes_trigram_ai') } finally { db.close() }
+    await writeWorkspaceGraph(dbPath, input({ indexedAt: 2000 }))
+    expect((await stat(dbPath)).ino).not.toBe(beforeFile.ino)
+    expect(await readdir(dir)).toEqual(['codegraph.db'])
+    const check = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(isWorkspaceDatabaseV5(check)).toBe(true)
+      expect((check.prepare('SELECT indexed_at FROM sg_graph_stats').get() as { indexed_at: number }).indexed_at).toBe(2000)
+    } finally { check.close() }
+  })
+
+  it('rolls back a failing in-place transaction without touching the previous graph', async () => {
+    const dir = await tempDir()
+    const dbPath = join(dir, 'codegraph.db')
+    const base = input()
+    await writeWorkspaceGraph(dbPath, base)
+    const beforeFile = await stat(dbPath)
+    const beforeSnapshot = openRows(dbPath, db => snapshotTables(db))
+    const beforeBeta = openRows(dbPath, db => ftsIds(db, 'nodes_fts', 'Beta'))
+    const badNode = node('r-bbb:src/bad.ts:1:0', 'Bad', 'src/bad.ts', 'r-bbb', { updatedAt: undefined as unknown as number })
+    const broken = input({
+      indexedAt: 2000,
+      nodes: [...base.nodes.filter(row => row.id !== 'r-bbb:src/index.ts:1:0'), badNode],
+    })
+    await expect(writeWorkspaceGraph(dbPath, broken)).rejects.toThrow()
+    expect((await stat(dbPath)).ino).toBe(beforeFile.ino)
+    expect(await readdir(dir)).toEqual(['codegraph.db'])
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(snapshotTables(db)).toEqual(beforeSnapshot)
+      expect(ftsIds(db, 'nodes_fts', 'Beta')).toEqual(beforeBeta)
+    } finally { db.close() }
+  })
 })
+
+function openRows<T>(dbPath: string, read: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try { return read(db) } finally { db.close() }
+}
+
+function nodeRowsWithRowid(db: DatabaseSync): Map<string, number> {
+  return new Map((db.prepare('SELECT id, rowid AS rid FROM nodes ORDER BY id').all() as { id: string; rid: number }[]).map(row => [row.id, row.rid]))
+}
+
+function snapshotTables(db: DatabaseSync): Record<string, string[]> {
+  const tables = ['schema_versions', 'workspace_meta', 'graph_roots', 'nodes', 'edges', 'files', 'unresolved_refs', 'test_nodes', 'test_files', 'file_issues', 'data_gaps', 'config_sources', 'config_definitions', 'config_references', 'config_gaps', 'sg_graph_stats', 'sg_root_stats', 'sqlite_sequence']
+  return Object.fromEntries(tables.map(table => [
+    table,
+    (db.prepare('SELECT * FROM ' + table).all() as Record<string, unknown>[]).map(row => JSON.stringify(row)).sort(),
+  ]))
+}
+
+function ftsIds(db: DatabaseSync, table: string, query: string): string[] {
+  return (db.prepare('SELECT id FROM ' + table + ' WHERE ' + table + ' MATCH ? ORDER BY id').all(query) as { id: string }[]).map(row => row.id)
+}
+
+function trigramIds(db: DatabaseSync, query: string): string[] {
+  return (db.prepare('SELECT n.id FROM nodes_trigram JOIN nodes n ON n.rowid = nodes_trigram.rowid WHERE nodes_trigram MATCH ? ORDER BY n.id').all(query) as { id: string }[]).map(row => row.id)
+}

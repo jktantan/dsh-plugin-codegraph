@@ -140,9 +140,9 @@ export class QueryWorkerPool {
   }
 
   /** Run one query on a worker, waiting for a free slot when both are busy. */
-  query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
+  query<R extends CodegraphRequest>(request: R, gateKey = gateKeyForRequest(request)): Promise<CodegraphResultFor<R>> {
     if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
-    return rootGate.read(gateKeyForRequest(request), () => {
+    return rootGate.read(gateKey, () => {
       if (this.broken) return Promise.reject(new QueryWorkerUnavailableError('query worker pool is unavailable'))
       return this.enqueue(request)
     })

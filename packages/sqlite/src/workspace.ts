@@ -68,8 +68,13 @@ function readRoots(db: DatabaseSync): WorkspaceRootRecord[] {
 export function readWorkspaceContext(db: DatabaseSync, scope?: CodegraphScope): WorkspaceContext {
   const perDatabase = cache.get(db) ?? new Map<string, WorkspaceContext>()
   cache.set(db, perDatabase)
-  const metaRow = db.prepare("SELECT value FROM workspace_meta WHERE key = 'graph_id'").get() as { value?: unknown } | undefined
-  const graphId = scope?.graphId ?? (typeof metaRow?.value === 'string' ? metaRow.value : undefined)
+  // The scope already names the graph the connection was validated for, so a cache probe must not
+  // re-read workspace_meta on every query; only a miss without a scope has to discover the id.
+  let graphId = scope?.graphId
+  if (graphId === undefined) {
+    const metaRow = db.prepare("SELECT value FROM workspace_meta WHERE key = 'graph_id'").get() as { value?: unknown } | undefined
+    graphId = typeof metaRow?.value === 'string' ? metaRow.value : undefined
+  }
   if (graphId === undefined) {
     throw new CodegraphError('the code graph records no graph identity', 'CODEGRAPH_MALFORMED_INDEX')
   }

@@ -311,21 +311,29 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   }
   await writeJsonAtomically(paths.status, status)
   if (input.config.reuseParsedCache) {
-    const entries = new Map<string, CachedFile>()
-    for (const { root, walked } of walks) {
-      for (const file of walked.files) {
-        entries.set(`${root.rootId}\u0000${file.path}`, {
-          modifiedAt: file.modifiedAt,
-          size: file.size,
-          contentHash: file.contentHash,
-          lineCount: file.lineCount,
-          language: file.language,
-          extraction: file.extraction,
-          ...file.parseError === true ? { parseError: true } : {},
-        })
+    const totalFiles = walks.reduce((count, { walked }) => count + walked.files.length, 0)
+    // A walk reports that a rewrite would reproduce exactly the cache document already on disk:
+    // every file was reused with unchanged metadata and its root held no stale entry. The document
+    // is graph-wide, so also require the cached map to carry no leftover entries from other roots.
+    const cacheUnchanged = cached.size === totalFiles
+      && walks.every(({ walked }) => walked.parseCacheUnchanged)
+    if (!cacheUnchanged) {
+      const entries = new Map<string, CachedFile>()
+      for (const { root, walked } of walks) {
+        for (const file of walked.files) {
+          entries.set(`${root.rootId}\u0000${file.path}`, {
+            modifiedAt: file.modifiedAt,
+            size: file.size,
+            contentHash: file.contentHash,
+            lineCount: file.lineCount,
+            language: file.language,
+            extraction: file.extraction,
+            ...file.parseError === true ? { parseError: true } : {},
+          })
+        }
       }
+      await writeParseCacheAt(input.fs, paths.cache, entries)
     }
-    await writeParseCacheAt(input.fs, paths.cache, entries)
   }
   await rm(paths.failure, { force: true })
   return {

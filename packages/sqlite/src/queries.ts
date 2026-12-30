@@ -107,8 +107,18 @@ const TRIGRAM_CANDIDATE_LIMIT = 2048
  * @param name - the table name to look for.
  * @returns true when the table exists.
  */
+const tablePresence = new WeakMap<DatabaseSync, Map<string, boolean>>()
 function hasTable(db: DatabaseSync, name: string): boolean {
-  return scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = ?", name) > 0
+  let perDatabase = tablePresence.get(db)
+  if (perDatabase === undefined) {
+    perDatabase = new Map()
+    tablePresence.set(db, perDatabase)
+  }
+  const known = perDatabase.get(name)
+  if (known !== undefined) return known
+  const exists = scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = ?", name) > 0
+  perDatabase.set(name, exists)
+  return exists
 }
 
 interface GraphStats {
@@ -387,11 +397,6 @@ function relationsOf(
   // one function collapse to one relation, while a node that both calls and contains another stays
   // two, because those are different facts about the pair.
   const grouping = `GROUP BY e.${far}, e.kind`
-  const total = scalar(
-    db,
-    `SELECT count(*) AS total FROM (SELECT 1 FROM edges e ${where} ${grouping})`,
-    id, edgeKind, edgeKind,
-  )
   const relations = rows(
     db,
     // MIN(e.line) both picks the earliest site and, per SQLite's bare-column rule for a query with a
@@ -411,6 +416,11 @@ function relationsOf(
     edge: toEdge(row),
     siteCount: Number(row['site_count']),
   }))
+  // When the page is short every group fit, so its length is already the total; only a full page
+  // needs the second (full-set) count statement.
+  const total = relations.length < limit
+    ? relations.length
+    : scalar(db, `SELECT count(*) AS total FROM (SELECT 1 FROM edges e ${where} ${grouping})`, id, edgeKind, edgeKind)
   return { relations, total }
 }
 
@@ -2230,6 +2240,7 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   }
 
   const nodeModules = new Map<string, { readonly key: string; readonly rootId: string | undefined; readonly module: string }>()
+  const moduleInfoByKey = new Map<string, { readonly rootId: string | undefined; readonly module: string }>()
   for (const row of rows(
     db,
     `SELECT n.id AS id, n.file_path AS file_path, n.root_id AS root_id FROM nodes n WHERE ${nodeScope}${nodeFilter}`,
@@ -2237,7 +2248,9 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   )) {
     const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
     const module = overviewModuleOf(String(row['file_path']))
-    nodeModules.set(String(row['id']), { key: `${rootId ?? ''}\u0000${module}`, rootId, module })
+    const key = `${rootId ?? ''}\u0000${module}`
+    nodeModules.set(String(row['id']), { key, rootId, module })
+    if (!moduleInfoByKey.has(key)) moduleInfoByKey.set(key, { rootId, module })
   }
   const crossOut = new Map<string, Map<string, number>>()
   const crossIn = new Map<string, Map<string, number>>()
@@ -2259,9 +2272,9 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   }
   for (const [direction, byModule] of [['out', crossOut], ['in', crossIn]] as const) {
     for (const [key, byKind] of byModule) {
-      const node = [...nodeModules.values()].find(entry => entry.key === key)
-      if (node === undefined) continue
-      const module = moduleOf(node.rootId, node.module)
+      const info = moduleInfoByKey.get(key)
+      if (info === undefined) continue
+      const module = moduleOf(info.rootId, info.module)
       for (const [kind, count] of byKind) {
         const edgeKey = `${direction}${overviewEdgeFamily(kind)}` as OverviewEdgeKey
         module[edgeKey] = count

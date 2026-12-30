@@ -172,6 +172,40 @@ describe('indexWorkspace (schema v5)', () => {
     expect(third.filesIndexed).toBe(2)
   })
 
+  it('rewrites the parse cache only when cached extractions or metadata changed', async () => {
+    const root = await writeProject({ 'src/a.ts': 'export function a() { return 1 }\n' })
+    const store = await storeDir()
+    const roots = workspaceRoots([root])
+    const graphId = workspaceGraphId(roots.map(root => root.rootId))
+    let cacheWrites = 0
+    const countingFs: ParseCacheFileSystem = {
+      resolve: (path, opts) => fs.resolve(path, opts),
+      stat: target => fs.stat(target),
+      readText: target => fs.readText(target),
+      writeText: (target, content) => {
+        cacheWrites += 1
+        return fs.writeText(target, content)
+      },
+    }
+    const input = { graphId, storeDir: store, roots, config: WALK, fs: countingFs, indexedAt: 1_700_000_000_000 }
+
+    const first = await indexWorkspace(input)
+    expect(first.filesReused).toBe(0)
+    expect(cacheWrites).toBe(1)
+
+    const second = await indexWorkspace({ ...input, indexedAt: 1_700_000_001_000 })
+    expect(second.filesReused).toBe(1)
+    // Every extraction came back from the cache with unchanged metadata, so the whole-file JSON
+    // cache is not rewritten again.
+    expect(cacheWrites).toBe(1)
+
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(join(root, 'src/a.ts'), 'export function a() { return 222222 }\n')
+    const third = await indexWorkspace({ ...input, indexedAt: 1_700_000_002_000 })
+    expect(third.filesReused).toBe(0)
+    expect(cacheWrites).toBe(2)
+  })
+
   it('records workspace failures in the store layout, not in a source root', async () => {
     const rootA = await writeProject({ 'a.ts': 'export function a() { return 1 }\n' })
     const store = await storeDir()
