@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-30
+
+### Added
+
+- **In-place incremental schema-v5 graph updates:** `writeGraph` now updates an existing compatible unified graph in a single transaction under the graph lock and root gate: unchanged nodes/files are left untouched (including rows and FTS entries), only the changed suffix of ordered tables is rewritten, and configuration/stat tables are refreshed deterministically. First builds, damaged or foreign graphs and busy databases fall back to the validated temp-database rewrite plus atomic rename.
+- **Session activity persistence and dashboard:** `codegraph`/`codegraph_index` calls are persisted per session, restored across host restarts, shown in the session codegraph panel, and cleaned up when sessions are removed.
+- **Stale-graph rebuild safety:** before rebuilding, generated legacy graph directories, invalid or unscoped v5 databases and orphan status sidecars are detected and removed instead of being trusted.
+
+### Changed
+
+- **Faster graph builds:** full builds use a disposable temp database with journaling and synchronous fsyncs disabled plus in-memory temporary storage, create secondary indexes before FTS rebuilds, install FTS triggers only after the rebuild, and compute stats in one pass; the parse cache skips rewriting `extractions.json` when no extraction or metadata changed.
+- **Faster graph reads and traversal:** repeated relation queries cache prepared neighbour statements and chunk large `IN` frontiers below SQLite's parameter limit while preserving `edge.id` order; query preparation reuses the resolved target and gate key, cached schema probes and module-index lookups avoid repeated scans, and page-limited relation queries skip the total count when the page is not full.
+
+### Fixed
+
+- **Deep or wide impact/trace queries no longer exceed SQLite's bound-parameter limit** and keep deterministic shortest-path/first-arrival order.
+- **Freshness checks no longer trust a stale sidecar** when legacy data or a mismatched graph remains in the workspace store.
+
 ## [0.8.1] - 2026-12-29
 
 ### Fixed
