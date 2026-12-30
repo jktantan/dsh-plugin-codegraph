@@ -11,7 +11,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import Codegraph, { rootId, workspaceGraphId, workspaceGraphPaths, type CodegraphIndexReport, type CodegraphScope } from '@jktantan/dsh-plugin-codegraph-service'
+import Codegraph, { normalizeRootPath, rootId, scopeForRoots, workspaceGraphId, workspaceGraphPaths, type CodegraphIndexReport, type CodegraphScope } from '@jktantan/dsh-plugin-codegraph-service'
+import { writeWorkspaceGraph } from '../src/schema-v5.ts'
 import { WorkspaceRuntimeManager } from '../src/workspace-manager.ts'
 import * as CodegraphSqlite from '../../sqlite/src/index.ts'
 import * as CodegraphTreeSitter from '../src/index.ts'
@@ -26,7 +27,19 @@ const fakeFs: WatchFileSystem = {
   async watch() { return async () => undefined },
 }
 function scopeFor(storeDir: string, names: readonly string[]): CodegraphScope {
-  return { kind: 'graph', graphId: 'g-' + names.join('').padEnd(32, '0').slice(0, 32).replace(/[^0-9a-f]/g, 'a'), roots: names.map(name => `/work/${name}`), storeDir }
+  return { graphId: 'g-' + names.join('').padEnd(32, '0').slice(0, 32).replace(/[^0-9a-f]/g, 'a'), roots: names.map(name => `/work/${name}`), storeDir }
+}
+async function writeFreshUnified(storeDir: string, scope: CodegraphScope, indexedAt = 999_500): Promise<void> {
+  const paths = workspaceGraphPaths(storeDir, scope.graphId)
+  await writeWorkspaceGraph(paths.database, {
+    graphId: scope.graphId,
+    roots: scope.roots.map((path, position) => ({
+      rootId: rootId(path), path: normalizeRootPath(path), label: path.split('/').filter(Boolean).pop() ?? 'root', position, available: true,
+    })),
+    files: [], nodes: [], edges: [], unresolved: [], indexedAt,
+  })
+  mkdirSync(paths.directory, { recursive: true })
+  writeFileSync(paths.status, JSON.stringify({ indexedAt }))
 }
 function report(graphId: string): CodegraphIndexReport {
   return { filesIndexed: 2, filesSkipped: 0, filesMinified: 0, nodes: 3, edges: 1, unresolved: 0, dataGaps: 0, durationMs: 1, graphPath: `/tmp/${graphId}.db`, filesChanged: 2, indexedAt: Date.now() } as unknown as CodegraphIndexReport
@@ -100,18 +113,59 @@ describe('workspace runtime manager', () => {
     expect(h.gcCalls[0]).toContain(scope.graphId)
   })
 
-  it('skips a fresh status without building and immediately arms the shared watcher', async () => {
+  it('skips a fresh status with a valid unified graph and immediately arms the shared watcher', async () => {
     const h = harness({ autoRefreshAfterMs: 1000 })
     const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
-    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
-    mkdirSync(paths.directory, { recursive: true })
-    writeFileSync(paths.status, JSON.stringify({ indexedAt: 999_500 }))
+    await writeFreshUnified(h.storeDir, scope)
     h.manager.onScopePinned('s1', scope)
     expect(h.builds).toHaveLength(0)
     expect(h.watchers).toHaveLength(1)
     expect(h.watchers[0]!.config.roots).toEqual(scope.roots)
     h.manager.onScopePinned('s2', scope)
     expect(h.watchers).toHaveLength(1)
+  })
+
+  it('forces cleanup and rebuild for a legacy source .codegraph directory even when status is fresh', async () => {
+    const h = harness({ autoRefreshAfterMs: 1000 })
+    const root = tempDir()
+    const scope = scopeForRoots([root], h.storeDir)
+    await writeFreshUnified(h.storeDir, scope)
+    const legacy = join(root, '.codegraph')
+    mkdirSync(legacy, { recursive: true })
+    writeFileSync(join(legacy, 'codegraph.db'), 'old-v4')
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.builds.length === 1)
+    await until(() => !existsSync(legacy))
+    expect(h.logs.some(message => message.includes('removed 1 legacy graph directory'))).toBe(true)
+    expect(existsSync(workspaceGraphPaths(h.storeDir, scope.graphId).database)).toBe(true)
+  })
+
+  it('removes a damaged unified database and rebuilds despite a fresh status sidecar', async () => {
+    const h = harness({ autoRefreshAfterMs: 1000 })
+    const root = tempDir()
+    const scope = scopeForRoots([root], h.storeDir)
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    mkdirSync(paths.directory, { recursive: true })
+    writeFileSync(paths.database, 'not a sqlite database')
+    writeFileSync(paths.status, JSON.stringify({ indexedAt: 999_500 }))
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.builds.length === 1)
+    await until(() => !existsSync(paths.database))
+    await until(() => !existsSync(paths.status))
+    expect(h.logs.some(message => message.includes('removed stale unified graph data'))).toBe(true)
+  })
+
+  it('treats a fresh status sidecar without a database as stale data and rebuilds', async () => {
+    const h = harness({ autoRefreshAfterMs: 1000 })
+    const root = tempDir()
+    const scope = scopeForRoots([root], h.storeDir)
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    mkdirSync(paths.directory, { recursive: true })
+    writeFileSync(paths.status, JSON.stringify({ indexedAt: 999_500 }))
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.builds.length === 1)
+    await until(() => !existsSync(paths.status))
+    expect(h.logs.some(message => message.includes('removed stale unified graph data'))).toBe(true)
   })
 
   it('skips an oversized automatic index, records the skip for status, and lets an explicit build proceed', async () => {
@@ -190,11 +244,7 @@ describe('workspace runtime manager', () => {
     const h = harness()
     const first = scopeFor(h.storeDir, ['alpha', 'beta'])
     const second = scopeFor(h.storeDir, ['alpha', 'gamma'])
-    for (const scope of [first, second]) {
-      const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
-      mkdirSync(paths.directory, { recursive: true })
-      writeFileSync(paths.status, JSON.stringify({ indexedAt: 999_500 }))
-    }
+    for (const scope of [first, second]) await writeFreshUnified(h.storeDir, scope)
     h.manager.onScopePinned('s1', first)
     expect(h.manager.hasWatcher(first.graphId)).toBe(true)
     h.manager.onScopePinned('s1', second)
@@ -206,9 +256,7 @@ describe('workspace runtime manager', () => {
   it('rebuilds the whole graph from a watcher event and degrades the whole watcher once', async () => {
     const h = harness()
     const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
-    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
-    mkdirSync(paths.directory, { recursive: true })
-    writeFileSync(paths.status, JSON.stringify({ indexedAt: 999_500 }))
+    await writeFreshUnified(h.storeDir, scope)
     h.manager.onScopePinned('s1', scope)
     const record = h.watchers[0]!
     await record.config.sync()

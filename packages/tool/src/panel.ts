@@ -28,6 +28,7 @@ import type {
 } from '@jktantan/dsh-plugin-codegraph-service'
 import type { SessionScopeInput, SessionScopeResolution } from '@jktantan/dsh-plugin-codegraph-service'
 import { readIndexFailureFileAt, readIndexStatusAt, readWatchStateAt } from './status-hint.ts'
+import type { ToolActivitySummary, ToolActivityTracker } from './activity.ts'
 
 /** Path prefix every panel route lives under. The browser client hardcodes the same string. */
 export const PANEL_ROUTE_PREFIX = '/dsh-plugin-codegraph/api'
@@ -155,6 +156,12 @@ export interface PanelWorkspaceStateResponse {
   readonly failure: IndexFailureFile | null
   /** Watch state when the graph is being watched, or `null`. */
   readonly watch: IndexWatchStateFile | null
+  /**
+   * Actual model-facing tool invocations recorded for this session. Present on session-scoped
+   * responses when the plugin supplied its tracker; absent on explicit-root requests, which have no
+   * session. Counts include zero so the dashboard can prove no call happened in this session.
+   */
+  readonly activity?: ToolActivitySummary
 }
 
 /** A `POST /reindex` answer: one indexing run finished. */
@@ -254,7 +261,7 @@ const activeReindexes = new Set<string>()
  * @param ctx - the plugin context (must carry `codegraph`; `webServer` is optional).
  * @param config - the resolved plugin configuration.
  */
-export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
+export function registerPanelRoutes(ctx: Context, config: PanelConfig, activity?: ToolActivityTracker): void {
   if (config.panel === false) return
   try {
     ctx.inject(['webServer'], child => {
@@ -263,7 +270,7 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
         () => webServer.register({
           kind: 'prefix',
           path: PANEL_ROUTE_PREFIX,
-          handler: (req, res) => handleRequest(ctx, req, res),
+          handler: (req, res) => handleRequest(ctx, req, res, activity),
         }),
         'codegraph: composer status api',
       )
@@ -285,7 +292,7 @@ export function registerPanelRoutes(ctx: Context, config: PanelConfig): void {
  * @param res - the response to write.
  * @returns settles once the response is written.
  */
-async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse): Promise<void> {
+async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse, activity?: ToolActivityTracker): Promise<void> {
   try {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     // Trailing slashes are tolerated so `/state/` and `/state` are the same route; the client never
@@ -302,7 +309,12 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
           respond(res, sessionUnavailable())
           return
         }
-        respond(res, await workspaceStateResult(ctx, target.scope, target.root))
+        const state = await workspaceStateResult(ctx, target.scope, target.root)
+        if (state.body.ok === true && 'scope' in state.body && activity !== undefined) {
+          respond(res, { ...state, body: { ...state.body, activity: activity.summary(sessionId) } })
+          return
+        }
+        respond(res, state)
         return
       }
       // The composer entry supplies the active session's workspace itself. There is no server-side

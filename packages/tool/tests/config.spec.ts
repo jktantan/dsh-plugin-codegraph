@@ -151,7 +151,7 @@ async function mount(answer: (request: CodegraphRequest) => unknown = () => CONF
       })
     },
   })
-  await ctx.plugin(ToolCodegraph, { updateCheck: false })
+  await ctx.plugin(ToolCodegraph, { updateCheck: false, activityPersistence: false })
   const id = SessionId('config-unit')
   const scope = ctx.plugin(() => {})
   const value: Agent = {

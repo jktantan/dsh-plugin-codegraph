@@ -65,6 +65,8 @@ export { assertNever } from './assert.ts'
 export {
   normalizeRootPath,
   normalizeRoots,
+  resolveActivitySessionsDir,
+  resolveActivityStoreDir,
   resolveRootSelector,
   resolveWorkspaceStoreDir,
   rootId,

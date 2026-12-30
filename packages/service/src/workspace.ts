@@ -68,17 +68,43 @@ export function rootLabels(roots: readonly { rootId: string; path: string }[]): 
   return labels
 }
 
-export function resolveWorkspaceStoreDir(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
-): string {
+function resolveDshHome(
+  env: Readonly<Record<string, string | undefined>>,
+  options: { platform?: NodeJS.Platform; homeDir?: string },
+): { readonly base: string; readonly join: typeof posix.join } {
   const platform = options.platform ?? process.platform
   const impl = platform === 'win32' ? win32 : posix
   const dshHome = env.DSH_HOME?.trim()
   const base = dshHome && dshHome.length > 0
     ? dshHome
     : impl.join(options.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir(), '.dsh')
-  return impl.join(base, 'codegraph', 'workspaces')
+  return { base, join: impl.join }
+}
+
+export function resolveWorkspaceStoreDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): string {
+  const root = resolveDshHome(env, options)
+  return root.join(root.base, 'codegraph', 'workspaces')
+}
+
+/** Directory holding per-session tool activity files: `<DSH_HOME>/codegraph/activity`. */
+export function resolveActivityStoreDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): string {
+  const root = resolveDshHome(env, options)
+  return root.join(root.base, 'codegraph', 'activity')
+}
+
+/** Directory holding DSH session logs: `<DSH_HOME>/sessions` (existence witness for cleanup). */
+export function resolveActivitySessionsDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { platform?: NodeJS.Platform; homeDir?: string } = {},
+): string {
+  const root = resolveDshHome(env, options)
+  return root.join(root.base, 'sessions')
 }
 
 export interface WorkspaceGraphPaths {

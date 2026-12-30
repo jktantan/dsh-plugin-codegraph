@@ -162,6 +162,12 @@ interface SetupOptions {
   localeRegisterThrows?: boolean
 }
 
+type HookStore = {
+  hooks: any[]
+  effectSlots: Array<{ deps?: any[]; cleanup?: () => void } | undefined>
+  pendingEffects: Map<number, { effect: () => any; deps?: any[] }>
+}
+
 function setup(options: SetupOptions = {}) {
   const sessionId = options.sessionId ?? 'session-1'
   const sessionState: any = { ids: [sessionId], byId: {}, phase: 'ready', projectionsBySession: {} }
@@ -172,9 +178,10 @@ function setup(options: SetupOptions = {}) {
   const warnings: any[][] = []
   const consoleSpy = { warn: (...args: any[]) => warnings.push(args) }
 
-  const hooks: any[] = []
-  const effectSlots: Array<{ deps?: any[]; cleanup?: () => void } | undefined> = []
-  let pendingEffects = new Map<number, { effect: () => any; deps?: any[] }>()
+  const stores = new Map<any, HookStore>()
+  let hooks: any[] = []
+  let effectSlots: HookStore['effectSlots'] = []
+  let pendingEffects: HookStore['pendingEffects'] = new Map()
   let cursor = 0
   const portalCalls: Array<{ node: any; container: any }> = []
 
@@ -270,6 +277,12 @@ function setup(options: SetupOptions = {}) {
       localeRevision += 1
       return () => { localeDictionaries.delete(namespace) }
     },
+    bind(namespace: string) {
+      return (key: string, params?: Record<string, any>) => {
+        const translate = translationsFor(namespace)
+        return translate ? translate(key, params) : key
+      }
+    },
   }
   const ctx = {
     get(name: string) {
@@ -327,15 +340,34 @@ function setup(options: SetupOptions = {}) {
     return t
   }
 
-  function render() {
+  function storeFor(component: any): HookStore {
+    let store = stores.get(component)
+    if (!store) {
+      store = { hooks: [], effectSlots: [], pendingEffects: new Map() }
+      stores.set(component, store)
+    }
+    return store
+  }
+
+  function render(component: any = Component) {
+    const registration = registerCalls.find((entry) => entry.component === component)
+    const store = storeFor(component)
+    hooks = store.hooks
+    effectSlots = store.effectSlots
+    pendingEffects = store.pendingEffects
     cursor = 0
-    const t = translationsFor(registerCalls[0]?.params?.locale)
-    return Component ? Component(t ? { sessionId, useSessions, t } : { sessionId, useSessions }) : null
+    const t = translationsFor(registration?.params?.locale)
+    return component ? component(t ? { sessionId, useSessions, t } : { sessionId, useSessions }) : null
+  }
+
+  function renderView() {
+    const registration = registerCalls.find((entry) => entry.params?.name === 'conversation.view')
+    return registration ? render(registration.component) : null
   }
 
   function flushEffects() {
     const batch = Array.from(pendingEffects.entries()).sort((a, b) => a[0] - b[0])
-    pendingEffects = new Map()
+    pendingEffects.clear()
     for (const [index, entry] of batch) {
       const previous = effectSlots[index]
       if (previous && typeof previous.cleanup === 'function') previous.cleanup()
@@ -359,8 +391,13 @@ function setup(options: SetupOptions = {}) {
     injectResults,
     registerCalls,
     params: registerCalls[0] ? registerCalls[0].params : undefined,
+    get viewParams() {
+      const registration = registerCalls.find((entry) => entry.params?.name === 'conversation.view')
+      return registration ? registration.params : undefined
+    },
     Component,
     render,
+    renderView,
     flushEffects,
     portalCalls,
     warnings,
@@ -393,30 +430,43 @@ async function openPanel(app: App, tree: any) {
   return app.render()
 }
 
+async function bootView(app: App) {
+  let tree = app.renderView()
+  app.flushEffects()
+  await settle()
+  tree = app.renderView()
+  return tree
+}
+
 describe('客户端模块契约', () => {
-  it('只用 conversation.composer.dock 插槽注册列表项，不再碰 settings.section', () => {
+  it('注册会话底部胶囊与 conversation.view 看板，不碰 settings.section', () => {
     const app = setup()
     expect(app.spec.id).toBe('@jktantan/dsh-plugin-codegraph-panel')
     expect(app.module.name).toBe('codegraph-panel-client')
     expect(app.module.inject).toEqual(['slots', 'locale'])
     expect(typeof app.module.apply).toBe('function')
-    expect(app.injectCalls).toEqual(['conversation.composer.dock'])
+    expect(app.injectCalls).toEqual(['conversation.composer.dock', 'conversation.view'])
     expect(app.params).toMatchObject({ name: 'conversation.composer.dock', id: 'codegraph', order: 2 })
+    expect(app.viewParams).toMatchObject({ name: 'conversation.view', id: 'codegraph', order: 31 })
     expect(typeof app.Component).toBe('function')
+    expect(app.registerCalls).toHaveLength(2)
+    expect(typeof app.registerCalls[1].component).toBe('function')
     expect(app.injectCalls).not.toContain('settings.section')
-    expect(JSON.stringify(app.params)).not.toContain('settings.section')
+    expect(JSON.stringify(app.registerCalls.map((entry) => entry.params))).not.toContain('settings.section')
   })
 
   it('注册抛错只记录警告，不拖垮宿主', () => {
     const app = setup({ registerThrows: true })
-    expect(app.warnings.length).toBe(1)
+    expect(app.warnings.length).toBe(2)
     expect(String(app.warnings[0][0])).toContain('注册 conversation.composer.dock 失败')
+    expect(String(app.warnings[1][0])).toContain('注册 conversation.view 失败')
   })
 
   it('注入抛错只记录警告，不拖垮宿主', () => {
     const app = setup({ injectThrows: true })
-    expect(app.warnings.length).toBe(1)
+    expect(app.warnings.length).toBe(2)
     expect(String(app.warnings[0][0])).toContain('注入 conversation.composer.dock 失败')
+    expect(String(app.warnings[1][0])).toContain('注入 conversation.view 失败')
   })
 })
 
@@ -1087,5 +1137,164 @@ describe('界面语言与官方 locale', () => {
     app.sandbox.fetch = makeFetch(() => jsonResponse(okBody())).fn
     const tree = await boot(app)
     expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols')
+  })
+})
+const SCOPE = {
+  kind: 'graph',
+  graphId: 'g-0123456789abcdef0123456789abcdef',
+  legacy: false,
+  partial: false,
+  roots: [{ rootId: 'r-1', label: 'ws', path: '/tmp/ws', coverage: 'indexed', filesIndexed: 12 }],
+}
+
+const ACTIVITY = {
+  totalCalls: 2,
+  queryCalls: 1,
+  indexCalls: 1,
+  failedCalls: 0,
+  inFlightCalls: 0,
+  lastCallAt: Date.UTC(2026, 11, 30, 1, 30),
+  lastTool: 'codegraph_index',
+  lastOperation: 'index',
+  calls: [
+    {
+      id: 2, tool: 'codegraph_index', operation: 'index', subject: '/tmp/ws',
+      startedAt: Date.UTC(2026, 11, 30, 1, 30), durationMs: 42, ok: true,
+      background: true, status: 'started',
+    },
+    {
+      id: 1, tool: 'codegraph', operation: 'explain', subject: 'writeGraph',
+      startedAt: Date.UTC(2026, 11, 30, 1, 29), durationMs: 8, ok: true,
+      background: false, status: 'completed',
+    },
+  ],
+}
+
+const ZERO_ACTIVITY = {
+  totalCalls: 0, queryCalls: 0, indexCalls: 0, failedCalls: 0, inFlightCalls: 0,
+  lastCallAt: null, lastTool: null, lastOperation: null, calls: [],
+}
+
+describe('会话「图谱上下文」看板', () => {
+  it('在 conversation.view 注册并显示工作区图谱指标、监听状态与真实调用记录', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody(RICH_STATUS, {
+      scope: SCOPE,
+      root: '/tmp/ws',
+      activity: ACTIVITY,
+      watch: { watching: true, at: Date.UTC(2026, 11, 30, 1, 30) },
+    }))).fn
+    let tree = await bootView(app)
+    expect(app.injectCalls).toEqual(['conversation.composer.dock', 'conversation.view'])
+    expect(app.viewParams).toMatchObject({ name: 'conversation.view', id: 'codegraph', order: 31 })
+    expect(app.viewParams.locale).toBe('dsh-plugin-codegraph.panel')
+    expect(app.viewParams.label()).toBe('图谱上下文')
+    const text = textOf(tree)
+    expect(text).toContain('代码图谱上下文')
+    expect(text).toContain('已建立')
+    expect(text).toContain('文件')
+    expect(text).toContain('12')
+    expect(text).toContain('符号')
+    expect(text).toContain('34')
+    expect(text).toContain('边')
+    expect(text).toContain('56')
+    expect(text).toContain('未解析')
+    expect(text).toContain('typescript 9')
+    expect(text).toContain('g-0123456789abcdef0123456789abcdef')
+    expect(text).toContain('[ws] /tmp/ws · 已索引 · 12')
+    expect(text).toContain('监听中')
+    expect(text).toContain('会话调用状态')
+    expect(text).toContain('调用总数')
+    expect(text).toContain('codegraph 查询')
+    expect(text).toContain('codegraph_index 建图')
+    expect(text).toContain('codegraph explain · writeGraph')
+    expect(text).toContain('codegraph_index index · /tmp/ws')
+    expect(text).toContain('后台任务')
+    expect(text).toContain('成功')
+    expect(text).not.toContain('本会话尚未调用 codegraph 或 codegraph_index')
+
+    app.setLocale('en')
+    tree = app.renderView()
+    expect(app.viewParams.label()).toBe('Codegraph context')
+    expect(textOf(tree)).toContain('Codegraph context')
+    expect(textOf(tree)).toContain('Session tool calls')
+    expect(textOf(pillOf(await boot(app)))).toBe('Codegraph: 34 symbols')
+  })
+
+  it('刷新状态重新读取会话 /state 并显示更新结果', async () => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse(okBody(
+      { ...STATUS, nodeCount: 50 },
+      { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY },
+    )))
+    app.sandbox.fetch = fetchMock.fn
+    let tree = await bootView(app)
+    await buttonByText(tree, '刷新状态').props.onClick()
+    tree = app.renderView()
+    expect(fetchMock.calls.filter((call) => call.url.includes('/state')).length).toBe(2)
+    expect(textOf(tree)).toContain('50')
+    expect(textOf(tree)).toContain('状态已刷新')
+  })
+
+  it('重建图谱通过 sessionId 调用 /reindex 并刷新全部统计', async () => {
+    const app = setup()
+    let built = false
+    app.sandbox.fetch = makeFetch((url, init) => {
+      if (url === API + '/reindex') {
+        built = true
+        expect(init.method).toBe('POST')
+        expect(JSON.parse(init.body)).toEqual({ sessionId: 'session-1' })
+        return jsonResponse({
+          ok: true, message: '旧中文通知不应显示', messageKey: 'panel.reindexSuccess',
+          messageParams: { files: 12, nodes: 50 },
+        })
+      }
+      return jsonResponse(okBody(
+        built ? { ...STATUS, nodeCount: 50 } : STATUS,
+        { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY },
+      ))
+    }).fn
+    let tree = await bootView(app)
+    await buttonByText(tree, '刷新索引').props.onClick()
+    tree = app.renderView()
+    expect(built).toBe(true)
+    expect(textOf(tree)).toContain('已重建：12 文件 / 50 符号')
+    expect(textOf(tree)).not.toContain('旧中文通知不应显示')
+    expect(textOf(tree)).toContain('50')
+  })
+
+  it('未建图时提供建立入口，并明确显示本会话尚未调用工具', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse({
+      ok: true,
+      root: '/tmp/ws',
+      scope: {
+        ...SCOPE,
+        partial: false,
+        roots: [{ rootId: 'r-1', label: 'ws', path: '/tmp/ws', coverage: 'unindexed' }],
+      },
+      indexed: false,
+      status: null,
+      staleFileCount: null,
+      staleFileCountTruncated: false,
+      failure: null,
+      watch: null,
+      activity: ZERO_ACTIVITY,
+    })).fn
+    const tree = await bootView(app)
+    const text = textOf(tree)
+    expect(text).toContain('未建立')
+    expect(text).toContain('[ws] /tmp/ws · 未索引')
+    expect(text).toContain('本会话尚未调用 codegraph 或 codegraph_index')
+    expect(buttonByText(tree, '建立图谱')).toBeTruthy()
+  })
+
+  it('旧宿主未提供调用统计时明确说明不可用，而不是编造零次调用', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' }))).fn
+    const tree = await bootView(app)
+    const text = textOf(tree)
+    expect(text).toContain('宿主版本未提供调用统计')
+    expect(text).not.toContain('本会话尚未调用 codegraph 或 codegraph_index')
   })
 })

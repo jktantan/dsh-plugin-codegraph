@@ -89,7 +89,7 @@ describe('multi-root workspace config tool surface', () => {
     await ctx.plugin(CodegraphSqlite, {})
     await ctx.plugin(CodegraphTreeSitter, { watch: false, autoIndexOnSession: false })
     await ctx.codegraph.index(scope as never)
-    await ctx.plugin(ToolCodegraph, { updateCheck: false, structureHint: false })
+    await ctx.plugin(ToolCodegraph, { updateCheck: false, structureHint: false, activityPersistence: false })
     const agentScope = ctx.plugin(() => {})
     const session = fakeSession(sessionId, a)
     const agent = {

@@ -1016,13 +1016,13 @@ describe('call labelling and workspace resolution', () => {
 
   it('prefers an explicit project path over the session workspace', () => {
     const exec = { agent: { session: { header: { cwd: '/session' } } } } as never
-    expect(projectRoot({ operation: 'status', project_path: '/explicit' }, exec)).toBe(normalizeRootPath('/explicit'))
-    expect(projectRoot({ operation: 'status', project_path: '   ' }, exec)).toBe(normalizeRootPath('/session'))
-    expect(projectRoot({ operation: 'status' }, exec)).toBe(normalizeRootPath('/session'))
+    expect(projectRoot({ project_path: '/explicit' }, exec)).toBe(normalizeRootPath('/explicit'))
+    expect(projectRoot({ project_path: '   ' }, exec)).toBe(normalizeRootPath('/session'))
+    expect(projectRoot({}, exec)).toBe(normalizeRootPath('/session'))
   })
 
   it('refuses to guess a workspace when neither is available', () => {
-    expect(() => projectRoot({ operation: 'status' }, {} as never))
+    expect(() => projectRoot({}, {} as never))
       .toThrow(/requires a session workspace or an explicit project_path/)
   })
 })
@@ -1164,7 +1164,7 @@ describe('the tool plugin', () => {
         return Promise.resolve({ ...indexReport, projectRoot })
       },
     })
-    await ctx.plugin(ToolCodegraph, config)
+    await ctx.plugin(ToolCodegraph, { activityPersistence: false, ...config })
     return ctx
   }
 
@@ -4480,7 +4480,7 @@ describe('status against a root no store claims', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
     await ctx.plugin(Codegraph)
-    await ctx.plugin(ToolCodegraph)
+    await ctx.plugin(ToolCodegraph, { activityPersistence: false })
     return ctx
   }
 
@@ -4626,7 +4626,7 @@ describe('answers a store returns when nothing resolves', () => {
       query: ((request: CodegraphRequest) =>
         Promise.resolve(EMPTY[request.operation])) as CodegraphStoreProvider['query'],
     })
-    await ctx.plugin(ToolCodegraph)
+    await ctx.plugin(ToolCodegraph, { activityPersistence: false })
     return ctx
   }
 
@@ -4726,7 +4726,7 @@ describe('the last shapes a trace answer can take', () => {
       query: (() =>
         Promise.resolve({ kind: 'trace', from: null, to: graphNode(), paths: [] })) as unknown as CodegraphStoreProvider['query'],
     })
-    await ctx.plugin(ToolCodegraph)
+    await ctx.plugin(ToolCodegraph, { activityPersistence: false })
     const scope = ctx.plugin(() => {})
     const id = SessionId('codegraph-no-origin')
     const session = fakeSession(id, root)
@@ -5409,7 +5409,7 @@ describe('the composer status routes', () => {
         }
       },
     })
-    await ctx.plugin(ToolCodegraph, {})
+    await ctx.plugin(ToolCodegraph, { activityPersistence: false })
     await vi.waitFor(() => {
       expect(routes.map(route => route.path)).toEqual([PANEL_ROUTE_PREFIX])
       expect(definitions.map(definition => definition.name)).toEqual([COMMAND_NAME])

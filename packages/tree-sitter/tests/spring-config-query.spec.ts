@@ -358,9 +358,9 @@ describe('Spring configuration graph queries end-to-end', () => {
     expect(await readFile(legacyDbPath)).toEqual(legacyBytes)
 
     await ctx.codegraph.index(root)
-    // Reindex writes the unified graph in the central store and leaves the legacy database untouched.
+    // Reindex detects the legacy directory as stale data, removes it, and writes the unified graph in the central store.
     await expect(access(paths.database)).resolves.toBeUndefined()
-    expect(await readFile(legacyDbPath)).toEqual(legacyBytes)
+    await expect(access(legacyDbPath)).rejects.toThrow()
     const rebuilt = await ctx.codegraph.query({ operation: 'config', projectRoot: root, limit: 50 })
     expect(rebuilt).toMatchObject({ kind: 'config', available: true, coverage: 'complete' })
     expect(rebuilt.scope).toMatchObject({ kind: 'graph', legacy: false })
@@ -382,7 +382,7 @@ describe('Spring configuration graph queries end-to-end', () => {
     await expect(ctx.codegraph.index(root, controller.signal)).rejects.toThrow('the workspace index was aborted')
     expect(await readFile(paths.database)).toEqual(bytesAfterRebuild)
     expect(await readFile(paths.status)).toEqual(statusAfterRebuild)
-    expect(await readFile(legacyDbPath)).toEqual(legacyBytes)
+    await expect(access(legacyDbPath)).rejects.toThrow()
     expect(await ctx.codegraph.query({ operation: 'config', projectRoot: root, limit: 50 })).toEqual(rebuilt)
   })
 })

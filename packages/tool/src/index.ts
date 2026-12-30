@@ -22,7 +22,7 @@
  */
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { assertNever, CodegraphError, normalizeRootPath, resolveWorkspaceStoreDir, rootId as rootIdOf, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service';
+import { assertNever, CodegraphError, normalizeRootPath, resolveActivitySessionsDir, resolveActivityStoreDir, resolveWorkspaceStoreDir, rootId as rootIdOf, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import type { CodegraphChangedRequest, CodegraphIndexReport, CodegraphNode, CodegraphRelation, CodegraphReviewRequest, CodegraphRisk, CodegraphRequest, CodegraphScope, CodegraphScopeInfo, CodegraphService } from '@jktantan/dsh-plugin-codegraph-service';
@@ -48,6 +48,10 @@ import { agentIdOf, indexStatusHint, indexStatusHintForTarget, readIndexFailureF
 import { createStructureHintState, noteStructureIndexJobSettled, noteStructureIndexJobStarted, registerStructureHint } from "./structure-hint.js";
 import type { StructureHintState } from "./structure-hint.js";
 import { commandRunHint } from "./command-log.js";
+import { createToolActivityTracker } from "./activity.js";
+import { startActivityCleanup } from "./activity-cleanup.js";
+import type { ActivityCleanupContext } from "./activity-cleanup.js";
+import { createFileActivityStore } from "./activity-store.js";
 import { createUpdateChecker, defaultStateFile, DEFAULT_UPDATE_CHECK_INTERVAL_MS, readOwnVersion } from "./version-check.js";
 import type { UpdateChecker } from "./version-check.js";
 export { CODEGRAPH_INDEX_OUTPUT_SCHEMA, CODEGRAPH_INDEX_PARAMETERS, CODEGRAPH_OPERATIONS, CODEGRAPH_OUTPUT_SCHEMA, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA, } from "./schema.js";
@@ -62,6 +66,12 @@ export { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, R
 export { readSlice } from "./source.js";
 export { formatIndexedAt, indexStatusHint, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from "./status-hint.js";
 export { clearCommandRuns, commandRunHint, COMMAND_LOG_WINDOW_MS, recentCommandRun, recordCommandRun } from "./command-log.js";
+export { createToolActivityTracker } from "./activity.js";
+export type { ToolActivityName, ToolActivitySummary, ToolCallRecord, ToolCallRequest, ToolCallOutcome, ToolActivityTracker, ToolActivityTrackerOptions } from "./activity.js";
+export { ACTIVITY_FILE_DOMAIN, ACTIVITY_FILE_PATTERN, ACTIVITY_FILE_VERSION, ACTIVITY_TEMP_FILE_PATTERN, MAX_ACTIVITY_ERROR_CHARS, MAX_ACTIVITY_FILE_BYTES, MAX_ACTIVITY_OPERATION_CHARS, MAX_ACTIVITY_RECENT_CALLS, MAX_ACTIVITY_SESSION_ID_LENGTH, MAX_ACTIVITY_STATUS_CHARS, MAX_ACTIVITY_SUBJECT_CHARS, activityFileHash, activityFileName, activityFilePath, canonicalActivitySessionId, createFileActivityStore, serializePersistedActivity, validatePersistedActivity } from "./activity-store.js";
+export type { ActivityFileEntry, ActivityStore, FileActivityStore, FileActivityStoreOptions, PersistedActivityV1, PersistedToolCallRecord } from "./activity-store.js";
+export { reconcileActivityFiles, startActivityCleanup } from "./activity-cleanup.js";
+export type { ActivityCleanupContext, ActivityCleanupReport, ActivityCleanupTracker, ReconcileActivityOptions, StartActivityCleanupOptions } from "./activity-cleanup.js";
 /** Cordis plugin name for loader diagnostics. */
 export const name = 'tool-codegraph';
 /** The npm package this code ships as; the registry is asked about this name's own releases. */
@@ -183,6 +193,12 @@ export interface Config {
    * a step without a successful code or graph tool action.
    */
   structureHint?: boolean
+  /**
+   * Persist per-session tool-call activity under `$DSH_HOME/codegraph/activity` and remove files
+   * whose session no longer exists (default true). Turn this off for a purely process-local tracker
+   * that writes no files and starts no cleanup timer.
+   */
+  activityPersistence?: boolean
 }
 
 type ResolvedConfig = Required<Config>
@@ -217,6 +233,7 @@ export const Config: z<Config> = z.object({
     updateCheck: z.boolean().default(true),
     updateCheckIntervalMs: z.number().default(DEFAULT_UPDATE_CHECK_INTERVAL_MS),
     structureHint: z.boolean().default(true),
+    activityPersistence: z.boolean().default(true),
 });
 /**
  * The project root a call runs against: the model's explicit `project_path`, else the calling
@@ -582,6 +599,23 @@ export function apply(ctx: Context, config: Config): void {
     // Shared between the tools and the observer hooks when the hint is enabled. With the hint off no
     // observer is installed to retire tracked background calls, so the state must not be allocated.
     const structureHintState = resolved.structureHint ? createStructureHintState() : undefined;
+    // Proof of what this session actually invoked. The wrappers record at execute entry, so prompt
+    // text, cached status, or panel refreshes can never be mistaken for a tool call. When persistence
+    // is enabled the tracker lazily loads history from and saves settlements to the activity store;
+    // persistence failures are contained by the store and never alter a tool result.
+    const activityStore = resolved.activityPersistence
+        ? createFileActivityStore({ directory: resolveActivityStoreDir(process.env) })
+        : undefined;
+    const activity = activityStore === undefined
+        ? createToolActivityTracker()
+        : createToolActivityTracker({ store: activityStore });
+    if (activityStore !== undefined) {
+        // Startup sweep + periodic reconciliation + debounced lifecycle hints. Unloading disposes the
+        // timers/listeners but deliberately leaves persisted activity files in place.
+        ctx.effect(() => startActivityCleanup(ctx as unknown as ActivityCleanupContext, activityStore, activity, {
+            sessionsDirectory: resolveActivitySessionsDir(process.env),
+        }));
+    }
     // A function, not a string: the host re-evaluates it on every assembly, which is what lets the model
     // learn the workspace's index size and freshness for free instead of spending a `status` round-trip.
     ctx.systemPrompt.section({
@@ -607,8 +641,13 @@ export function apply(ctx: Context, config: Config): void {
         timeoutMs: resolved.timeoutMs,
         async execute(args, exec) {
             updateChecker?.noteToolUse(agentIdOf(exec));
+            const subject = queryActivitySubject(args);
             // Reminder progress is recorded by the final-outcome observer, not when the body returns.
-            return run(ctx, resolved, args, exec);
+            return activity.track(executionSessionIdOf(exec), {
+                tool: 'codegraph',
+                operation: args.operation,
+                ...subject === undefined ? {} : { subject },
+            }, () => run(ctx, resolved, args, exec));
         },
         presentCall: args => ({
             card: 'generic',
@@ -628,7 +667,14 @@ export function apply(ctx: Context, config: Config): void {
         timeoutMs: resolved.indexTimeoutMs,
         async execute(args, exec) {
             updateChecker?.noteToolUse(agentIdOf(exec));
-            return runIndex(ctx, resolved, args, exec, structureHintState);
+            const subject = args.project_path === undefined ? undefined : clipActivitySubject(args.project_path);
+            return activity.track(executionSessionIdOf(exec), {
+                tool: 'codegraph_index',
+                operation: 'index',
+                ...subject === undefined ? {} : { subject },
+            }, () => runIndex(ctx, resolved, args, exec, structureHintState), value => 'status' in value && value.status === 'started'
+                ? { status: 'started', background: true }
+                : { status: 'completed' });
         },
         presentCall: args => ({
             card: 'generic',
@@ -640,7 +686,7 @@ export function apply(ctx: Context, config: Config): void {
     // Two optional host surfaces. Each registers through `ctx.inject([...])` inside its own module, so
     // a profile that runs no web server or no command registry simply never runs those callbacks — the
     // tools above stay registered either way.
-    registerPanelRoutes(ctx, resolved);
+    registerPanelRoutes(ctx, resolved, activity);
     registerCommands(ctx);
     // The notice rides the host's step-admission waterfall: `agent/pre-step` is the one surface a
     // plugin has between a tool result and the next model request, and it is where the host itself
@@ -697,6 +743,26 @@ export function callTitle(args: CodegraphToolArgs): string {
         ?? (args.from === undefined ? undefined : `${args.from} → ${args.to ?? '?'}`)
         ?? args.pattern ?? args.key ?? args.path;
     return subject === undefined ? `codegraph ${args.operation}` : `codegraph ${args.operation} ${subject}`;
+}
+/** Collapse whitespace and cap a dashboard call subject so one huge argument cannot bloat the panel. */
+function clipActivitySubject(value: string): string {
+    const compact = value.replace(/\s+/gu, ' ').trim();
+    return compact.length > 120 ? compact.slice(0, 117) + '...' : compact;
+}
+/** The human-facing subject of one query call, mirroring the tool card's own title choices. */
+function queryActivitySubject(args: CodegraphToolArgs): string | undefined {
+    const subject = args.symbol ?? args.query ?? args.task
+        ?? (args.from === undefined ? undefined : `${args.from} → ${args.to ?? '?'}`)
+        ?? args.pattern ?? args.key ?? args.path;
+    if (subject === undefined || subject === '') return undefined;
+    return clipActivitySubject(subject);
+}
+/** The owning session id for telemetry: invocation context first, then the agent's public session. */
+function executionSessionIdOf(exec: ToolExecution): string | undefined {
+    const direct = sessionIdOf(exec);
+    if (direct !== undefined) return direct;
+    const id = exec.agent?.session?.id;
+    return typeof id === 'string' && id.trim() !== '' ? id : undefined;
 }
 /**
  * Build or refresh the on-disk index for one project. The dedicated tool this backs carries its own,

@@ -150,7 +150,9 @@ async function boot(projectRoot: string, toolConfigLines: readonly string[] = []
     "- name: '@jktantan/dsh-plugin-codegraph-service'",
     "- name: '@jktantan/dsh-plugin-codegraph-sqlite'",
     "- name: '@jktantan/dsh-plugin-codegraph-tool'",
-    ...toolConfigLines.length > 0 ? ['  config:', ...toolConfigLines] : [],
+    '  config:',
+    '    activityPersistence: false',
+    ...toolConfigLines,
     '',
   ].join('\n'))
 
@@ -324,6 +326,8 @@ async function bootWithIndexer(projectRoot: string): Promise<Context> {
     // files is not what this composition is being asked about, so automatic indexing is disabled.
     '    autoIndexOnSession: false',
     "- name: '@jktantan/dsh-plugin-codegraph-tool'",
+    '  config:',
+    '    activityPersistence: false',
     '',
   ].join('\n'))
 

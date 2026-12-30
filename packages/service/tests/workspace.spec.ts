@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeRootPath, rootId, workspaceGraphId, normalizeRoots, resolveRootSelector, resolveWorkspaceStoreDir, rootLabels, scopeForRoots, workspaceGraphPaths } from '../src/workspace.ts'
+import { normalizeRootPath, rootId, workspaceGraphId, normalizeRoots, resolveActivitySessionsDir, resolveActivityStoreDir, resolveRootSelector, resolveWorkspaceStoreDir, rootLabels, scopeForRoots, workspaceGraphPaths } from '../src/workspace.ts'
 import { graphPaths } from '../src/layout.ts'
 import { mkdtempSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -31,6 +31,14 @@ describe('workspace identity', () => {
     expect(resolveWorkspaceStoreDir({ DSH_HOME: '   ' }, { platform: 'linux', homeDir: '/home/chosen' })).toBe('/home/chosen/.dsh/codegraph/workspaces')
     expect(resolveWorkspaceStoreDir({}, { platform: 'win32' })).toBe(win32.join(homedir(), '.dsh', 'codegraph', 'workspaces'))
     expect(resolveWorkspaceStoreDir({ DSH_HOME: '/data/dsh' })).toBe(join('/data/dsh', 'codegraph', 'workspaces'))
+  })
+  it('resolves the activity and sessions dirs beside the graph workspaces dir', () => {
+    expect(resolveActivityStoreDir({ DSH_HOME: '/data/dsh' }, { platform: 'linux' })).toBe('/data/dsh/codegraph/activity')
+    expect(resolveActivitySessionsDir({ DSH_HOME: '/data/dsh' }, { platform: 'linux' })).toBe('/data/dsh/sessions')
+    expect(resolveActivityStoreDir({}, { platform: 'linux', homeDir: '/home/chosen' })).toBe('/home/chosen/.dsh/codegraph/activity')
+    expect(resolveActivitySessionsDir({ DSH_HOME: '   ' }, { platform: 'linux', homeDir: '/home/chosen' })).toBe('/home/chosen/.dsh/sessions')
+    expect(resolveActivityStoreDir({ DSH_HOME: '/data/dsh' })).toBe(join('/data/dsh', 'codegraph', 'activity'))
+    expect(resolveActivitySessionsDir({}, { platform: 'win32' })).toBe(win32.join(homedir(), '.dsh', 'sessions'))
   })
   it('rejects an empty root set when building a scope', () => {
     expect(() => scopeForRoots([], '/store', 'linux')).toThrow('a code-graph scope requires at least one root')

@@ -74,6 +74,11 @@ export interface IndexStatusFile {
   readonly engine?: IndexEngineUsage
   /** Root coverage of a unified graph; absent from old v4 sidecars read by the legacy adapter. */
   readonly scope?: IndexStatusWorkspaceScope
+  /**
+   * Per-language file counts from the last build, sorted by count then name. Optional because
+   * status files written before this field existed stay valid summaries rather than becoming stale.
+   */
+  readonly languages?: readonly { readonly language: string; readonly fileCount: number }[]
 }
 
 /** Root coverage persisted beside a unified graph, structurally the public scope info. */

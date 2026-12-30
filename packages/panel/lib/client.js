@@ -128,6 +128,45 @@ window.__ModuleLoader__.load({
         "panel.reindexFailed": "索引重建失败",
         "panel.bodyTooLarge": "请求体过大",
         "panel.bodyInvalidJson": "请求体不是合法 JSON",
+        "tab.context": "图谱上下文",
+        "dashboard.title": "代码图谱上下文",
+        "dashboard.caption": "当前会话的图谱与工具调用状态",
+        "dashboard.noSession": "当前会话不可用",
+        "dashboard.loading": "正在读取状态…",
+        "dashboard.graph": "图谱状态",
+        "dashboard.activity": "会话调用状态",
+        "dashboard.workspace": "工作区",
+        "dashboard.noWorkspace": "没有可用的会话工作区",
+        "dashboard.graphId": "图谱 ID",
+        "dashboard.roots": "根目录",
+        "dashboard.partial": "部分覆盖：存在未索引或不可用的根",
+        "dashboard.watch": "文件监听",
+        "dashboard.watchOn": "监听中",
+        "dashboard.watchOff": "未监听",
+        "dashboard.watchDegraded": "监听已停止（{code}）",
+        "dashboard.watchAt": "状态时间",
+        "dashboard.stateReady": "已建立",
+        "dashboard.stateNotBuilt": "未建立",
+        "dashboard.stateLoading": "读取中",
+        "dashboard.stateError": "异常",
+        "dashboard.lastCall": "最近调用",
+        "dashboard.totalCalls": "调用总数",
+        "dashboard.queryCalls": "codegraph 查询",
+        "dashboard.indexCalls": "codegraph_index 建图",
+        "dashboard.failedCalls": "失败调用",
+        "dashboard.inFlightCalls": "进行中",
+        "dashboard.noCalls": "本会话尚未调用 codegraph 或 codegraph_index",
+        "dashboard.callsTitle": "最近调用记录",
+        "dashboard.callSuccess": "成功",
+        "dashboard.callFailed": "失败",
+        "dashboard.callRunning": "进行中",
+        "dashboard.background": "后台任务",
+        "dashboard.duration": "{ms} ms",
+        "dashboard.activityUnavailable": "宿主版本未提供调用统计",
+        "dashboard.activityNote": "只统计真正执行过的工具调用，不包含面板读取与刷新。",
+        "dashboard.refreshStatus": "刷新状态",
+        "dashboard.updated": "状态已刷新",
+        "dashboard.errorTitle": "状态读取失败",
       },
       en: {
         "pill.notBuilt": "Codegraph: not built",
@@ -194,6 +233,45 @@ window.__ModuleLoader__.load({
         "panel.reindexFailed": "Rebuild failed",
         "panel.bodyTooLarge": "Request body is too large",
         "panel.bodyInvalidJson": "Request body is not valid JSON",
+        "tab.context": "Codegraph context",
+        "dashboard.title": "Codegraph context",
+        "dashboard.caption": "Graph and tool-call status for the current session",
+        "dashboard.noSession": "Current session is unavailable",
+        "dashboard.loading": "Reading status…",
+        "dashboard.graph": "Graph status",
+        "dashboard.activity": "Session tool calls",
+        "dashboard.workspace": "Workspace",
+        "dashboard.noWorkspace": "No session workspace",
+        "dashboard.graphId": "Graph ID",
+        "dashboard.roots": "Roots",
+        "dashboard.partial": "Partial coverage: some roots are unindexed or unavailable",
+        "dashboard.watch": "File watcher",
+        "dashboard.watchOn": "Watching",
+        "dashboard.watchOff": "Not watching",
+        "dashboard.watchDegraded": "Watcher stopped ({code})",
+        "dashboard.watchAt": "State time",
+        "dashboard.stateReady": "Ready",
+        "dashboard.stateNotBuilt": "Not built",
+        "dashboard.stateLoading": "Loading",
+        "dashboard.stateError": "Error",
+        "dashboard.lastCall": "Last call",
+        "dashboard.totalCalls": "Total calls",
+        "dashboard.queryCalls": "codegraph queries",
+        "dashboard.indexCalls": "codegraph_index builds",
+        "dashboard.failedCalls": "Failed calls",
+        "dashboard.inFlightCalls": "In flight",
+        "dashboard.noCalls": "No codegraph or codegraph_index calls in this session yet",
+        "dashboard.callsTitle": "Recent calls",
+        "dashboard.callSuccess": "OK",
+        "dashboard.callFailed": "Failed",
+        "dashboard.callRunning": "Running",
+        "dashboard.background": "background",
+        "dashboard.duration": "{ms} ms",
+        "dashboard.activityUnavailable": "Call statistics are not available from this host",
+        "dashboard.activityNote": "Counts only tool calls that actually executed; panel reads and refreshes are excluded.",
+        "dashboard.refreshStatus": "Refresh status",
+        "dashboard.updated": "Status refreshed",
+        "dashboard.errorTitle": "Status unavailable",
       },
     };
 
@@ -316,6 +394,66 @@ window.__ModuleLoader__.load({
         whiteSpace: "nowrap",
         opacity: 0.7,
       },
+      dashboard: {
+        display: "flex",
+        flexDirection: "column",
+        gap: 14,
+        height: "100%",
+        minHeight: 0,
+        boxSizing: "border-box",
+        padding: "16px 20px",
+        overflow: "auto",
+        color: C.secondary,
+        fontSize: 13,
+        lineHeight: "20px",
+      },
+      dashboardHeader: {
+        display: "flex",
+        alignItems: "flex-start",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+      },
+      dashboardHeading: { display: "flex", flexDirection: "column", gap: 2, minWidth: 0 },
+      dashboardTitle: { color: C.primary, fontSize: 16, fontWeight: 600, lineHeight: "24px" },
+      dashboardCaption: { color: C.tertiary, fontSize: 12 },
+      dashboardActions: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
+      cards: {
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+        gap: 12,
+        alignItems: "start",
+      },
+      card: {
+        border: "1px solid " + C.border,
+        borderRadius: "var(--dsw-radius-lg, 12px)",
+        padding: "12px 14px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        minWidth: 0,
+      },
+      cardTitle: { color: C.primary, fontSize: 13, fontWeight: 600, lineHeight: "20px" },
+      stateRow: { display: "flex", alignItems: "center", gap: 6, color: C.secondary, fontWeight: 600 },
+      callList: { display: "flex", flexDirection: "column", gap: 6 },
+      callRow: {
+        display: "flex",
+        flexDirection: "column",
+        gap: 2,
+        paddingTop: 6,
+        borderTop: "1px solid " + C.border,
+        minWidth: 0,
+      },
+      callMain: {
+        color: C.primary,
+        fontFamily: MONO,
+        fontSize: 12,
+        lineHeight: "18px",
+        overflowWrap: "anywhere",
+        wordBreak: "break-word",
+      },
+      callMeta: { color: C.tertiary, fontSize: 11, display: "flex", flexWrap: "wrap", gap: 8 },
+      callError: { color: C.danger, fontSize: 11, overflowWrap: "anywhere", whiteSpace: "pre-wrap" },
     };
 
     function isFiniteNumber(value) {
@@ -569,7 +707,7 @@ window.__ModuleLoader__.load({
       var useFirst = first !== null && first.retryWithRoot !== true;
       var answer = useFirst ? first : await requestState(API + "/state?root=" + encodeURIComponent(root));
       if (answer.networkError) {
-        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), reason: null, failure: null, scope: null, indexed: false };
+        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
       }
       var response = answer.response;
       var body = answer.body;
@@ -577,9 +715,9 @@ window.__ModuleLoader__.load({
       var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
       if (parseFailed) {
         if (response.ok === true) {
-          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false };
+          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
         }
-        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null, scope: null, indexed: false };
+        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
       }
       if (response.ok === true) {
         if (bodyObject && bodyObject.ok === true
@@ -590,9 +728,12 @@ window.__ModuleLoader__.load({
             indexed: false,
             status: null,
             scope: bodyObject.scope,
+            root: typeof bodyObject.root === "string" ? bodyObject.root : root,
             staleFileCount: null,
             staleFileCountTruncated: false,
             failure: parseFailure(bodyObject.failure),
+            activity: parseActivity(bodyObject.activity),
+            watch: parseWatch(bodyObject.watch),
           };
         }
         if (bodyObject && bodyObject.ok === true
@@ -602,9 +743,12 @@ window.__ModuleLoader__.load({
             indexed: true,
             status: bodyObject.status,
             scope: bodyObject.scope && typeof bodyObject.scope === "object" && bodyObject.scope.kind === "graph" ? bodyObject.scope : null,
+            root: typeof bodyObject.root === "string" ? bodyObject.root : root,
             staleFileCount: isFiniteNumber(bodyObject.staleFileCount) ? bodyObject.staleFileCount : null,
             staleFileCountTruncated: bodyObject.staleFileCountTruncated === true,
             failure: parseFailure(bodyObject.failure),
+            activity: parseActivity(bodyObject.activity),
+            watch: parseWatch(bodyObject.watch),
           };
         }
         if (bodyObject && bodyObject.ok === false) {
@@ -617,9 +761,12 @@ window.__ModuleLoader__.load({
             failure: parseFailure(bodyObject.failure),
             scope: null,
             indexed: false,
+            root: typeof bodyObject.root === "string" ? bodyObject.root : null,
+            activity: parseActivity(bodyObject.activity),
+            watch: parseWatch(bodyObject.watch),
           };
         }
-        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false };
+        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
       }
       var rawMessage = bodyObject && typeof bodyObject.message === "string" && bodyObject.message !== ""
         ? bodyObject.message
@@ -633,6 +780,9 @@ window.__ModuleLoader__.load({
         failure: parseFailure(bodyObject && bodyObject.failure),
         scope: null,
         indexed: false,
+        root: typeof bodyObject === "object" && bodyObject !== null && typeof bodyObject.root === "string" ? bodyObject.root : null,
+        activity: null,
+        watch: null,
       };
     }
 
@@ -661,6 +811,54 @@ window.__ModuleLoader__.load({
       var sessionRejected = response.ok !== true && (response.status === 400 || response.status === 404)
         && bodyObject !== null && (bodyObject.messageKey === "panel.sessionUnavailable" || bodyObject.messageKey === "panel.invalidRoot");
       return { response: response, body: body, parseFailed: parseFailed, retryWithRoot: sessionRejected };
+    }
+
+    /** 校验并裁剪服务端返回的会话调用统计；旧宿主没有该字段时返回 null。 */
+    function parseActivity(value) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      if (!isFiniteNumber(value.totalCalls)) return null;
+      var calls = [];
+      if (Array.isArray(value.calls)) {
+        for (var index = 0; index < value.calls.length && calls.length < 30; index += 1) {
+          var call = value.calls[index];
+          if (!call || typeof call !== "object" || Array.isArray(call)) continue;
+          if (call.tool !== "codegraph" && call.tool !== "codegraph_index") continue;
+          if (!isFiniteNumber(call.startedAt)) continue;
+          calls.push({
+            id: isFiniteNumber(call.id) ? call.id : index,
+            tool: call.tool,
+            operation: typeof call.operation === "string" ? call.operation : "",
+            subject: typeof call.subject === "string" ? call.subject : null,
+            startedAt: call.startedAt,
+            durationMs: isFiniteNumber(call.durationMs) ? call.durationMs : null,
+            ok: call.ok === true ? true : call.ok === false ? false : null,
+            background: call.background === true,
+            status: typeof call.status === "string" ? call.status : null,
+            error: typeof call.error === "string" ? call.error : null,
+          });
+        }
+      }
+      return {
+        totalCalls: value.totalCalls,
+        queryCalls: isFiniteNumber(value.queryCalls) ? value.queryCalls : 0,
+        indexCalls: isFiniteNumber(value.indexCalls) ? value.indexCalls : 0,
+        failedCalls: isFiniteNumber(value.failedCalls) ? value.failedCalls : 0,
+        inFlightCalls: isFiniteNumber(value.inFlightCalls) ? value.inFlightCalls : 0,
+        lastCallAt: isFiniteNumber(value.lastCallAt) ? value.lastCallAt : null,
+        lastTool: value.lastTool === "codegraph" || value.lastTool === "codegraph_index" ? value.lastTool : null,
+        lastOperation: typeof value.lastOperation === "string" ? value.lastOperation : null,
+        calls: calls,
+      };
+    }
+
+    /** 校验文件监听状态；没有记录时返回 null，由界面显示「未监听」。 */
+    function parseWatch(value) {
+      if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.watching !== "boolean") return null;
+      return {
+        watching: value.watching,
+        code: typeof value.code === "string" ? value.code : null,
+        at: isFiniteNumber(value.at) ? value.at : null,
+      };
     }
 
     function metaRow(key, label, value) {
@@ -1104,6 +1302,365 @@ window.__ModuleLoader__.load({
       return [anchor, portalNode];
     }
 
+    /** 会话级「图谱上下文」看板：图谱指标、真实工具调用记录与刷新/重建。 */
+    function CodegraphDashboard(props) {
+      var sessionId = props && props.sessionId;
+      var t = props && typeof props.t === "function" ? props.t : translateEnglish;
+      var sessionKey = typeof sessionId === "string" ? sessionId : "";
+
+      function makeView(phase, message) {
+        return {
+          root: null,
+          sessionId: sessionKey,
+          phase: phase,
+          indexed: false,
+          scope: null,
+          status: null,
+          staleFileCount: null,
+          staleFileCountTruncated: false,
+          failure: null,
+          activity: null,
+          watch: null,
+          reason: null,
+          message: message || null,
+        };
+      }
+
+      var [view, setView] = useState(function () { return makeView("loading", null); });
+      var [busy, setBusy] = useState(false);
+      var [notice, setNotice] = useState(null);
+      var [actionError, setActionError] = useState(null);
+      var seqRef = useRef(0);
+      var busyRef = useRef(false);
+
+      async function loadState(quiet) {
+        if (sessionKey === "") {
+          seqRef.current += 1;
+          setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
+          return false;
+        }
+        var seq = ++seqRef.current;
+        if (!quiet) setView(makeView("loading", null));
+        var result = await fetchState("", sessionKey);
+        if (seq !== seqRef.current) return false;
+        if (result.ok) {
+          setView({
+            root: result.root || null,
+            sessionId: sessionKey,
+            phase: result.indexed === false ? "notBuilt" : "ready",
+            indexed: result.indexed !== false,
+            scope: result.scope || null,
+            status: result.status || null,
+            staleFileCount: result.staleFileCount,
+            staleFileCountTruncated: result.staleFileCountTruncated === true,
+            failure: result.failure || null,
+            activity: result.activity || null,
+            watch: result.watch || null,
+            reason: null,
+            message: null,
+          });
+          return true;
+        }
+        setView({
+          root: result.root || null,
+          sessionId: sessionKey,
+          phase: "error",
+          indexed: false,
+          scope: null,
+          status: null,
+          staleFileCount: null,
+          staleFileCountTruncated: false,
+          failure: result.failure || null,
+          activity: result.activity || null,
+          watch: result.watch || null,
+          reason: result.reason || null,
+          message: result.message || null,
+        });
+        return false;
+      }
+
+      useEffect(function () {
+        setNotice(null);
+        setActionError(null);
+        if (sessionKey === "") {
+          seqRef.current += 1;
+          setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
+          return;
+        }
+        loadState(false);
+      }, [sessionKey]);
+
+      async function handleRefresh() {
+        if (sessionKey === "") return;
+        setNotice(null);
+        setActionError(null);
+        var ok = await loadState(true);
+        if (ok) setNotice(makeMessage("dashboard.updated", null, null));
+      }
+
+      async function handleReindex() {
+        if (sessionKey === "" || busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        setNotice(null);
+        setActionError(null);
+        var nextNotice = null;
+        var nextError = null;
+        try {
+          var response;
+          try {
+            response = await fetch(API + "/reindex", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ sessionId: sessionKey }),
+            });
+          } catch (error) {
+            nextError = makeMessage("error.requestFailed", { detail: errorMessage(error) }, null);
+          }
+          if (response) {
+            var body = null;
+            try {
+              body = await response.json();
+            } catch (error) {
+              body = null;
+            }
+            if (response.ok === true && body && body.ok === true) {
+              nextNotice = rebuildSuccessDescriptor(body) || makeMessage("notice.updated", null, null);
+            } else {
+              nextError = rebuildErrorDescriptor(body)
+                || (response.ok === true
+                  ? makeMessage("error.noRebuildResult", null, null)
+                  : makeMessage("error.httpStatus", { status: String(response.status) }, null));
+            }
+          }
+        } catch (error) {
+          if (nextError === null) nextError = makeMessage("error.requestFailed", { detail: errorMessage(error) }, null);
+        }
+        if (nextNotice !== null) setNotice(nextNotice);
+        if (nextError !== null) setActionError(nextError);
+        try {
+          await loadState(true);
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      }
+
+      function dashboardMessage(key, descriptor, style) {
+        if (!descriptor) return null;
+        var mainText = descriptor.key ? t(descriptor.key, descriptor.params) : descriptor.text;
+        var diagnosticText = descriptor.diagnostic
+          ? t("error.diagnostic", { detail: descriptor.diagnostic })
+          : null;
+        return h("div", { key: key, style: S.block },
+          h("div", { style: style }, mainText),
+          diagnosticText === null ? null : h("div", { style: S.muted }, diagnosticText));
+      }
+
+      var phase = sessionKey === "" ? "error" : view.phase;
+      var status = view.status;
+      var staleFileCount = view.staleFileCount;
+      var staleFileCountTruncated = view.staleFileCountTruncated === true;
+      var failure = visibleFailure(view);
+      var notBuilt = phase === "notBuilt" || (phase === "error"
+        && (view.reason === "missing" || view.reason === "legacy")) && failure === null;
+
+      var tone = "muted";
+      var stateLabel = t("dashboard.stateLoading");
+      if (phase === "loading") {
+        tone = "muted";
+        stateLabel = t("dashboard.stateLoading");
+      } else if (sessionKey === "") {
+        tone = "muted";
+        stateLabel = t("dashboard.noSession");
+      } else if (notBuilt) {
+        tone = "muted";
+        stateLabel = t("dashboard.stateNotBuilt");
+      } else if (phase === "ready" && status && failure === null) {
+        tone = "ok";
+        stateLabel = t("dashboard.stateReady");
+      } else {
+        tone = "danger";
+        stateLabel = t("dashboard.stateError");
+      }
+
+      var failureBlock = failure
+        ? h("div", { key: "dashboard-failure", style: S.block },
+            h("div", { style: S.failureTitle }, t("dialog.failureTitle")),
+            h("div", { style: S.error }, t("error.diagnostic", { detail: failure.message })),
+            h("div", { style: S.muted }, t(FAILURE_SOURCE[failure.source] || failure.source) + " · " + formatTime(failure.failedAt)))
+        : null;
+
+      var stats = [];
+      if (status) {
+        stats.push(metaRow("d-indexed-at", t("stats.indexedAt"), formatTime(status.indexedAt)));
+        stats.push(metaRow("d-files", t("stats.files"), numberText(status.filesIndexed)));
+        stats.push(metaRow("d-nodes", t("stats.symbols"), numberText(status.nodeCount)));
+        stats.push(metaRow("d-edges", t("stats.edges"), numberText(status.edgeCount)));
+        stats.push(metaRow("d-unresolved", t("stats.unresolved"), numberText(status.unresolvedCount)));
+        stats.push(metaRow("d-gaps", t("stats.internalGaps"), numberText(status.unresolvedLikelyInternalCount)));
+        stats.push(metaRow("d-minified", t("stats.minified"), numberText(status.filesMinified)));
+        var staleValue = isFiniteNumber(staleFileCount)
+          ? (staleFileCountTruncated ? "≥" : "") + String(staleFileCount)
+          : "—";
+        stats.push(metaRow("d-stale", t("stats.stale"), staleValue));
+        var engine = engineDetails(status, t);
+        if (engine) {
+          stats.push(metaRow("d-engine", t("stats.engine"), engine.requested + " → " + engine.actual));
+          stats.push(metaRow("d-native", t("stats.rustExtraction"), engine.native));
+          stats.push(metaRow("d-fallback", t("stats.jsFallback"), engine.fallback));
+          if (engine.reasons !== "") stats.push(metaRow("d-reasons", t("stats.fallbackReasons"), engine.reasons));
+        }
+        var languages = languageDetails(status);
+        if (languages !== null) stats.push(metaRow("d-languages", t("stats.languages"), languages));
+      }
+      if (view.scope && typeof view.scope.graphId === "string" && view.scope.graphId !== "") {
+        stats.push(metaRow("d-graph-id", t("dashboard.graphId"), view.scope.graphId));
+      }
+      if (view.watch) {
+        var watchText = view.watch.watching === true
+          ? t("dashboard.watchOn")
+          : typeof view.watch.code === "string" && view.watch.code !== ""
+            ? t("dashboard.watchDegraded", { code: view.watch.code })
+            : t("dashboard.watchOff");
+        stats.push(metaRow("d-watch", t("dashboard.watch"), watchText));
+        if (isFiniteNumber(view.watch.at)) {
+          stats.push(metaRow("d-watch-at", t("dashboard.watchAt"), formatTime(view.watch.at)));
+        }
+      }
+
+      var scopeRootsBlock = null;
+      if (view.scope && Array.isArray(view.scope.roots) && view.scope.roots.length > 0) {
+        var rootLines = view.scope.roots.map(function (entry, index) {
+          var coverage = typeof entry.coverage === "string" ? entry.coverage : "unindexed";
+          var files = coverage === "indexed" && isFiniteNumber(entry.filesIndexed) ? " · " + entry.filesIndexed : "";
+          var unavailable = typeof entry.unavailableReason === "string" && entry.unavailableReason !== "" ? " (" + entry.unavailableReason + ")" : "";
+          return h("div", { key: entry.rootId || String(index), style: S.pathCode },
+            "[" + entry.label + "] " + entry.path + " · " + t("coverage." + coverage) + files + unavailable);
+        });
+        scopeRootsBlock = h("div", { key: "scope-roots", style: Object.assign({}, S.pathRow, { marginBottom: 0 }) },
+          h("span", { style: S.pathLabel }, t("dashboard.roots")),
+          rootLines,
+          view.scope.partial === true ? h("div", { style: S.muted }, t("dashboard.partial")) : null);
+      } else {
+        scopeRootsBlock = h("div", { key: "scope-root", style: Object.assign({}, S.pathRow, { marginBottom: 0 }) },
+          h("span", { style: S.pathLabel }, t("dashboard.workspace")),
+          h("code", { style: S.pathCode }, typeof view.root === "string" && view.root !== "" ? view.root : t("dashboard.noWorkspace")));
+      }
+
+      var activityNodes = [];
+      var activity = view.activity;
+      if (!activity) {
+        activityNodes.push(h("div", { key: "activity-unavailable", style: S.muted }, t("dashboard.activityUnavailable")));
+      } else {
+        activityNodes.push(metaRow("a-total", t("dashboard.totalCalls"), numberText(activity.totalCalls)));
+        activityNodes.push(metaRow("a-query", t("dashboard.queryCalls"), numberText(activity.queryCalls)));
+        activityNodes.push(metaRow("a-index", t("dashboard.indexCalls"), numberText(activity.indexCalls)));
+        activityNodes.push(metaRow("a-failed", t("dashboard.failedCalls"), numberText(activity.failedCalls)));
+        activityNodes.push(metaRow("a-inflight", t("dashboard.inFlightCalls"), numberText(activity.inFlightCalls)));
+        var lastCallText = activity.lastCallAt === null ? "—" : formatTime(activity.lastCallAt);
+        if (activity.lastTool) {
+          lastCallText += " · " + activity.lastTool + (activity.lastOperation ? " " + activity.lastOperation : "");
+        }
+        activityNodes.push(metaRow("a-last", t("dashboard.lastCall"), lastCallText));
+        if (activity.totalCalls === 0) {
+          activityNodes.push(h("div", { key: "a-empty", style: S.muted }, t("dashboard.noCalls")));
+        } else if (activity.calls.length > 0) {
+          activityNodes.push(h("div", { key: "a-title", style: S.muted }, t("dashboard.callsTitle")));
+          var callNodes = activity.calls.map(function (call, index) {
+            var stateText = call.ok === true
+              ? t("dashboard.callSuccess")
+              : call.ok === false ? t("dashboard.callFailed") : t("dashboard.callRunning");
+            var dotColor = call.ok === true ? C.ok : call.ok === false ? C.danger : C.warn;
+            var subject = call.subject ? " · " + call.subject : "";
+            var metaParts = [
+              stateText,
+              formatTime(call.startedAt),
+              isFiniteNumber(call.durationMs) ? t("dashboard.duration", { ms: String(call.durationMs) }) : "",
+              call.background === true ? t("dashboard.background") : "",
+            ].filter(function (part) { return part !== ""; }).join(" · ");
+            return h("div", { key: "a-call-" + String(call.id) + "-" + String(index), style: S.callRow },
+              h("div", { style: S.callMain },
+                h("span", { style: Object.assign({}, S.dot, { background: dotColor, marginRight: 6 }) }),
+                call.tool + " " + call.operation + subject),
+              h("div", { style: S.callMeta }, metaParts),
+              call.error ? h("div", { style: S.callError }, call.error) : null);
+          });
+          activityNodes.push(h("div", { key: "a-calls", style: S.callList }, callNodes));
+        }
+        activityNodes.push(h("div", { key: "a-note", style: S.muted }, t("dashboard.activityNote")));
+      }
+
+      var refreshButton = h(
+        "button",
+        {
+          key: "dashboard-refresh",
+          type: "button",
+          style: busy ? S.btnOff : S.btn,
+          disabled: busy,
+          onClick: handleRefresh,
+        },
+        t("dashboard.refreshStatus"),
+      );
+      var rebuildButton = sessionKey === ""
+        ? null
+        : h(
+            "button",
+            {
+              key: "dashboard-rebuild",
+              type: "button",
+              style: busy || phase === "loading" ? S.btnOff : S.btn,
+              disabled: busy || phase === "loading",
+              onClick: handleReindex,
+            },
+            busy ? t("action.building") : view.indexed ? t("action.refresh") : t("action.build"),
+          );
+
+      return h(
+        "div",
+        { style: S.dashboard, "data-codegraph-view": "dashboard" },
+        h(
+          "div",
+          { style: S.dashboardHeader },
+          h(
+            "div",
+            { style: S.dashboardHeading },
+            h("strong", { style: S.dashboardTitle }, t("dashboard.title")),
+            h("span", { style: S.dashboardCaption }, t("dashboard.caption")),
+          ),
+          h("div", { style: S.dashboardActions }, refreshButton, rebuildButton),
+        ),
+        sessionKey === "" ? h("div", { style: S.muted }, t("dashboard.noSession")) : null,
+        notice ? dashboardMessage("dashboard-notice", notice, S.notice) : null,
+        actionError ? dashboardMessage("dashboard-action-error", actionError, S.error) : null,
+        phase === "loading" ? h("div", { style: S.muted }, t("dashboard.loading")) : null,
+        sessionKey === ""
+          ? null
+          : h(
+              "div",
+              { style: S.cards },
+              h(
+                "div",
+                { key: "graph", style: S.card },
+                h("div", { style: S.cardTitle }, t("dashboard.graph")),
+                h("div", { style: S.stateRow },
+                  h("span", { style: Object.assign({}, S.dot, { background: STATE_COLOR[tone] }) }),
+                  stateLabel),
+                phase === "error" && view.message ? dashboardMessage("dashboard-state", view.message, S.message) : null,
+                failureBlock,
+                stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
+                scopeRootsBlock,
+              ),
+              h(
+                "div",
+                { key: "activity", style: S.card },
+                h("div", { style: S.cardTitle }, t("dashboard.activity")),
+                h("div", { style: S.stats }, activityNodes),
+              ),
+            ),
+      );
+    }
+
     /**
      * 注册会话底部统计行的图谱状态项。
      *
@@ -1130,6 +1687,15 @@ window.__ModuleLoader__.load({
           console.warn("[codegraph] 注册 panel 本地化字典失败：", err);
         }
       }
+      var labelT = translateEnglish;
+      if (localeReady && locale && typeof locale.bind === "function") {
+        try {
+          var bound = locale.bind(LOCALE_NAMESPACE);
+          if (typeof bound === "function") labelT = bound;
+        } catch (err) {
+          console.warn("[codegraph] 绑定 panel 本地化字典失败：", err);
+        }
+      }
       try {
         ctx.slots.inject("conversation.composer.dock", () => {
           try {
@@ -1150,6 +1716,25 @@ window.__ModuleLoader__.load({
         });
       } catch (err) {
         console.warn("[codegraph] 注入 conversation.composer.dock 失败：", err);
+      }
+      try {
+        ctx.slots.inject("conversation.view", () => {
+          try {
+            var viewParams = {
+              name: "conversation.view",
+              id: "codegraph",
+              order: 31,
+              label: function () { return labelT("tab.context"); },
+            };
+            if (localeReady) viewParams.locale = LOCALE_NAMESPACE;
+            return ctx.slots.register(viewParams, CodegraphDashboard);
+          } catch (err) {
+            console.warn("[codegraph] 注册 conversation.view 失败：", err);
+            return null;
+          }
+        });
+      } catch (err) {
+        console.warn("[codegraph] 注入 conversation.view 失败：", err);
       }
     }
 

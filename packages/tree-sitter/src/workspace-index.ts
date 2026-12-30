@@ -307,6 +307,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     unresolvedLikelyInternalCount,
     engine,
     scope: { kind: 'graph', graphId: input.graphId, legacy: false, roots: coverage, partial },
+    languages,
   }
   await writeJsonAtomically(paths.status, status)
   if (input.config.reuseParsedCache) {

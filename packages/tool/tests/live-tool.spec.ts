@@ -56,6 +56,8 @@ describe.skipIf(!present)('tool-codegraph against a live external index', () => 
       "- name: '@jktantan/dsh-plugin-codegraph-service'",
       "- name: '@jktantan/dsh-plugin-codegraph-sqlite'",
       "- name: '@jktantan/dsh-plugin-codegraph-tool'",
+      '  config:',
+      '    activityPersistence: false',
       '',
     ].join('\n'))
 
@@ -104,6 +106,7 @@ describe.skipIf(!present)('tool-codegraph against a live external index', () => 
       inbox: {} as Agent['inbox'],
       status: 'idle',
       ctx: scope.ctx,
+      wake: () => {},
       followup: () => {},
       steer: () => {},
       inject: () => {},

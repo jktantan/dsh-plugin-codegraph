@@ -5,6 +5,8 @@ import { extname } from 'node:path'
 import { workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphIndexReport, CodegraphScope, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
 import { writeWorkspaceFailure } from './workspace-index.ts'
+import { cleanStaleWorkspaceData, hasStaleWorkspaceData, probeStaleWorkspaceData } from './stale-data.ts'
+import type { StaleWorkspaceData } from './stale-data.ts'
 import { createWatcher } from './watcher.ts'
 import type { WatchConfig, WatchFileSystem, Watcher } from './watcher.ts'
 import { isExcluded } from './walk.ts'
@@ -33,6 +35,10 @@ export interface WorkspaceRuntimePorts {
   readonly log?: (message: string) => void
   readonly now?: () => number
   readonly countCandidates?: (scope: CodegraphScope, signal: AbortSignal) => Promise<number | undefined>
+  /** Optional stale-data probe override; defaults to the node:fs/sqlite detector. */
+  readonly probeStaleData?: (scope: CodegraphScope) => StaleWorkspaceData
+  /** Optional cleanup override; defaults to removing the probe's generated old files. */
+  readonly cleanStaleData?: (scope: CodegraphScope, report: StaleWorkspaceData) => Promise<void>
 }
 
 interface GraphRefs {
@@ -175,12 +181,19 @@ export class WorkspaceRuntimeManager {
     if (this.stopped || !this.options.autoIndexOnSession) return
     if (this.inFlight.has(scope.graphId)) return
     const now = this.now()
-    const previous = this.lastAutoRun.get(scope.graphId)
-    if (previous !== undefined && now - previous < this.options.autoRefreshAfterMs) return
-    const indexedAt = this.readIndexedAt(scope)
-    if (indexedAt !== undefined && now - indexedAt < this.options.autoRefreshAfterMs) {
-      this.ensureWatcher(scope)
-      return
+    // Fresh-looking status.json is not enough: a legacy .codegraph directory or a damaged/old
+    // unified database must force cleanup and a rebuild, otherwise every query keeps failing to load.
+    // Stale data also bypasses the recent-auto-run throttle so two old-graph detections a few
+    // minutes apart are not left unrepaired until the freshness window expires.
+    const staleData = (this.ports.probeStaleData ?? probeStaleWorkspaceData)(scope)
+    if (!hasStaleWorkspaceData(staleData)) {
+      const previous = this.lastAutoRun.get(scope.graphId)
+      if (previous !== undefined && now - previous < this.options.autoRefreshAfterMs) return
+      const indexedAt = this.readIndexedAt(scope)
+      if (indexedAt !== undefined && now - indexedAt < this.options.autoRefreshAfterMs) {
+        this.ensureWatcher(scope)
+        return
+      }
     }
     this.lastAutoRun.set(scope.graphId, now)
     const entry = this.startBuild(scope, 'auto', { timeoutMs: this.options.autoIndexTimeoutMs })
@@ -246,6 +259,16 @@ export class WorkspaceRuntimeManager {
             this.log(`codegraph-tree-sitter: ${message}`)
             await writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
             throw new AutoIndexSkipError(message)
+          }
+        }
+        const staleData = (this.ports.probeStaleData ?? probeStaleWorkspaceData)(scope)
+        if (hasStaleWorkspaceData(staleData)) {
+          await (this.ports.cleanStaleData ?? cleanStaleWorkspaceData)(scope, staleData)
+          if (staleData.legacyDirectories.length > 0) {
+            this.log(`codegraph-tree-sitter: removed ${String(staleData.legacyDirectories.length)} legacy graph director${staleData.legacyDirectories.length === 1 ? 'y' : 'ies'} for ${scope.graphId}`)
+          }
+          if (staleData.invalidUnifiedGraph || staleData.orphanSidecar) {
+            this.log(`codegraph-tree-sitter: removed stale unified graph data for ${scope.graphId}; rebuilding`)
           }
         }
         const report = await this.ports.build(scope, controller.signal)
