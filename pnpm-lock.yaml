@@ -192,19 +192,19 @@ importers:
         version: 2.0.5
     optionalDependencies:
       '@jktantan/dsh-plugin-codegraph-indexer-darwin-arm64':
-        specifier: 0.9.0
+        specifier: 0.10.0
         version: link:../../crates/indexer-rust/npm/darwin-arm64
       '@jktantan/dsh-plugin-codegraph-indexer-darwin-x64':
-        specifier: 0.9.0
+        specifier: 0.10.0
         version: link:../../crates/indexer-rust/npm/darwin-x64
       '@jktantan/dsh-plugin-codegraph-indexer-linux-arm64-gnu':
-        specifier: 0.9.0
+        specifier: 0.10.0
         version: link:../../crates/indexer-rust/npm/linux-arm64-gnu
       '@jktantan/dsh-plugin-codegraph-indexer-linux-x64-gnu':
-        specifier: 0.9.0
+        specifier: 0.10.0
         version: link:../../crates/indexer-rust/npm/linux-x64-gnu
       '@jktantan/dsh-plugin-codegraph-indexer-win32-x64-msvc':
-        specifier: 0.9.0
+        specifier: 0.10.0
         version: link:../../crates/indexer-rust/npm/win32-x64-msvc
 
 packages:

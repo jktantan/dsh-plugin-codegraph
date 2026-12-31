@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-panel",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Browser half for @jktantan/dsh-plugin-codegraph: a session-composer status pill with details and refresh/build actions, plus the Codegraph context (图谱上下文) session dashboard tab showing graph status, root coverage, watcher state and the current session's real tool-call activity. Browser only — every number comes from the host's /dsh-plugin-codegraph/api/* routes.",
   "keywords": [
     "dsh",

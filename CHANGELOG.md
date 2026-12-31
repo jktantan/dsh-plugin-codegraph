@@ -4,9 +4,9 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.0] - 2027-01-01
 
-Changes since `v0.9.0`. No later version or tag has been assigned yet; the P0 remediation and batch B are in commits `a1d68ca` and `0e6548f`, batch C is in `410b51b`, and the batch D changes are in the working tree and not yet committed. These entries were not part of the dated 0.9.0 section and are recorded here instead of rewriting released history. R28 remains a decision record only (see `benchmarks/r28-decision.md`): no worker-thread build, path-level incremental rebuild, or Rust language expansion is implemented here.
+Changes since `v0.9.0`: P0 remediation and batches B, C and D (commits `a1d68ca`, `0e6548f`, `410b51b`, `7c0498f`). R28 remains a decision record only (see `benchmarks/r28-decision.md`): no worker-thread build, path-level incremental rebuild, or Rust language expansion is implemented here.
 
 ### Added
 
