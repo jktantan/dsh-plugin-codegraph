@@ -1,0 +1,2333 @@
+{
+  "schemaVersion": 1,
+  "tool": "structgraph-r18-bench",
+  "generatedAt": "2026-12-31T07:18:28.481Z",
+  "environment": {
+    "platform": "win32",
+    "arch": "x64",
+    "osRelease": "10.0.19045",
+    "node": "v24.23.0",
+    "nodeMajor": 24,
+    "cpuModel": "Intel(R) Core(TM) i5-8600 CPU @ 3.10GHz",
+    "cpuCount": 6,
+    "totalMemoryBytes": 34192068608,
+    "timestamp": "2026-12-31T07:18:28.481Z"
+  },
+  "invocation": {
+    "files": 1000,
+    "indexIterations": 21,
+    "warmupRunsPerIndexScenario": 3,
+    "gcBetweenTimedIterations": true,
+    "queryIterations": 21,
+    "threshold": 0.2,
+    "profile": true
+  },
+  "fixture": {
+    "id": "structgraph-r18-multilingual-v1",
+    "digest": "9fac8d4bb4be83eaac8410ac04c2b736fbcadbfb142a6d681a01000eddc07a75",
+    "plan": {
+      "requestedFiles": 1000,
+      "codeFiles": {
+        "java": 248,
+        "typescript": 552,
+        "javascript": 200,
+        "tsx": 0
+      },
+      "testFiles": 50,
+      "resourceFiles": 2,
+      "javaUnits": 62,
+      "webUnits": 500,
+      "jsUnits": 199,
+      "totalCodeFiles": 1000,
+      "symbols": {
+        "hub": "formatLabel",
+        "canonicalHub": "canonicalKey",
+        "toolHub": "formatTool",
+        "javaUnit": 61,
+        "service": "Service61",
+        "controller": "Controller61",
+        "chainFunction": "loadUnit24",
+        "chainCallee": "normalizeUnit24",
+        "outlineUnit": 12,
+        "outlineFile": "src/units/Unit12.ts",
+        "chainFromFile": "src/units/Unit24.ts"
+      }
+    }
+  },
+  "scenarios": {
+    "coldNative": {
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          487.295,
+          466.336,
+          553.068,
+          813.94,
+          495.031,
+          531.411,
+          500.35,
+          625.784,
+          483.742,
+          474.082,
+          1049.142,
+          476.498,
+          765.58,
+          467.325,
+          481.705,
+          484.292,
+          882.081,
+          537.132,
+          456.481,
+          501.646,
+          783.489
+        ],
+        "p50Ms": 500.35,
+        "p95Ms": 882.081,
+        "minMs": 456.481,
+        "maxMs": 1049.142,
+        "meanMs": 586.496,
+        "warmupRuns": 3
+      },
+      "memory": {
+        "peakHeapUsedBytes": 73818112,
+        "peakHeapTotalBytes": 175308800,
+        "peakRssBytes": 242339840,
+        "samples": 513
+      },
+      "databaseBytes": 8179712,
+      "databaseBytesSamples": [
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712
+      ],
+      "cacheBytes": 2226673,
+      "engine": {
+        "requested": "rust",
+        "actual": "rust",
+        "nativeFiles": 1000,
+        "declined": 0,
+        "fallback": {
+          "disabled": 0,
+          "unavailable": 0,
+          "callFailed": 0,
+          "invalidResponse": 0,
+          "declined": 0,
+          "unsupportedLanguage": 0
+        },
+        "fallbackTotal": 0
+      },
+      "metrics": {
+        "filesIndexed": 1000,
+        "filesReused": 0,
+        "filesSkipped": 0,
+        "filesMinified": 0,
+        "nodeCount": 4814,
+        "edgeCount": 9013,
+        "unresolvedCount": 752,
+        "unresolvedLikelyInternalCount": 1,
+        "languages": [
+          {
+            "language": "typescript",
+            "fileCount": 552
+          },
+          {
+            "language": "java",
+            "fileCount": 248
+          },
+          {
+            "language": "javascript",
+            "fileCount": 200
+          }
+        ],
+        "partial": false,
+        "engine": {
+          "requested": "rust",
+          "actual": "rust",
+          "nativeFiles": 1000,
+          "declined": 0,
+          "fallback": {
+            "disabled": 0,
+            "unavailable": 0,
+            "callFailed": 0,
+            "invalidResponse": 0,
+            "declined": 0,
+            "unsupportedLanguage": 0
+          },
+          "fallbackTotal": 0
+        }
+      }
+    },
+    "warmNative": {
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          761.206,
+          553.037,
+          389.194,
+          508.609,
+          374.368,
+          358.064,
+          666.167,
+          409.761,
+          406.309,
+          742.352,
+          449.18,
+          413.305,
+          341.382,
+          345.571,
+          362.27,
+          317.02,
+          318.028,
+          890.794,
+          389.085,
+          376.478,
+          553.69
+        ],
+        "p50Ms": 406.309,
+        "p95Ms": 761.206,
+        "minMs": 317.02,
+        "maxMs": 890.794,
+        "meanMs": 472.66,
+        "warmupRuns": 3
+      },
+      "memory": {
+        "peakHeapUsedBytes": 95802368,
+        "peakHeapTotalBytes": 205398016,
+        "peakRssBytes": 267464704,
+        "samples": 310
+      },
+      "databaseBytes": 8179712,
+      "databaseBytesSamples": [
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712
+      ],
+      "cacheBytes": 2226673,
+      "engine": {
+        "requested": "rust",
+        "actual": "none",
+        "nativeFiles": 0,
+        "declined": 0,
+        "fallback": {
+          "disabled": 0,
+          "unavailable": 0,
+          "callFailed": 0,
+          "invalidResponse": 0,
+          "declined": 0,
+          "unsupportedLanguage": 0
+        },
+        "fallbackTotal": 0
+      },
+      "metrics": {
+        "filesIndexed": 1000,
+        "filesReused": 1000,
+        "filesSkipped": 0,
+        "filesMinified": 0,
+        "nodeCount": 4814,
+        "edgeCount": 9013,
+        "unresolvedCount": 752,
+        "unresolvedLikelyInternalCount": 1,
+        "languages": [
+          {
+            "language": "typescript",
+            "fileCount": 552
+          },
+          {
+            "language": "java",
+            "fileCount": 248
+          },
+          {
+            "language": "javascript",
+            "fileCount": 200
+          }
+        ],
+        "partial": false,
+        "engine": {
+          "requested": "rust",
+          "actual": "none",
+          "nativeFiles": 0,
+          "declined": 0,
+          "fallback": {
+            "disabled": 0,
+            "unavailable": 0,
+            "callFailed": 0,
+            "invalidResponse": 0,
+            "declined": 0,
+            "unsupportedLanguage": 0
+          },
+          "fallbackTotal": 0
+        }
+      }
+    },
+    "coldJs": {
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          817.256,
+          772.169,
+          762.192,
+          755.959,
+          780.645,
+          776.876,
+          782.19,
+          869.475,
+          783.915,
+          773.914,
+          780.038,
+          765.211,
+          889.344,
+          776.34,
+          771.265,
+          776.254,
+          770.782,
+          761.525,
+          759.151,
+          840.827,
+          772.997
+        ],
+        "p50Ms": 776.254,
+        "p95Ms": 869.475,
+        "minMs": 755.959,
+        "maxMs": 889.344,
+        "meanMs": 787.539,
+        "warmupRuns": 3
+      },
+      "memory": {
+        "peakHeapUsedBytes": 81863760,
+        "peakHeapTotalBytes": 168091648,
+        "peakRssBytes": 277803008,
+        "samples": 410
+      },
+      "databaseBytes": 8179712,
+      "databaseBytesSamples": [
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712,
+        8179712
+      ],
+      "cacheBytes": 2226673,
+      "engine": {
+        "requested": "js",
+        "actual": "js",
+        "nativeFiles": 0,
+        "declined": 0,
+        "fallback": {
+          "disabled": 1000,
+          "unavailable": 0,
+          "callFailed": 0,
+          "invalidResponse": 0,
+          "declined": 0,
+          "unsupportedLanguage": 0
+        },
+        "fallbackTotal": 1000
+      },
+      "metrics": {
+        "filesIndexed": 1000,
+        "filesReused": 0,
+        "filesSkipped": 0,
+        "filesMinified": 0,
+        "nodeCount": 4814,
+        "edgeCount": 9013,
+        "unresolvedCount": 752,
+        "unresolvedLikelyInternalCount": 1,
+        "languages": [
+          {
+            "language": "typescript",
+            "fileCount": 552
+          },
+          {
+            "language": "java",
+            "fileCount": 248
+          },
+          {
+            "language": "javascript",
+            "fileCount": 200
+          }
+        ],
+        "partial": false,
+        "engine": {
+          "requested": "js",
+          "actual": "js",
+          "nativeFiles": 0,
+          "declined": 0,
+          "fallback": {
+            "disabled": 1000,
+            "unavailable": 0,
+            "callFailed": 0,
+            "invalidResponse": 0,
+            "declined": 0,
+            "unsupportedLanguage": 0
+          },
+          "fallbackTotal": 1000
+        }
+      }
+    }
+  },
+  "queries": [
+    {
+      "name": "status.freshness",
+      "operation": "status",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          21.26,
+          20.691,
+          19.456,
+          19.257,
+          19.387,
+          21.794,
+          18.526,
+          19.734,
+          19.2,
+          20.129,
+          19.465,
+          20.245,
+          20.048,
+          18.81,
+          19.618,
+          20.382,
+          19.316,
+          19.5,
+          19.618,
+          19.7,
+          20.647
+        ],
+        "p50Ms": 19.618,
+        "p95Ms": 21.26,
+        "minMs": 18.526,
+        "maxMs": 21.794,
+        "meanMs": 19.847
+      },
+      "result": {
+        "kind": "status",
+        "fields": [
+          "edgeCount",
+          "fileCount",
+          "fileIssueCount",
+          "fileIssueCounts",
+          "formatVersion",
+          "indexed",
+          "indexedAt",
+          "kind",
+          "languages",
+          "nodeCount",
+          "projectRoot",
+          "scope",
+          "staleFileCount",
+          "staleFileCountTruncated"
+        ],
+        "counts": {
+          "edgeCount": 9013,
+          "fileCount": 1000,
+          "fileIssueCount": 0,
+          "formatVersion": 5,
+          "indexed": true,
+          "indexedAt": 1798701480091,
+          "languages": 3,
+          "nodeCount": 4814,
+          "staleFileCount": 0,
+          "staleFileCountTruncated": false
+        },
+        "jsonBytes": 1119,
+        "validated": "status fileCount must equal 1000"
+      },
+      "scan": {
+        "statements": 5,
+        "uniqueStatements": 5,
+        "fullScanSteps": 2,
+        "tablesScanned": [
+          "files",
+          "graph_roots"
+        ],
+        "estimatedScanRows": 1003,
+        "fullScanPlans": [
+          "SCAN files USING INDEX sqlite_autoindex_files_1",
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "search.selective",
+      "operation": "search",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          2.951,
+          3.221,
+          3.155,
+          3.068,
+          2.912,
+          2.911,
+          3.173,
+          2.865,
+          2.936,
+          2.934,
+          2.866,
+          3.078,
+          3.063,
+          3.399,
+          2.905,
+          3.187,
+          2.905,
+          3.234,
+          2.959,
+          2.995,
+          3.37
+        ],
+        "p50Ms": 2.995,
+        "p95Ms": 3.37,
+        "minMs": 2.865,
+        "maxMs": 3.399,
+        "meanMs": 3.052
+      },
+      "result": {
+        "kind": "search",
+        "fields": [
+          "kind",
+          "nodes",
+          "scope",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "nodes": 1,
+          "total": 1,
+          "truncated": false
+        },
+        "jsonBytes": 1265,
+        "validated": "selective search must find formatLabel"
+      },
+      "scan": {
+        "statements": 6,
+        "uniqueStatements": 5,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "search.broad",
+      "operation": "search",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          20.168,
+          19.594,
+          19.689,
+          18.827,
+          19.902,
+          19.258,
+          19.203,
+          19.746,
+          20.002,
+          19.009,
+          20.399,
+          18.675,
+          18.86,
+          19.033,
+          19.845,
+          19.51,
+          19.085,
+          19.176,
+          19.136,
+          19.873,
+          18.838
+        ],
+        "p50Ms": 19.258,
+        "p95Ms": 20.168,
+        "minMs": 18.675,
+        "maxMs": 20.399,
+        "meanMs": 19.42
+      },
+      "result": {
+        "kind": "search",
+        "fields": [
+          "kind",
+          "nodes",
+          "scope",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "nodes": 500,
+          "total": 2697,
+          "truncated": true
+        },
+        "jsonBytes": 260072,
+        "validated": "broad search total must exceed webUnits 500"
+      },
+      "scan": {
+        "statements": 7,
+        "uniqueStatements": 6,
+        "fullScanSteps": 3,
+        "tablesScanned": [
+          "graph_roots",
+          "nodes"
+        ],
+        "estimatedScanRows": 9631,
+        "fullScanPlans": [
+          "SCAN graph_roots",
+          "SCAN nodes"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "node.hub",
+      "operation": "node",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          8.386,
+          8.063,
+          7.831,
+          8.054,
+          8.99,
+          8.594,
+          8.023,
+          8.211,
+          8.677,
+          8.255,
+          7.687,
+          8.029,
+          7.578,
+          8.232,
+          8.881,
+          7.881,
+          8.528,
+          7.958,
+          8.552,
+          8.071,
+          7.972
+        ],
+        "p50Ms": 8.071,
+        "p95Ms": 8.881,
+        "minMs": 7.578,
+        "maxMs": 8.99,
+        "meanMs": 8.212
+      },
+      "result": {
+        "kind": "node",
+        "fields": [
+          "alternatives",
+          "ambiguous",
+          "candidates",
+          "incoming",
+          "kind",
+          "node",
+          "outgoing",
+          "scope"
+        ],
+        "counts": {
+          "alternatives": 0,
+          "ambiguous": false,
+          "candidates": 0,
+          "incoming": 100,
+          "outgoing": 0
+        },
+        "jsonBytes": 79803,
+        "validated": "node must resolve formatLabel with incoming relations"
+      },
+      "scan": {
+        "statements": 7,
+        "uniqueStatements": 7,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "callers.hub",
+      "operation": "callers",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          7.915,
+          7.677,
+          8.197,
+          7.365,
+          7.604,
+          7.687,
+          7.585,
+          8.024,
+          7.266,
+          8.102,
+          8.255,
+          7.837,
+          8.048,
+          7.695,
+          7.225,
+          7.54,
+          7.347,
+          7.586,
+          7.142,
+          7.845,
+          7.879
+        ],
+        "p50Ms": 7.687,
+        "p95Ms": 8.197,
+        "minMs": 7.142,
+        "maxMs": 8.255,
+        "meanMs": 7.706
+      },
+      "result": {
+        "kind": "callers",
+        "fields": [
+          "ambiguous",
+          "candidates",
+          "kind",
+          "relations",
+          "scope",
+          "subject",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "candidates": 0,
+          "relations": 100,
+          "total": 553,
+          "truncated": true
+        },
+        "jsonBytes": 79922,
+        "validated": "callers must return resolved callers of formatLabel"
+      },
+      "scan": {
+        "statements": 6,
+        "uniqueStatements": 6,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "callees.chain",
+      "operation": "callees",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          3.164,
+          2.65,
+          2.85,
+          2.896,
+          2.801,
+          2.791,
+          2.939,
+          3.029,
+          2.65,
+          3.109,
+          2.706,
+          2.626,
+          2.748,
+          3.211,
+          2.628,
+          2.673,
+          2.644,
+          2.634,
+          3.04,
+          2.756,
+          2.769
+        ],
+        "p50Ms": 2.769,
+        "p95Ms": 3.164,
+        "minMs": 2.626,
+        "maxMs": 3.211,
+        "meanMs": 2.824
+      },
+      "result": {
+        "kind": "callees",
+        "fields": [
+          "ambiguous",
+          "candidates",
+          "kind",
+          "relations",
+          "scope",
+          "subject",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "candidates": 0,
+          "relations": 2,
+          "total": 2,
+          "truncated": false
+        },
+        "jsonBytes": 2881,
+        "validated": "callees must resolve callees of loadUnit24"
+      },
+      "scan": {
+        "statements": 5,
+        "uniqueStatements": 5,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "impact.hub",
+      "operation": "impact",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          21.3,
+          21.218,
+          20.211,
+          20.108,
+          20.446,
+          20.975,
+          20.233,
+          20.899,
+          20.861,
+          20.357,
+          19.819,
+          20.249,
+          19.663,
+          20.671,
+          20.597,
+          20.379,
+          20.079,
+          20.275,
+          20.008,
+          20.443,
+          19.966
+        ],
+        "p50Ms": 20.357,
+        "p95Ms": 21.218,
+        "minMs": 19.663,
+        "maxMs": 21.3,
+        "meanMs": 20.417
+      },
+      "result": {
+        "kind": "impact",
+        "fields": [
+          "ambiguous",
+          "candidates",
+          "entries",
+          "kind",
+          "productionCount",
+          "risk",
+          "scope",
+          "subject",
+          "testCount",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "candidates": 0,
+          "entries": 100,
+          "productionCount": 1002,
+          "testCount": 50,
+          "total": 1052,
+          "truncated": true
+        },
+        "jsonBytes": 226403,
+        "validated": "impact must reach callers of formatLabel"
+      },
+      "scan": {
+        "statements": 73,
+        "uniqueStatements": 15,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "tests.hub",
+      "operation": "tests",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          20.184,
+          20.516,
+          18.846,
+          19.33,
+          18.834,
+          19.651,
+          19.416,
+          19.568,
+          19.07,
+          20.428,
+          19.253,
+          20.372,
+          19.263,
+          19.538,
+          19.057,
+          18.981,
+          20.627,
+          18.923,
+          19.078,
+          21.113,
+          19.235
+        ],
+        "p50Ms": 19.33,
+        "p95Ms": 20.627,
+        "minMs": 18.834,
+        "maxMs": 21.113,
+        "meanMs": 19.585
+      },
+      "result": {
+        "kind": "tests",
+        "fields": [
+          "ambiguous",
+          "candidates",
+          "kind",
+          "risk",
+          "scope",
+          "subject",
+          "tests",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "candidates": 0,
+          "tests": 50,
+          "total": 50,
+          "truncated": false
+        },
+        "jsonBytes": 117423,
+        "validated": "tests must reach indexed tests of formatLabel"
+      },
+      "scan": {
+        "statements": 73,
+        "uniqueStatements": 15,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "explain.hub",
+      "operation": "explain",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          30.933,
+          30.812,
+          28.938,
+          28.212,
+          27.578,
+          27.596,
+          28.376,
+          29.151,
+          29.721,
+          27.547,
+          27.959,
+          27.098,
+          28.118,
+          28.029,
+          28,
+          27.925,
+          27.703,
+          27.836,
+          27.649,
+          27.957,
+          28.151
+        ],
+        "p50Ms": 28,
+        "p95Ms": 30.812,
+        "minMs": 27.098,
+        "maxMs": 30.933,
+        "meanMs": 28.347
+      },
+      "result": {
+        "kind": "explain",
+        "fields": [
+          "ambiguous",
+          "callees",
+          "calleesTotal",
+          "callers",
+          "callersTotal",
+          "candidates",
+          "kind",
+          "risk",
+          "scope",
+          "subject",
+          "testCallees",
+          "testCalleesTotal",
+          "testCallers",
+          "testCallersTotal",
+          "testMetadata",
+          "tests",
+          "testsTotal",
+          "testsTruncated"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "callees": 0,
+          "calleesTotal": 0,
+          "callers": 20,
+          "callersTotal": 503,
+          "candidates": 0,
+          "testCallees": 0,
+          "testCalleesTotal": 0,
+          "testCallers": 20,
+          "testCallersTotal": 50,
+          "testMetadata": true,
+          "tests": 20,
+          "testsTotal": 50,
+          "testsTruncated": true
+        },
+        "jsonBytes": 79931,
+        "validated": "explain must include callers and indexed tests of formatLabel"
+      },
+      "scan": {
+        "statements": 75,
+        "uniqueStatements": 17,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "trace.unit",
+      "operation": "trace",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          3.057,
+          3.671,
+          3.021,
+          3.161,
+          3.552,
+          3.043,
+          2.968,
+          3.009,
+          2.999,
+          3.014,
+          2.967,
+          3.808,
+          3.31,
+          3.021,
+          3.164,
+          3.069,
+          3.387,
+          3.266,
+          3.308,
+          2.992,
+          3.059
+        ],
+        "p50Ms": 3.059,
+        "p95Ms": 3.671,
+        "minMs": 2.967,
+        "maxMs": 3.808,
+        "meanMs": 3.183
+      },
+      "result": {
+        "kind": "trace",
+        "fields": [
+          "ambiguous",
+          "from",
+          "fromCandidates",
+          "kind",
+          "paths",
+          "scope",
+          "to",
+          "toCandidates"
+        ],
+        "counts": {
+          "ambiguous": false,
+          "fromCandidates": 0,
+          "paths": 2,
+          "toCandidates": 0
+        },
+        "jsonBytes": 5992,
+        "validated": "trace must find a path from loadUnit24 to formatLabel"
+      },
+      "scan": {
+        "statements": 8,
+        "uniqueStatements": 7,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "outline.file",
+      "operation": "outline",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          2.894,
+          2.312,
+          2.364,
+          2.055,
+          2.041,
+          2.657,
+          2.061,
+          2.017,
+          2.009,
+          2.851,
+          2.385,
+          2.213,
+          2.19,
+          2.044,
+          2.518,
+          2.046,
+          2.291,
+          2.193,
+          2.087,
+          2.557,
+          2.087
+        ],
+        "p50Ms": 2.193,
+        "p95Ms": 2.851,
+        "minMs": 2.009,
+        "maxMs": 2.894,
+        "meanMs": 2.28
+      },
+      "result": {
+        "kind": "outline",
+        "fields": [
+          "file",
+          "kind",
+          "nodes",
+          "rootId",
+          "rootLabel",
+          "scope",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "nodes": 3,
+          "total": 3,
+          "truncated": false
+        },
+        "jsonBytes": 2422,
+        "validated": "outline must return declarations of src/units/Unit12.ts"
+      },
+      "scan": {
+        "statements": 5,
+        "uniqueStatements": 5,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "files.pattern",
+      "operation": "files",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          3.994,
+          3.583,
+          3.964,
+          3.507,
+          3.286,
+          3.301,
+          3.266,
+          3.313,
+          3.459,
+          3.787,
+          3.255,
+          3.213,
+          3.82,
+          3.237,
+          3.319,
+          3.243,
+          3.233,
+          3.26,
+          3.238,
+          3.353,
+          3.558
+        ],
+        "p50Ms": 3.313,
+        "p95Ms": 3.964,
+        "minMs": 3.213,
+        "maxMs": 3.994,
+        "meanMs": 3.438
+      },
+      "result": {
+        "kind": "files",
+        "fields": [
+          "files",
+          "issueTotal",
+          "issues",
+          "issuesTruncated",
+          "kind",
+          "scope",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "files": 500,
+          "issueTotal": 0,
+          "issues": 0,
+          "issuesTruncated": false,
+          "total": 500,
+          "truncated": false
+        },
+        "jsonBytes": 102029,
+        "validated": "files.pattern must list only unit files"
+      },
+      "scan": {
+        "statements": 8,
+        "uniqueStatements": 7,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "unresolved.page",
+      "operation": "unresolved",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          2.668,
+          2.753,
+          2.794,
+          2.569,
+          2.658,
+          2.758,
+          3.216,
+          2.595,
+          2.784,
+          2.604,
+          2.523,
+          2.539,
+          2.678,
+          2.565,
+          2.493,
+          2.517,
+          2.461,
+          3.121,
+          2.517,
+          2.949,
+          2.952
+        ],
+        "p50Ms": 2.658,
+        "p95Ms": 3.121,
+        "minMs": 2.461,
+        "maxMs": 3.216,
+        "meanMs": 2.701
+      },
+      "result": {
+        "kind": "unresolved",
+        "fields": [
+          "kind",
+          "likelyInternalTotal",
+          "scope",
+          "sites",
+          "total",
+          "truncated"
+        ],
+        "counts": {
+          "likelyInternalTotal": 1,
+          "sites": 200,
+          "total": 752,
+          "truncated": true
+        },
+        "jsonBytes": 58532,
+        "validated": "unresolved must report the fixture unresolved call sites"
+      },
+      "scan": {
+        "statements": 7,
+        "uniqueStatements": 6,
+        "fullScanSteps": 1,
+        "tablesScanned": [
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "overview.graph",
+      "operation": "overview",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          71.939,
+          70.198,
+          70.382,
+          72.539,
+          74.013,
+          71.107,
+          71.262,
+          73.941,
+          71.555,
+          70.02,
+          71.564,
+          71.77,
+          71.886,
+          72.856,
+          71.419,
+          70.829,
+          74.081,
+          73.481,
+          72.907,
+          71.505,
+          72.163
+        ],
+        "p50Ms": 71.77,
+        "p95Ms": 74.013,
+        "minMs": 70.02,
+        "maxMs": 74.081,
+        "meanMs": 71.972
+      },
+      "result": {
+        "kind": "overview",
+        "fields": [
+          "exported",
+          "files",
+          "graphEdges",
+          "graphFiles",
+          "graphNodes",
+          "hubTotal",
+          "hubs",
+          "hubsTruncated",
+          "kind",
+          "limit",
+          "moduleTotal",
+          "modules",
+          "modulesTruncated",
+          "scope",
+          "symbolScope",
+          "symbols",
+          "testMetadata",
+          "tests",
+          "unresolvedLikelyInternal",
+          "unresolvedTotal",
+          "workspaceScope"
+        ],
+        "counts": {
+          "exported": 2944,
+          "files": 1000,
+          "graphEdges": 9013,
+          "graphFiles": 1000,
+          "graphNodes": 4814,
+          "hubTotal": 3814,
+          "hubs": 20,
+          "hubsTruncated": true,
+          "limit": 20,
+          "moduleTotal": 5,
+          "modules": 5,
+          "modulesTruncated": false,
+          "symbols": 3814,
+          "testMetadata": true,
+          "unresolvedLikelyInternal": 1,
+          "unresolvedTotal": 752
+        },
+        "jsonBytes": 8404,
+        "validated": "overview must cover 1000 files, modules and hubs"
+      },
+      "scan": {
+        "statements": 22,
+        "uniqueStatements": 19,
+        "fullScanSteps": 4,
+        "tablesScanned": [
+          "edges",
+          "files",
+          "graph_roots",
+          "nodes"
+        ],
+        "estimatedScanRows": 14830,
+        "fullScanPlans": [
+          "SCAN edges USING COVERING INDEX idx_edges_target_kind",
+          "SCAN files USING COVERING INDEX sqlite_autoindex_files_1",
+          "SCAN graph_roots",
+          "SCAN nodes USING COVERING INDEX idx_nodes_name_nocase"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "config.keys",
+      "operation": "config",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          30.601,
+          31.134,
+          29.731,
+          29.669,
+          29.277,
+          29.974,
+          29.962,
+          30.575,
+          28.94,
+          30.632,
+          29.116,
+          30.657,
+          30.072,
+          29.01,
+          30.678,
+          29.412,
+          30.2,
+          29.372,
+          29.098,
+          29.65,
+          29.311
+        ],
+        "p50Ms": 29.731,
+        "p95Ms": 30.678,
+        "minMs": 28.94,
+        "maxMs": 31.134,
+        "meanMs": 29.861
+      },
+      "result": {
+        "kind": "config",
+        "fields": [
+          "available",
+          "coverage",
+          "gaps",
+          "gapsTruncated",
+          "keys",
+          "kind",
+          "scope",
+          "sources",
+          "sourcesTruncated",
+          "totalGaps",
+          "totalKeys",
+          "totalSources",
+          "totalUnmatchedReferences",
+          "truncated",
+          "unmatchedReferences",
+          "unmatchedReferencesTruncated"
+        ],
+        "counts": {
+          "available": true,
+          "gaps": 0,
+          "gapsTruncated": false,
+          "keys": 100,
+          "sources": 1,
+          "sourcesTruncated": false,
+          "totalGaps": 0,
+          "totalKeys": 188,
+          "totalSources": 1,
+          "totalUnmatchedReferences": 62,
+          "truncated": true,
+          "unmatchedReferences": 62,
+          "unmatchedReferencesTruncated": false
+        },
+        "jsonBytes": 203260,
+        "validated": "config must expose Spring keys, sources and bindings"
+      },
+      "scan": {
+        "statements": 201,
+        "uniqueStatements": 13,
+        "fullScanSteps": 5,
+        "tablesScanned": [
+          "config_definitions",
+          "config_gaps",
+          "config_references",
+          "config_sources",
+          "graph_roots"
+        ],
+        "estimatedScanRows": 378,
+        "fullScanPlans": [
+          "SCAN config_definitions",
+          "SCAN config_gaps",
+          "SCAN config_references",
+          "SCAN config_sources",
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    },
+    {
+      "name": "mapping.tables",
+      "operation": "mapping",
+      "timing": {
+        "samples": 21,
+        "samplesMs": [
+          82.813,
+          82.532,
+          81.513,
+          85.979,
+          80.041,
+          82.284,
+          83.658,
+          82.228,
+          81.935,
+          80.332,
+          82.027,
+          82.045,
+          81.369,
+          81.199,
+          80.185,
+          81.877,
+          80.232,
+          81.358,
+          80.481,
+          80.742,
+          83.019
+        ],
+        "p50Ms": 81.877,
+        "p95Ms": 83.658,
+        "minMs": 80.041,
+        "maxMs": 85.979,
+        "meanMs": 81.802
+      },
+      "result": {
+        "kind": "mapping",
+        "fields": [
+          "gaps",
+          "issues",
+          "kind",
+          "scope",
+          "tables",
+          "totalTables",
+          "truncated"
+        ],
+        "counts": {
+          "gaps": 0,
+          "issues": 186,
+          "tables": 62,
+          "totalTables": 62,
+          "truncated": false
+        },
+        "jsonBytes": 198730,
+        "validated": "mapping must expose JPA tables for the Java units"
+      },
+      "scan": {
+        "statements": 564,
+        "uniqueStatements": 9,
+        "fullScanSteps": 2,
+        "tablesScanned": [
+          "data_gaps",
+          "graph_roots"
+        ],
+        "estimatedScanRows": 3,
+        "fullScanPlans": [
+          "SCAN data_gaps",
+          "SCAN graph_roots"
+        ],
+        "planErrors": []
+      }
+    }
+  ],
+  "queryMemory": {
+    "peakHeapUsedBytes": 67122312,
+    "peakHeapTotalBytes": 168325120,
+    "peakRssBytes": 278159360,
+    "samples": 44
+  },
+  "scanMethod": "EXPLAIN QUERY PLAN plus SQLite table row counts: estimatedScanRows sums table rows for every plan step whose detail starts with SCAN <real table>; SEARCH index lookups, virtual FTS tables and subqueries contribute zero. This is a repeatable plan-derived proxy, not sqlite3_stmt_status.",
+  "memory": {
+    "peakHeapUsedBytes": 118008144,
+    "peakHeapTotalBytes": 205398016,
+    "peakRssBytes": 283082752,
+    "samples": 1602,
+    "resourceUsageMaxRssBytes": 284336128
+  },
+  "profile": {
+    "native": {
+      "engine": "rust",
+      "elapsedMs": 451.725,
+      "metrics": {
+        "filesIndexed": 1000,
+        "filesReused": 0,
+        "filesSkipped": 0,
+        "filesMinified": 0,
+        "nodeCount": 4814,
+        "edgeCount": 9013,
+        "unresolvedCount": 752,
+        "unresolvedLikelyInternalCount": 1,
+        "languages": [
+          {
+            "language": "typescript",
+            "fileCount": 552
+          },
+          {
+            "language": "java",
+            "fileCount": 248
+          },
+          {
+            "language": "javascript",
+            "fileCount": 200
+          }
+        ],
+        "partial": false,
+        "engine": {
+          "requested": "rust",
+          "actual": "rust",
+          "nativeFiles": 1000,
+          "declined": 0,
+          "fallback": {
+            "disabled": 0,
+            "unavailable": 0,
+            "callFailed": 0,
+            "invalidResponse": 0,
+            "declined": 0,
+            "unsupportedLanguage": 0
+          },
+          "fallbackTotal": 0
+        }
+      },
+      "profile": {
+        "samples": 252,
+        "durationMs": 503.994,
+        "msPerSample": 2,
+        "note": "V8 CPU profiler self samples (not inclusive). Native addon work generally appears as native-bridge or native/v8-unattributed frames; use it as attribution evidence, not exact native instruction time.",
+        "categories": [
+          {
+            "name": "native-or-v8-unattributed",
+            "selfSamples": 79,
+            "selfMs": 157.998,
+            "selfPercent": 31.349
+          },
+          {
+            "name": "idle",
+            "selfSamples": 45,
+            "selfMs": 89.999,
+            "selfPercent": 17.857
+          },
+          {
+            "name": "mybatis-sql",
+            "selfSamples": 31,
+            "selfMs": 61.999,
+            "selfPercent": 12.302
+          },
+          {
+            "name": "v8-program",
+            "selfSamples": 26,
+            "selfMs": 51.999,
+            "selfPercent": 10.317
+          },
+          {
+            "name": "resolve",
+            "selfSamples": 18,
+            "selfMs": 36,
+            "selfPercent": 7.143
+          },
+          {
+            "name": "node-runtime",
+            "selfSamples": 14,
+            "selfMs": 28,
+            "selfPercent": 5.556
+          },
+          {
+            "name": "v8-gc",
+            "selfSamples": 8,
+            "selfMs": 16,
+            "selfPercent": 3.175
+          },
+          {
+            "name": "db-write (schema/graph-io)",
+            "selfSamples": 6,
+            "selfMs": 12,
+            "selfPercent": 2.381
+          },
+          {
+            "name": "walk-orchestration",
+            "selfSamples": 5,
+            "selfMs": 10,
+            "selfPercent": 1.984
+          },
+          {
+            "name": "native-bridge (rust-engine.js)",
+            "selfSamples": 5,
+            "selfMs": 10,
+            "selfPercent": 1.984
+          },
+          {
+            "name": "parse-cache",
+            "selfSamples": 5,
+            "selfMs": 10,
+            "selfPercent": 1.984
+          },
+          {
+            "name": "spring-config",
+            "selfSamples": 3,
+            "selfMs": 6,
+            "selfPercent": 1.19
+          },
+          {
+            "name": "dependencies",
+            "selfSamples": 3,
+            "selfMs": 6,
+            "selfPercent": 1.19
+          },
+          {
+            "name": "index-orchestration",
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "name": "js-extract",
+            "selfSamples": 1,
+            "selfMs": 2,
+            "selfPercent": 0.397
+          },
+          {
+            "name": "service",
+            "selfSamples": 1,
+            "selfMs": 2,
+            "selfPercent": 0.397
+          }
+        ],
+        "topFunctions": [
+          {
+            "functionName": "(idle)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 45,
+            "selfMs": 89.999,
+            "selfPercent": 17.857
+          },
+          {
+            "functionName": "exec",
+            "url": "",
+            "line": 0,
+            "selfSamples": 43,
+            "selfMs": 85.999,
+            "selfPercent": 17.063
+          },
+          {
+            "functionName": "(program)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 26,
+            "selfMs": 51.999,
+            "selfPercent": 10.317
+          },
+          {
+            "functionName": "run",
+            "url": "",
+            "line": 0,
+            "selfSamples": 23,
+            "selfMs": 45.999,
+            "selfPercent": 9.127
+          },
+          {
+            "functionName": "(anonymous)",
+            "url": "packages/tree-sitter/lib/mybatis.js",
+            "line": 160,
+            "selfSamples": 12,
+            "selfMs": 24,
+            "selfPercent": 4.762
+          },
+          {
+            "functionName": "tokenizeJava",
+            "url": "packages/tree-sitter/lib/mybatis-java.js",
+            "line": 39,
+            "selfSamples": 8,
+            "selfMs": 16,
+            "selfPercent": 3.175
+          },
+          {
+            "functionName": "(garbage collector)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 8,
+            "selfMs": 16,
+            "selfPercent": 3.175
+          },
+          {
+            "functionName": "resolveCore",
+            "url": "packages/tree-sitter/lib/resolve.js",
+            "line": 370,
+            "selfSamples": 5,
+            "selfMs": 10,
+            "selfPercent": 1.984
+          },
+          {
+            "functionName": "writeParseCacheAt",
+            "url": "packages/tree-sitter/lib/cache.js",
+            "line": 235,
+            "selfSamples": 5,
+            "selfMs": 10,
+            "selfPercent": 1.984
+          },
+          {
+            "functionName": "stat",
+            "url": "",
+            "line": 0,
+            "selfSamples": 4,
+            "selfMs": 8,
+            "selfPercent": 1.587
+          },
+          {
+            "functionName": "extractWithRust",
+            "url": "packages/tree-sitter/lib/rust-engine.js",
+            "line": 278,
+            "selfSamples": 4,
+            "selfMs": 8,
+            "selfPercent": 1.587
+          },
+          {
+            "functionName": "resolve",
+            "url": "node:path",
+            "line": 190,
+            "selfSamples": 4,
+            "selfMs": 8,
+            "selfPercent": 1.587
+          },
+          {
+            "functionName": "(anonymous)",
+            "url": "packages/tree-sitter/lib/mybatis.js",
+            "line": 333,
+            "selfSamples": 4,
+            "selfMs": 8,
+            "selfPercent": 1.587
+          },
+          {
+            "functionName": "resolveWorkspaceEdges",
+            "url": "packages/tree-sitter/lib/resolve.js",
+            "line": 770,
+            "selfSamples": 3,
+            "selfMs": 6,
+            "selfPercent": 1.19
+          },
+          {
+            "functionName": "insertAll",
+            "url": "packages/tree-sitter/lib/schema-v5.js",
+            "line": 284,
+            "selfSamples": 3,
+            "selfMs": 6,
+            "selfPercent": 1.19
+          },
+          {
+            "functionName": "fstat",
+            "url": "",
+            "line": 0,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "openFileHandle",
+            "url": "",
+            "line": 0,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "indexWorkspace",
+            "url": "packages/tree-sitter/lib/workspace-index.js",
+            "line": 85,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "physicalPathOf",
+            "url": "packages/tree-sitter/lib/workspace-files.js",
+            "line": 9,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "buildResolverImportIndex",
+            "url": "packages/tree-sitter/lib/resolve.js",
+            "line": 288,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "ecmascriptRelativeBase",
+            "url": "packages/tree-sitter/lib/resolve.js",
+            "line": 126,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "normalizeString",
+            "url": "node:path",
+            "line": 92,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "scanJavaFile",
+            "url": "packages/tree-sitter/lib/mybatis-java.js",
+            "line": 694,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          },
+          {
+            "functionName": "existingFieldNode",
+            "url": "packages/tree-sitter/lib/mybatis.js",
+            "line": 332,
+            "selfSamples": 2,
+            "selfMs": 4,
+            "selfPercent": 0.794
+          }
+        ]
+      }
+    },
+    "js": {
+      "engine": "js",
+      "elapsedMs": 788.108,
+      "metrics": {
+        "filesIndexed": 1000,
+        "filesReused": 0,
+        "filesSkipped": 0,
+        "filesMinified": 0,
+        "nodeCount": 4814,
+        "edgeCount": 9013,
+        "unresolvedCount": 752,
+        "unresolvedLikelyInternalCount": 1,
+        "languages": [
+          {
+            "language": "typescript",
+            "fileCount": 552
+          },
+          {
+            "language": "java",
+            "fileCount": 248
+          },
+          {
+            "language": "javascript",
+            "fileCount": 200
+          }
+        ],
+        "partial": false,
+        "engine": {
+          "requested": "js",
+          "actual": "js",
+          "nativeFiles": 0,
+          "declined": 0,
+          "fallback": {
+            "disabled": 1000,
+            "unavailable": 0,
+            "callFailed": 0,
+            "invalidResponse": 0,
+            "declined": 0,
+            "unsupportedLanguage": 0
+          },
+          "fallbackTotal": 1000
+        }
+      },
+      "profile": {
+        "samples": 458,
+        "durationMs": 850.494,
+        "msPerSample": 1.857,
+        "note": "V8 CPU profiler self samples (not inclusive). Native addon work generally appears as native-bridge or native/v8-unattributed frames; use it as attribution evidence, not exact native instruction time.",
+        "categories": [
+          {
+            "name": "wasm-guest (tree-sitter WAT)",
+            "selfSamples": 89,
+            "selfMs": 165.271,
+            "selfPercent": 19.432
+          },
+          {
+            "name": "native-or-v8-unattributed",
+            "selfSamples": 86,
+            "selfMs": 159.7,
+            "selfPercent": 18.777
+          },
+          {
+            "name": "wasm-host (web-tree-sitter)",
+            "selfSamples": 82,
+            "selfMs": 152.272,
+            "selfPercent": 17.904
+          },
+          {
+            "name": "idle",
+            "selfSamples": 45,
+            "selfMs": 83.564,
+            "selfPercent": 9.825
+          },
+          {
+            "name": "js-extract",
+            "selfSamples": 43,
+            "selfMs": 79.85,
+            "selfPercent": 9.389
+          },
+          {
+            "name": "mybatis-sql",
+            "selfSamples": 32,
+            "selfMs": 59.423,
+            "selfPercent": 6.987
+          },
+          {
+            "name": "v8-program",
+            "selfSamples": 15,
+            "selfMs": 27.855,
+            "selfPercent": 3.275
+          },
+          {
+            "name": "resolve",
+            "selfSamples": 14,
+            "selfMs": 25.998,
+            "selfPercent": 3.057
+          },
+          {
+            "name": "node-runtime",
+            "selfSamples": 13,
+            "selfMs": 24.141,
+            "selfPercent": 2.838
+          },
+          {
+            "name": "v8-gc",
+            "selfSamples": 11,
+            "selfMs": 20.427,
+            "selfPercent": 2.402
+          },
+          {
+            "name": "db-write (schema/graph-io)",
+            "selfSamples": 8,
+            "selfMs": 14.856,
+            "selfPercent": 1.747
+          },
+          {
+            "name": "parse-cache",
+            "selfSamples": 7,
+            "selfMs": 12.999,
+            "selfPercent": 1.528
+          },
+          {
+            "name": "walk-orchestration",
+            "selfSamples": 3,
+            "selfMs": 5.571,
+            "selfPercent": 0.655
+          },
+          {
+            "name": "service",
+            "selfSamples": 3,
+            "selfMs": 5.571,
+            "selfPercent": 0.655
+          },
+          {
+            "name": "index-orchestration",
+            "selfSamples": 2,
+            "selfMs": 3.714,
+            "selfPercent": 0.437
+          },
+          {
+            "name": "spring-config",
+            "selfSamples": 2,
+            "selfMs": 3.714,
+            "selfPercent": 0.437
+          },
+          {
+            "name": "dependencies",
+            "selfSamples": 2,
+            "selfMs": 3.714,
+            "selfPercent": 0.437
+          },
+          {
+            "name": "tree-sitter:test-detection.js",
+            "selfSamples": 1,
+            "selfMs": 1.857,
+            "selfPercent": 0.218
+          }
+        ],
+        "topFunctions": [
+          {
+            "functionName": "(idle)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 45,
+            "selfMs": 83.564,
+            "selfPercent": 9.825
+          },
+          {
+            "functionName": "exec",
+            "url": "",
+            "line": 0,
+            "selfSamples": 43,
+            "selfMs": 79.85,
+            "selfPercent": 9.389
+          },
+          {
+            "functionName": "marshalNode",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 1080,
+            "selfSamples": 23,
+            "selfMs": 42.71,
+            "selfPercent": 5.022
+          },
+          {
+            "functionName": "run",
+            "url": "",
+            "line": 0,
+            "selfSamples": 20,
+            "selfMs": 37.139,
+            "selfPercent": 4.367
+          },
+          {
+            "functionName": "visit",
+            "url": "packages/tree-sitter/lib/extract.js",
+            "line": 2299,
+            "selfSamples": 18,
+            "selfMs": 33.426,
+            "selfPercent": 3.93
+          },
+          {
+            "functionName": "(anonymous)",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 518,
+            "selfSamples": 18,
+            "selfMs": 33.426,
+            "selfPercent": 3.93
+          },
+          {
+            "functionName": "setValue",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 3176,
+            "selfSamples": 17,
+            "selfMs": 31.569,
+            "selfPercent": 3.712
+          },
+          {
+            "functionName": "(program)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 15,
+            "selfMs": 27.855,
+            "selfPercent": 3.275
+          },
+          {
+            "functionName": "ts_node_symbol_wasm",
+            "url": "wasm://wasm/tree-sitter.wasm-000c8ac2",
+            "line": 1,
+            "selfSamples": 15,
+            "selfMs": 27.855,
+            "selfPercent": 3.275
+          },
+          {
+            "functionName": "ts_parser_parse_wasm",
+            "url": "wasm://wasm/tree-sitter.wasm-000c8ac2",
+            "line": 1,
+            "selfSamples": 14,
+            "selfMs": 25.998,
+            "selfPercent": 3.057
+          },
+          {
+            "functionName": "(garbage collector)",
+            "url": "",
+            "line": 0,
+            "selfSamples": 11,
+            "selfMs": 20.427,
+            "selfPercent": 2.402
+          },
+          {
+            "functionName": "tokenizeJava",
+            "url": "packages/tree-sitter/lib/mybatis-java.js",
+            "line": 39,
+            "selfSamples": 9,
+            "selfMs": 16.713,
+            "selfPercent": 1.965
+          },
+          {
+            "functionName": "(anonymous)",
+            "url": "packages/tree-sitter/lib/mybatis.js",
+            "line": 160,
+            "selfSamples": 9,
+            "selfMs": 16.713,
+            "selfPercent": 1.965
+          },
+          {
+            "functionName": "matchDefinition",
+            "url": "packages/tree-sitter/lib/extract.js",
+            "line": 1095,
+            "selfSamples": 8,
+            "selfMs": 14.856,
+            "selfPercent": 1.747
+          },
+          {
+            "functionName": "get type",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 572,
+            "selfSamples": 7,
+            "selfMs": 12.999,
+            "selfPercent": 1.528
+          },
+          {
+            "functionName": "stack__iter",
+            "url": "wasm://wasm/tree-sitter.wasm-000c8ac2",
+            "line": 1,
+            "selfSamples": 7,
+            "selfMs": 12.999,
+            "selfPercent": 1.528
+          },
+          {
+            "functionName": "writeParseCacheAt",
+            "url": "packages/tree-sitter/lib/cache.js",
+            "line": 235,
+            "selfSamples": 7,
+            "selfMs": 12.999,
+            "selfPercent": 1.528
+          },
+          {
+            "functionName": "getValue",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 2598,
+            "selfSamples": 5,
+            "selfMs": 9.285,
+            "selfPercent": 1.092
+          },
+          {
+            "functionName": "unmarshalNode",
+            "url": "node_modules/.pnpm/web-tree-sitter@0.25.10/node_modules/web-tree-sitter/tree-sitter.js",
+            "line": 1093,
+            "selfSamples": 5,
+            "selfMs": 9.285,
+            "selfPercent": 1.092
+          },
+          {
+            "functionName": "ts_decode_utf16_le",
+            "url": "wasm://wasm/tree-sitter.wasm-000c8ac2",
+            "line": 1,
+            "selfSamples": 5,
+            "selfMs": 9.285,
+            "selfPercent": 1.092
+          },
+          {
+            "functionName": "fstat",
+            "url": "",
+            "line": 0,
+            "selfSamples": 4,
+            "selfMs": 7.428,
+            "selfPercent": 0.873
+          },
+          {
+            "functionName": "existingFieldNode",
+            "url": "packages/tree-sitter/lib/mybatis.js",
+            "line": 332,
+            "selfSamples": 4,
+            "selfMs": 7.428,
+            "selfPercent": 0.873
+          },
+          {
+            "functionName": "close",
+            "url": "",
+            "line": 0,
+            "selfSamples": 3,
+            "selfMs": 5.571,
+            "selfPercent": 0.655
+          },
+          {
+            "functionName": "openFileHandle",
+            "url": "",
+            "line": 0,
+            "selfSamples": 3,
+            "selfMs": 5.571,
+            "selfPercent": 0.655
+          }
+        ]
+      }
+    }
+  }
+}

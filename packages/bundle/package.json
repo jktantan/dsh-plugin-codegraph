@@ -39,6 +39,7 @@
     "./package.json": "./package.json"
   },
   "engines": {
+    "node": "^22.19.0 || >=24.0.0",
     "dsh": "^0.4.0-rc.1"
   },
   "files": [

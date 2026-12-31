@@ -10,7 +10,7 @@ import Codegraph, {
   NODE_KINDS,
   normalizeRootPath,
 } from '../src/index.ts'
-import type { CodegraphIndexer, CodegraphIndexReport, CodegraphRequest, CodegraphStoreProvider } from '../src/index.ts'
+import type { CodegraphIndexer, CodegraphIndexReport, CodegraphQueryContext, CodegraphRequest, CodegraphStoreProvider } from '../src/index.ts'
 
 const STATUS = {
   kind: 'status' as const,
@@ -65,6 +65,29 @@ describe('codegraph seam', () => {
     await ctx.codegraph.query(STATUS_REQUEST, signal)
     expect(indexes).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
     expect(query).toHaveBeenCalledWith(expect.objectContaining({ operation: 'status', projectRoot: normalizeRootPath('/repo'), scope: expect.objectContaining({ roots: [normalizeRootPath('/repo')] }) }), signal)
+  })
+
+  it('forwards query timeout options to the store as a derived signal and deadline', async () => {
+    const ctx = await seam()
+    let seenSignal: AbortSignal | undefined
+    let seenContext: CodegraphQueryContext | undefined
+    const query = vi.fn((_request: CodegraphRequest, signal?: AbortSignal, context?: CodegraphQueryContext) => {
+      seenSignal = signal
+      seenContext = context
+      return Promise.resolve({ ...STATUS, kind: 'status' as const })
+    })
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('timed'),
+      indexes: () => Promise.resolve(true),
+      query: query as unknown as CodegraphStoreProvider['query'],
+    })
+    const before = Date.now()
+    await ctx.codegraph.query(STATUS_REQUEST, { timeoutMs: 500 })
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(seenSignal).toBeInstanceOf(AbortSignal)
+    expect(seenSignal?.aborted).toBe(false)
+    expect(seenContext?.deadline).toBeGreaterThanOrEqual(before + 500)
+    expect(seenContext?.deadline).toBeLessThanOrEqual(Date.now() + 500)
   })
 
   it('routes a roots request as a workspace scope with a resolved storeDir', async () => {

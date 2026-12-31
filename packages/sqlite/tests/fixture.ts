@@ -102,6 +102,11 @@ export interface Seed {
   formatVersion?: number
 }
 
+/** Read-only view of a seed, so tests can pass literal fixtures declared `as const`. */
+export type SeedInput = {
+  readonly [K in keyof Seed]: Seed[K] extends readonly (infer T)[] | undefined ? readonly T[] | undefined : Seed[K]
+}
+
 /**
  * Write (or overwrite) a schema-v4 graph and its source files at an existing project root. Used both
  * by {@link seedProject} for a fresh temp directory and directly by tests that need to replace the
@@ -110,7 +115,7 @@ export interface Seed {
  * @param root - an existing project root; `.codegraph/codegraph.db` there is replaced.
  * @param seed - the graph and files to write.
  */
-export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
+export async function writeGraphAt(root: string, seed: SeedInput): Promise<void> {
   await mkdir(join(root, '.codegraph'), { recursive: true })
   const path = join(root, DATABASE_RELATIVE_PATH)
   // A fresh file, distinct from whatever (if anything) was at this path before: this is the fixture's
@@ -180,7 +185,7 @@ export async function writeGraphAt(root: string, seed: Seed): Promise<void> {
  * @param seed - the graph and files to write.
  * @returns the absolute project root.
  */
-export async function seedProject(seed: Seed): Promise<string> {
+export async function seedProject(seed: SeedInput): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-'))
   await writeGraphAt(root, seed)
   return root

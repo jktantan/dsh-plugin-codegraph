@@ -136,6 +136,8 @@ export interface WorkspaceResolverOptions {
   readonly packages?: WorkspacePackageIndex
   /** Directory names excluded when scanning package manifests. */
   readonly exclude?: readonly string[]
+  /** Cancels resolution between files and between reference-resolution steps. */
+  readonly signal?: AbortSignal
 }
 
 interface ResolverNamespace {
@@ -429,12 +431,13 @@ interface ResolverImportIndex {
 }
 
 /** Build the Java language/package and ReScript module indexes once at `resolveCore` entry. */
-function buildResolverImportIndex(files: readonly ExtractedFile[], ns: ResolverNamespace): ResolverImportIndex {
+function buildResolverImportIndex(files: readonly ExtractedFile[], ns: ResolverNamespace, signal?: AbortSignal): ResolverImportIndex {
   const javaEntries: JavaImportTargetEntry[] = []
   const javaByRootEntries = new Map<string, JavaImportTargetEntry[]>()
   const rescriptModules = new Map<string, ResolverRescriptModule[]>()
   const seen = new Set<string>()
   for (const file of files) {
+    signal?.throwIfAborted()
     const key = ns.key(file)
     if (seen.has(key)) continue
     seen.add(key)
@@ -525,9 +528,17 @@ function resolveCore(
   now: number,
   pathAliases: readonly PathAlias[],
   ns: ResolverNamespace,
+  signal?: AbortSignal,
 ): ResolvedGraph {
-  const indexed = new Set(files.map(file => ns.key(file)))
-  const importIndex = buildResolverImportIndex(files, ns)
+  signal?.throwIfAborted()
+  const indexed = new Set<string>()
+  for (const file of files) {
+    signal?.throwIfAborted()
+    indexed.add(ns.key(file))
+  }
+  signal?.throwIfAborted()
+  const importIndex = buildResolverImportIndex(files, ns, signal)
+  signal?.throwIfAborted()
   const nodesByFile = new Map<string, GraphNode[]>()
   const parameterCounts = new Map<string, number>()
   const fileNodeId = new Map<string, string>()
@@ -537,6 +548,7 @@ function resolveCore(
   const edges: GraphEdge[] = []
 
   for (const file of files) {
+    signal?.throwIfAborted()
     const fileKeyValue = ns.key(file)
     const prefix = ns.prefix(file)
     const rootId = ns.rootId(file)
@@ -652,14 +664,17 @@ function resolveCore(
     nodes.push(...fileNodes)
     nodesByFile.set(fileKeyValue, fileNodes)
     defIdByKey.set(fileKeyValue, keyToId)
+    signal?.throwIfAborted()
   }
 
+  signal?.throwIfAborted()
   const nameIndex = buildNameIndex(nodesByFile)
   const typeNameIndex = buildTypeNameIndex(nodesByFile)
   const typeReferenceNameIndex = buildKindNameIndex(nodesByFile, TYPE_REFERENCE_KINDS)
   const classInstantiationNameIndex = buildKindNameIndex(nodesByFile, INSTANTIATION_KINDS)
   const unresolved: UnresolvedRef[] = []
   const nodeById = new Map(nodes.map(node => [node.id, node]))
+  signal?.throwIfAborted()
 
   /** The qualified name of the declaration owning `qualifiedName`, or undefined at top level. */
   function qualifiedOwner(qualifiedName: string): string | undefined {
@@ -728,6 +743,7 @@ function resolveCore(
   }
 
   for (const file of files) {
+    signal?.throwIfAborted()
     const fileKeyValue = ns.key(file)
     const rootId = ns.rootId(file)
     const bindings = resolveImports(file, file.extraction.imports, indexed, pathAliases, ns, importIndex)
@@ -741,6 +757,7 @@ function resolveCore(
     const localByName = indexByName(fileNodes)
     const localTypeByName = indexByName(fileNodes.filter(node => TYPE_REFERENCE_KINDS.has(node.kind)))
     for (const call of file.extraction.calls) {
+      signal?.throwIfAborted()
       const callerId = call.callerKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, call.callerKey)
       // A member call is resolved only when its receiver is provably `this`, `super`, or a known
       // type (`Foo.bar()`). Otherwise it keeps only the explicit-import tier: its callee names a
@@ -777,6 +794,7 @@ function resolveCore(
     // on it) is a calibrated signal specifically about call-resolution gaps; folding in a different edge
     // kind would change what that count measures.
     for (const ref of file.extraction.heritage) {
+      signal?.throwIfAborted()
       const resolved = resolveName(ref.targetName, bindings, nodesByFile, undefined, typeNameIndex, undefined, true, undefined, undefined, rootId, nodeRootById)
       if (resolved === undefined) continue
       const sourceId = mustGet(keyToId, ref.sourceKey)
@@ -813,6 +831,7 @@ function resolveCore(
     }
 
     for (const ref of file.extraction.typeReferences ?? []) {
+      signal?.throwIfAborted()
       const sourceId = ref.sourceKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, ref.sourceKey)
       const template = ref.template === true
       const resolved = resolveName(
@@ -834,11 +853,13 @@ function resolveCore(
 
     const localClassByName = indexByName(fileNodes.filter(node => node.kind === 'class'))
     for (const site of file.extraction.instantiations ?? []) {
+      signal?.throwIfAborted()
       const sourceId = site.sourceKey === null ? mustGet(fileNodeId, fileKeyValue) : mustGet(keyToId, site.sourceKey)
       const resolved = resolveName(site.calleeName, bindings, nodesByFile, localClassByName, classInstantiationNameIndex, INSTANTIATION_KINDS, true, undefined, undefined, rootId, nodeRootById)
       if (resolved === undefined || resolved === sourceId) continue
       edges.push({ source: sourceId, target: resolved, kind: 'instantiates', line: site.line, col: site.column, provenance: 'tree-sitter' })
     }
+    signal?.throwIfAborted()
   }
 
   return { nodes, edges, unresolved }
@@ -861,9 +882,9 @@ const SINGLE_ROOT_NAMESPACE: ResolverNamespace = {
 export function resolveWorkspace(
   files: readonly ExtractedFile[],
   now: number,
-  options?: { readonly pathAliases?: readonly PathAlias[] },
+  options?: { readonly pathAliases?: readonly PathAlias[]; readonly signal?: AbortSignal },
 ): ResolvedGraph {
-  return resolveCore(files, now, options?.pathAliases ?? [], SINGLE_ROOT_NAMESPACE)
+  return resolveCore(files, now, options?.pathAliases ?? [], SINGLE_ROOT_NAMESPACE, options?.signal)
 }
 
 type WorkspaceAliasResult =
@@ -969,12 +990,14 @@ export function resolveWorkspaceEdges(
   now: number,
   options: WorkspaceResolverOptions,
 ): ResolvedGraph {
+  options.signal?.throwIfAborted()
   const universe = SourceFileUniverse.fromIndexed(options.roots, files.map(file => ({ rootId: file.rootId, relPath: file.path })))
   const packages = options.packages ?? WorkspacePackageIndex.scan({
     roots: options.roots,
     universe,
     ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
   })
+  options.signal?.throwIfAborted()
   const aliasesByRoot = options.pathAliases ?? new Map<string, readonly AbsolutePathAlias[]>()
   const ns: ResolverNamespace = {
     key: file => fileKey((file as WorkspaceResolverFile).rootId, file.path),
@@ -993,7 +1016,7 @@ export function resolveWorkspaceEdges(
       return ref === undefined ? [] : workspaceJavaTargets(ref, specifier, importIndex)
     },
   }
-  return resolveCore(files, now, [], ns)
+  return resolveCore(files, now, [], ns, options.signal)
 }
 
 /**

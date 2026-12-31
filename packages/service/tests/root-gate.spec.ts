@@ -85,6 +85,25 @@ describe('RootGate', () => {
     expect(order).toEqual(['w1', 'r1-start', 'r1-end', 'w2', 'r2'])
   })
 
+  it('keeps an active writer exclusive when a canceled reader leaves the queue', async () => {
+    const gate = new RootGate()
+    const held = await gate.acquireWrite('a')
+    const abort = new AbortController()
+    const reader = gate.acquireRead('a', { signal: abort.signal })
+    const writer = gate.acquireWrite('a')
+    abort.abort(new Error('reader canceled'))
+    await expect(reader).rejects.toThrow('reader canceled')
+    // The queued writer must wait for the writer that is still running, not take over early.
+    expect(gate.snapshot('a')).toEqual({ readers: 0, writer: true, queuedReaders: 0, queuedWriters: 1 })
+    await Promise.resolve()
+    expect(gate.snapshot('a')).toEqual({ readers: 0, writer: true, queuedReaders: 0, queuedWriters: 1 })
+    held.release()
+    const lease = await writer
+    expect(gate.snapshot('a')).toEqual({ readers: 0, writer: true, queuedReaders: 0, queuedWriters: 0 })
+    lease.release()
+    expect(gate.snapshot('a')).toEqual({ readers: 0, writer: false, queuedReaders: 0, queuedWriters: 0 })
+  })
+
   it('releases the root when a task throws', async () => {
     const gate = new RootGate()
     await expect(gate.read('a', () => { throw new Error('read boom') })).rejects.toThrow('read boom')

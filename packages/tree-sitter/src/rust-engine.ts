@@ -56,9 +56,16 @@ export interface RustEngine {
    * keeps working, because `await` on a non-promise is the value itself.
    * @param inputs - the files to extract; inputs in an unsupported language are silently skipped.
    * @param rulesJson - the `LanguageSpec` table, as JSON.
+   * @param cancellationId - optional token from {@link beginExtraction} for cooperative cancellation.
    * @returns a promise of JSON `{ results: [{ path, extraction }], supported: string[] }`.
    */
-  extractWorkspace(inputs: RustExtractInput[], rulesJson: string): Promise<string>
+  extractWorkspace(inputs: RustExtractInput[], rulesJson: string, cancellationId?: number): Promise<string>
+  /** Register a per-call cancellation token; optional for older artifacts and test doubles. */
+  beginExtraction?(): number
+  /** Request cancellation of one in-flight call without touching other calls. */
+  cancelExtraction?(id: number): void
+  /** Release a token when its call settles. */
+  endExtraction?(id: number): void
 }
 
 /** Why a native batch could not contribute any extraction. */
@@ -69,8 +76,10 @@ export type RustExtractionFailure = 'call-failed' | 'invalid-response'
  * to a cause without changing the map-or-undefined return contract callers already rely on.
  */
 export interface RustExtractionDiagnostics {
-  /** Set when a call rejected, or its answer was not the documented JSON shape. */
+  /** First failure kind observed in this run. */
   failure?: RustExtractionFailure
+  /** Per-input failure attribution so only the failed batch's files fall back to JS. */
+  failedPaths?: Map<string, RustExtractionFailure>
 }
 
 /** Options for {@link loadRustEngine}. */
@@ -300,14 +309,27 @@ let rustExtractLimit = MAX_CONCURRENT_RUST_EXTRACTS
 let activeRustExtracts = 0
 const rustExtractWaiters: (() => void)[] = []
 
-/** Acquire one addon slot, waiting in FIFO order when every slot is busy. */
-async function acquireRustExtractSlot(): Promise<void> {
+/** Acquire one addon slot, waiting in FIFO order when every slot is busy; aborting removes a waiter. */
+async function acquireRustExtractSlot(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   if (activeRustExtracts < rustExtractLimit) {
     activeRustExtracts += 1
     return
   }
   // The releasing call hands its slot straight to this waiter, so `activeRustExtracts` stays put.
-  await new Promise<void>(resolve => rustExtractWaiters.push(resolve))
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      const index = rustExtractWaiters.indexOf(waiter)
+      if (index !== -1) rustExtractWaiters.splice(index, 1)
+      reject(signal?.reason ?? new DOMException('This operation was aborted', 'AbortError'))
+    }
+    const waiter = (): void => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }
+    rustExtractWaiters.push(waiter)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /** Release a slot to the oldest waiter, or return it to the pool when nobody is waiting. */
@@ -317,10 +339,11 @@ function releaseRustExtractSlot(): void {
   else activeRustExtracts -= 1
 }
 
-/** Run one addon call while holding a slot, releasing it even when the call throws. */
-async function withRustExtractSlot<T>(task: () => Promise<T>): Promise<T> {
-  await acquireRustExtractSlot()
+/** Run one addon call while holding a slot, releasing it even when the call throws or is cancelled. */
+async function withRustExtractSlot<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  await acquireRustExtractSlot(signal)
   try {
+    signal?.throwIfAborted()
     return await task()
   } finally {
     releaseRustExtractSlot()
@@ -344,43 +367,77 @@ export function installRustExtractConcurrencyForTests(limit: number | undefined)
  * caller that already resolved the engine (`walk.ts`) is the one that should decide.
  * @param files - the files to extract, in any language; unsupported ones are dropped here.
  * @param engine - the loaded addon, or `undefined` when this deployment has none.
- * @returns one extraction per path the addon answered for, or `undefined` when no answer can be
- *   trusted at all — no addon, a thrown call, or JSON that is not the documented shape.
+ * @param diagnostics - optional failure attribution; failed calls mark only their own batch's paths.
+ * @param signal - optional cancellation; an abort rejects with the signal's reason and asks the native
+ *   addon to stop the current batch through its per-call token.
+ * @returns one extraction per path the addon answered for, or `undefined` when no batch succeeded —
+ *   no addon, or every call threw or answered outside the documented shape.
  */
 export async function extractWithRust(
   files: readonly RustExtractInput[],
   engine: RustEngine | undefined,
   diagnostics?: RustExtractionDiagnostics,
+  signal?: AbortSignal,
 ): Promise<Map<string, FileExtraction> | undefined> {
   const supported = files.filter(file => RUST_LANGUAGES.includes(file.language))
   if (supported.length === 0) return new Map()
   if (engine === undefined) return undefined
+  signal?.throwIfAborted()
   const extractions = new Map<string, FileExtraction>()
+  let completedBatches = 0
+  let failedBatches = 0
+  const markBatch = (batch: readonly RustExtractInput[], kind: RustExtractionFailure): void => {
+    if (diagnostics === undefined) return
+    diagnostics.failure ??= kind
+    diagnostics.failedPaths ??= new Map()
+    for (const file of batch) diagnostics.failedPaths.set(file.path, kind)
+  }
   for (let start = 0; start < supported.length; start += RUST_BATCH_SIZE) {
+    signal?.throwIfAborted()
     const batch = supported.slice(start, start + RUST_BATCH_SIZE)
     // Awaited one batch at a time per call, and at most two calls across the whole process: the
     // addon already parses a batch across every core, so more overlap would only compete for the
     // same threads and libuv's four-thread pool while multiplying the text held in flight.
     let raw: string
+    const canCancel = typeof engine.beginExtraction === 'function'
+      && typeof engine.cancelExtraction === 'function'
+      && typeof engine.endExtraction === 'function'
+    let cancellationId: number | undefined
+    let onAbort: (() => void) | undefined
     try {
-      raw = await withRustExtractSlot(() => engine.extractWorkspace(batch, rustRulesJson()))
+      if (canCancel) {
+        cancellationId = engine.beginExtraction!()
+        onAbort = (): void => { engine.cancelExtraction!(cancellationId as number) }
+        if (signal?.aborted === true) onAbort()
+        else signal?.addEventListener('abort', onAbort, { once: true })
+      }
+      raw = await withRustExtractSlot(() => engine.extractWorkspace(batch, rustRulesJson(), cancellationId), signal)
+      signal?.throwIfAborted()
     } catch (error) {
-      if (diagnostics !== undefined) diagnostics.failure = 'call-failed'
+      if (signal?.aborted === true) throw signal.reason ?? error
+      markBatch(batch, 'call-failed')
+      failedBatches += 1
       reportUnavailable(`extractWorkspace failed: ${String(error)}`)
-      return undefined
+      continue
+    } finally {
+      if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+      if (cancellationId !== undefined) engine.endExtraction!(cancellationId)
     }
     let answer: unknown
     try {
       answer = JSON.parse(raw)
     } catch (error) {
-      if (diagnostics !== undefined) diagnostics.failure = 'invalid-response'
+      markBatch(batch, 'invalid-response')
+      failedBatches += 1
       reportUnavailable(`extractWorkspace failed: ${String(error)}`)
-      return undefined
+      continue
     }
     if (!isRecord(answer) || !Array.isArray(answer.results)) {
-      if (diagnostics !== undefined) diagnostics.failure = 'invalid-response'
-      return undefined
+      markBatch(batch, 'invalid-response')
+      failedBatches += 1
+      continue
     }
+    completedBatches += 1
     for (const entry of answer.results) {
       // A malformed entry is treated as a path the addon did not answer for: the caller falls back
       // for it, so a bad answer for one file never costs the rest of the batch its extraction.
@@ -390,6 +447,9 @@ export async function extractWithRust(
       extractions.set(entry.path, (entry as unknown as { readonly extraction: FileExtraction }).extraction)
     }
   }
+  // A valid answer, even an empty one, is a completed batch. Undefined is reserved for "nothing
+  // could be trusted": no addon, or every batch failed. Successful siblings stay in the map.
+  if (completedBatches === 0 && failedBatches > 0) return undefined
   return extractions
 }
 

@@ -3058,7 +3058,7 @@ describe('the tool plugin', () => {
       const firstValue = valueOf(first)
       expect(firstValue).toMatchObject({ hunks_total: 2, hunks_truncated: true, symbols_total: 12, symbols_truncated: true })
       expect((firstValue.hunks as unknown[])).toHaveLength(1)
-      expect((firstValue.files as { symbols: unknown[] }[])[0].symbols).toHaveLength(10)
+      expect((firstValue.files as { symbols: unknown[] }[])[0]!.symbols).toHaveLength(10)
       const firstText = resultText(first)
       expect(firstText).toContain('Hunks (1 of 2 shown):')
       expect(firstText).toContain('1 more hunks not shown; raise limit. Callers, reachable tests and risk cover all parsed hunks.')
@@ -3071,13 +3071,13 @@ describe('the tool plugin', () => {
       const second = await call(ctx, owner, { operation: 'review', limit: 1, include_symbols: 'full' }, 'review-full')
       const secondValue = valueOf(second)
       expect(secondValue).toMatchObject({ symbols_total: 12, symbols_truncated: false })
-      expect((secondValue.files as { symbols: unknown[] }[])[0].symbols).toHaveLength(12)
+      expect((secondValue.files as { symbols: unknown[] }[])[0]!.symbols).toHaveLength(12)
       expect(resultText(second)).not.toContain('pass include_symbols: "full" to list all')
 
       const third = await call(ctx, owner, { operation: 'review', limit: 1, include_symbols: false }, 'review-omitted')
       const thirdValue = valueOf(third)
       expect(thirdValue).toMatchObject({ symbols_total: 12, symbols_truncated: true })
-      expect((thirdValue.files as { symbols: unknown[] }[])[0].symbols).toEqual([])
+      expect((thirdValue.files as { symbols: unknown[] }[])[0]!.symbols).toEqual([])
       expect(resultText(third)).toContain('(12 intersecting declarations omitted; pass include_symbols: "full" to list them)')
       expect(seen.filter(request => request.operation === 'review')).toHaveLength(3)
     })
@@ -3139,7 +3139,7 @@ describe('the tool plugin', () => {
       })
       expect(listValue.skipped).toHaveLength(10)
       expect(listValue.untracked).toHaveLength(10)
-      expect((listValue.files as { spans: unknown[] }[])[0].spans).toEqual([])
+      expect((listValue.files as { spans: unknown[] }[])[0]!.spans).toEqual([])
       const listRequest = seen.filter(request => request.operation === 'changed').at(-1)
       expect(listRequest).toMatchObject({
         operation: 'changed', projectRoot: normalizeRootPath(listRoot), source: 'git',
@@ -4193,7 +4193,7 @@ describe('the tool plugin', () => {
     const ctx = await mount(root, { updateCheck: false }, {
       answers: { changed: { ...(answers.changed as object), risk }, status: healthyStatus(root) },
     })
-    const result = await call(ctx, await agent(ctx, root), { operation: 'changed', files: ['app.ts'] })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'changed' })
     const value = valueOf(result)
     expect(value.risk).toEqual({
       test_metadata: true,
@@ -4479,7 +4479,7 @@ describe('the tool plugin', () => {
     expect(changedFullValue.truncated_by).toBeUndefined()
     expect((changedFullValue.files as unknown[])).toHaveLength(4)
     expect((changedFullValue.affected as unknown[])).toHaveLength(4)
-    expect((changedFullValue.files as Array<{ symbols: unknown[] }>)[0].symbols).toHaveLength(10)
+    expect((changedFullValue.files as Array<{ symbols: unknown[] }>)[0]!.symbols).toHaveLength(10)
     expect(resultText(changedFull)).not.toContain('Output budget (')
 
     const explore = await call(ctx, owner, { operation: 'explore', query: 'main' }, 'explore-budget')
@@ -4492,7 +4492,7 @@ describe('the tool plugin', () => {
     const exploreFullValue = valueOf(exploreFull)
     expect(exploreFullValue.truncated_by).toBeUndefined()
     expect(exploreFullValue.files).toHaveLength(3)
-    expect((exploreFullValue.files as Array<{ code: string | null }>)[0].code).toBeTruthy()
+    expect((exploreFullValue.files as Array<{ code: string | null }>)[0]!.code).toBeTruthy()
 
     const context = await call(ctx, owner, { operation: 'context', task: 'main' }, 'context-budget')
     const contextValue = valueOf(context)

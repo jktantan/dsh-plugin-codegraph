@@ -17,7 +17,10 @@ interface ExtractInput {
   readonly language: 'typescript' | 'tsx' | 'javascript' | 'jsx' | 'java'
   readonly text: string
 }
-declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): Promise<string>
+declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string, cancellationId?: number): Promise<string>
+declare function beginExtraction(): number
+declare function cancelExtraction(id: number): void
+declare function endExtraction(id: number): void
 // => JSON: { results: [{ path, extraction: { definitions, calls, imports, heritage, instantiations, typeReferences } }], supported: string[] }
 ```
 
@@ -36,9 +39,16 @@ declare function extractWorkspace(inputs: ExtractInput[], rulesJson: string): Pr
 - Every `extraction` object has exactly the six `FileExtraction` fields, in the JS
   declaration order, with `null` (never a missing key) for `parentKey`/`callerKey` when
   there is no enclosing definition.
-- Malformed `rulesJson` rejects. A Rust panic becomes a rejected call (the whole body runs
-  under `catch_unwind`); the host process is never aborted.
-- No file I/O: text in, JSON out. The walk owns filesystem policy (mtime, minified skips,
+- Malformed `rulesJson` rejects. The last successfully parsed rule JSON is cached and reused
+  across identical batches and calls; a different rules string replaces it.
+- Each file extraction is isolated: a native panic omits only that file (so JS extracts it)
+  while other files in the batch and already-completed siblings keep their results. The whole
+  body also runs under `catch_unwind`, so the host process is never aborted.
+- Extraction is cooperatively cancellable. The caller registers a unique token with
+  `beginExtraction()`, passes its id as `cancellationId`, and may call `cancelExtraction(id)`
+  from another thread; cancellation is checked between files and around parse/extract work and
+  rejects with `extraction cancelled`. `endExtraction(id)` releases the token when the call
+  settles; unknown or repeated ids are harmless. A fresh id is never pre-cancelled.- No file I/O: text in, JSON out. The walk owns filesystem policy (mtime, minified skips,
   cache reuse) on the JS side.
 
 ## Build

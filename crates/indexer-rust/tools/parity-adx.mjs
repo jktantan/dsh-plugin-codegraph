@@ -40,7 +40,7 @@ import {
 const here = dirname(fileURLToPath(import.meta.url))
 const crateRoot = join(here, '..')
 const root = resolve(process.argv[2] ?? '.')
-const SUPPORTED = new Set(['typescript', 'tsx', 'javascript', 'jsx'])
+const SUPPORTED = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java'])
 
 // The indexer's own defaults (`packages/tree-sitter/src/index.ts`).
 const walkConfig = {

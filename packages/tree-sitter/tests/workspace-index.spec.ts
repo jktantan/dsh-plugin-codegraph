@@ -125,7 +125,7 @@ describe('indexWorkspace (schema v5)', () => {
   it('uses the real probe for a missing root', async () => {
     const rootA = await writeProject({ 'a.ts': 'export function a() { return 1 }\n' })
     const missing = join(rootA, 'no-such-dir')
-    const { report } = await run([rootA, missing], { probeRoot: undefined })
+    const { report } = await run([rootA, missing])
     expect(report.partial).toBe(true)
     expect(report.roots?.[1]?.coverage).toBe('unavailable')
   })

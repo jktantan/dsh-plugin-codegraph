@@ -355,6 +355,7 @@ async function prepareCandidate(
   cache: ReadonlyMap<string, CachedFile>,
   signal?: AbortSignal,
 ): Promise<CandidateOutcome> {
+  signal?.throwIfAborted()
   // Checked before the stat and read: a `.min.` name settles it with no I/O at all.
   if (config.skipMinified && isMinifiedName(candidate.path)) {
     return { outcome: 'minified', detail: 'generated output: minified file name' }
@@ -371,6 +372,7 @@ async function prepareCandidate(
   // file costs one stat when stat verification is configured, and nothing beyond that.
   const cached = cache.get(candidate.path)
   let text: string | undefined
+  signal?.throwIfAborted()
   if (cached !== undefined) {
     if (config.cacheVerify === 'stat') {
       if (cached.modifiedAt === stats.mtimeMs && cached.size === stats.size) {
@@ -466,8 +468,11 @@ async function extractWithJs(
 ): Promise<{ extraction: FileExtraction; parseError: boolean }> {
   // Vue SFCs have no grammar of their own: scan their script blocks and parse each embedded script
   // with its own language grammar, remapping every position to the original .vue coordinates.
+  signal?.throwIfAborted()
   if (file.spec.scriptLanguages !== undefined) {
-    return extractVueFile(file.text, file.spec.scriptLanguages)
+    const extraction = extractVueFile(file.text, file.spec.scriptLanguages)
+    signal?.throwIfAborted()
+    return extraction
   }
   const parser = await parsers.acquire(file.spec)
   // Declared outside the `try` so the `finally` can free it: a `const` inside the `try` is not
@@ -476,6 +481,7 @@ async function extractWithJs(
   try {
     signal?.throwIfAborted()
     tree = parser.parse(file.text)
+    signal?.throwIfAborted()
     /* v8 ignore next 2 -- createParser() always assigns a language before returning; parse() returns
      * null only when the parser has none. */
     if (tree === null) {
@@ -604,6 +610,7 @@ async function extractPendingWithPool(
   }
   // `'js'` never even loads the addon: the mode exists to run exactly the pre-engine code path.
   const engine = config.engine === 'js' ? undefined : loadRustEngine()
+  signal?.throwIfAborted()
   if (config.engine === 'js') {
     fallback.disabled = pending.length
     const entries = pending.map((file, index) => ({ index, file }))
@@ -620,12 +627,15 @@ async function extractPendingWithPool(
   if (engine !== undefined) {
     const prepared = prepareRustInputs(pending)
     vuePlans = prepared.vuePlans
-    rusted = await extractWithRust(prepared.inputs, engine, diagnostics) ?? new Map<string, FileExtraction>()
+    signal?.throwIfAborted()
+    rusted = await extractWithRust(prepared.inputs, engine, diagnostics, signal) ?? new Map<string, FileExtraction>()
+    signal?.throwIfAborted()
   }
   const extracted = new Array<ExtractedFile>(pending.length)
   const fallbackEntries: { readonly index: number; readonly file: PendingFile }[] = []
   let nativeFiles = 0
   for (const [index, file] of pending.entries()) {
+    signal?.throwIfAborted()
     let extraction = rusted.get(file.path)
     const plan = vuePlans.get(file.path)
     if (extraction === undefined && plan !== undefined) {
@@ -658,10 +668,14 @@ async function extractPendingWithPool(
     // A Vue SFC is native-capable as a container even though its own language label never reaches
     // the addon: its script blocks do. Only a language outside both paths is unsupported.
     const nativeCapable = RUST_LANGUAGES.includes(file.language) || file.spec.scriptLanguages !== undefined
+    // Only paths belonging to a failed Rust batch inherit that failure. A path the addon declined
+    // in a successful batch stays "declined" even when another batch in the same run failed.
+    const failedKind = diagnostics.failedPaths?.get(file.path)
+      ?? plan?.blocks.map(block => diagnostics.failedPaths?.get(block.key)).find(kind => kind !== undefined)
     if (!nativeCapable) fallback.unsupportedLanguage++
     else if (engine === undefined) fallback.unavailable++
-    else if (diagnostics.failure === 'call-failed') fallback.callFailed++
-    else if (diagnostics.failure === 'invalid-response') fallback.invalidResponse++
+    else if (failedKind === 'call-failed') fallback.callFailed++
+    else if (failedKind === 'invalid-response') fallback.invalidResponse++
     else fallback.declined++
   }
   const parsed = await mapWithConcurrency(fallbackEntries, config.concurrency, async entry => ({
@@ -670,7 +684,7 @@ async function extractPendingWithPool(
       const parsed = await extractWithJs(entry.file, signal, parsers)
       return extractedFile(entry.file, parsed.extraction, parsed.parseError)
     })(),
-  }))
+  }), signal)
   for (const result of parsed) extracted[result.index] = result.file
   const fallbackTotal = fallbackEntries.length
   // Pending is non-empty here, so every file is either native or a fallback: zero native files
@@ -696,7 +710,7 @@ async function extractWithJsFallback(
       const parsed = await extractWithJs(entry.file, signal, parsers)
       return extractedFile(entry.file, parsed.extraction, parsed.parseError)
     })(),
-  }))
+  }), signal)
   for (const result of parsed) extracted[result.index] = result.file
   return extracted
 }
@@ -716,11 +730,13 @@ async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   task: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   const results = new Array<R>(items.length)
   let next = 0
   async function worker(): Promise<void> {
     for (;;) {
+      signal?.throwIfAborted()
       const index = next++
       if (index >= items.length) return
       // `index < items.length` above guarantees a defined element; `noUncheckedIndexedAccess` just
@@ -779,7 +795,8 @@ export async function walkAndExtract(
         detail: error instanceof Error ? error.message : String(error),
       }
     }
-  })
+  }, signal)
+  signal?.throwIfAborted()
   const pending: PendingFile[] = []
   let filesSkipped = overflow
   let filesMinified = 0

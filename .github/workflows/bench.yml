@@ -1,0 +1,89 @@
+name: Benchmark (manual / scheduled)
+
+# Dedicated, opt-in R18 benchmark runner. This workflow is intentionally independent from ci.yml:
+# ordinary tests keep only structural guards and never gate on wall-clock timings. Scheduled runs
+# and manual dispatch publish a machine-readable report artifact. A relative baseline gate is
+# active only when benchmarks/baselines/ has a baseline for the exact platform/arch/Node major
+# (and matching fixture digest); otherwise run.mjs reports baseline.status = skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Timed indexing repetitions per cold/warm/native/js scenario (three untimed warmups always run)
+        required: false
+        default: '21'
+      query_iterations:
+        description: Timed repetitions per query
+        required: false
+        default: '21'
+      profile:
+        description: Attach an optional V8 sampling profile for index stage attribution
+        type: choice
+        options: [false, true]
+        default: false
+      save_baseline:
+        description: Write this run's report as a baseline artifact for its platform
+        type: choice
+        options: [false, true]
+        default: false
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: R18 benchmark (ubuntu-latest, Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript packages consumed by the bench
+        run: pnpm run typecheck
+
+      - name: Build native addon for the real rust engine
+        working-directory: crates/indexer-rust
+        run: npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
+
+      - name: Native addon contract check
+        run: node crates/indexer-rust/tools/check-addon.mjs
+
+      - name: Run segmented benchmark
+        shell: bash
+        run: |
+          args=(
+            --iterations "${{ inputs.iterations || '21' }}"
+            --query-iterations "${{ inputs.query_iterations || '21' }}"
+            --json-out bench-results/bench.json
+          )
+          if [ "${{ inputs.profile || 'false' }}" = "true" ]; then
+            args+=(--profile)
+          fi
+          if [ "${{ inputs.save_baseline || 'false' }}" = "true" ]; then
+            args+=(--save-baseline)
+          fi
+          pnpm run bench -- "${args[@]}"
+
+      # Always keep the JSON report, including when the baseline comparison exits nonzero (2).
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: structgraph-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bench-results/bench.json
+          if-no-files-found: warn
+          retention-days: 30

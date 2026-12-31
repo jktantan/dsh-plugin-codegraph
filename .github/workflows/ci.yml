@@ -67,3 +67,82 @@ jobs:
           CODEGRAPH_REQUIRE_NATIVE: '1'
           CODEGRAPH_PARITY_WORKSPACE: ${{ github.workspace }}
         run: pnpm vitest run packages/tree-sitter/tests/rust-parity.spec.ts
+
+  # The Ubuntu/Node 22 job above owns the full coverage and packaging gate. This matrix adds the
+  # supported runtime and OS edges that gate cannot observe: Node 24, Windows (including the
+  # win32-only SQLite handle test), and macOS. Keep it as ordinary unit/integration tests rather
+  # than duplicating the coverage run on every leg.
+  compatibility:
+    name: Compatibility (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 24
+          - os: windows-latest
+            node: 22
+          - os: macos-latest
+            node: 22
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Test
+        run: pnpm test
+
+  # The ubuntu native job above remains the baseline parity gate. Build and actually load the addon
+  # on the other two OS families as well, so a native-only regression cannot hide behind Ubuntu.
+  # macOS arm64 and Windows x64 are the host-native targets of these runners; the Intel macOS and
+  # Linux arm64 artifacts are built and checked in the publish matrix on their corresponding OS.
+  native-portability:
+    name: Native smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build native addon
+        working-directory: crates/indexer-rust
+        run: npx --yes -p @napi-rs/cli napi build --platform --release --target ${{ matrix.target }} --output-dir artifacts
+
+      - name: Native addon contract check
+        run: node crates/indexer-rust/tools/check-addon.mjs
+
+      - name: Native parity is mandatory
+        env:
+          CODEGRAPH_REQUIRE_NATIVE: '1'
+          CODEGRAPH_PARITY_WORKSPACE: ${{ github.workspace }}
+        run: pnpm vitest run packages/tree-sitter/tests/rust-parity.spec.ts

@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
-import { walkImpact } from '../src/traverse.ts'
+import { CodegraphError, CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
+import { walkImpact, walkTrace } from '../src/traverse.ts'
 
 function edgeDatabase(): DatabaseSync {
   const db = new DatabaseSync(':memory:')
@@ -158,6 +158,56 @@ describe('traversal neighbour queries', () => {
     })
     // Repeated reads are stable and no cycle edge can extend a path.
     expect(result.hits[6]?.path).toBe(result.hits[6]?.path)
+    db.close()
+  })
+
+  it('observes an abort that fires after an impact or trace walk already began querying', () => {
+    for (const walk of ['impact', 'trace'] as const) {
+      const db = edgeDatabase()
+      const insert = db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)')
+      insert.run('fn:a', 'fn:origin', 'calls')
+      insert.run('fn:b', 'fn:a', 'calls')
+      const controller = new AbortController()
+      const reason = new Error('client went away')
+      let prepares = 0
+      const interruptingDb = {
+        prepare(sql: string) {
+          prepares += 1
+          if (prepares === 1) controller.abort(reason)
+          return db.prepare(sql)
+        },
+      } as unknown as DatabaseSync
+      let thrown: unknown
+      try {
+        if (walk === 'impact') walkImpact(interruptingDb, CodegraphNodeId('fn:origin'), 2, 100, { signal: controller.signal })
+        else walkTrace(interruptingDb, CodegraphNodeId('fn:origin'), CodegraphNodeId('fn:b'), 4, 10, 100, { signal: controller.signal })
+      } catch (error) {
+        thrown = error
+      }
+      expect(prepares).toBeGreaterThan(0)
+      expect(thrown).toBeInstanceOf(CodegraphError)
+      expect(thrown).toMatchObject({ code: 'CODEGRAPH_CANCELLED', message: 'the code graph query was cancelled' })
+      expect((thrown as CodegraphError).cause).toBe(reason)
+      db.close()
+    }
+  })
+
+  it('fails both walks with CODEGRAPH_TIMEOUT before querying when the deadline has expired', () => {
+    const db = edgeDatabase()
+    const expired = { deadline: Date.now() - 1 }
+    for (const run of [
+      () => walkImpact(db, CodegraphNodeId('fn:origin'), 2, 100, expired),
+      () => walkTrace(db, CodegraphNodeId('fn:origin'), CodegraphNodeId('fn:b'), 4, 10, 100, expired),
+    ]) {
+      let thrown: unknown
+      try {
+        run()
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(CodegraphError)
+      expect(thrown).toMatchObject({ code: 'CODEGRAPH_TIMEOUT', message: 'the code graph query timed out' })
+    }
     db.close()
   })
 })

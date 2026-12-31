@@ -115,6 +115,7 @@ function rootIdOfNodeId(id: string): string | undefined {
 
 /** Walk and index a workspace root set into its schema-v5 graph. Throws before writing when unavailable roots leave nothing, or when the shared maxFiles bound is exceeded. */
 export async function indexWorkspace(input: WorkspaceIndexInput): Promise<CodegraphIndexReport> {
+  input.signal?.throwIfAborted()
   const paths = workspaceGraphPaths(input.storeDir, input.graphId)
   const probe = input.probeRoot ?? probeWorkspaceRoot
   const budget: WalkBudget = { limit: input.config.maxFiles, used: 0, overflow: 0 }
@@ -135,6 +136,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   const walks: RootWalk[] = []
   const availability = new Map<string, { available: boolean; unavailableReason?: 'missing' | 'unreadable' }>()
   for (const root of input.roots) {
+    input.signal?.throwIfAborted()
     const availabilityResult = await probe(root.path)
     if (availabilityResult !== 'available') {
       availability.set(root.rootId, { available: false, unavailableReason: availabilityResult })
@@ -154,6 +156,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
       availability.set(root.rootId, { available: false, unavailableReason: reason })
     }
   }
+  input.signal?.throwIfAborted()
   if (budget.overflow > 0) {
     throw new CodegraphError(`workspace candidate files exceed maxFiles limit (${input.config.maxFiles})`, 'CODEGRAPH_WORKSPACE_TOO_LARGE')
   }
@@ -187,11 +190,14 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     indexedByRoot.set(root.rootId, walked.files.length)
     engines.push(walked.engine)
   }
+  input.signal?.throwIfAborted()
   const graph = resolveWorkspaceEdges(resolverFiles, indexedAt, {
     roots: input.roots.map(root => ({ rootId: root.rootId, path: root.path })),
     pathAliases: aliasesByRoot,
     exclude: input.config.exclude,
+    ...input.signal === undefined ? {} : { signal: input.signal },
   })
+  input.signal?.throwIfAborted()
   for (const node of graph.nodes) {
     const rootId = rootIdOfNodeId(node.id)
     if (rootId === undefined) continue
@@ -211,6 +217,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   }
   const dataGaps: WorkspaceDataGapRow[] = []
   if (myBatisSources.length > 0) {
+    input.signal?.throwIfAborted()
     const sqlConfig = input.sqlConfig ?? DEFAULT_SQL_CONFIG
     const jpaNaming = input.jpaNaming ?? DEFAULT_JPA_NAMING
     const namespacedExisting: GraphNode[] = graph.nodes.map(node => ({
@@ -258,6 +265,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
       })
     }
   }
+  input.signal?.throwIfAborted()
   const roots: WorkspaceRootRecord[] = input.roots.map(root => {
     const state = availability.get(root.rootId) ?? { available: false, unavailableReason: 'unreadable' as const }
     return { rootId: root.rootId, path: root.path, label: root.label, position: root.position, available: state.available, ...state.unavailableReason === undefined ? {} : { unavailableReason: state.unavailableReason } }
@@ -276,6 +284,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     bucket.push(node)
   }
   for (const { root, walked } of walks) {
+    input.signal?.throwIfAborted()
     const prefixes = nestedRootPrefixes(root.path, input.roots)
     const skipPath = (relativePath: string): boolean => prefixes.some(prefix => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
     const discovery = await discoverSpringConfig(root.path, {
@@ -287,6 +296,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
       skipPath,
     })
     const rootNodes = graphNodesByRoot.get(root.rootId) ?? []
+    input.signal?.throwIfAborted()
     const extraction = extractSpringConfig(discovery, walked.auxiliarySources, rootNodes, indexedAt, root.rootId)
     for (const node of extraction.nodes) {
       if (nodeIds.has(node.id)) continue
@@ -305,8 +315,13 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   const partial = coverage.some(root => root.coverage === 'unavailable')
   const engine = mergeEngine(input.config.engine ?? 'auto', engines)
   const writeInput: WorkspaceWriteInput = { graphId: input.graphId, roots, files, nodes, edges, unresolved, issues, filesMinified, dataGaps, springConfig, indexedAt, engine }
-  await writeWorkspaceGraph(paths.database, writeInput)
+  input.signal?.throwIfAborted()
+  await writeWorkspaceGraph(paths.database, writeInput, input.signal)
+  // The graph commit is the publication point. After it even a late cancellation must not stamp
+  // status/manifest or discard the previous failure record for a build the caller abandoned.
+  input.signal?.throwIfAborted()
   const previousManifest = await readManifest(paths.directory)
+  input.signal?.throwIfAborted()
   await writeManifestAtomic(paths.directory, {
     format: WORKSPACE_MANIFEST_FORMAT,
     graphId: input.graphId,
@@ -331,7 +346,9 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     scope: { kind: 'graph', graphId: input.graphId, legacy: false, roots: coverage, partial },
     languages,
   }
+  input.signal?.throwIfAborted()
   await writeJsonAtomically(paths.status, status)
+  input.signal?.throwIfAborted()
   if (input.config.reuseParsedCache) {
     const totalFiles = walks.reduce((count, { walked }) => count + walked.files.length, 0)
     // A walk reports that a rewrite would reproduce exactly the cache document already on disk:
@@ -364,9 +381,11 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
           })
         }
       }
+      input.signal?.throwIfAborted()
       await writeParseCacheAt(input.fs, paths.cache, entries)
     }
   }
+  input.signal?.throwIfAborted()
   await rm(paths.failure, { force: true })
   return {
     projectRoot: input.roots[0]?.path ?? '',

@@ -1,3 +1,6 @@
+// Correctness and scale coverage only, not a performance gate: assertions in this file are
+// counts and graph invariants, never wall-clock thresholds. The historical filename is kept
+// for references; timing measurements belong to scripts/bench/run.mjs (R18).
 import { rm } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -143,8 +146,8 @@ function bindingShape(result: CodegraphConfigResult) {
   }
 }
 
-describe('Spring configuration performance and regression envelope', () => {
-  it('P-01 indexes the 43-source / 3,340-key fixture with 380 bindings and keeps it stable across refresh', async () => {
+describe('Spring configuration scale and correctness envelope (not a performance gate)', () => {
+  it('S-01 indexes the 43-source / 3,340-key fixture with 380 bindings and keeps it stable across refresh', async () => {
     const root = await writeProject(fixtureFiles())
     const store = await workspaceStore()
     const ctx = new Context()
@@ -265,7 +268,7 @@ describe('Spring configuration performance and regression envelope', () => {
     }
   })
 
-  it('P-01 keeps YAML and XML out of LANGUAGE_TABLE and the generic walk while XML stays an auxiliary source', async () => {
+  it('S-01 keeps YAML and XML out of LANGUAGE_TABLE and the generic walk while XML stays an auxiliary source', async () => {
     for (const extension of ['.yaml', '.yml', '.xml']) {
       expect(languageFor(extension)).toBeUndefined()
       expect(LANGUAGE_TABLE.flatMap(spec => spec.extensions)).not.toContain(extension)

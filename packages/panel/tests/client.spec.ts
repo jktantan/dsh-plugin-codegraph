@@ -164,8 +164,8 @@ interface SetupOptions {
 
 type HookStore = {
   hooks: any[]
-  effectSlots: Array<{ deps?: any[]; cleanup?: () => void } | undefined>
-  pendingEffects: Map<number, { effect: () => any; deps?: any[] }>
+  effectSlots: Array<{ deps: any[] | undefined; cleanup: (() => void) | undefined } | undefined>
+  pendingEffects: Map<number, { effect: () => any; deps: any[] | undefined }>
 }
 
 function setup(options: SetupOptions = {}) {
@@ -450,7 +450,7 @@ describe('客户端模块契约', () => {
     expect(app.viewParams).toMatchObject({ name: 'conversation.view', id: 'codegraph', order: 31 })
     expect(typeof app.Component).toBe('function')
     expect(app.registerCalls).toHaveLength(2)
-    expect(typeof app.registerCalls[1].component).toBe('function')
+    expect(typeof app.registerCalls[1]!.component).toBe('function')
     expect(app.injectCalls).not.toContain('settings.section')
     expect(JSON.stringify(app.registerCalls.map((entry) => entry.params))).not.toContain('settings.section')
   })
@@ -458,15 +458,15 @@ describe('客户端模块契约', () => {
   it('注册抛错只记录警告，不拖垮宿主', () => {
     const app = setup({ registerThrows: true })
     expect(app.warnings.length).toBe(2)
-    expect(String(app.warnings[0][0])).toContain('注册 conversation.composer.dock 失败')
-    expect(String(app.warnings[1][0])).toContain('注册 conversation.view 失败')
+    expect(String(app.warnings[0]![0])).toContain('注册 conversation.composer.dock 失败')
+    expect(String(app.warnings[1]![0])).toContain('注册 conversation.view 失败')
   })
 
   it('注入抛错只记录警告，不拖垮宿主', () => {
     const app = setup({ injectThrows: true })
     expect(app.warnings.length).toBe(2)
-    expect(String(app.warnings[0][0])).toContain('注入 conversation.composer.dock 失败')
-    expect(String(app.warnings[1][0])).toContain('注入 conversation.view 失败')
+    expect(String(app.warnings[0]![0])).toContain('注入 conversation.composer.dock 失败')
+    expect(String(app.warnings[1]![0])).toContain('注入 conversation.view 失败')
   })
 })
 
@@ -480,8 +480,8 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
     expect(toneOf(tree)).toBe('muted')
     app.flushEffects()
-    expect(fetchMock.calls[0].url).toBe(API + '/state?sessionId=session-1')
-    expect(fetchMock.calls[0].init).toBeUndefined()
+    expect(fetchMock.calls[0]!.url).toBe(API + '/state?sessionId=session-1')
+    expect(fetchMock.calls[0]!.init).toBeUndefined()
 
     await settle()
     tree = app.render()
@@ -824,8 +824,8 @@ describe('图谱弹层', () => {
     expect(dialog).toBeTruthy()
     expect(pillOf(tree).props['aria-expanded']).toBe(true)
     expect(app.portalCalls).toHaveLength(1)
-    expect(app.portalCalls[0].container).toBe(app.document.body)
-    expect(app.portalCalls[0].node).toBe(dialog)
+    expect(app.portalCalls[0]!.container).toBe(app.document.body)
+    expect(app.portalCalls[0]!.node).toBe(dialog)
     expect(fetchMock.calls).toHaveLength(2)
     expect(findAll(tree, (el) => el.type === 'input')).toHaveLength(0)
 
@@ -938,9 +938,9 @@ describe('刷新索引与建立图谱', () => {
 
     const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
     expect(posts).toHaveLength(1)
-    expect(posts[0].init.method).toBe('POST')
-    expect(posts[0].init.headers['content-type']).toBe('application/json')
-    expect(JSON.parse(posts[0].init.body)).toEqual({ sessionId: 'session-1' })
+    expect(posts[0]!.init.method).toBe('POST')
+    expect(posts[0]!.init.headers['content-type']).toBe('application/json')
+    expect(JSON.parse(posts[0]!.init.body)).toEqual({ sessionId: 'session-1' })
   })
 
   it('刷新索引失败：保留错误、重读失败记录，显示红色失败并允许重试', async () => {
@@ -1001,7 +1001,7 @@ describe('刷新索引与建立图谱', () => {
 
     const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
     expect(posts).toHaveLength(1)
-    expect(JSON.parse(posts[0].init.body)).toEqual({ sessionId: 'session-1' })
+    expect(JSON.parse(posts[0]!.init.body)).toEqual({ sessionId: 'session-1' })
   })
 
   it('建立图谱失败：显示失败原因、重读失败记录，胶囊变红并可再次尝试', async () => {
@@ -1065,7 +1065,7 @@ describe('界面语言与官方 locale', () => {
     const app = setup({ localeRegisterThrows: true })
     app.sandbox.fetch = makeFetch(() => jsonResponse(okBody())).fn
     expect(app.warnings).toHaveLength(1)
-    expect(String(app.warnings[0][0])).toContain('注册 panel 本地化字典失败')
+    expect(String(app.warnings[0]![0])).toContain('注册 panel 本地化字典失败')
     expect(app.params.locale).toBeUndefined()
     expect(app.localeDictionaries.size).toBe(0)
     const tree = await boot(app)

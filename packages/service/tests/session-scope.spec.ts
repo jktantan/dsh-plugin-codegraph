@@ -9,6 +9,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
 import { normalizeRootPath, normalizeRoots, rootId, workspaceGraphId } from '@jktantan/dsh-plugin-codegraph-service'
 import type { SessionScopeEvent, WorkspaceRegistryPort } from '@jktantan/dsh-plugin-codegraph-service'
+import { environmentProjectionDefinition, parseEnvironmentProjectionState } from '../src/session-scope.ts'
 
 const ROOT_A = join(tmpdir(), 'codegraph-workspace-a')
 const ROOT_B = join(tmpdir(), 'codegraph-workspace-b')
@@ -319,5 +320,138 @@ describe('session workspace pin lifecycle', () => {
     ctx.codegraph.pinSessionScope(input())
     events.emit('session/disposed', session)
     expect(ctx.codegraph.pinnedSessionScope('s-1')).toBeUndefined()
+  })
+})
+
+
+describe('workspace scope validation, fallbacks and optional environment projection', () => {
+  it('rejects invalid and oversized multi-root query scopes before provider selection', async () => {
+    const cases: { name: string; max?: number; request: Record<string, unknown>; code: string; message: string }[] = [
+      { name: 'empty root list', request: { operation: 'status', roots: [] }, code: 'CODEGRAPH_INVALID_REQUEST', message: 'requires at least one root' },
+      { name: 'projectRoot combined with roots', request: { operation: 'status', roots: [ROOT_A, ROOT_B], projectRoot: ROOT_A }, code: 'CODEGRAPH_INVALID_REQUEST', message: 'mutually exclusive' },
+      { name: 'more roots than maxWorkspaceRoots', max: 2, request: { operation: 'status', roots: [ROOT_A, ROOT_B, ROOT_C] }, code: 'CODEGRAPH_WORKSPACE_TOO_LARGE', message: 'exceeding maxWorkspaceRoots=2' },
+      { name: 'unknown multi-root selector', request: { operation: 'status', roots: [ROOT_A, ROOT_B], root: 'ghost-root' }, code: 'CODEGRAPH_ROOT_REQUIRED', message: 'does not match a workspace root' },
+      { name: 'blank projectRoot', request: { operation: 'status', projectRoot: '   ' }, code: 'CODEGRAPH_ROOT_REQUIRED', message: 'requires projectRoot or roots' },
+    ]
+    for (const entry of cases) {
+      const ctx = await seam(undefined, entry.max === undefined ? {} : { maxWorkspaceRoots: entry.max }, false)
+      try {
+        await expect(ctx.codegraph.query(entry.request as never), entry.name).rejects.toMatchObject({ code: entry.code, message: expect.stringContaining(entry.message) })
+      } finally { await ctx.fiber.dispose() }
+    }
+  })
+
+  it('falls back honestly for mismatched environments, non-directory resources and incomplete session headers', async () => {
+    type MutableRegistry = { -readonly [K in keyof WorkspaceRegistryPort]: WorkspaceRegistryPort[K] }
+    const cases: {
+      name: string
+      setup?: (state: RegistryState, registry: MutableRegistry) => void
+      session: () => ReturnType<typeof input>
+      reason: 'single' | 'unbound'
+      environmentId?: string
+    }[] = [
+      {
+        name: 'current registry default differs from the session owner',
+        setup: (_state, registry) => {
+          const get = registry.get
+          registry.get = id => {
+            const found = get(id)
+            return found === undefined ? undefined : { ...found, defaultEnvironmentId: 'env-stale' }
+          }
+        },
+        session: () => input(), reason: 'unbound', environmentId: 'env-1',
+      },
+      { name: 'default environment was deleted', setup: state => { state.environmentPresent = false }, session: () => input(), reason: 'unbound', environmentId: 'env-1' },
+      { name: 'environment resource list has no directories', setup: state => { state.environment.resources = [{ kind: 'file', path: join(ROOT_A, 'README.md') }] }, session: () => input(), reason: 'single', environmentId: 'env-1' },
+      { name: 'session cwd is blank', session: () => input('   '), reason: 'single' },
+      { name: 'session cwd is absent', session: () => ({ id: 's-1' }), reason: 'single' },
+      { name: 'unattached session cannot match a workspace directory', setup: state => { state.sessions.delete('s-1'); state.environmentPresent = false }, session: () => input(), reason: 'unbound' },
+    ]
+    for (const entry of cases) {
+      const made = makeRegistry(ROOTS)
+      entry.setup?.(made.state, made.registry as MutableRegistry)
+      const ctx = await seam(made.registry, {}, false)
+      try {
+        const result = ctx.codegraph.resolveSessionScope(entry.session())
+        expect(result.reason, entry.name).toBe(entry.reason)
+        expect(result.environmentId, entry.name).toBe(entry.environmentId)
+        expect(result.graph, entry.name).toBeUndefined()
+        expect(result.pinned, entry.name).toBe(false)
+      } finally { await ctx.fiber.dispose() }
+    }
+  })
+
+  it('validates persisted projection state and ignores malformed environment events', () => {
+    const invalidStates: unknown[] = [null, undefined, 'env', 42, []]
+    for (const value of invalidStates) {
+      expect(() => parseEnvironmentProjectionState(value)).toThrow('codegraph/environment state must be an object')
+    }
+    for (const environmentId of [undefined, '', 1, false, {}]) {
+      expect(() => parseEnvironmentProjectionState({ environmentId })).toThrow('environmentId must be a non-empty string or null')
+    }
+    expect(parseEnvironmentProjectionState({ environmentId: null, extra: true })).toEqual({ environmentId: null })
+    expect(parseEnvironmentProjectionState({ environmentId: 'env-7' })).toEqual({ environmentId: 'env-7' })
+
+    const definition = environmentProjectionDefinition() as {
+      key: string
+      stateVersion: number
+      init(): { environmentId: string | null }
+      apply(state: { environmentId: string | null }, event: unknown): { environmentId: string | null }
+    }
+    expect(definition.key).toBe('codegraph/environment')
+    expect(definition.stateVersion).toBe(1)
+    const initial = definition.init()
+    expect(initial).toEqual({ environmentId: null })
+    const ignored: unknown[] = ['environment/change', { type: 'other', data: { id: 'env-2' } },
+      { type: 'environment/change' }, { type: 'environment/change', data: null }, { type: 'environment/change', data: 'env-2' },
+      { type: 'environment/change', data: {} }, { type: 'environment/change', data: { id: '' } }, { type: 'environment/change', data: { id: 9 } }]
+    for (const event of ignored) expect(definition.apply(initial, event), JSON.stringify(event)).toBe(initial)
+    expect(definition.apply({ environmentId: 'env-1' }, { type: 'environment/change', data: { id: 'env-2' } })).toEqual({ environmentId: 'env-2' })
+    expect(definition.apply(initial, { type: 'environment/change', data: { id: 'env-2', extra: true } })).toEqual({ environmentId: 'env-2' })
+  })
+
+  it('keeps resolving by the workspace registry when optional projection registration rejects', async () => {
+    const { registry } = makeRegistry(ROOTS)
+    const register = vi.fn((_definition: unknown) => Promise.reject(new Error('duplicate projection key')))
+    const ctx = new Context()
+    ctx.provide('workspaceRegistry', registry)
+    ctx.provide('sessionProjections', { register })
+    await ctx.plugin(Codegraph)
+    try {
+      expect(register).toHaveBeenCalledTimes(1)
+      expect(register.mock.calls[0]?.[0]).toMatchObject({ key: 'codegraph/environment', stateVersion: 1 })
+      const result = ctx.codegraph.resolveSessionScope(input())
+      expect(result.reason).toBe('bound')
+      expect(result.environmentId).toBe('env-1')
+      expect(result.graph?.graphId).toBe(graphIdFor(ROOTS))
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('registers the optional projection, tolerates state access failures and disposes the handle on unload', async () => {
+    const { registry, state } = makeRegistry(ROOTS)
+    state.environment.resources.push({ kind: 'dir', path: ROOT_C })
+    const handle = {
+      stateOf: vi.fn(() => { throw new Error('projection replay failed') }),
+      dispose: vi.fn(() => Promise.resolve()),
+    }
+    const register = vi.fn(() => Promise.resolve(handle))
+    const ctx = new Context()
+    ctx.provide('workspaceRegistry', registry)
+    ctx.provide('sessionProjections', { register })
+    await ctx.plugin(Codegraph)
+    try {
+      const session = makeSession('s-1', { cwd: ROOT_A }, ['env-other'])
+      const result = ctx.codegraph.resolveSessionScope({ ...input(), session })
+      expect(result.reason).toBe('bound')
+      expect(result.environmentId).toBe('env-1')
+      expect(result.graph?.graphId).toBe(graphIdFor([ROOT_A, ROOT_B, ROOT_C]))
+      // Resolution is registry-driven today; a projecting host whose replay throws must not break it.
+      expect(ctx.codegraph.resolveSessionScope({ ...input(), session }).graph?.graphId).toBe(graphIdFor([ROOT_A, ROOT_B, ROOT_C]))
+      expect(register).toHaveBeenCalledTimes(1)
+      expect(handle.dispose).not.toHaveBeenCalled()
+    } finally {
+      await ctx.fiber.dispose()
+      expect(handle.dispose).toHaveBeenCalledTimes(1)
+    }
   })
 })

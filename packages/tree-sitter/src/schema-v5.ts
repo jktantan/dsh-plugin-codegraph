@@ -581,7 +581,8 @@ function inputMatchesSchema(db: DatabaseSync, input: WorkspaceWriteInput, rootId
  * false so the caller can take the full temp-database path. After validation a real write error is
  * rolled back and rethrown, leaving the previous graph intact.
  */
-async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteInput, rootIds: ReadonlySet<string>): Promise<boolean> {
+async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteInput, rootIds: ReadonlySet<string>, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted()
   try {
     await stat(databasePath)
   } catch {
@@ -596,6 +597,7 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
   let begun = false
   let validated = false
   try {
+    signal?.throwIfAborted()
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('BEGIN IMMEDIATE')
     begun = true
@@ -626,6 +628,7 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
       oldFiles.set(String(row['root_id']) + '\0' + String(row['path']), row)
     }
 
+    signal?.throwIfAborted()
     validated = true
 
     // Nodes: remove disappeared ids, insert new ones, update only declarations whose content changed.
@@ -712,6 +715,7 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
     for (const root of input.roots) insertRoot.run(root.rootId, root.path, root.label, root.position, root.available ? 1 : 0, root.unavailableReason ?? null)
 
     writeStats(db, input)
+    signal?.throwIfAborted()
     db.exec('COMMIT')
     begun = false
     return true
@@ -719,6 +723,8 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
     if (begun) {
       try { db.exec('ROLLBACK') } catch { /* transaction already closed by SQLite */ }
     }
+    // Cancellation is never a reason to fall back to another write path: roll back and report it.
+    if (signal?.aborted === true) throw error
     if (!validated || isBusyError(error)) return false
     throw error
   } finally {
@@ -727,7 +733,8 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
 }
 
 /** Build and atomically install one schema-v5 workspace graph. No status/manifest sidecars are written here. */
-export async function writeWorkspaceGraph(databasePath: string, input: WorkspaceWriteInput): Promise<void> {
+export async function writeWorkspaceGraph(databasePath: string, input: WorkspaceWriteInput, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   validateRoots(input.roots)
   const rootIds = new Set(input.roots.map(root => root.rootId))
   if (input.graphId.trim() === '') throw new Error('workspace graph requires a graphId')
@@ -736,13 +743,17 @@ export async function writeWorkspaceGraph(databasePath: string, input: Workspace
     if (nodeIds.has(node.id)) throw new Error(`duplicate node id ${node.id}`)
     nodeIds.add(node.id)
   }
+  signal?.throwIfAborted()
   await mkdir(dirname(databasePath), { recursive: true })
   await withGraphLock(dirname(databasePath), async () => {
+    signal?.throwIfAborted()
     // Readers and the writer share the process-wide gate, so fallback renames cannot race an in-process query.
-    if (await rootGate.write(input.graphId, () => tryIncrementalWrite(databasePath, input, rootIds))) return
+    if (await rootGate.write(input.graphId, () => tryIncrementalWrite(databasePath, input, rootIds, signal))) return
+    signal?.throwIfAborted()
     const tempPath = `${databasePath}.tmp-${process.pid}-${randomUUID()}`
     await removeGraphFiles(tempPath)
     try {
+      signal?.throwIfAborted()
       const db = new DatabaseSync(tempPath)
       try {
         // The temp database is disposable until the atomic rename: skip its crash journal.
@@ -760,6 +771,7 @@ export async function writeWorkspaceGraph(databasePath: string, input: Workspace
         writeStats(db, input)
         db.exec('PRAGMA user_version = 5')
         if (!isWorkspaceDatabaseV5(db)) throw new Error('workspace graph failed schema-v5 validation before commit')
+        signal?.throwIfAborted()
         db.exec('COMMIT')
       } catch (cause) {
         try { db.exec('ROLLBACK') } catch { /* transaction already closed by SQLite */ }
@@ -770,7 +782,11 @@ export async function writeWorkspaceGraph(databasePath: string, input: Workspace
       throw cause
     }
     try {
+      // The final pre-rename gate belongs to the cleanup scope: cancellation after the temp commit
+      // must dispose the disposable database instead of installing it or leaving a temp file behind.
+      signal?.throwIfAborted()
       await rootGate.write(input.graphId, async () => {
+        signal?.throwIfAborted()
         await rm(`${databasePath}-wal`, { force: true })
         await rm(`${databasePath}-shm`, { force: true })
         await renameWithRetry(tempPath, databasePath)

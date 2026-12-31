@@ -57,7 +57,8 @@ import type {
   CodegraphUnresolvedSite,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import { SUPPORTED_FORMAT_VERSION } from './database.ts'
-import type { ImpactHit, ImpactWalk, TraceWalk } from './traverse.ts'
+import { throwIfQueryCancelled } from './traverse.ts'
+import type { ImpactHit, ImpactWalk, QueryControl, TraceWalk } from './traverse.ts'
 import { toEdge, toFile, toNode } from './rows.ts'
 import type { NodeRow } from './rows.ts'
 import {
@@ -383,7 +384,8 @@ function resolveSymbol(
  * @param request - the search query with its resolved bounds.
  * @returns the matching declarations, most relevant first, with the pre-limit total.
  */
-export function search(db: DatabaseSync, request: CodegraphSearchRequest): CodegraphSearchResult {
+export function search(db: DatabaseSync, request: CodegraphSearchRequest, control?: QueryControl): CodegraphSearchResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
   const like = likeAnywhere(request.query)
@@ -516,7 +518,8 @@ function relationsOf(
  * @returns the resolved declaration with its one-hop relations, or a null subject when the name
  * matches nothing.
  */
-export function node(db: DatabaseSync, request: CodegraphNodeRequest): CodegraphNodeResult {
+export function node(db: DatabaseSync, request: CodegraphNodeRequest, control?: QueryControl): CodegraphNodeResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
   if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
@@ -563,7 +566,9 @@ export function node(db: DatabaseSync, request: CodegraphNodeRequest): Codegraph
 export function relations(
   db: DatabaseSync,
   request: CodegraphCallersRequest | CodegraphCalleesRequest,
+  control?: QueryControl,
 ): CodegraphRelationsResult {
+  throwIfQueryCancelled(control)
   const kind = request.operation === 'callers' ? 'callers' as const : 'callees' as const
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
@@ -673,18 +678,6 @@ function impactEntries(db: DatabaseSync, subject: CodegraphNode, hits: readonly 
 }
 
 /**
- * Split a full pre-limit set of affected node ids into production and test counts.
- * Counts describe the filtered surface, never the slice returned under a request limit.
- */
-function splitTestCounts(db: DatabaseSync, ids: readonly CodegraphNodeId[]): { readonly productionCount: number; readonly testCount: number } {
-  const uniqueIds = [...new Set(ids)]
-  const testIds = testNodeIds(db, uniqueIds)
-  let testCount = 0
-  for (const id of uniqueIds) if (testIds.has(id)) testCount += 1
-  return { productionCount: uniqueIds.length - testCount, testCount }
-}
-
-/**
  * Walk dependents transitively.
  * @param db - the open graph connection.
  * @param request - the impact query.
@@ -696,7 +689,9 @@ export function impact(
   db: DatabaseSync,
   request: CodegraphImpactRequest,
   walk: ImpactWalk,
+  control?: QueryControl,
 ): CodegraphImpactResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
   if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
@@ -716,9 +711,11 @@ export function impact(
     }
     return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  const { hits, exhausted } = walk(subject.id, request.depth)
+  const risk = new RiskRequest(db, walk, control)
+  const { hits, exhausted } = risk.walk(subject.id, request.depth)
+  risk.assertActive()
   const entries = impactEntries(db, subject, hits.slice(0, request.limit), workspace)
-  const counts = splitTestCounts(db, hits.map(hit => hit.node))
+  const counts = risk.splitTestCounts(hits.map(hit => hit.node))
   const result: CodegraphImpactResult = {
     kind: 'impact',
     subject,
@@ -729,7 +726,7 @@ export function impact(
     candidates: [],
     productionCount: counts.productionCount,
     testCount: counts.testCount,
-    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
+    risk: subjectRisk(risk, subject, hits, request.depth, exhausted),
   }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
@@ -746,7 +743,9 @@ export function trace(
   db: DatabaseSync,
   request: CodegraphTraceRequest,
   walk: TraceWalk,
+  control?: QueryControl,
 ): CodegraphTraceResult {
+  throwIfQueryCancelled(control)
   // Each end is resolved independently: `fromPath`/`toPath` override the shared `path` for that end
   // only, so a flow between two same-named declarations in different files can name both files.
   const workspace = workspaceFor(db, request)
@@ -769,10 +768,12 @@ export function trace(
     return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const walked = walk(from.id, to.id, request.maxDepth, request.maxPaths)
+  throwIfQueryCancelled(control)
   const reached = [...new Set(walked.flatMap(path => path.map(step => step.node)))] as CodegraphNodeId[]
   const byId = nodesByIds(db, reached, workspace)
   const paths: (readonly CodegraphTraceHop[])[] = []
   for (const path of walked) {
+    throwIfQueryCancelled(control)
     const hops: CodegraphTraceHop[] = [{ node: from }]
     let complete = true
     for (const step of path) {
@@ -816,7 +817,8 @@ function strictlyContains(outer: CodegraphNode, inner: CodegraphNode): boolean {
  * @param request - the outline query with its resolved file and limit.
  * @returns the declarations with the pre-limit total; an unknown file yields an empty outline.
  */
-export function outline(db: DatabaseSync, request: CodegraphOutlineRequest): CodegraphOutlineResult {
+export function outline(db: DatabaseSync, request: CodegraphOutlineRequest, control?: QueryControl): CodegraphOutlineResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   const selectedRoot = workspace?.requireRoot(request.root, 'file')
   const file = normalizeScope(request.file) ?? ''
@@ -849,7 +851,8 @@ export function outline(db: DatabaseSync, request: CodegraphOutlineRequest): Cod
  * @param request - the position query: a project-relative file, one-based line, optional zero-based column.
  * @returns the innermost declaration, or null with `ambiguous`/`candidates` when none or several tie.
  */
-export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): CodegraphSymbolAtResult {
+export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest, control?: QueryControl): CodegraphSymbolAtResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   const selectedRoot = workspace?.requireRoot(request.root, 'file')
   const file = normalizeScope(request.file) ?? ''
@@ -888,7 +891,8 @@ export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): C
  * @param request - the files query with its resolved bounds.
  * @returns the matching files ordered by path, with the pre-limit total.
  */
-export function files(db: DatabaseSync, request: CodegraphFilesRequest): CodegraphFilesResult {
+export function files(db: DatabaseSync, request: CodegraphFilesRequest, control?: QueryControl): CodegraphFilesResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   if (workspace !== undefined) return workspaceFiles(db, workspace, request)
   const normalizedPath = normalizeScope(request.path)
@@ -1121,13 +1125,16 @@ async function isStaleAsync(projectRoot: string, candidate: StalenessCandidate):
  * @param snapshot - the SQLite-derived fields and validated candidates from `prepareStatus`.
  * @returns the complete status answer.
  */
-export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot): Promise<CodegraphStatusResult> {
+export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot, control?: QueryControl): Promise<CodegraphStatusResult> {
+  throwIfQueryCancelled(control)
   let staleFileCount = 0
   for (let offset = 0; offset < snapshot.candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    throwIfQueryCancelled(control)
     const batch = snapshot.candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
     const stale = await Promise.all(batch.map(candidate => isStaleAsync(projectRoot, candidate)))
     for (const isStale of stale) if (isStale) staleFileCount += 1
   }
+  throwIfQueryCancelled(control)
   return { ...snapshot.result, staleFileCount, staleFileCountTruncated: snapshot.truncated }
 }
 
@@ -1139,10 +1146,12 @@ export async function finishStatus(projectRoot: string, snapshot: StatusSnapshot
  * looking for drift, so a call against a very large index stays cheap.
  * @returns the index summary.
  */
-export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number, workspaceScope?: CodegraphScope): CodegraphStatusResult {
+export function status(db: DatabaseSync, projectRoot: string, maxStalenessChecks: number, workspaceScope?: CodegraphScope, control?: QueryControl): CodegraphStatusResult {
+  throwIfQueryCancelled(control)
   const snapshot = prepareStatus(db, projectRoot, maxStalenessChecks, workspaceScope)
   let staleFileCount = 0
   for (const candidate of snapshot.candidates) {
+    throwIfQueryCancelled(control)
     if (isStale(projectRoot, candidate.path, candidate.modifiedAt, candidate.rootPath)) staleFileCount += 1
   }
   return { ...snapshot.result, staleFileCount, staleFileCountTruncated: snapshot.truncated }
@@ -1293,7 +1302,8 @@ function unresolvedWorkspace(
   return withWorkspaceScope(workspace, { kind: 'unresolved', sites, total, truncated: total > sites.length, likelyInternalTotal })
 }
 
-export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest): CodegraphUnresolvedResult {
+export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest, control?: QueryControl): CodegraphUnresolvedResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   if (workspace !== undefined) return unresolvedWorkspace(db, request, workspace)
   const hasTable = scalar(db, "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'unresolved_refs'")
@@ -1360,27 +1370,82 @@ export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest
   return { kind: 'unresolved', sites, total, truncated: total > sites.length, likelyInternalTotal }
 }
 
-/** Return the subset of walked node ids recorded as test code by this graph. */
-function testNodeIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Set<string> {
-  const tests = new Set<string>()
-  if (ids.length === 0 || !hasTable(db, 'test_nodes')) return tests
-  const uniqueIds = [...new Set(ids)]
-  for (let offset = 0; offset < uniqueIds.length; offset += 500) {
-    const chunk = uniqueIds.slice(offset, offset + 500)
-    const found = rows(
-      db,
-      `SELECT node_id FROM test_nodes WHERE node_id IN (${new Array(chunk.length).fill('?').join(', ')})`,
-      ...chunk,
-    )
-    for (const row of found) {
-      const id = row['node_id']
-      if (typeof id !== 'string') {
-        throw new CodegraphError('the test node table has a malformed id', 'CODEGRAPH_MALFORMED_INDEX')
-      }
-      tests.add(id)
-    }
+/**
+ * Request-scoped risk lookups. The walk and test-node caches are deliberately owned by one query
+ * call: the database is mutable (a writer may replace or update a graph between requests), so no
+ * answer may outlive the request that read it. The prepared-statement and table-presence caches in
+ * this module remain per connection because those only describe a connection's own open handle.
+ */
+class RiskRequest {
+  private readonly testMembership = new Map<string, boolean>()
+  private readonly walkResults = new Map<string, { readonly hits: ImpactHit[]; readonly exhausted: boolean }>()
+
+  constructor(
+    readonly db: DatabaseSync,
+    private readonly baseWalk: ImpactWalk,
+    private readonly control?: QueryControl,
+  ) {}
+
+  /** Throw the query's structured cancellation error at a cooperative boundary. */
+  assertActive(): void {
+    throwIfQueryCancelled(this.control)
   }
-  return tests
+
+  /** Run each distinct (origin, depth, budget) reverse walk at most once in this request. */
+  walk(origin: CodegraphNodeId, depth: number, budget?: number): { readonly hits: ImpactHit[]; readonly exhausted: boolean } {
+    this.assertActive()
+    const key = JSON.stringify([origin, depth, budget ?? null])
+    const cached = this.walkResults.get(key)
+    if (cached !== undefined) return cached
+    const result = this.baseWalk(origin, depth, budget)
+    this.walkResults.set(key, result)
+    return result
+  }
+
+  /**
+   * Return the requested ids recorded as test code. Only uncached ids hit SQL, in bounded IN
+   * batches; positive and negative membership answers are both reused for the rest of the request.
+   */
+  testNodeIds(ids: readonly CodegraphNodeId[]): Set<string> {
+    this.assertActive()
+    const uniqueIds = [...new Set(ids)]
+    const tests = new Set<string>()
+    if (uniqueIds.length === 0 || !hasTable(this.db, 'test_nodes')) return tests
+    // `pendingIds` avoids a tree-sitter TypeScript keyword ambiguity around `unique`/`unknown`.
+    const pendingIds = uniqueIds.filter(id => !this.testMembership.has(id))
+    for (let offset = 0; offset < pendingIds.length; offset += 500) {
+      this.assertActive()
+      const chunk = pendingIds.slice(offset, offset + 500)
+      const found = rows(
+        this.db,
+        `SELECT node_id FROM test_nodes WHERE node_id IN (${new Array(chunk.length).fill('?').join(', ')})`,
+        ...chunk,
+      )
+      const present = new Set<string>()
+      for (const row of found) {
+        const id = row['node_id']
+        if (typeof id !== 'string') {
+          throw new CodegraphError('the test node table has a malformed id', 'CODEGRAPH_MALFORMED_INDEX')
+        }
+        present.add(id)
+      }
+      for (const id of chunk) this.testMembership.set(id, present.has(id))
+      this.assertActive()
+    }
+    for (const id of uniqueIds) {
+      if (this.testMembership.get(id) === true) tests.add(id)
+    }
+    return tests
+  }
+
+  /** Production/test counts over an already collected, pre-limit set of affected ids. */
+  splitTestCounts(ids: readonly CodegraphNodeId[]): { readonly productionCount: number; readonly testCount: number } {
+    const uniqueIds = [...new Set(ids)]
+    const testIds = this.testNodeIds(uniqueIds)
+    let testCount = 0
+    for (const id of uniqueIds) if (testIds.has(id)) testCount += 1
+    return { productionCount: uniqueIds.length - testCount, testCount }
+  }
 }
 
 /** Both test metadata tables are required before any test-derived count is reported as known. */
@@ -1438,18 +1503,24 @@ function riskHitCounts(hits: readonly ImpactHit[], testIds: ReadonlySet<string>)
  * checked, so `checked` can be lower than the direct-production total.
  */
 function directCallerGap(
-  db: DatabaseSync,
+  risk: RiskRequest,
   callerIds: readonly CodegraphNodeId[],
   depth: number,
-  walk: ImpactWalk,
 ): { checked: number; withoutTest: number; exhausted: boolean } {
+  risk.assertActive()
   let checked = 0
   let withoutTest = 0
   let exhausted = false
-  for (const id of callerIds.slice(0, RISK_DIRECT_CALLER_LIMIT)) {
-    const result = walk(id, depth, RISK_TEST_WALK_BUDGET)
-    const tests = testNodeIds(db, result.hits.map(hit => hit.node))
-    if (tests.size > 0) {
+  // Keep one walk result per listed caller (identical nodes share the request cache) and resolve
+  // every caller's test-hit membership in one batched lookup instead of one SQL query per caller.
+  const results = callerIds.slice(0, RISK_DIRECT_CALLER_LIMIT).map((id) => {
+    risk.assertActive()
+    return risk.walk(id, depth, RISK_TEST_WALK_BUDGET)
+  })
+  const tests = risk.testNodeIds(results.flatMap(result => result.hits.map(hit => hit.node)))
+  for (const result of results) {
+    risk.assertActive()
+    if (result.hits.some(hit => tests.has(hit.node))) {
       checked += 1
     } else if (result.exhausted) {
       exhausted = true
@@ -1463,15 +1534,15 @@ function directCallerGap(
 
 /** Risk facts shared by impact and tests: subject visibility plus graph-only fan-in/test counts. */
 function subjectRisk(
-  db: DatabaseSync,
+  risk: RiskRequest,
   subject: CodegraphNode,
   hits: readonly ImpactHit[],
   depth: number,
   exhausted: boolean,
-  walk: ImpactWalk,
 ): CodegraphRisk {
-  const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
-  if (!hasTestMetadata(db)) {
+  risk.assertActive()
+  const unresolved = unresolvedCounts(risk.db)?.likelyInternal ?? null
+  if (!hasTestMetadata(risk.db)) {
     return {
       testMetadata: false,
       exported: subject.isExported,
@@ -1486,10 +1557,10 @@ function subjectRisk(
       unresolvedLikelyInternal: unresolved,
     }
   }
-  const testIds = testNodeIds(db, hits.map(hit => hit.node))
+  const testIds = risk.testNodeIds(hits.map(hit => hit.node))
   const counts = riskHitCounts(hits, testIds)
   const directCallers = hits.filter(hit => hit.distance === 1 && !testIds.has(hit.node)).map(hit => hit.node)
-  const gap = directCallerGap(db, directCallers, depth, walk)
+  const gap = directCallerGap(risk, directCallers, depth)
   return {
     testMetadata: true,
     exported: subject.isExported,
@@ -1517,7 +1588,9 @@ export function tests(
   db: DatabaseSync,
   request: CodegraphTestsRequest,
   walk: ImpactWalk,
+  control?: QueryControl,
 ): CodegraphTestsResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
   if (workspace !== undefined && normalizeScope(request.path) !== undefined && selectedRoot === undefined) {
@@ -1537,8 +1610,9 @@ export function tests(
     }
     return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  const { hits, exhausted } = walk(subject.id, request.depth)
-  const testIds = testNodeIds(db, hits.map(hit => hit.node))
+  const risk = new RiskRequest(db, walk, control)
+  const { hits, exhausted } = risk.walk(subject.id, request.depth)
+  const testIds = risk.testNodeIds(hits.map(hit => hit.node))
   const matching = hits.filter(hit => testIds.has(hit.node))
   const entries = impactEntries(db, subject, matching.slice(0, request.limit), workspace)
   const result: CodegraphTestsResult = {
@@ -1549,7 +1623,7 @@ export function tests(
     truncated: exhausted || matching.length > entries.length,
     ambiguous: false,
     candidates: [],
-    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
+    risk: subjectRisk(risk, subject, hits, request.depth, exhausted),
   }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
@@ -1580,7 +1654,9 @@ export function explain(
   db: DatabaseSync,
   request: CodegraphExplainRequest,
   walk: ImpactWalk,
+  control?: QueryControl,
 ): CodegraphExplainResult {
+  throwIfQueryCancelled(control)
   const testMetadata = hasTestMetadata(db)
   const workspace = workspaceFor(db, request)
   let selectedRoot = workspace?.resolve(request.root)
@@ -1621,8 +1697,9 @@ export function explain(
   const callees = calleeGroups.production
   const testCallers = callerGroups.test
   const testCallees = calleeGroups.test
-  const { hits, exhausted } = walk(subject.id, request.depth)
-  const testIds = testNodeIds(db, hits.map(hit => hit.node))
+  const risk = new RiskRequest(db, walk, control)
+  const { hits, exhausted } = risk.walk(subject.id, request.depth)
+  const testIds = risk.testNodeIds(hits.map(hit => hit.node))
   const matching = hits.filter(hit => testIds.has(hit.node))
   const reachableTests = impactEntries(db, subject, matching.slice(0, request.limit), workspace)
   const result: CodegraphExplainResult = {
@@ -1642,7 +1719,7 @@ export function explain(
     tests: testMetadata ? reachableTests : null,
     testsTotal: testMetadata ? matching.length : null,
     testsTruncated: testMetadata ? exhausted || matching.length > reachableTests.length : null,
-    risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
+    risk: subjectRisk(risk, subject, hits, request.depth, exhausted),
   }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
@@ -1673,9 +1750,11 @@ function changedFileOf(db: DatabaseSync, path: string): CodegraphChangedFile {
 }
 
 /** Project files modified on disk since indexing, the no-git fallback for changed files. */
-function staleChangedPaths(db: DatabaseSync, projectRoot: string): string[] {
+function staleChangedPaths(db: DatabaseSync, projectRoot: string, control?: QueryControl): string[] {
+  throwIfQueryCancelled(control)
   const changed: string[] = []
   for (const row of rows(db, 'SELECT path, modified_at FROM files ORDER BY path')) {
+    throwIfQueryCancelled(control)
     const candidate = stalenessCandidate(row)
     if (isStale(projectRoot, candidate.path, candidate.modifiedAt)) changed.push(candidate.path)
   }
@@ -1686,10 +1765,12 @@ function staleChangedPaths(db: DatabaseSync, projectRoot: string): string[] {
  * Async version of the no-git fallback: the same ordered rows, but mtime checks run in bounded
  * batches off the main thread so a large workspace's changed query does not freeze the host.
  */
-async function staleChangedPathsAsync(db: DatabaseSync, projectRoot: string): Promise<string[]> {
+async function staleChangedPathsAsync(db: DatabaseSync, projectRoot: string, control?: QueryControl): Promise<string[]> {
+  throwIfQueryCancelled(control)
   const candidates = rows(db, 'SELECT path, modified_at FROM files ORDER BY path').map(row => stalenessCandidate(row))
   const changed: string[] = []
   for (let offset = 0; offset < candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    throwIfQueryCancelled(control)
     const batch = candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
     const stale = await Promise.all(batch.map(candidate => isStaleAsync(projectRoot, candidate)))
     for (let index = 0; index < batch.length; index += 1) {
@@ -1713,15 +1794,16 @@ function inPathScope(path: string | undefined, scope: string): boolean {
  * test reaches. Absent test metadata yields unknown (`null`) test-derived figures, never zero.
  */
 function changedRiskFor(
-  db: DatabaseSync,
+  risk: RiskRequest,
   symbols: readonly CodegraphNode[],
   symbolHitIds: Map<string, CodegraphNodeId[]>,
   filtered: readonly { readonly subject: CodegraphNode; readonly hit: ImpactHit }[],
   depth: number,
-  walk: ImpactWalk,
   metadata: boolean,
   exhaustedWalk: boolean,
 ): CodegraphRisk {
+  risk.assertActive()
+  const db = risk.db
   const unresolved = unresolvedCounts(db)?.likelyInternal ?? null
   const exported = symbols.filter(symbol => symbol.isExported).length
   if (!metadata) {
@@ -1743,17 +1825,21 @@ function changedRiskFor(
     }
   }
   const allHitIds = new Set<CodegraphNodeId>()
-  for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
-  const testIds = testNodeIds(db, [...allHitIds])
+  for (const ids of symbolHitIds.values()) {
+    risk.assertActive()
+    for (const id of ids) allHitIds.add(id)
+  }
+  const testIds = risk.testNodeIds([...allHitIds])
   const counts = riskHitCounts(filtered.map(candidate => candidate.hit), testIds)
   const directCallers = filtered
     .filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
     .map(candidate => candidate.hit.node)
-  const gap = directCallerGap(db, directCallers, depth, walk)
+  const gap = directCallerGap(risk, directCallers, depth)
   const filteredIds = new Set(filtered.map(candidate => candidate.hit.node))
   const productionSymbols = symbols.filter(symbol => symbol.isTest !== true)
   let symbolsWithoutIndexedTest = 0
   for (const symbol of productionSymbols) {
+    risk.assertActive()
     const ids = symbolHitIds.get(symbol.id)!
     if (!ids.some(id => testIds.has(id) && filteredIds.has(id))) symbolsWithoutIndexedTest += 1
   }
@@ -1792,13 +1878,15 @@ export function changed(
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
   workspace?: WorkspaceContext,
+  control?: QueryControl,
 ): CodegraphChangedResult {
-  if (workspace !== undefined) return changedWorkspace(db, request, walk, workspace)
+  throwIfQueryCancelled(control)
+  if (workspace !== undefined) return changedWorkspace(db, request, walk, workspace, control)
   if (request.files! !== undefined) {
     const explicit = explicitChangedPaths(request)
-    return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
+    return changedFromPaths(db, request, walk, explicit.paths, explicit.source, control)
   }
-  return changedFromPaths(db, request, walk, staleChangedPaths(db, request.projectRoot!), 'staleness')
+  return changedFromPaths(db, request, walk, staleChangedPaths(db, request.projectRoot!, control), 'staleness', control)
 }
 
 /**
@@ -1810,14 +1898,17 @@ export async function changedAsync(
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
   workspace?: WorkspaceContext,
+  control?: QueryControl,
 ): Promise<CodegraphChangedResult> {
-  if (workspace !== undefined) return changedWorkspaceAsync(db, request, walk, workspace)
+  throwIfQueryCancelled(control)
+  if (workspace !== undefined) return changedWorkspaceAsync(db, request, walk, workspace, control)
   if (request.files! !== undefined) {
     const explicit = explicitChangedPaths(request)
-    return changedFromPaths(db, request, walk, explicit.paths, explicit.source)
+    return changedFromPaths(db, request, walk, explicit.paths, explicit.source, control)
   }
-  const paths = await staleChangedPathsAsync(db, request.projectRoot!)
-  return changedFromPaths(db, request, walk, paths, 'staleness')
+  const paths = await staleChangedPathsAsync(db, request.projectRoot!, control)
+  throwIfQueryCancelled(control)
+  return changedFromPaths(db, request, walk, paths, 'staleness', control)
 }
 
 /** Normalize and deduplicate caller-supplied changed paths. */
@@ -1843,16 +1934,21 @@ function changedFromPaths(
   walk: ImpactWalk,
   paths: string[],
   source: CodegraphChangedResult['source'],
+  control?: QueryControl,
 ): CodegraphChangedResult {
+  throwIfQueryCancelled(control)
   const changedFiles = paths.map(path => changedFileOf(db, path))
   const metadata = hasTestMetadata(db)
   const changedSymbols = changedFiles.flatMap(file => file.symbols)
   const symbolHitIds = new Map<string, CodegraphNodeId[]>()
   const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
+  const requestRisk = new RiskRequest(db, walk, control)
   let exhaustedWalk = false
   for (const file of changedFiles) {
+    requestRisk.assertActive()
     for (const symbol of file.symbols) {
-      const { hits, exhausted } = walk(symbol.id, request.depth)
+      requestRisk.assertActive()
+      const { hits, exhausted } = requestRisk.walk(symbol.id, request.depth)
       if (exhausted) exhaustedWalk = true
       const hitIds = hits.map(hit => hit.node)
       symbolHitIds.set(symbol.id, hitIds)
@@ -1879,8 +1975,8 @@ function changedFromPaths(
     if (entry !== null) entries.push(entry)
   }
   const total = filtered.length
-  const counts = splitTestCounts(db, filtered.map(candidate => candidate.hit.node))
-  const risk = changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk)
+  const counts = requestRisk.splitTestCounts(filtered.map(candidate => candidate.hit.node))
+  const risk = changedRiskFor(requestRisk, changedSymbols, symbolHitIds, filtered, request.depth, metadata, exhaustedWalk)
   return {
     kind: 'changed',
     source,
@@ -1914,8 +2010,10 @@ export function review(
   request: CodegraphReviewRequest,
   walk: ImpactWalk,
   workspace?: WorkspaceContext,
+  control?: QueryControl,
 ): CodegraphReviewResult {
-  if (workspace !== undefined) return reviewWorkspace(db, request, walk, workspace)
+  throwIfQueryCancelled(control)
+  if (workspace !== undefined) return reviewWorkspace(db, request, walk, workspace, control)
   const scope = normalizeScope(request.path)
   const files: CodegraphReviewFileResult[] = []
   const seen = new Set<string>()
@@ -1940,9 +2038,11 @@ export function review(
   const changedSymbols = files.flatMap(file => file.symbols)
   const symbolHitIds = new Map<string, CodegraphNodeId[]>()
   const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
+  const requestRisk = new RiskRequest(db, walk, control)
   let exhaustedWalk = false
   for (const symbol of changedSymbols) {
-    const { hits, exhausted } = walk(symbol.id, request.depth)
+    requestRisk.assertActive()
+    const { hits, exhausted } = requestRisk.walk(symbol.id, request.depth)
     if (exhausted) exhaustedWalk = true
     symbolHitIds.set(symbol.id, hits.map(hit => hit.node))
     for (const hit of hits) {
@@ -1959,8 +2059,11 @@ export function review(
     filtered = candidates.filter(candidate => inPathScope(affected.get(candidate.hit.node)?.filePath, scope))
   }
   const allHitIds = new Set<CodegraphNodeId>()
-  for (const ids of symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
-  const testIds = testNodeIds(db, [...allHitIds])
+  for (const ids of symbolHitIds.values()) {
+    requestRisk.assertActive()
+    for (const id of ids) allHitIds.add(id)
+  }
+  const testIds = requestRisk.testNodeIds([...allHitIds])
   const directCallersAll = filtered.filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
   const directCallers = directCallersAll.slice(0, request.limit)
   const reachableTests = filtered.filter(candidate => testIds.has(candidate.hit.node))
@@ -1987,7 +2090,7 @@ export function review(
     testsTruncated: exhaustedWalk || reachableTests.length > tests.length,
     productionCount: directCallersAll.length,
     testCount: reachableTests.length,
-    risk: changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk),
+    risk: changedRiskFor(requestRisk, changedSymbols, symbolHitIds, filtered, request.depth, metadata, exhaustedWalk),
   }
 }
 
@@ -2040,10 +2143,12 @@ function workspaceChangedEntries(
 }
 
 /** Sync no-git staleness fallback across all roots of a schema-v5 workspace graph. */
-function staleWorkspaceEntries(db: DatabaseSync, workspace: WorkspaceContext): { readonly rootId: string; readonly path: string }[] {
+function staleWorkspaceEntries(db: DatabaseSync, workspace: WorkspaceContext, control?: QueryControl): { readonly rootId: string; readonly path: string }[] {
+  throwIfQueryCancelled(control)
   const changed: { readonly rootId: string; readonly path: string }[] = []
   const rowsFound = rows(db, 'SELECT root_id, path, modified_at FROM files WHERE root_id IS NOT NULL ORDER BY root_id, path')
   for (const row of rowsFound) {
+    throwIfQueryCancelled(control)
     const rootId = row['root_id']
     if (typeof rootId !== 'string') continue
     const root = workspace.byId.get(rootId)
@@ -2055,7 +2160,8 @@ function staleWorkspaceEntries(db: DatabaseSync, workspace: WorkspaceContext): {
 }
 
 /** Async no-git staleness fallback across all roots of a schema-v5 workspace graph. */
-async function staleWorkspaceEntriesAsync(db: DatabaseSync, workspace: WorkspaceContext): Promise<{ readonly rootId: string; readonly path: string }[]> {
+async function staleWorkspaceEntriesAsync(db: DatabaseSync, workspace: WorkspaceContext, control?: QueryControl): Promise<{ readonly rootId: string; readonly path: string }[]> {
+  throwIfQueryCancelled(control)
   const found = rows(db, 'SELECT root_id, path, modified_at FROM files WHERE root_id IS NOT NULL ORDER BY root_id, path')
   const candidates: { readonly rootId: string; readonly candidate: StalenessCandidate }[] = []
   for (const row of found) {
@@ -2067,6 +2173,7 @@ async function staleWorkspaceEntriesAsync(db: DatabaseSync, workspace: Workspace
   }
   const changed: { readonly rootId: string; readonly path: string }[] = []
   for (let offset = 0; offset < candidates.length; offset += STALENESS_STAT_CONCURRENCY) {
+    throwIfQueryCancelled(control)
     const batch = candidates.slice(offset, offset + STALENESS_STAT_CONCURRENCY)
     const stale = await Promise.all(batch.map(entry => isStaleAsync(entry.candidate.rootPath ?? '', entry.candidate)))
     for (let index = 0; index < batch.length; index += 1) {
@@ -2080,9 +2187,10 @@ async function staleWorkspaceEntriesAsync(db: DatabaseSync, workspace: Workspace
 function workspaceChangedSurface(
   db: DatabaseSync,
   request: CodegraphChangedRequest | CodegraphReviewRequest,
-  walk: ImpactWalk,
+  risk: RiskRequest,
   changedFiles: readonly CodegraphChangedFile[],
   workspace: WorkspaceContext,
+  control?: QueryControl,
 ): {
   readonly metadata: boolean
   readonly changedSymbols: readonly CodegraphNode[]
@@ -2091,14 +2199,17 @@ function workspaceChangedSurface(
   readonly exhaustedWalk: boolean
   readonly byId: ReadonlyMap<string, CodegraphNode>
 } {
+  throwIfQueryCancelled(control)
   const metadata = hasTestMetadata(db)
   const changedSymbols = changedFiles.flatMap(file => file.symbols)
   const symbolHitIds = new Map<CodegraphNodeId, CodegraphNodeId[]>()
   const nearest = new Map<string, { readonly subject: CodegraphNode; readonly hit: ImpactHit }>()
   let exhaustedWalk = false
   for (const file of changedFiles) {
+    risk.assertActive()
     for (const symbol of file.symbols) {
-      const { hits, exhausted } = walk(symbol.id, request.depth)
+      risk.assertActive()
+      const { hits, exhausted } = risk.walk(symbol.id, request.depth)
       if (exhausted) exhaustedWalk = true
       symbolHitIds.set(symbol.id, hits.map(hit => hit.node))
       for (const hit of hits) {
@@ -2125,14 +2236,17 @@ function changedWorkspace(
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
   workspace: WorkspaceContext,
+  control?: QueryControl,
   explicit?: readonly { readonly rootId: string; readonly path: string }[],
   explicitSource?: 'files' | 'git' | 'staleness',
 ): CodegraphChangedResult {
+  throwIfQueryCancelled(control)
   const selected = workspace.resolve(request.root)
-  const sourceEntries = explicit ?? request.workspaceFiles ?? staleWorkspaceEntries(db, workspace)
+  const sourceEntries = explicit ?? request.workspaceFiles ?? staleWorkspaceEntries(db, workspace, control)
   const entries = workspaceChangedEntries(sourceEntries, workspace).filter(entry => selected === undefined || entry.rootId === selected)
   const changedFiles = entries.map(entry => workspaceChangedFilesOf(db, entry.rootId, entry.path, workspace))
-  const surface = workspaceChangedSurface(db, request, walk, changedFiles, workspace)
+  const requestRisk = new RiskRequest(db, walk, control)
+  const surface = workspaceChangedSurface(db, request, requestRisk, changedFiles, workspace, control)
   const kept = surface.filtered.slice(0, request.limit)
   const needIds = new Set<CodegraphNodeId>()
   for (const candidate of kept) for (const id of idsForHits([candidate.hit])) needIds.add(id)
@@ -2143,7 +2257,7 @@ function changedWorkspace(
     if (entry !== null) result.push(entry)
   }
   const total = surface.filtered.length
-  const counts = splitTestCounts(db, surface.filtered.map(candidate => candidate.hit.node))
+  const counts = requestRisk.splitTestCounts(surface.filtered.map(candidate => candidate.hit.node))
   return withWorkspaceScope(workspace, {
     kind: 'changed' as const,
     source: explicitSource ?? (explicit !== undefined || request.workspaceFiles !== undefined ? (request.source ?? 'files' as const) : 'staleness' as const),
@@ -2155,7 +2269,7 @@ function changedWorkspace(
     candidates: [],
     productionCount: counts.productionCount,
     testCount: counts.testCount,
-    risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
+    risk: changedRiskFor(requestRisk, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, surface.metadata, surface.exhaustedWalk),
   })
 }
 
@@ -2165,10 +2279,13 @@ async function changedWorkspaceAsync(
   request: CodegraphChangedRequest,
   walk: ImpactWalk,
   workspace: WorkspaceContext,
+  control?: QueryControl,
 ): Promise<CodegraphChangedResult> {
-  if (request.workspaceFiles !== undefined) return changedWorkspace(db, request, walk, workspace, request.workspaceFiles)
-  const explicit = await staleWorkspaceEntriesAsync(db, workspace)
-  return changedWorkspace(db, request, walk, workspace, explicit, request.source ?? 'staleness')
+  throwIfQueryCancelled(control)
+  if (request.workspaceFiles !== undefined) return changedWorkspace(db, request, walk, workspace, control, request.workspaceFiles)
+  const explicit = await staleWorkspaceEntriesAsync(db, workspace, control)
+  throwIfQueryCancelled(control)
+  return changedWorkspace(db, request, walk, workspace, control, explicit, request.source ?? 'staleness')
 }
 
 /** Workspace review answer: per-root hunks map to that root's declarations, walks may cross roots. */
@@ -2177,7 +2294,9 @@ function reviewWorkspace(
   request: CodegraphReviewRequest,
   walk: ImpactWalk,
   workspace: WorkspaceContext,
+  control?: QueryControl,
 ): CodegraphReviewResult {
+  throwIfQueryCancelled(control)
   const selected = workspace.resolve(request.root)
   const scope = normalizeScope(request.path)
   const requestedFiles: readonly { readonly rootId: string; readonly path: string; readonly spans: readonly { readonly start: number; readonly end: number }[] }[] =
@@ -2187,6 +2306,7 @@ function reviewWorkspace(
   const files: CodegraphReviewFileResult[] = []
   const seen = new Set<string>()
   for (const requested of requestedFiles) {
+    throwIfQueryCancelled(control)
     if (selected !== undefined && requested.rootId !== selected) continue
     const path = normalizeScope(requested.path)
     if (path === undefined || !workspace.byId.has(requested.rootId)) continue
@@ -2209,10 +2329,11 @@ function reviewWorkspace(
       spans: requested.spans,
     })
   }
-  const surface = workspaceChangedSurface(db, request, walk, files, workspace)
+  const requestRisk = new RiskRequest(db, walk, control)
+  const surface = workspaceChangedSurface(db, request, requestRisk, files, workspace, control)
   const allHitIds = new Set<CodegraphNodeId>()
   for (const ids of surface.symbolHitIds.values()) for (const id of ids) allHitIds.add(id)
-  const testIds = testNodeIds(db, [...allHitIds])
+  const testIds = requestRisk.testNodeIds([...allHitIds])
   const directCallersAll = surface.filtered.filter(candidate => candidate.hit.distance === 1 && !testIds.has(candidate.hit.node))
   const directCallers = directCallersAll.slice(0, request.limit)
   const reachableTests = surface.filtered.filter(candidate => testIds.has(candidate.hit.node))
@@ -2241,7 +2362,7 @@ function reviewWorkspace(
     testsTruncated: surface.exhaustedWalk || reachableTests.length > tests.length,
     productionCount: directCallersAll.length,
     testCount: reachableTests.length,
-    risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
+    risk: changedRiskFor(requestRisk, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, surface.metadata, surface.exhaustedWalk),
   })
 }
 
@@ -2256,24 +2377,6 @@ function overviewModuleSql(column: string): string {
   const first = `substr(${normalized}, 1, ${firstSlash} - 1)`
   const rest = `substr(${normalized}, ${firstSlash} + 1)`
   return `CASE WHEN ${firstSlash} = 0 THEN '.' WHEN lower(${first}) IN ('packages', 'apps', 'libs', 'crates', 'plugins', 'services', 'modules', 'examples') AND instr(${rest}, '/') > 0 THEN ${first} || '/' || substr(${rest}, 1, instr(${rest}, '/') - 1) ELSE ${first} END`
-}
-
-/**
- * The same module grouping as {@link overviewModuleSql}, evaluated in JavaScript for the
- * cross-module edge pass. Reading the edges once and folding them here avoids SQLite computing the
- * path expression for both endpoints of every edge and joining a materialized node CTE twice; on a
- * 4,500-file graph that join was the largest single cost of the overview.
- */
-function overviewModuleOf(filePath: string): string {
-  const normalized = filePath.replaceAll('\\', '/')
-  const firstSlash = normalized.indexOf('/')
-  if (firstSlash < 0) return '.'
-  const first = normalized.slice(0, firstSlash)
-  const rest = normalized.slice(firstSlash + 1)
-  if (['packages', 'apps', 'libs', 'crates', 'plugins', 'services', 'modules', 'examples'].includes(first.toLowerCase()) && rest.includes('/')) {
-    return `${first}/${rest.slice(0, rest.indexOf('/'))}`
-  }
-  return first
 }
 
 type OverviewEdgeKey = 'outCalls' | 'outImports' | 'outReferences' | 'outTypeOf' | 'outOther'
@@ -2321,7 +2424,8 @@ function workspaceUnresolvedCounts(db: DatabaseSync, rootId: string): { total: n
 }
 
 /** Schema-v5 overview: root-qualified modules, optional single-root internal-only statistics. */
-function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, workspace: WorkspaceContext): CodegraphOverviewResult {
+function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, workspace: WorkspaceContext, control?: QueryControl): CodegraphOverviewResult {
+  throwIfQueryCancelled(control)
   const selectedRoot = workspace.resolve(request.root)
   const selectedRootInfo = selectedRoot === undefined ? undefined : workspace.byId.get(selectedRoot)
   if (selectedRoot !== undefined && selectedRootInfo === undefined) {
@@ -2336,44 +2440,62 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
     ? 'NOT EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = f.root_id AND tf.path = f.path)'
     : '1 = 1'
   const nodeFilter = selectedRoot === undefined ? '' : ' AND n.root_id = ?'
-  const fileFilter = selectedRoot === undefined ? '' : ' AND f.root_id = ?'
   const rootParams = selectedRoot === undefined ? [] : [selectedRoot]
+  // A single left join answers test membership for every node aggregate. The correlated EXISTS
+  // forms remain only in the fallback hub/total paths where they are not the dominant cost.
+  const nodeScopeWithTestJoin = testMetadata && scope === 'production' ? 'tn.node_id IS NULL' : '1 = 1'
+  const testSymbolWithTestJoin = testMetadata ? 'tn.node_id IS NOT NULL' : '0'
 
-  let graphFiles: number
-  let graphNodes: number
-  let graphEdges: number
-  let crossRootEdgesExcluded: number | undefined
-  if (selectedRoot === undefined) {
-    graphFiles = scalar(db, 'SELECT count(*) AS c FROM files')
-    graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes')
-    graphEdges = scalar(db, 'SELECT count(*) AS c FROM edges')
-  } else {
-    graphFiles = scalar(db, 'SELECT count(*) AS c FROM files f WHERE f.root_id = ?', selectedRoot)
-    graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes n WHERE n.root_id = ?', selectedRoot)
-    graphEdges = scalar(
-      db,
-      `SELECT count(*) AS c FROM edges e
-         JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-        WHERE s.root_id = ? AND t.root_id = ?`,
-      selectedRoot, selectedRoot,
-    )
-    crossRootEdgesExcluded = scalar(
-      db,
-      `SELECT count(*) AS c FROM edges e
-         JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-        WHERE e.kind <> 'contains' AND (s.root_id = ? OR t.root_id = ?)
-          AND (s.root_id IS NOT ? OR t.root_id IS NOT ?)`,
-      selectedRoot, selectedRoot, selectedRoot, selectedRoot,
-    )
-  }
-  const files = scalar(db, `SELECT count(*) AS c FROM files f WHERE ${fileScope}${fileFilter}`, ...rootParams)
-  const symbols = scalar(db, `SELECT count(*) AS c FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}`, ...rootParams)
-  const exported = scalar(
+  // Every base total and module count is aggregated in SQL. Window totals share the grouped scan,
+  // so a large graph never streams every node, file and edge through JavaScript just to be tallied.
+  const testFileExpr = (alias: string): string => testMetadata
+    ? `EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = ${alias}.root_id AND tf.path = ${alias}.path)`
+    : '0'
+  const testNodeExpr = (alias: string): string => testMetadata
+    ? `EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = ${alias}.id)`
+    : '0'
+  const fileRows = rows(
     db,
-    `SELECT COALESCE(SUM(CASE WHEN n.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS c
-       FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}`,
+    `SELECT m.module AS module, m.root_id AS root_id, m.files AS files,
+            SUM(m.all_files) OVER () AS graph_files,
+            SUM(m.files) OVER () AS scoped_files,
+            SUM(m.test_files) OVER () AS test_files
+       FROM (
+         SELECT ${overviewModuleSql('f.path')} AS module, f.root_id AS root_id,
+                count(*) AS all_files,
+                SUM(CASE WHEN ${fileScope} THEN 1 ELSE 0 END) AS files,
+                SUM(CASE WHEN ${testFileExpr('f')} THEN 1 ELSE 0 END) AS test_files
+           FROM files f ${selectedRoot === undefined ? '' : 'WHERE f.root_id = ?'}
+          GROUP BY f.root_id, module
+       ) m`,
     ...rootParams,
   )
+  const graphFiles = Number(fileRows[0]?.['graph_files'] ?? 0)
+  const files = Number(fileRows[0]?.['scoped_files'] ?? 0)
+  const testFiles = testMetadata ? Number(fileRows[0]?.['test_files'] ?? 0) : 0
+
+  const nodeRows = rows(
+    db,
+    `SELECT m.module AS module, m.root_id AS root_id, m.symbols AS symbols, m.exported AS exported,
+            SUM(m.all_nodes) OVER () AS graph_nodes,
+            SUM(m.symbols) OVER () AS scoped_symbols,
+            SUM(m.exported) OVER () AS scoped_exported,
+            SUM(m.test_symbols) OVER () AS test_symbols
+       FROM (
+         SELECT ${overviewModuleSql('n.file_path')} AS module, n.root_id AS root_id,
+                count(*) AS all_nodes,
+                SUM(CASE WHEN n.kind <> 'file' AND ${nodeScopeWithTestJoin} THEN 1 ELSE 0 END) AS symbols,
+                SUM(CASE WHEN n.kind <> 'file' AND ${nodeScopeWithTestJoin} AND n.is_exported <> 0 THEN 1 ELSE 0 END) AS exported,
+                SUM(CASE WHEN n.kind <> 'file' AND ${testSymbolWithTestJoin} THEN 1 ELSE 0 END) AS test_symbols
+           FROM nodes n${testMetadata ? ' LEFT JOIN test_nodes tn ON tn.node_id = n.id' : ''} ${selectedRoot === undefined ? '' : 'WHERE n.root_id = ?'}
+          GROUP BY n.root_id, module
+       ) m`,
+    ...rootParams,
+  )
+  const graphNodes = Number(nodeRows[0]?.['graph_nodes'] ?? 0)
+  const symbols = Number(nodeRows[0]?.['scoped_symbols'] ?? 0)
+  const exported = Number(nodeRows[0]?.['scoped_exported'] ?? 0)
+  const testSymbols = Number(nodeRows[0]?.['test_symbols'] ?? 0)
 
   const modules = new Map<string, OverviewModuleAccumulator>()
   const moduleOf = (rootId: string | undefined, name: string): OverviewModuleAccumulator => {
@@ -2391,76 +2513,85 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
     }
     return module
   }
-
-  const moduleSql = overviewModuleSql('f.path')
-  for (const row of rows(
-    db,
-    `SELECT m.module AS module, m.root_id AS root_id, count(*) AS files
-       FROM (SELECT ${moduleSql} AS module, f.root_id AS root_id FROM files f WHERE ${fileScope}${fileFilter}) m
-      GROUP BY m.root_id, m.module`,
-    ...rootParams,
-  )) {
-    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
-    moduleOf(rootId, String(row['module'])).files = Number(row['files'])
-  }
-
-  const nodeModuleSql = overviewModuleSql('n.file_path')
-  for (const row of rows(
-    db,
-    `SELECT m.module AS module, m.root_id AS root_id, count(*) AS symbols,
-            COALESCE(SUM(CASE WHEN m.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS exported
-       FROM (SELECT ${nodeModuleSql} AS module, n.root_id AS root_id, n.is_exported AS is_exported
-               FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}) m
-      GROUP BY m.root_id, m.module`,
-    ...rootParams,
-  )) {
+  for (const row of fileRows) {
+    const scopedFiles = Number(row['files'])
+    if (scopedFiles === 0) continue
     const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
     const module = moduleOf(rootId, String(row['module']))
-    module.symbols = Number(row['symbols'])
+    module.files = scopedFiles
+  }
+  for (const row of nodeRows) {
+    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
+    const count = Number(row['symbols'])
+    if (count === 0) continue
+    const module = moduleOf(rootId, String(row['module']))
+    module.symbols = count
     module.exported = Number(row['exported'])
   }
 
-  const nodeModules = new Map<string, { readonly key: string; readonly rootId: string | undefined; readonly module: string }>()
-  const moduleInfoByKey = new Map<string, { readonly rootId: string | undefined; readonly module: string }>()
-  for (const row of rows(
+  // Graph edge totals and test-edge totals share one prepared aggregate. Cross-module edge families
+  // are grouped by SQL and only the compact module/kind counts reach JavaScript.
+  const edgeMetrics: string[] = []
+  const edgeMetricParams: string[] = []
+  if (selectedRoot === undefined) {
+    edgeMetrics.push('(SELECT count(*) FROM edges) AS graph_edges')
+  } else {
+    edgeMetrics.push(`(SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE s.root_id = ? AND t.root_id = ?) AS graph_edges`)
+    edgeMetricParams.push(selectedRoot, selectedRoot)
+    edgeMetrics.push(`(SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind <> 'contains' AND (s.root_id = ? OR t.root_id = ?)
+        AND (s.root_id IS NOT ? OR t.root_id IS NOT ?)) AS cross_root_edges_excluded`)
+    edgeMetricParams.push(selectedRoot, selectedRoot, selectedRoot, selectedRoot)
+  }
+  let testProductionTargets = 0
+  let testEdges = 0
+  const edgeRow = (db.prepare(`SELECT ${edgeMetrics.join(', ')}`).get(...edgeMetricParams) ?? {}) as Record<string, unknown>
+  const graphEdges = Number(edgeRow['graph_edges'] ?? 0)
+  const crossRootEdgesExcluded = selectedRoot === undefined ? undefined : Number(edgeRow['cross_root_edges_excluded'] ?? 0)
+  if (testMetadata && testSymbols > 0) {
+    // Test edges are normally a small subset. Drive them from the test-node primary key and
+    // follow the source index on edges; SQLite's cost model otherwise reorders this to a full
+    // edges scan. One aggregate yields both totals, instead of evaluating the predicate twice.
+    const testEdgeRow = (db.prepare(`SELECT count(*) AS test_edges, count(DISTINCT e.target) AS test_production_targets
+      FROM test_nodes ts
+      CROSS JOIN nodes s ON s.id = ts.node_id
+      CROSS JOIN edges e ON e.source = ts.node_id
+      CROSS JOIN nodes t ON t.id = e.target
+      WHERE e.kind <> 'contains' AND t.kind <> 'file'${selectedRoot === undefined ? '' : ' AND s.root_id = ? AND t.root_id = ?'}
+        AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`).get(...rootParams, ...rootParams) ?? {}) as Record<string, unknown>
+    testProductionTargets = Number(testEdgeRow['test_production_targets'] ?? 0)
+    testEdges = Number(testEdgeRow['test_edges'] ?? 0)
+  }
+
+  const crossRows = rows(
     db,
-    `SELECT n.id AS id, n.file_path AS file_path, n.root_id AS root_id FROM nodes n WHERE ${nodeScope}${nodeFilter}`,
-    ...rootParams,
-  )) {
-    const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
-    const module = overviewModuleOf(String(row['file_path']))
-    const key = `${rootId ?? ''}\u0000${module}`
-    nodeModules.set(String(row['id']), { key, rootId, module })
-    if (!moduleInfoByKey.has(key)) moduleInfoByKey.set(key, { rootId, module })
-  }
-  const crossOut = new Map<string, Map<string, number>>()
-  const crossIn = new Map<string, Map<string, number>>()
-  const addCross = (target: Map<string, Map<string, number>>, key: string, kind: string): void => {
-    let byKind = target.get(key)
-    if (byKind === undefined) {
-      byKind = new Map()
-      target.set(key, byKind)
-    }
-    byKind.set(kind, (byKind.get(kind) ?? 0) + 1)
-  }
-  for (const row of rows(db, "SELECT e.source AS source, e.target AS target, e.kind AS kind FROM edges e WHERE e.kind <> 'contains'")) {
-    const sourceModule = nodeModules.get(String(row['source']))
-    const targetModule = nodeModules.get(String(row['target']))
-    if (sourceModule === undefined || targetModule === undefined || sourceModule.key === targetModule.key) continue
-    const kind = String(row['kind'])
-    addCross(crossOut, sourceModule.key, kind)
-    addCross(crossIn, targetModule.key, kind)
-  }
-  for (const [direction, byModule] of [['out', crossOut], ['in', crossIn]] as const) {
-    for (const [key, byKind] of byModule) {
-      const info = moduleInfoByKey.get(key)
-      if (info === undefined) continue
-      const module = moduleOf(info.rootId, info.module)
-      for (const [kind, count] of byKind) {
-        const edgeKey = `${direction}${overviewEdgeFamily(kind)}` as OverviewEdgeKey
-        module[edgeKey] = count
-      }
-    }
+    `SELECT s.root_id AS source_root, ${overviewModuleSql('s.file_path')} AS source_module,
+            t.root_id AS target_root, ${overviewModuleSql('t.file_path')} AS target_module,
+            e.kind AS kind, count(*) AS edges
+       FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind <> 'contains' AND ${testNodeExpr('s') === '0' ? '1 = 1' : nodeScope.replace('n.id', 's.id')}
+        AND ${testNodeExpr('t') === '0' ? '1 = 1' : nodeScope.replace('n.id', 't.id')}
+        ${selectedRoot === undefined ? '' : 'AND s.root_id = ? AND t.root_id = ?'}
+      GROUP BY s.root_id, source_module, t.root_id, target_module, e.kind`,
+    ...rootParams, ...rootParams,
+  )
+  for (const row of crossRows) {
+    const sourceRoot = typeof row['source_root'] === 'string' ? row['source_root'] : undefined
+    const targetRoot = typeof row['target_root'] === 'string' ? row['target_root'] : undefined
+    const sourceModule = String(row['source_module'])
+    const targetModule = String(row['target_module'])
+    const sourceKey = `${sourceRoot ?? ''}\u0000${sourceModule}`
+    const targetKey = `${targetRoot ?? ''}\u0000${targetModule}`
+    if (sourceKey === targetKey) continue
+    const family = overviewEdgeFamily(String(row['kind']))
+    const count = Number(row['edges'])
+    const out = moduleOf(sourceRoot, sourceModule)
+    const outKey = `out${family}` as OverviewEdgeKey
+    out[outKey] += count
+    const incoming = moduleOf(targetRoot, targetModule)
+    const inKey = `in${family}` as OverviewEdgeKey
+    incoming[inKey] += count
   }
 
   const sortedModules = [...modules.values()].sort((left, right) => {
@@ -2488,32 +2619,88 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   const isTestExpression = testMetadata
     ? 'CASE WHEN EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = n.id) THEN 1 ELSE 0 END'
     : '0'
-  const hubRows = rows(
-    db,
-    `WITH scoped_nodes AS (
-       SELECT n.id AS id, ${isTestExpression} AS is_test, n.root_id AS root_id
-         FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}
-     ), incoming AS (
-       SELECT e.target AS id, count(*) AS incoming,
-              COALESCE(SUM(CASE WHEN e.kind = 'calls' THEN 1 ELSE 0 END), 0) AS incoming_calls
-         FROM edges e JOIN scoped_nodes src ON src.id = e.source
-        WHERE e.kind <> 'contains'
+  // Rank hubs from the incoming aggregate alone. Nodes with zero incoming edges can only enter
+  // the page when fewer than `limit` nodes have incoming edges; only that case pays for the full
+  // two-sided ranking below. For the common page, outgoing degrees are counted for just the
+  // winners instead of materializing outgoing counts for every node in the graph.
+  const sourceNodeScope = nodeScope.replace('n.id', 'src.id')
+  const rankedHubRows = request.limit > 0 && request.limit <= 512
+    ? rows(
+      db,
+      `SELECT n.id AS id, n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
+              n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
+              n.root_id AS root_id, count(*) AS incoming,
+              SUM(CASE WHEN e.kind = 'calls' THEN 1 ELSE 0 END) AS incoming_calls
+         FROM edges e
+         JOIN nodes src ON src.id = e.source
+         JOIN nodes n ON n.id = e.target
+        WHERE e.kind <> 'contains' AND src.kind <> 'file' AND n.kind <> 'file'
+          AND ${sourceNodeScope} AND ${nodeScope}${selectedRoot === undefined ? '' : ' AND src.root_id = ? AND n.root_id = ?'}
         GROUP BY e.target
-     )
-     SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
-            n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
-            n.root_id AS root_id, sn.is_test AS is_test,
-            COALESCE(i.incoming, 0) AS incoming,
-            COALESCE(i.incoming_calls, 0) AS incoming_calls,
-            (SELECT count(*) FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
-              WHERE e.source = n.id AND e.kind <> 'contains') AS outgoing
-       FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
-       LEFT JOIN incoming i ON i.id = n.id
-      ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
-      LIMIT ?`,
-    ...rootParams,
-    request.limit,
-  )
+        ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
+        LIMIT ?`,
+      ...rootParams, ...rootParams, request.limit,
+    )
+    : []
+  let hubRows: NodeRow[]
+  if (rankedHubRows.length !== request.limit || request.limit <= 0) {
+    hubRows = rows(
+      db,
+      `WITH scoped_nodes AS (
+         SELECT n.id AS id, ${isTestExpression} AS is_test, n.root_id AS root_id
+           FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}${nodeFilter}
+       ), incoming AS (
+         SELECT e.target AS id, count(*) AS incoming,
+                COALESCE(SUM(CASE WHEN e.kind = 'calls' THEN 1 ELSE 0 END), 0) AS incoming_calls
+           FROM edges e JOIN scoped_nodes src ON src.id = e.source
+          WHERE e.kind <> 'contains'
+          GROUP BY e.target
+       ), outgoing AS (
+         SELECT e.source AS id, count(*) AS outgoing
+           FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
+          WHERE e.kind <> 'contains'
+          GROUP BY e.source
+       )
+       SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
+              n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
+              n.root_id AS root_id, sn.is_test AS is_test,
+              COALESCE(i.incoming, 0) AS incoming,
+              COALESCE(i.incoming_calls, 0) AS incoming_calls,
+              COALESCE(o.outgoing, 0) AS outgoing
+         FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
+         LEFT JOIN incoming i ON i.id = n.id
+         LEFT JOIN outgoing o ON o.id = n.id
+        ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
+        LIMIT ?`,
+      ...rootParams,
+      request.limit,
+    )
+  } else {
+    hubRows = rankedHubRows
+    const hubIds = hubRows.map(row => String(row['id']))
+    const placeholders = hubIds.map(() => '?').join(', ')
+    const outgoingById = new Map<string, number>()
+    const outgoingRows = rows(
+      db,
+      `SELECT e.source AS id, count(*) AS outgoing
+         FROM edges e JOIN nodes dst ON dst.id = e.target
+        WHERE e.kind <> 'contains' AND e.source IN (${placeholders}) AND dst.kind <> 'file'
+          AND ${nodeScope.replace('n.id', 'dst.id')}${selectedRoot === undefined ? '' : ' AND dst.root_id = ?'}
+        GROUP BY e.source`,
+      ...hubIds, ...rootParams,
+    )
+    for (const row of outgoingRows) outgoingById.set(String(row['id']), Number(row['outgoing']))
+    const testIds = new Set<string>()
+    if (testMetadata && scope === 'all') {
+      const testRows = rows(db, `SELECT node_id FROM test_nodes WHERE node_id IN (${placeholders})`, ...hubIds)
+      for (const row of testRows) testIds.add(String(row['node_id']))
+    }
+    for (const row of hubRows) {
+      const id = String(row['id'])
+      row['is_test'] = testIds.has(id) ? 1 : 0
+      row['outgoing'] = outgoingById.get(id) ?? 0
+    }
+  }
   const hubs = hubRows.map((row) => {
     const rootId = typeof row['root_id'] === 'string' ? row['root_id'] : undefined
     return {
@@ -2532,34 +2719,11 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   })
   const hubTotal = symbols
 
-  let tests: CodegraphOverviewResult['tests'] = null
-  if (testMetadata) {
-    const testFiles = scalar(
-      db,
-      `SELECT count(*) AS c FROM files f WHERE EXISTS (SELECT 1 FROM test_files tf WHERE tf.root_id = f.root_id AND tf.path = f.path)${fileFilter}`,
-      ...rootParams,
-    )
-    const testSymbols = scalar(
-      db,
-      `SELECT count(*) AS c FROM nodes n JOIN test_nodes tn ON tn.node_id = n.id WHERE n.kind <> 'file'${nodeFilter}`,
-      ...rootParams,
-    )
-    const rootEdgeFilter = selectedRoot === undefined ? '' : ' AND s.root_id = ? AND t.root_id = ?'
-    const edgeParams = selectedRoot === undefined ? [] : [selectedRoot, selectedRoot]
-    const testEdgeWhere = `FROM edges e
-        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-        WHERE e.kind <> 'contains' AND t.kind <> 'file'${rootEdgeFilter}
-          AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
-          AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
-    tests = testSymbols === 0
+  const tests: CodegraphOverviewResult['tests'] = testMetadata
+    ? testSymbols === 0
       ? { files: testFiles, symbols: 0, productionTargets: 0, edges: 0 }
-      : {
-          files: testFiles,
-          symbols: testSymbols,
-          productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`, ...edgeParams),
-          edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`, ...edgeParams),
-        }
-  }
+      : { files: testFiles, symbols: testSymbols, productionTargets: testProductionTargets, edges: testEdges }
+    : null
 
   const unresolved = selectedRoot === undefined ? unresolvedCounts(db) : workspaceUnresolvedCounts(db, selectedRoot)
   return {
@@ -2591,9 +2755,10 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   }
 }
 
-export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): CodegraphOverviewResult {
+export function overview(db: DatabaseSync, request: CodegraphOverviewRequest, control?: QueryControl): CodegraphOverviewResult {
+  throwIfQueryCancelled(control)
   const workspace = workspaceFor(db, request)
-  if (workspace !== undefined) return overviewWorkspace(db, request, workspace)
+  if (workspace !== undefined) return overviewWorkspace(db, request, workspace, control)
   const testMetadata = hasTable(db, 'test_nodes') && hasTable(db, 'test_files')
   const scope: 'production' | 'all' = testMetadata && request.includeTests !== true ? 'production' : 'all'
   const nodeScope = scope === 'production'
@@ -2603,16 +2768,50 @@ export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): C
     ? 'NOT EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = f.path)'
     : '1 = 1'
 
-  const graphFiles = scalar(db, 'SELECT count(*) AS c FROM files')
-  const graphNodes = scalar(db, 'SELECT count(*) AS c FROM nodes')
-  const graphEdges = scalar(db, 'SELECT count(*) AS c FROM edges')
-  const files = scalar(db, `SELECT count(*) AS c FROM files f WHERE ${fileScope}`)
-  const symbols = scalar(db, `SELECT count(*) AS c FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}`)
-  const exported = scalar(
+  const testFileExpr = (alias: string): string => testMetadata
+    ? `EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = ${alias}.path)`
+    : '0'
+  const testNodeExpr = (alias: string): string => testMetadata
+    ? `EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = ${alias}.id)`
+    : '0'
+  const scopeFor = (alias: string): string => scope === 'production'
+    ? `NOT EXISTS (SELECT 1 FROM test_nodes tn WHERE tn.node_id = ${alias}.id)`
+    : '1 = 1'
+  const fileRows = rows(
     db,
-    `SELECT COALESCE(SUM(CASE WHEN n.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS c
-       FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}`,
+    `SELECT m.module AS module, m.files AS files,
+            SUM(m.all_files) OVER () AS graph_files,
+            SUM(m.files) OVER () AS scoped_files,
+            SUM(m.test_files) OVER () AS test_files
+       FROM (
+         SELECT ${overviewModuleSql('f.path')} AS module, count(*) AS all_files,
+                SUM(CASE WHEN ${fileScope} THEN 1 ELSE 0 END) AS files,
+                SUM(CASE WHEN ${testFileExpr('f')} THEN 1 ELSE 0 END) AS test_files
+           FROM files f GROUP BY module
+       ) m`,
   )
+  const graphFiles = Number(fileRows[0]?.['graph_files'] ?? 0)
+  const files = Number(fileRows[0]?.['scoped_files'] ?? 0)
+  const testFiles = testMetadata ? Number(fileRows[0]?.['test_files'] ?? 0) : 0
+  const nodeRows = rows(
+    db,
+    `SELECT m.module AS module, m.symbols AS symbols, m.exported AS exported,
+            SUM(m.all_nodes) OVER () AS graph_nodes,
+            SUM(m.symbols) OVER () AS scoped_symbols,
+            SUM(m.exported) OVER () AS scoped_exported,
+            SUM(m.test_symbols) OVER () AS test_symbols
+       FROM (
+         SELECT ${overviewModuleSql('n.file_path')} AS module, count(*) AS all_nodes,
+                SUM(CASE WHEN n.kind <> 'file' AND ${nodeScope} THEN 1 ELSE 0 END) AS symbols,
+                SUM(CASE WHEN n.kind <> 'file' AND ${nodeScope} AND n.is_exported <> 0 THEN 1 ELSE 0 END) AS exported,
+                SUM(CASE WHEN n.kind <> 'file' AND ${testNodeExpr('n')} THEN 1 ELSE 0 END) AS test_symbols
+           FROM nodes n GROUP BY module
+       ) m`,
+  )
+  const graphNodes = Number(nodeRows[0]?.['graph_nodes'] ?? 0)
+  const symbols = Number(nodeRows[0]?.['scoped_symbols'] ?? 0)
+  const exported = Number(nodeRows[0]?.['scoped_exported'] ?? 0)
+  const testSymbols = Number(nodeRows[0]?.['test_symbols'] ?? 0)
 
   const modules = new Map<string, OverviewModuleAccumulator>()
   const moduleOf = (name: string): OverviewModuleAccumulator => {
@@ -2627,64 +2826,52 @@ export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): C
     }
     return module
   }
-
-  const moduleSql = overviewModuleSql('f.path')
-  for (const row of rows(
-    db,
-    `SELECT m.module AS module, count(*) AS files
-       FROM (SELECT ${moduleSql} AS module FROM files f WHERE ${fileScope}) m
-      GROUP BY m.module`,
-  )) {
-    const name = String(row['module'])
-    moduleOf(name).files = Number(row['files'])
+  for (const row of fileRows) {
+    const count = Number(row['files'])
+    if (count > 0) moduleOf(String(row['module'])).files = count
   }
-
-  const nodeModuleSql = overviewModuleSql('n.file_path')
-  for (const row of rows(
-    db,
-    `SELECT m.module AS module, count(*) AS symbols,
-            COALESCE(SUM(CASE WHEN m.is_exported <> 0 THEN 1 ELSE 0 END), 0) AS exported
-       FROM (SELECT ${nodeModuleSql} AS module, n.is_exported AS is_exported
-               FROM nodes n WHERE n.kind <> 'file' AND ${nodeScope}) m
-      GROUP BY m.module`,
-  )) {
+  for (const row of nodeRows) {
+    const count = Number(row['symbols'])
+    if (count === 0) continue
     const module = moduleOf(String(row['module']))
-    module.symbols = Number(row['symbols'])
+    module.symbols = count
     module.exported = Number(row['exported'])
   }
 
-  // Cross-module edge counts: read each side once and fold in JavaScript. The SQL form joined a
-  // materialized node CTE to both endpoints of every edge and evaluated the module path expression
-  // for each node; this keeps the same scoped nodes and edge filter with far less SQLite work.
-  const nodeModules = new Map<string, string>()
-  for (const row of rows(db, `SELECT n.id AS id, n.file_path AS file_path FROM nodes n WHERE ${nodeScope}`)) {
-    nodeModules.set(String(row['id']), overviewModuleOf(String(row['file_path'])))
+  const metrics: string[] = ['(SELECT count(*) FROM edges) AS graph_edges']
+  let testProductionTargets = 0
+  let testEdges = 0
+  if (testMetadata && testSymbols > 0) {
+    const testEdgeWhere = `FROM edges e JOIN nodes t ON t.id = e.target
+      WHERE e.kind <> 'contains' AND t.kind <> 'file'
+        AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
+        AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
+    metrics.push(`(SELECT count(DISTINCT e.target) ${testEdgeWhere}) AS test_production_targets`)
+    metrics.push(`(SELECT count(*) ${testEdgeWhere}) AS test_edges`)
   }
-  const crossOut = new Map<string, Map<string, number>>()
-  const crossIn = new Map<string, Map<string, number>>()
-  const addCross = (target: Map<string, Map<string, number>>, module: string, kind: string): void => {
-    let byKind = target.get(module)
-    if (byKind === undefined) {
-      byKind = new Map()
-      target.set(module, byKind)
-    }
-    byKind.set(kind, (byKind.get(kind) ?? 0) + 1)
+  const edgeRow = (db.prepare(`SELECT ${metrics.join(', ')}`).get() ?? {}) as Record<string, unknown>
+  const graphEdges = Number(edgeRow['graph_edges'] ?? 0)
+  if (testMetadata && testSymbols > 0) {
+    testProductionTargets = Number(edgeRow['test_production_targets'] ?? 0)
+    testEdges = Number(edgeRow['test_edges'] ?? 0)
   }
-  for (const row of rows(db, "SELECT e.source AS source, e.target AS target, e.kind AS kind FROM edges e WHERE e.kind <> 'contains'")) {
-    const sourceModule = nodeModules.get(String(row['source']))
-    const targetModule = nodeModules.get(String(row['target']))
-    if (sourceModule === undefined || targetModule === undefined || sourceModule === targetModule) continue
-    const kind = String(row['kind'])
-    addCross(crossOut, sourceModule, kind)
-    addCross(crossIn, targetModule, kind)
-  }
-  for (const [direction, byModule] of [['out', crossOut], ['in', crossIn]] as const) {
-    for (const [module, byKind] of byModule) {
-      for (const [kind, count] of byKind) {
-        const key = `${direction}${overviewEdgeFamily(kind)}` as OverviewEdgeKey
-        moduleOf(module)[key] = count
-      }
-    }
+  for (const row of rows(
+    db,
+    `SELECT ${overviewModuleSql('s.file_path')} AS source_module, ${overviewModuleSql('t.file_path')} AS target_module,
+            e.kind AS kind, count(*) AS edges
+       FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind <> 'contains' AND ${scopeFor('s')} AND ${scopeFor('t')}
+      GROUP BY source_module, target_module, e.kind`,
+  )) {
+    const sourceModule = String(row['source_module'])
+    const targetModule = String(row['target_module'])
+    if (sourceModule === targetModule) continue
+    const family = overviewEdgeFamily(String(row['kind']))
+    const count = Number(row['edges'])
+    const outKey = `out${family}` as OverviewEdgeKey
+    moduleOf(sourceModule)[outKey] += count
+    const inKey = `in${family}` as OverviewEdgeKey
+    moduleOf(targetModule)[inKey] += count
   }
 
   const sortedModules = [...modules.values()].sort((left, right) =>
@@ -2706,16 +2893,21 @@ export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): C
          FROM edges e JOIN scoped_nodes src ON src.id = e.source
         WHERE e.kind <> 'contains'
         GROUP BY e.target
+     ), outgoing AS (
+       SELECT e.source AS id, count(*) AS outgoing
+         FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
+        WHERE e.kind <> 'contains'
+        GROUP BY e.source
      )
      SELECT n.name AS name, n.qualified_name AS qualified_name, n.kind AS kind,
             n.file_path AS file_path, n.start_line AS start_line, n.is_exported AS is_exported,
             sn.is_test AS is_test,
             COALESCE(i.incoming, 0) AS incoming,
             COALESCE(i.incoming_calls, 0) AS incoming_calls,
-            (SELECT count(*) FROM edges e JOIN scoped_nodes dst ON dst.id = e.target
-              WHERE e.source = n.id AND e.kind <> 'contains') AS outgoing
+            COALESCE(o.outgoing, 0) AS outgoing
        FROM nodes n JOIN scoped_nodes sn ON sn.id = n.id
        LEFT JOIN incoming i ON i.id = n.id
+       LEFT JOIN outgoing o ON o.id = n.id
       ORDER BY incoming DESC, incoming_calls DESC, n.qualified_name ASC, n.id ASC
       LIMIT ?`,
     request.limit,
@@ -2734,27 +2926,11 @@ export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): C
   }))
   const hubTotal = symbols
 
-  let tests: CodegraphOverviewResult['tests'] = null
-  if (testMetadata) {
-    const testFiles = scalar(db, 'SELECT count(*) AS c FROM files f WHERE EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = f.path)')
-    const testSymbols = scalar(
-      db,
-      "SELECT count(*) AS c FROM nodes n JOIN test_nodes tn ON tn.node_id = n.id WHERE n.kind <> 'file'",
-    )
-    const testEdgeWhere = `FROM edges e JOIN nodes t ON t.id = e.target
-        WHERE e.kind <> 'contains' AND t.kind <> 'file'
-          AND EXISTS (SELECT 1 FROM test_nodes ts WHERE ts.node_id = e.source)
-          AND NOT EXISTS (SELECT 1 FROM test_nodes tt WHERE tt.node_id = e.target)`
-    // No test symbols means no edge can satisfy the test-source predicate; skip both edge scans.
-    tests = testSymbols === 0
+  const tests: CodegraphOverviewResult['tests'] = testMetadata
+    ? testSymbols === 0
       ? { files: testFiles, symbols: 0, productionTargets: 0, edges: 0 }
-      : {
-          files: testFiles,
-          symbols: testSymbols,
-          productionTargets: scalar(db, `SELECT count(DISTINCT e.target) AS c ${testEdgeWhere}`),
-          edges: scalar(db, `SELECT count(*) AS c ${testEdgeWhere}`),
-        }
-  }
+      : { files: testFiles, symbols: testSymbols, productionTargets: testProductionTargets, edges: testEdges }
+    : null
 
   const unresolved = unresolvedCounts(db)
 

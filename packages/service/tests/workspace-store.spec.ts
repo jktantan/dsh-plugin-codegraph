@@ -223,3 +223,103 @@ describe('workspace graph store', () => {
     expect(result.failed).toEqual([{ graphId: oldest.graphId, error: 'cannot delete' }])
   })
 })
+
+
+describe('workspace graph store lifecycle edges', () => {
+  it('cleans staged temporary files and keeps the published manifest intact when atomic writes fail', async () => {
+    const manifest = manifestFor(['/work/atomic/a', '/work/atomic/b'], { lastUsedAt: 1000 })
+    for (const stage of ['write', 'rename'] as const) {
+      const base = tempDir()
+      const graphDir = join(base, manifest.graphId)
+      mkdirSync(graphDir, { recursive: true })
+      const fs: WorkspaceStoreFs = {
+        ...nodeAdapter,
+        writeFile: stage === 'write'
+          ? async () => { throw new Error('disk full') }
+          : nodeAdapter.writeFile,
+        rename: stage === 'rename'
+          ? async () => { throw new Error('rename denied') }
+          : nodeAdapter.rename,
+      }
+      await expect(writeManifestAtomic(graphDir, manifest, fs), stage).rejects.toThrow(stage === 'write' ? 'disk full' : 'rename denied')
+      expect(await nodeFs.readdir(graphDir), stage).toEqual([])
+      expect(existsSync(join(graphDir, 'manifest.json')), stage).toBe(false)
+    }
+    const base = tempDir()
+    const dir = await seed(base, manifest)
+    const failingFs: WorkspaceStoreFs = {
+      ...nodeAdapter,
+      rename: async () => { throw new Error('publish interrupted') },
+    }
+    await expect(touchLastUsed(base, manifest.graphId, 5000, failingFs)).rejects.toThrow('publish interrupted')
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).lastUsedAt).toBe(1000)
+    expect(await nodeFs.readdir(dir)).toEqual(['codegraph.db', 'manifest.json'])
+  })
+
+  it('does not rewrite a manifest for an older timestamp and reports untrusted writes without touching disk', async () => {
+    const base = tempDir()
+    const manifest = manifestFor(['/work/touch/a'], { lastUsedAt: 5000 })
+    const dir = await seed(base, manifest)
+    const writeFile = vi.fn(nodeAdapter.writeFile)
+    const rename = vi.fn(nodeAdapter.rename)
+    const fs: WorkspaceStoreFs = { ...nodeAdapter, writeFile, rename }
+    expect(await touchLastUsed(base, manifest.graphId, 5000, fs)).toBe(true)
+    expect(await touchLastUsed(base, manifest.graphId, 4000, fs)).toBe(true)
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(rename).not.toHaveBeenCalled()
+    expect(await touchLastUsed(base, manifest.graphId, 6000, fs)).toBe(true)
+    expect(writeFile).toHaveBeenCalledTimes(1)
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).lastUsedAt).toBe(6000)
+    const mkdir = vi.fn(nodeAdapter.mkdir)
+    await expect(writeManifestAtomic(dir, { ...manifest, graphId: manifestFor(['/work/other/x']).graphId }, { ...fs, mkdir }))
+      .rejects.toThrow(/untrusted workspace manifest/)
+    expect(mkdir).not.toHaveBeenCalled()
+  })
+
+  it('serializes overlapping GC sweeps so a second sweep starts only after the first settles', async () => {
+    const base = tempDir()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started: string[] = []
+    let active = 0
+    let maxActive = 0
+    const fs: WorkspaceStoreFs = {
+      ...nodeAdapter,
+      async readdir(path) {
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        started.push(path)
+        try {
+          if (started.length === 1) await gate
+          return await nodeAdapter.readdir(path)
+        } finally { active -= 1 }
+      },
+    }
+    const first = gcWorkspaceGraphs({ base, protectedGraphIds: [], ttlMs: 1000, maxGraphs: 8, fs, log: () => undefined })
+    await vi.waitFor(() => { expect(started).toHaveLength(1) })
+    const second = gcWorkspaceGraphs({ base, protectedGraphIds: [], ttlMs: 1000, maxGraphs: 8, fs, log: () => undefined })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(started).toHaveLength(1)
+    release()
+    const results = await Promise.all([first, second])
+    expect(results).toEqual([{ deleted: [], retained: [], failed: [] }, { deleted: [], retained: [], failed: [] }])
+    expect(started).toHaveLength(2)
+    expect(maxActive).toBe(1)
+  })
+
+  it('keeps the exact TTL boundary and treats a negative maxGraphs as zero', async () => {
+    const base = tempDir()
+    const boundary = manifestFor(['/work/boundary/a'], { lastUsedAt: 9000 })
+    const expired = manifestFor(['/work/expired-boundary/b'], { lastUsedAt: 8999 })
+    const boundaryDir = await seed(base, boundary)
+    const expiredDir = await seed(base, expired)
+    const first = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1000, maxGraphs: 8, fs: nodeAdapter, log: () => undefined })
+    expect(first).toEqual({ deleted: [expired.graphId], retained: [boundary.graphId], failed: [] })
+    expect(existsSync(boundaryDir)).toBe(true)
+    expect(existsSync(expiredDir)).toBe(false)
+    const second = await gcWorkspaceGraphs({ base, protectedGraphIds: [], now: 10_000, ttlMs: 1000, maxGraphs: -3, fs: nodeAdapter, log: () => undefined })
+    expect(second).toEqual({ deleted: [boundary.graphId], retained: [], failed: [] })
+    expect(existsSync(boundaryDir)).toBe(false)
+  })
+})

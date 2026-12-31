@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CodegraphConfigRequest, CodegraphScope } from '@jktantan/dsh-plugin-codegraph-service'
 import { rootId as workspaceRootId, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import { queryConfig } from '../src/config.ts'
+import { legacyScopeForRoot, openLegacyV4Graph } from '../src/legacy-v4.ts'
 import { readWorkspaceContext } from '../src/workspace.ts'
 import { writeWorkspaceGraph } from '../../tree-sitter/src/schema-v5.ts'
 import type { WorkspaceNodeRow, WorkspaceSpringConfigFacts, WorkspaceWriteInput } from '../../tree-sitter/src/schema-v5.ts'
@@ -284,16 +285,23 @@ describe('queryConfig filters and unavailable graphs', () => {
   it('Q-06 reports config-not-indexed for legacy graphs missing any or all side tables', async () => {
     const root = await seedProject({})
     roots.push(root)
-    const db = open(join(root, '.codegraph', 'codegraph.db'))
+    const scope = legacyScopeForRoot(root, join(root, '.store'))
+    const db = openLegacyV4Graph(scope)
     try {
+      const context = readWorkspaceContext(db, scope)
       const request: CodegraphConfigRequest = { operation: 'config', projectRoot: '/unused', key: 'app.server', path: './src/main/', limit: 1 }
-      const result = queryConfig(db, request)
-      expect(result).toEqual({
+      const result = queryConfig(db, request, context)
+      const { scope: answerScope, ...report } = result
+      expect(report).toEqual({
         kind: 'config', available: false, reason: 'config-not-indexed', key: 'app.server', path: 'src/main',
         sources: [], totalSources: 0, sourcesTruncated: false, keys: [], totalKeys: 0, truncated: false,
         unmatchedReferences: [], totalUnmatchedReferences: 0, unmatchedReferencesTruncated: false,
         gaps: [], totalGaps: 0, gapsTruncated: false,
       })
+      expect(answerScope).toEqual(context.scopeInfo)
+      expect(answerScope).toMatchObject({ kind: 'graph', graphId: scope.graphId, legacy: true, partial: false })
+      expect(answerScope?.roots).toHaveLength(1)
+      expect(answerScope?.roots[0]).toMatchObject({ coverage: 'indexed' })
       expect('coverage' in result).toBe(false)
     } finally { db.close() }
   })

@@ -631,8 +631,9 @@ describe('optional native package resolution', () => {
     expect(paths[1]).toContain(join('crates', 'indexer-rust', 'artifacts'))
     // A checkout build has the same ABI suffix as the platform package's `main`.
     const artifact = nativeArtifactName(process.platform, process.arch)
-    expect(basename(paths[0])).toBe(artifact)
-    expect(basename(paths[1])).toBe(artifact)
+    if (artifact === undefined) throw new Error(`no native artifact name for ${process.platform}-${process.arch}`)
+    expect(basename(paths[0]!)).toBe(artifact)
+    expect(basename(paths[1]!)).toBe(artifact)
     // Last, not first: a checkout's own build and a hand-copied artifact stay preferred.
     expect(paths[2]).toBe('/scratch/addon.node')
     // Without an optional package the answer is the two local layouts and nothing else.

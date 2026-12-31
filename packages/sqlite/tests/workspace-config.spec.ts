@@ -40,7 +40,7 @@ async function createFixture(): Promise<Fixture> {
   const [a, b] = rootIds
   const storeDir = join(base, 'store')
   const graphId = workspaceGraphId(rootIds)
-  const scope: CodegraphScope = { kind: 'graph', roots, graphId, storeDir }
+  const scope: CodegraphScope = { roots, graphId, storeDir }
   const database = workspaceGraphPaths(storeDir, graphId).database
   const sourceA = node(a, 'fn:1', 'method', 'readUrl', 'src/main/java/A.java')
   const sourceB = node(b, 'fn:1', 'method', 'readUrl', 'src/main/java/B.java')

@@ -18,8 +18,9 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p tsconfig.tests.json",
     "test": "vitest run",
+    "bench": "node scripts/bench/run.mjs",
     "test:coverage": "vitest run --coverage",
     "clean": "tsc -b --clean",
     "check:versions": "node scripts/check-release-versions.mjs",

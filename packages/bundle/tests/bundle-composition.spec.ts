@@ -32,7 +32,7 @@ const CHILD_META = [
 function readPatchRows() {
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   return [...patch.matchAll(/^\s*- id:\s*(\S+)\s*\n\s*name:\s*'([^']+)'/gm)]
-    .map(match => ({ id: match[1], name: match[2] }))
+    .map(match => ({ id: match[1]!, name: match[2]! }))
 }
 
 let context: Context | undefined
@@ -59,11 +59,13 @@ describe('codegraph bundle composition', () => {
         if (module === undefined) throw new Error('unexpected import: ' + specifier)
         return module
       },
-    }
+    } as unknown as typeof context.loader.internal
 
     // The profile composes the bundle patch into ordinary loader rows. Each
     // row gets its own entry, so the plugin list can show and toggle each one.
-    for (const row of rows) await context.loader.create({ id: row.id, name: row.name })
+    // The runtime loader accepts a row id here even though its public helper type omits it.
+    const createEntry = context.loader.create.bind(context.loader) as (options: { id: string; name: string }) => Promise<string>
+    for (const row of rows) await createEntry({ id: row.id, name: row.name })
     await context.loader.await()
 
     const entries = [...context.loader.entries()]

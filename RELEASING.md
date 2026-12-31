@@ -5,20 +5,21 @@ This repository publishes six JavaScript packages and five native platform packa
 ## Changelog policy
 
 - Every release must add a section to [CHANGELOG.md](CHANGELOG.md) before the version is tagged: `## [<version>] - YYYY-MM-DD`, followed by non-empty notes (added/changed/fixed, breaking changes and upgrade notes when needed).
+- Keep unreleased work under `## [Unreleased]`; do not put a release date on it. When cutting a release, move those notes under the new dated version section and leave the history of older releases intact.
 - `pnpm run release:prepare <version>` refuses a target version with no matching dated section, so it fails before changing any manifest.
 - `pnpm run check:versions` (the release gate run by CI and by the publish workflow) refuses to pass unless the checked-out package version has a dated, non-empty section in `CHANGELOG.md`.
 
 ## Release checklist
 
-1. Make sure the working tree is clean and CI is green on `main`.
-2. Edit `CHANGELOG.md` first and add the `## [<version>] - YYYY-MM-DD` section for the version being released. Document breaking changes and user-visible migration steps.
+1. Make sure the working tree is clean and all CI jobs are green on `main`: `test` (release-version gate, typecheck including tests, vendored grammars, coverage and pack smoke), `native` (Rust tests, addon build/contract and mandatory parity), the Linux/macOS/Windows and Node 22/24 `compatibility` jobs, and the `native-portability` jobs. The separate benchmark workflow is not part of this gate and does not claim cross-platform performance parity.
+2. Edit `CHANGELOG.md` first: turn the `## [Unreleased]` notes for this release into `## [<version>] - YYYY-MM-DD` and document breaking changes and user-visible migration steps. Never invent a release date or rewrite an older release's history.
 3. Dry-run the version bump:
 
    ```sh
    pnpm run release:prepare 0.7.0 --dry-run
    ```
 
-   This validates the version direction, changelog entry, addon pins, and `minimumReleaseAgeExclude` changes without writing anything.
+   This validates the version direction, the dated changelog entry, addon pins, and `minimumReleaseAgeExclude` changes without writing anything. The example uses 0.7.0; substitute the version you are actually releasing.
 4. Bump every published manifest, the five addon pins, and `minimumReleaseAgeExclude`:
 
    ```sh
@@ -36,7 +37,7 @@ This repository publishes six JavaScript packages and five native platform packa
    git push origin main && git push origin v0.7.0
    ```
 
-6. Create a GitHub Release targeting `v0.7.0` (a draft can be prepared and reviewed first) and publish it. Only a **stable** published release triggers the `Publish` workflow; prereleases are ignored. The workflow checks out the release tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog, keywords and README gates), installs with the frozen lockfile, typechecks, runs tests with the native addon required, builds TypeScript, stages the bundle README, resolves `workspace:` ranges to the release version, then publishes platform packages before the six JS packages with `npm publish`.
+6. Create a GitHub Release targeting `v0.7.0` (a draft can be prepared and reviewed first) and publish it. Only a **stable** published release triggers the `Publish` workflow; prereleases are ignored. The workflow checks out the release tag, verifies `v<version>` matches the package manifest version, builds all five native targets, stages exactly one `.node` per platform package, runs `node scripts/check-release-versions.mjs --require-binaries` (including the changelog, keywords and README gates), installs with the frozen lockfile, typechecks (including the test project), validates the vendored grammars with the tree-sitter package's `check:grammars`, runs tests with the native addon required, builds TypeScript, stages the bundle README, runs `pnpm run check:pack` (clean rebuild plus real tarball smoke checks before any publish), resolves `workspace:` ranges to the release version, then publishes platform packages before the six JS packages with `npm publish`.
 7. Confirm the `Publish` workflow run succeeds. `pnpm run release:finish` remains available as an optional post-publication lockfile refresh and verification check.
 
 ## Requirements and safety notes
@@ -47,3 +48,6 @@ This repository publishes six JavaScript packages and five native platform packa
 - npm versions are immutable: never reuse or move a published tag to different content. If publishing fails after the platform addons were published, fix the problem, bump to a new version, add its changelog section, and publish a new stable GitHub Release for the new tag. A re-run of the same workflow tolerates already-published platform packages at the same version, but every verification step runs before the first publish.
 - Do not add `workflow_dispatch`, `push.tags`, branch-push, or prerelease triggers to the publish job. If a manual workflow is ever needed for verification only, it must not have access to npm credentials or the `publish` job.
 - `CHANGELOG.md` is the single source of release notes for users; ensure every user-visible change in the release is listed there before tagging.
+- Local pre-tag checks mirror the CI `test` job: `pnpm run typecheck`, `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars`, `pnpm run test:coverage`, and `pnpm run check:pack`. `check:pack` deletes and rebuilds TypeScript output and packs the real package tarballs in a temporary directory; it does not publish or rewrite manifests.
+- The compatibility matrix in `.github/workflows/ci.yml` is verification only. The publish workflow builds and contract-checks each of its five native targets on its own runner, but it does not rerun the whole cross-platform matrix before publishing; the release is gated by CI on `main` plus the publish job's Ubuntu verification.
+- `.github/workflows/bench.yml` is an independent manual/scheduled benchmark runner (Ubuntu, Node 24). It is not a required CI or publish gate; a saved relative baseline only applies to a matching platform/arch/Node major and fixture digest, and the repository currently contains a Windows x64 baseline only.

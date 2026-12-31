@@ -255,19 +255,33 @@ describe('workspace runtime manager', () => {
     expect(h.manager.hasWatcher(scope.graphId)).toBe(false)
   })
 
-  it('times out a hung automatic build, records the reason, frees the slot and aborts the signal', async () => {
+  it('times out a hung automatic build, keeps its slot until it settles and ignores a late success', async () => {
     const h = harness({ autoIndexTimeoutMs: 20 })
     const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
     let aborted = false
-    h.setBuild((_s, signal) => new Promise<CodegraphIndexReport>(() => { signal.addEventListener('abort', () => { aborted = true }) }))
+    let settle!: (value: CodegraphIndexReport) => void
+    h.setBuild((_s, signal) => new Promise<CodegraphIndexReport>((resolve) => {
+      settle = resolve
+      signal.addEventListener('abort', () => { aborted = true }, { once: true })
+    }))
     h.manager.onScopePinned('s1', scope)
     const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
-    await until(() => existsSync(paths.failure) && !h.manager.isBuilding(scope.graphId))
-    expect(aborted).toBe(true)
+    await until(() => existsSync(paths.failure) && aborted)
     expect(JSON.parse(readFileSync(paths.failure, 'utf8')).message).toContain('timed out')
+    // Asking to stop is not settlement: the slot, watcher and publication stay gated on the build.
+    expect(h.manager.isBuilding(scope.graphId)).toBe(true)
+    expect(h.watchers).toHaveLength(0)
+    const shared = h.manager.indexExplicit(scope)
+    await until(() => h.builds.length === 1)
+    const rejected = expect(shared).rejects.toThrow('the workspace index was aborted')
+    settle(report(scope.graphId))
+    await rejected
+    await until(() => !h.manager.isBuilding(scope.graphId))
+    expect(h.watchers).toHaveLength(0)
     h.setBuild(async (s) => report(s.graphId))
     await h.manager.indexExplicit(scope)
     expect(h.builds).toHaveLength(2)
+    expect(h.watchers).toHaveLength(1)
   })
 
   it('releases an explicit build on external abort without recording a failure', async () => {

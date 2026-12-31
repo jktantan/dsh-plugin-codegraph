@@ -105,8 +105,8 @@ describe('graph database', () => {
 describe('connection identity', () => {
   // These two cases model POSIX unlink semantics: a file can be replaced or removed while a
   // connection to the old inode stays open. Windows refuses both (EBUSY) until every handle is
-  // closed, so the pool can never be caught holding the superseded file there; the Windows
-  // contract is the store's close-then-forget lifecycle, pinned by the test below.
+  // closed. On Windows the store's rootGate write barrier drains pooled readers before the writer
+  // replaces the file; explicit release and replacement contracts are pinned by the tests below.
   it.skipIf(process.platform === 'win32')('reopens once the graph on disk is replaced, closing the stale connection', async () => {
     const root = await project(SEED)
     const pool = new GraphPool(4)
@@ -141,13 +141,14 @@ describe('connection identity', () => {
     pool.close()
   })
 
-  it.skipIf(process.platform !== 'win32')('reopens after the store forgets its handle, the only way Windows lets the graph be replaced', async () => {
+  it.skipIf(process.platform !== 'win32')('reopens after an explicit forget releases the handle so Windows can replace the graph', async () => {
     const root = await project(SEED)
     const pool = new GraphPool(4)
     const original = pool.acquire(root)
 
-    // The store's query path closes and forgets its connection in `finally` (see sqlite/src/index.ts);
-    // without that release the fixture's unlink fails EBUSY and the writer cannot install a new graph.
+    // The query path returns its lease to the pool; an explicit forget (or the rootGate write barrier
+    // used during indexing) closes the idle handle. Without that release the fixture's unlink fails
+    // EBUSY on Windows and the writer cannot install a new graph.
     pool.forget(root)
     await writeGraphAt(root, { nodes: [{ id: 'fn:only', kind: 'function', name: 'only', filePath: 'src/only.ts' }] })
 

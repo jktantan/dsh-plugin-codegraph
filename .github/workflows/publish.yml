@@ -28,23 +28,28 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             suffix: darwin-arm64
+            node_arch: arm64
           # Intel macOS, cross-compiled on the arm64 runner. `macos-13` (the last Intel image) sat
           # queued for 14 minutes and blocked a release; `x86_64-apple-darwin` is a supported rustc
           # target from an arm64 host, and dtolnay/rust-toolchain installs it via `targets:`.
           - os: macos-latest
             target: x86_64-apple-darwin
             suffix: darwin-x64
+            node_arch: x64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             suffix: linux-x64-gnu
+            node_arch: x64
           # arm64 Linux needs an arm64 runner: cross-compiling a cdylib whose tree-sitter C sources
           # are compiled by a C toolchain of the wrong architecture is not a supported build.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: linux-arm64-gnu
+            node_arch: arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: win32-x64-msvc
+            node_arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -55,9 +60,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Use a Node runtime for the artifact's architecture, not the runner's. In particular the
+      # x64 macOS target is cross-compiled on Apple Silicon and its smoke check runs x64 Node
+      # through Rosetta, so an arm64 Node never rejects the freshly built binary as the wrong arch.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          architecture: ${{ matrix.node_arch }}
 
       # `-p @napi-rs/cli` is load-bearing: the package's binary is named `napi`, and npm cannot infer
       # it from the bare package name (`could not determine executable to run`).
@@ -73,6 +82,12 @@ jobs:
           mkdir -p "$dir"
           cp "crates/indexer-rust/artifacts/codegraph-indexer.${{ matrix.suffix }}.node" "$dir/"
           ls -l "$dir"
+
+      # Load the freshly built binary on the OS that will ship it. Running before upload means a
+      # binary that was built for the wrong ABI or fails the extraction contract blocks the
+      # release before any platform artifact or npm package is published.
+      - name: Native addon contract check
+        run: node crates/indexer-rust/tools/check-addon.mjs
 
       - uses: actions/upload-artifact@v4
         with:

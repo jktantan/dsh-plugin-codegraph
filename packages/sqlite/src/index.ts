@@ -20,6 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { rootGate, CodegraphStoreId } from '@jktantan/dsh-plugin-codegraph-service'
 import type {
+  CodegraphQueryContext,
   CodegraphRequest,
   CodegraphResultFor,
   CodegraphStoreProvider,
@@ -109,6 +110,12 @@ export function apply(ctx: Context, config: Config): void {
 
   const pool = new GraphPool(resolved.maxOpenDatabases)
   const workerPool = new QueryWorkerPool(resolved)
+  // Writers replace graph files while holding rootGate's write lock; drain every pooled inline
+  // and worker connection for that graph first, so Windows has no open handle blocking atomic rename
+  // or legacy-directory cleanup. The barrier awaits in-use leases instead of closing under a query.
+  const unregisterBarrier = rootGate.registerWriteBarrier(async (gateKey) => {
+    await Promise.all([pool.drainGraph(gateKey), workerPool.drain(gateKey)])
+  })
   const store: CodegraphStoreProvider = {
     id: CodegraphStoreId(resolved.storeId),
     async indexes(target) {
@@ -124,8 +131,12 @@ export function apply(ctx: Context, config: Config): void {
         return false
       }
     },
-    async query<R extends CodegraphRequest>(request: R): Promise<CodegraphResultFor<R>> {
+    async query<R extends CodegraphRequest>(request: R, signal?: AbortSignal, context?: CodegraphQueryContext): Promise<CodegraphResultFor<R>> {
       const target = queryTarget(request)
+      const control = {
+        ...(signal !== undefined ? { signal } : {}),
+        ...(context?.deadline !== undefined ? { deadline: context.deadline } : {}),
+      }
       let databaseSize = 0
       try {
         databaseSize = statSync(target.path).size
@@ -135,14 +146,14 @@ export function apply(ctx: Context, config: Config): void {
       }
       if (shouldOffloadQuery(request, databaseSize)) {
         try {
-          return await workerPool.query(request, target.gateKey)
+          return await workerPool.query(request, target.gateKey, control)
         } catch (error) {
           // A worker that cannot start or dies mid-request must not make the graph unavailable: the
           // same request is retried inline, preserving the store's previous behaviour.
           if (!(error instanceof QueryWorkerUnavailableError)) throw error
         }
       }
-      return rootGate.read(target.gateKey, () => runStoreQuery(pool, resolved, request))
+      return rootGate.read(target.gateKey, () => runStoreQuery(pool, resolved, request, control), control)
     },
   }
 
@@ -150,6 +161,7 @@ export function apply(ctx: Context, config: Config): void {
     // Registered first, so it disposes LAST: the store unregisters before its connections close,
     // and no query can be routed to a pool that is already shut.
     yield () => {
+      unregisterBarrier()
       workerPool.close()
       pool.close()
     }

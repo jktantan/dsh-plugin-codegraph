@@ -209,10 +209,12 @@ describe('schema v5 workspace writer', () => {
     const beforeFile = await stat(dbPath)
     const beforeRows = openRows(dbPath, db => nodeRowsWithRowid(db))
 
+    const availableRoot = { ...base.roots[1]!, available: true }
+    delete availableRoot.unavailableReason
     const changed = input({
       roots: [
         { ...base.roots[0]! },
-        { ...base.roots[1]!, available: true, unavailableReason: undefined },
+        availableRoot,
       ],
       files: [
         { rootId: 'r-aaa', path: 'src/index.ts', contentHash: 'h1-changed', language: 'typescript', size: 12, modifiedAt: 3 },

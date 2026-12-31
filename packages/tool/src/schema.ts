@@ -1093,9 +1093,9 @@ export const CODEGRAPH_PARAMETERS = {
   line: { type: 'number', description: 'One-based line (symbol_at).' },
   column: { type: 'number', description: 'Zero-based column; disambiguates a tie (symbol_at).' },
   pattern: { type: 'string', description: 'Path glob filter (files), e.g. src/pages/*.tsx.' },
-  kind: { type: 'string', description: 'Declaration kind filter (search).' },
-  language: { type: 'string', description: 'Language filter (search).' },
-  limit: { type: 'number', description: 'Max results to return; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list; config caps each of its four top-level lists independently and must be a positive integer.' },
+  kind: { type: 'string', description: 'Declaration kind filter (search/explore).' },
+  language: { type: 'string', description: 'Language filter (search/explore).' },
+  limit: { type: 'number', description: 'Max results to return; for context it also caps each related callers/callees query and the merged related list; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list; config caps each of its four top-level lists independently and must be a positive integer.' },
   depth: { type: 'number', description: 'Traversal hops (impact/changed/review/tests/trace/explain).' },
   include_code: { type: 'boolean', description: 'Include source for node (explore/context read source by default).' },
   include_docstrings: {

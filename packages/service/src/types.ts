@@ -1234,6 +1234,20 @@ export type CodegraphResultFor<R extends CodegraphRequest> =
  * whether a root is available WITHOUT opening the graph, so the seam can fail a query loudly instead
  * of routing it into a store that has nothing to read.
  */
+/** Options accepted by the service query entry point in place of a bare AbortSignal. */
+export interface CodegraphQueryOptions {
+  /** Aborts store selection and the query, including queued and running work. */
+  readonly signal?: AbortSignal
+  /** Wall-clock budget for the whole query; expiry rejects with CODEGRAPH_TIMEOUT. */
+  readonly timeoutMs?: number
+}
+
+/** Cancellation/context information forwarded to a store alongside its signal. */
+export interface CodegraphQueryContext {
+  /** Epoch milliseconds at which the query deadline expires, when one was supplied. */
+  readonly deadline?: number
+}
+
 export interface CodegraphStoreProvider {
   /** Opaque identity reserved at registration; releasing it is the disposer's job. */
   readonly id: CodegraphStoreId
@@ -1248,9 +1262,10 @@ export interface CodegraphStoreProvider {
    * Answer one query against the store's index.
    * @param request - the normalized query, with every bound already resolved by the caller.
    * @param signal - aborts the query.
+   * @param context - optional deadline context for cooperative cancellation.
    * @returns the result member matching `request.operation`.
    */
-  query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>>
+  query<R extends CodegraphRequest>(request: R, signal?: AbortSignal, context?: CodegraphQueryContext): Promise<CodegraphResultFor<R>>
 }
 
 /** What one indexing run produced, returned to the caller that requested it. */
@@ -1416,8 +1431,8 @@ export interface CodegraphService {
   /**
    * Route one query to the store that indexes `request.projectRoot`.
    * @param request - the normalized query.
-   * @param signal - aborts store selection and the query.
+   * @param signalOrOptions - a bare abort signal, or signal plus a wall-clock timeout.
    * @returns the result member matching `request.operation`.
    */
-  query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>>
+  query<R extends CodegraphRequest>(request: R, signalOrOptions?: AbortSignal | CodegraphQueryOptions): Promise<CodegraphResultFor<R>>
 }

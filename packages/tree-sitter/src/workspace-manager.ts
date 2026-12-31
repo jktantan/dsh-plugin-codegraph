@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { extname } from 'node:path'
-import { workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import { rootGate, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphIndexReport, CodegraphScope, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
 import { writeWorkspaceFailure } from './workspace-index.ts'
 import { cleanStaleWorkspaceData, hasStaleWorkspaceData, probeStaleWorkspaceData } from './stale-data.ts'
@@ -236,9 +236,10 @@ export class WorkspaceRuntimeManager {
         const message = `automatic index timed out after ${String(timeoutMs)}ms`
         void writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
         this.log(`codegraph-tree-sitter: ${message}`)
-        // Release the in-flight slot in the timer itself: a build that ignores its abort signal
-        // may never settle, and a later session must still be able to retry.
-        cleanup()
+        // Keep the in-flight entry until the build really settles. Releasing it here would let a
+        // later request start a second build for the same graph while this one is still parsing,
+        // and a late success could publish over the newer graph. The signal asks the build to stop;
+        // only its settlement closes cleanup().
         controller.abort()
       }, timeoutMs)
       timer.unref()
@@ -263,17 +264,24 @@ export class WorkspaceRuntimeManager {
             throw new AutoIndexSkipError(message)
           }
         }
-        const staleData = (this.ports.probeStaleData ?? probeStaleWorkspaceData)(scope)
-        if (hasStaleWorkspaceData(staleData)) {
-          await (this.ports.cleanStaleData ?? cleanStaleWorkspaceData)(scope, staleData)
-          if (staleData.legacyDirectories.length > 0) {
-            this.log(`codegraph-tree-sitter: removed ${String(staleData.legacyDirectories.length)} legacy graph director${staleData.legacyDirectories.length === 1 ? 'y' : 'ies'} for ${scope.graphId}`)
+        // Probe and remove stale generated graphs under the exclusive write gate so the registered
+        // SQLite write barriers can drain pooled legacy/unified handles before Windows unlink/rename.
+        // The following build takes its own write gate; never nest it inside this cleanup task.
+        await rootGate.write(scope.graphId, async () => {
+          controller.signal.throwIfAborted()
+          const staleData = (this.ports.probeStaleData ?? probeStaleWorkspaceData)(scope)
+          if (hasStaleWorkspaceData(staleData)) {
+            await (this.ports.cleanStaleData ?? cleanStaleWorkspaceData)(scope, staleData)
+            if (staleData.legacyDirectories.length > 0) {
+              this.log(`codegraph-tree-sitter: removed ${String(staleData.legacyDirectories.length)} legacy graph director${staleData.legacyDirectories.length === 1 ? 'y' : 'ies'} for ${scope.graphId}`)
+            }
+            if (staleData.invalidUnifiedGraph || staleData.orphanSidecar) {
+              this.log(`codegraph-tree-sitter: removed stale unified graph data for ${scope.graphId}; rebuilding`)
+            }
           }
-          if (staleData.invalidUnifiedGraph || staleData.orphanSidecar) {
-            this.log(`codegraph-tree-sitter: removed stale unified graph data for ${scope.graphId}; rebuilding`)
-          }
-        }
+        }, { signal: controller.signal })
         const report = await this.ports.build(scope, controller.signal)
+        if (controller.signal.aborted) throw new Error('the workspace index was aborted')
         cleanup()
         this.onBuildSuccess(scope)
         return report

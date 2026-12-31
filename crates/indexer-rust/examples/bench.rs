@@ -25,6 +25,7 @@ fn grammar(language: &str) -> Language {
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "javascript" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
+        "java" => tree_sitter_java::LANGUAGE.into(),
         other => panic!("unsupported language {other:?}"),
     }
 }

@@ -27,6 +27,8 @@ import type { CodegraphIndexerId, CodegraphStoreId } from './brand.ts'
 import type {
   CodegraphIndexer,
   CodegraphIndexReport,
+  CodegraphQueryContext,
+  CodegraphQueryOptions,
   CodegraphRequest,
   CodegraphResultFor,
   CodegraphService,
@@ -183,6 +185,8 @@ export type {
   CodegraphOperation,
   CodegraphOutlineRequest,
   CodegraphOutlineResult,
+  CodegraphQueryContext,
+  CodegraphQueryOptions,
   CodegraphOverviewHub,
   CodegraphOverviewModule,
   CodegraphOverviewRequest,
@@ -229,6 +233,18 @@ declare module '@deepseek-ai/cordis' {
  * `CODEGRAPH_NO_INDEXER`, …) that callers route on instead of parsing `message`.
  */
 export class CodegraphError extends HarnessError {}
+
+/** Normalize an aborted signal/deadline into the service's structured cancellation error. */
+function queryAbortError(signal: AbortSignal | undefined): CodegraphError | undefined {
+  if (signal === undefined || !signal.aborted) return undefined
+  const reason: unknown = signal.reason
+  if (reason instanceof CodegraphError) return reason
+  if (reason instanceof Error && reason.name === 'TimeoutError') {
+    return new CodegraphError('the code graph query timed out', 'CODEGRAPH_TIMEOUT', { cause: reason })
+  }
+  return new CodegraphError('the code graph query was cancelled', 'CODEGRAPH_CANCELLED', { cause: reason })
+}
+
 
 export interface CodegraphConfig {
   /** Deployment-level root for v5 workspace graphs. Defaults to $DSH_HOME/codegraph/workspaces. */
@@ -657,44 +673,93 @@ export class Codegraph extends Service implements CodegraphService {
     return indexer.index(normalized, signal)
   }
 
-  async query<R extends CodegraphRequest>(request: R, signal?: AbortSignal): Promise<CodegraphResultFor<R>> {
+  async query<R extends CodegraphRequest>(request: R, signalOrOptions?: AbortSignal | CodegraphQueryOptions): Promise<CodegraphResultFor<R>> {
     const normalized = this.scopeRequest(request) as R
     const scope = normalized.scope!
     const target: CodegraphScope = scope
-    const result = await (await this.select(target, signal)).query(normalized, signal)
-    this.noteWorkspaceQuery(scope)
-    if (result !== null && typeof result === 'object') {
-      const record = result as unknown as Record<string, unknown>
-      const missingScope = !('scope' in record) || record['scope'] === undefined
-      if (record['kind'] === 'overview') {
-        const answerScope = record['scope']
-        // A current store returns the real graph scope object; preserve it verbatim, including
-        // partial/legacy coverage and unavailable roots.
-        if (answerScope !== null && typeof answerScope === 'object') return result
-        // An older v5 store returned its symbol filter in `scope` and the real graph scope in the
-        // deprecated `workspaceScope` alias. Keep that actual coverage rather than synthesising
-        // an all-indexed scope.
-        const workspaceScope = record['workspaceScope']
-        const legacyFilter = typeof answerScope === 'string' ? answerScope : undefined
-        const resolvedScope = workspaceScope !== null && typeof workspaceScope === 'object'
-          ? workspaceScope
-          : legacyFilter !== undefined
-            // A legacy v4 single-root answer had only the symbol filter in `scope`; it was served
-            // by the read-only legacy adapter and its one root is indexed.
-            ? this.legacyScopeInfo(scope)
-            : this.scopeInfo(scope)
-        const symbolScope = record['symbolScope'] ?? legacyFilter
-        return {
-          ...record,
-          scope: resolvedScope,
-          ...(typeof symbolScope === 'string' ? { symbolScope } : {}),
-        } as unknown as CodegraphResultFor<R>
+    const options: CodegraphQueryOptions | undefined = signalOrOptions === undefined || signalOrOptions instanceof AbortSignal
+      ? undefined
+      : signalOrOptions
+    const external = signalOrOptions instanceof AbortSignal ? signalOrOptions : options?.signal
+    let signal: AbortSignal | undefined = external
+    let context: CodegraphQueryContext | undefined
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    let linkedAbort: (() => void) | undefined
+    let controller: AbortController | undefined
+    if (options?.timeoutMs !== undefined) {
+      controller = new AbortController()
+      const timeoutMs = options.timeoutMs
+      const deadline = Date.now() + Math.max(0, timeoutMs)
+      context = { deadline }
+      signal = controller.signal
+      const timeoutError = (): CodegraphError => new CodegraphError(`the code graph query timed out after ${String(timeoutMs)} ms`, 'CODEGRAPH_TIMEOUT')
+      if (deadline <= Date.now()) controller.abort(timeoutError())
+      else {
+        timeoutTimer = setTimeout(() => { controller?.abort(timeoutError()) }, Math.max(0, deadline - Date.now()))
+        timeoutTimer.unref?.()
       }
-      if (missingScope) {
-        return { ...record, scope: this.scopeInfo(scope) } as unknown as CodegraphResultFor<R>
+      if (external !== undefined) {
+        linkedAbort = () => { controller?.abort(external.reason) }
+        if (external.aborted) linkedAbort()
+        else external.addEventListener('abort', linkedAbort, { once: true })
       }
     }
-    return result
+    try {
+      const preAborted = queryAbortError(signal)
+      if (preAborted !== undefined) throw preAborted
+      const store = await this.select(target, signal)
+      const postSelectAborted = queryAbortError(signal)
+      if (postSelectAborted !== undefined) throw postSelectAborted
+      // Keep the historical two-argument call for bare signals (stores and spies observe the same
+      // arguments); a deadline is forwarded as the store's cancellation context.
+      const result = context === undefined
+        ? await store.query(normalized, signal)
+        : await store.query(normalized, signal, context)
+      const lateAbort = queryAbortError(signal)
+      if (lateAbort !== undefined) throw lateAbort
+      this.noteWorkspaceQuery(scope)
+      if (result !== null && typeof result === 'object') {
+        const record = result as unknown as Record<string, unknown>
+        const missingScope = !('scope' in record) || record['scope'] === undefined
+        if (record['kind'] === 'overview') {
+          const answerScope = record['scope']
+          // A current store returns the real graph scope object; preserve it verbatim, including
+          // partial/legacy coverage and unavailable roots.
+          if (answerScope !== null && typeof answerScope === 'object') return result
+          // An older v5 store returned its symbol filter in `scope` and the real graph scope in the
+          // deprecated `workspaceScope` alias. Keep that actual coverage rather than synthesising
+          // an all-indexed scope.
+          const workspaceScope = record['workspaceScope']
+          const legacyFilter = typeof answerScope === 'string' ? answerScope : undefined
+          const resolvedScope = workspaceScope !== null && typeof workspaceScope === 'object'
+            ? workspaceScope
+            : legacyFilter !== undefined
+              // A legacy v4 single-root answer had only the symbol filter in `scope`; it was served
+              // by the read-only legacy adapter and its one root is indexed.
+              ? this.legacyScopeInfo(scope)
+              : this.scopeInfo(scope)
+          const symbolScope = record['symbolScope'] ?? legacyFilter
+          return {
+            ...record,
+            scope: resolvedScope,
+            ...(typeof symbolScope === 'string' ? { symbolScope } : {}),
+          } as unknown as CodegraphResultFor<R>
+        }
+        if (missingScope) {
+          return { ...record, scope: this.scopeInfo(scope) } as unknown as CodegraphResultFor<R>
+        }
+      }
+      return result
+    } catch (error) {
+      // A store that surfaces the raw abort reason (or another rejection after the caller gave up)
+      // is normalized here, so cancellation/timeout is always a structured CodegraphError.
+      const aborted = queryAbortError(signal)
+      if (aborted !== undefined) throw aborted
+      throw error
+    } finally {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+      if (linkedAbort !== undefined) external?.removeEventListener('abort', linkedAbort)
+    }
   }
 
   private legacyScopeInfo(scope: { graphId: string; roots: readonly string[] }): { kind: 'graph'; graphId: string; legacy: true; roots: { rootId: string; label: string; path: string; coverage: 'indexed' | 'unindexed' | 'unavailable' }[]; partial: boolean } {

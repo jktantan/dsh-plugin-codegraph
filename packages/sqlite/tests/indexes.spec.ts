@@ -4,6 +4,7 @@
 import { rm } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
 import { databasePath, openGraph } from '../src/database.ts'
 import { changed, files, impact, node, outline, relations, search, status, symbolAt, tests, trace } from '../src/queries.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
@@ -65,8 +66,8 @@ function answerSnapshot(root: string): Record<string, unknown> {
   const db = openGraph(root)
   try {
     const at = { projectRoot: root }
-    const impactWalk = (origin: string, depth: number) => walkImpact(db, origin, depth, 20000)
-    const traceWalk = (from: string, to: string, maxDepth: number, maxPaths: number) => walkTrace(db, from, to, maxDepth, maxPaths, 20000)
+    const impactWalk = (origin: CodegraphNodeId, depth: number) => walkImpact(db, origin, depth, 20000)
+    const traceWalk = (from: CodegraphNodeId, to: CodegraphNodeId, maxDepth: number, maxPaths: number) => walkTrace(db, from, to, maxDepth, maxPaths, 20000)
     return {
       search: search(db, { operation: 'search', ...at, query: 'helper', limit: 10 }),
       searchCommon: search(db, { operation: 'search', ...at, query: 'e', limit: 10 }),

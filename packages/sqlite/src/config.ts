@@ -187,7 +187,7 @@ function parseProfileList(raw: string, what: string): string[] {
 }
 
 /** Read and validate all four side tables, then filter, sort and bound the report. */
-export function queryConfig(db: DatabaseSync, request: CodegraphConfigRequest, workspace?: WorkspaceContext): CodegraphConfigResult {
+export function queryConfig(db: DatabaseSync, request: CodegraphConfigRequest, workspace: WorkspaceContext): CodegraphConfigResult {
   const limit = request.limit
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) invalid('limit must be a positive integer')
   if (request.key !== undefined && typeof request.key !== 'string') invalid('key must be a string')
@@ -196,16 +196,7 @@ export function queryConfig(db: DatabaseSync, request: CodegraphConfigRequest, w
     ...request.key === undefined ? {} : { key: request.key },
     ...path === undefined ? {} : { path },
   }
-  if (workspace !== undefined) return queryWorkspaceConfig(db, request, limit, path, filters, workspace)
-  try {
-    if (!CONFIG_TABLES.every(table => hasTable(db, table))) return unavailableResult(filters)
-    for (const table of CONFIG_TABLES) requireColumns(db, table, CONFIG_COLUMNS[table])
-    return readConfig(db, request, limit, path, filters)
-  } catch (error) {
-    if (error instanceof CodegraphError) throw error
-    const message = error instanceof Error ? error.message : String(error)
-    throw new CodegraphError(`The Spring configuration tables are malformed: ${message}`, 'CODEGRAPH_MALFORMED_INDEX')
-  }
+  return queryWorkspaceConfig(db, request, limit, path, filters, workspace)
 }
 
 /** Validate the v5 side tables before reading them; a missing table or root column is malformed, never unavailable. */
@@ -236,7 +227,7 @@ function queryWorkspaceConfig(
   }
 }
 
-function readWorkspaceConfig(
+function readWorkspaceConfigValidated(
   db: DatabaseSync,
   request: CodegraphConfigRequest,
   limit: number,
@@ -332,19 +323,11 @@ function readWorkspaceConfig(
     keyNodes.set(identity, node)
     keyNodesById.set(node.id, node)
   }
-  const nodeCache = new Map<string, CodegraphNode | undefined>()
-  const nodeById = (id: string): CodegraphNode | undefined => {
-    if (!nodeCache.has(id)) {
-      const row = db.prepare(`SELECT ${NODE_COLUMNS}, n.root_id AS __root_id FROM nodes n WHERE n.id = ?`).get(id) as (NodeRow & RawRow) | undefined
-      if (row === undefined) {
-        nodeCache.set(id, undefined)
-      } else {
-        const rawRoot = row['__root_id']
-        const stamp = typeof rawRoot === 'string' ? stampOf(rootOf(row, `graph node "${id}"`, '__root_id')) : undefined
-        nodeCache.set(id, toNode(row, stamp))
-      }
-    }
-    return nodeCache.get(id)
+  const readNodeRow = (id: string, row: (NodeRow & RawRow) | undefined): CodegraphNode | undefined => {
+    if (row === undefined) return undefined
+    const rawRoot = row['__root_id']
+    const stamp = typeof rawRoot === 'string' ? stampOf(rootOf(row, `graph node "${id}"`, '__root_id')) : undefined
+    return toNode(row, stamp)
   }
 
   const entries = new Map<string, { rootId: string; key: string; node: CodegraphNode; definitions: CodegraphConfigDefinition[]; bindings: (CodegraphConfigBinding & { line: number; column: number })[] }>()
@@ -361,6 +344,24 @@ function readWorkspaceConfig(
 
   const unmatchedReferences: (CodegraphUnmatchedConfigReference & { line: number; column: number })[] = []
   const referenceRows = db.prepare('SELECT id, root_id, source_node_id, target_node_id, binding_kind, match_kind, lookup, file_path, line, column FROM config_references ORDER BY id').all() as RawRow[]
+  // Batch the referenced source nodes instead of issuing one SELECT per reference. Validate in
+  // first-reference order so the same malformed row reports the same error as the former N+1 path.
+  const sourceIds: string[] = []
+  const seenSourceIds = new Set<string>()
+  for (const row of referenceRows) {
+    const sourceId = row['source_node_id']
+    if (typeof sourceId !== 'string' || seenSourceIds.has(sourceId)) continue
+    seenSourceIds.add(sourceId)
+    sourceIds.push(sourceId)
+  }
+  const rawSourceRows = new Map<string, NodeRow & RawRow>()
+  for (let offset = 0; offset < sourceIds.length; offset += 400) {
+    const chunk = sourceIds.slice(offset, offset + 400)
+    const found = db.prepare(`SELECT ${NODE_COLUMNS}, n.root_id AS __root_id FROM nodes n WHERE n.id IN (${chunk.map(() => '?').join(', ')})`).all(...chunk) as (NodeRow & RawRow)[]
+    for (const raw of found) rawSourceRows.set(String(raw['id']), raw)
+  }
+  const sourceNodes = new Map<string, CodegraphNode | undefined>()
+  for (const id of sourceIds) sourceNodes.set(id, readNodeRow(id, rawSourceRows.get(id)))
   for (const row of referenceRows) {
     const id = requiredInteger(row, 'id', 'a configuration reference')
     const what = `configuration reference ${id}`
@@ -375,7 +376,7 @@ function readWorkspaceConfig(
     const filePath = requiredText(row, 'file_path', what)
     const line = requiredInteger(row, 'line', what)
     const column = requiredInteger(row, 'column', what)
-    const source = nodeById(sourceId)
+    const source = sourceNodes.get(sourceId)
     if (source === undefined) malformed(`${what} references missing source node "${sourceId}"`)
     if (source.rootId !== rootId) malformed(`${what} references source node "${sourceId}" from another root`)
     const common = {
@@ -475,198 +476,255 @@ function readWorkspaceConfig(
   })
 }
 
-function readConfig(
+
+/** True only when every row in all four side tables can be parsed by the validated reader. */
+function configTablesValid(db: DatabaseSync, workspace: WorkspaceContext): boolean {
+  const roots = workspace.roots.map(root => root.rootId)
+  if (roots.length === 0) return false
+  const marks = roots.map(() => '?').join(', ')
+  const bad = (sql: string, params: readonly string[] = []): boolean => db.prepare(sql).get(...params) !== undefined
+  const list = (values: Iterable<string>): string => [...values].map(value => `'${value.replaceAll("'", "''")}'`).join(', ')
+  const integerOk = (column: string): string => `(typeof(${column}) IN ('integer', 'real') AND ${column} = CAST(${column} AS INTEGER))`
+  if (bad(`SELECT 1 FROM config_gaps WHERE NOT (${integerOk('id')}) OR typeof(kind) <> 'text' OR kind NOT IN (${list(GAP_KINDS)})
+    OR typeof(detail) <> 'text' OR typeof(root_id) <> 'text' OR root_id NOT IN (${marks})
+    OR (file_path IS NOT NULL AND typeof(file_path) <> 'text')
+    OR (line IS NOT NULL AND NOT ${integerOk('line')}) OR (column IS NOT NULL AND NOT ${integerOk('column')}) LIMIT 1`, roots)) return false
+  if (bad(`SELECT 1 FROM config_sources WHERE typeof(root_id) <> 'text' OR root_id NOT IN (${marks}) OR typeof(path) <> 'text'
+    OR typeof(status) <> 'text' OR status NOT IN (${list(SOURCE_STATUSES)}) OR typeof(origins_json) <> 'text'
+    OR NOT json_valid(origins_json) OR json_type(origins_json) <> 'array'
+    OR EXISTS (SELECT 1 FROM json_each(config_sources.origins_json) o WHERE
+         json_type(o.value) <> 'object' OR json_type(o.value, '$.kind') <> 'text'
+         OR json_extract(o.value, '$.kind') NOT IN (${list(SOURCE_KINDS)})
+         OR (json_type(o.value, '$.declaredBy') IS NOT NULL AND (
+           json_type(o.value, '$.declaredBy') <> 'object' OR json_type(o.value, '$.declaredBy.filePath') <> 'text'
+           OR json_type(o.value, '$.declaredBy.line') <> 'integer' OR json_type(o.value, '$.declaredBy.column') <> 'integer')))
+    LIMIT 1`, roots)) return false
+  if (bad(`SELECT 1 FROM config_definitions WHERE NOT ${integerOk('id')} OR NOT ${integerOk('line')}
+    OR NOT ${integerOk('column')} OR NOT ${integerOk('document')} OR typeof(root_id) <> 'text' OR root_id NOT IN (${marks})
+    OR typeof(key) <> 'text' OR typeof(file_path) <> 'text' OR (file_profile IS NOT NULL AND typeof(file_profile) <> 'text')
+    OR (on_profile_json IS NOT NULL AND (typeof(on_profile_json) <> 'text' OR NOT json_valid(on_profile_json)
+      OR CASE WHEN json_type(on_profile_json) = 'array' THEN EXISTS (SELECT 1 FROM json_each(config_definitions.on_profile_json) j WHERE typeof(j.value) <> 'text') ELSE 1 END))
+    LIMIT 1`, roots)) return false
+  if (bad(`SELECT 1 FROM config_references r WHERE NOT ${integerOk('r.id')} OR NOT ${integerOk('r.line')} OR NOT ${integerOk('r.column')}
+    OR typeof(r.root_id) <> 'text' OR r.root_id NOT IN (${marks}) OR typeof(r.source_node_id) <> 'text'
+    OR (r.target_node_id IS NOT NULL AND typeof(r.target_node_id) <> 'text')
+    OR typeof(r.binding_kind) <> 'text' OR r.binding_kind NOT IN (${list(BINDING_KINDS)})
+    OR typeof(r.match_kind) <> 'text' OR r.match_kind NOT IN (${list(MATCH_KINDS)})
+    OR typeof(r.lookup) <> 'text' OR typeof(r.file_path) <> 'text'
+    OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = r.source_node_id AND n.root_id = r.root_id)
+    OR (r.target_node_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM nodes t JOIN config_definitions d ON d.root_id = t.root_id AND d.key = t.name
+          WHERE t.id = r.target_node_id AND t.kind = 'config_key' AND t.root_id = r.root_id))
+    LIMIT 1`, roots)) return false
+  if (bad(`SELECT 1 FROM config_definitions d WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.kind = 'config_key' AND n.root_id = d.root_id AND n.name = d.key) LIMIT 1`)) return false
+  return true
+}
+
+/**
+ * Read a validated report through SQL filters. Malformed or unusual rows take the row-by-row
+ * validator above, which owns the exact diagnostics; steady-state reports never issue one query per
+ * referenced node.
+ */
+function readWorkspaceConfig(
   db: DatabaseSync,
   request: CodegraphConfigRequest,
   limit: number,
   path: string | undefined,
   filters: { key?: string; path?: string },
+  workspace: WorkspaceContext,
 ): CodegraphConfigResult {
-  const inScope = (filePath: string): boolean => path === undefined || filePath === path || filePath.startsWith(`${path}/`)
-
-  const allGaps: CodegraphConfigGap[] = (db.prepare('SELECT id, kind, file_path, line, column, detail FROM config_gaps ORDER BY id').all() as RawRow[]).map(row => {
-    const id = requiredInteger(row, 'id', 'a configuration gap')
-    const what = `configuration gap ${id}`
-    const kind = requiredText(row, 'kind', what)
-    if (!GAP_KINDS.has(kind as CodegraphConfigGapKind)) malformed(`${what} has an unknown kind "${kind}"`)
-    const filePath = optionalText(row, 'file_path', what)
-    const line = optionalInteger(row, 'line', what)
-    const column = optionalInteger(row, 'column', what)
-    return {
-      kind: kind as CodegraphConfigGapKind,
-      ...filePath === undefined ? {} : { filePath },
-      ...line === undefined ? {} : { line },
-      ...column === undefined ? {} : { column },
-      detail: requiredText(row, 'detail', what),
-    }
-  })
-
-  const sources: CodegraphConfigSource[] = (db.prepare('SELECT path, origins_json, status FROM config_sources').all() as RawRow[]).map(row => {
-    const what = 'a configuration source'
-    const sourcePath = requiredText(row, 'path', what)
-    const named = `configuration source "${sourcePath}"`
-    const status = requiredText(row, 'status', named)
-    if (!SOURCE_STATUSES.has(status)) malformed(`${named} has an invalid status`)
-    return {
-      path: sourcePath,
-      origins: parseOrigins(requiredText(row, 'origins_json', named), named),
-      status: status as CodegraphConfigSource['status'],
-    }
-  }).sort((a, b) => compareText(a.path, b.path))
-
-  const definitionRows = db.prepare('SELECT id, key, file_path, line, column, document, file_profile, on_profile_json FROM config_definitions ORDER BY id').all() as RawRow[]
-  const definitions = new Map<string, { definition: CodegraphConfigDefinition; key: string }[]>()
-  for (const row of definitionRows) {
-    const id = requiredInteger(row, 'id', 'a configuration definition')
-    const what = `configuration definition ${id}`
-    const key = requiredText(row, 'key', what)
-    const filePath = requiredText(row, 'file_path', what)
-    const line = requiredInteger(row, 'line', what)
-    const column = requiredInteger(row, 'column', what)
-    const document = requiredInteger(row, 'document', what)
-    const fileProfile = optionalText(row, 'file_profile', what)
-    const onProfileRaw = optionalText(row, 'on_profile_json', what)
-    const onProfile = onProfileRaw === undefined ? undefined : parseProfileList(onProfileRaw, what)
-    const definition: CodegraphConfigDefinition = {
-      filePath, line, column, document,
-      ...fileProfile === undefined ? {} : { fileProfile },
-      ...onProfile === undefined ? {} : { onProfile },
-    }
-    const list = definitions.get(key)
-    if (list === undefined) definitions.set(key, [{ definition, key }])
-    else list.push({ definition, key })
+  if (!configTablesValid(db, workspace)) return readWorkspaceConfigValidated(db, request, limit, path, filters, workspace)
+  const selectedRootId = workspace.resolve(request.root)
+  if (path !== undefined && selectedRootId === undefined) workspace.requireRoot(undefined, 'path')
+  const requestKey = request.key
+  const roots = workspace.roots
+  const positions = new Map(roots.map((root, index) => [root.rootId, index] as const))
+  const stampOf = (rootId: string): { rootId: string; rootLabel: string } => {
+    const stamp = workspace.stamp(rootId)
+    if (stamp === undefined) malformed(`missing graph root "${rootId}"`)
+    return stamp
   }
-
+  const rootOrder = (alias: string): { sql: string; params: string[] } => {
+    const params: string[] = []
+    for (const root of roots) params.push(root.rootId, String(positions.get(root.rootId)!))
+    return { sql: `CASE ${alias}.root_id ${roots.map(() => 'WHEN ? THEN ?').join(' ')} ELSE ${roots.length} END`, params }
+  }
+  const rootWhere = (alias: string): string => selectedRootId === undefined ? '' : ` AND ${alias}.root_id = ?`
+  const rootWhereParams = (): string[] => selectedRootId === undefined ? [] : [selectedRootId]
+  const pathWhere = (column: string): { sql: string; params: string[] } | undefined => path === undefined ? undefined : {
+    sql: `(${column} = ? OR (${column} >= ? AND ${column} < ?))`,
+    params: [path, path + '/', path + '0'],
+  }
+  // Validate every key node up front (there is at most one per declared configuration key) and keep
+  // the maps reused by output assembly.
   const keyNodes = new Map<string, CodegraphNode>()
   const keyNodesById = new Map<string, CodegraphNode>()
-  const keyNodeRows = db.prepare(`SELECT ${NODE_COLUMNS} FROM nodes n WHERE n.kind = 'config_key'`).all() as NodeRow[]
-  for (const row of keyNodeRows) {
-    const node = toNode(row)
-    if (keyNodes.has(node.name)) malformed(`the graph has duplicate config_key nodes named "${node.name}"`)
-    keyNodes.set(node.name, node)
+  for (const row of db.prepare(`SELECT ${NODE_COLUMNS}, n.root_id AS __root_id FROM nodes n WHERE n.kind = 'config_key'`).all() as (NodeRow & RawRow)[]) {
+    const rootId = requiredText(row, '__root_id', 'a configuration key node')
+    if (!workspace.byId.has(rootId)) malformed(`a configuration key node belongs to unknown root "${rootId}"`)
+    const stamp = stampOf(rootId)
+    const node = toNode(row, stamp)
+    const identity = `${rootId}\0${node.name}`
+    if (keyNodes.has(identity)) malformed(`the graph has duplicate config_key nodes named "${node.name}" in root "${rootId}"`)
+    keyNodes.set(identity, node)
     keyNodesById.set(node.id, node)
   }
-  const nodeCache = new Map<string, CodegraphNode | undefined>()
-  const nodeById = (id: string): CodegraphNode | undefined => {
-    if (!nodeCache.has(id)) {
-      const row = db.prepare(`SELECT ${NODE_COLUMNS} FROM nodes n WHERE n.id = ?`).get(id) as NodeRow | undefined
-      nodeCache.set(id, row === undefined ? undefined : toNode(row))
-    }
-    return nodeCache.get(id)
+  const keyNodeFor = (rootId: string, key: string): CodegraphNode => {
+    const node = keyNodes.get(`${rootId}\0${key}`)
+    if (node === undefined) malformed(`configuration key "${key}" has no graph node in root "${rootId}"`)
+    return node
   }
 
-  const entries = new Map<string, { node: CodegraphNode; definitions: CodegraphConfigDefinition[]; bindings: (CodegraphConfigBinding & { line: number; column: number })[] }>()
-  for (const [key, list] of definitions) {
-    const node = keyNodes.get(key)
-    if (node === undefined) malformed(`configuration key "${key}" has no graph node`)
-    list.sort((a, b) => compareText(a.definition.filePath, b.definition.filePath)
-      || a.definition.line - b.definition.line || a.definition.column - b.definition.column
-      || a.definition.document - b.definition.document)
-    entries.set(key, { node, definitions: list.map(entry => entry.definition), bindings: [] })
+  // Validate every referenced source node in reference order (batched), preserving validation of the
+  // whole table even when the output only needs one root or path.
+  const sourceIds: string[] = []
+  const sourceSeen = new Set<string>()
+  for (const row of db.prepare('SELECT source_node_id FROM config_references ORDER BY id').all() as RawRow[]) {
+    const id = String(row['source_node_id'])
+    if (!sourceSeen.has(id)) { sourceSeen.add(id); sourceIds.push(id) }
+  }
+  const rawSources = new Map<string, NodeRow & RawRow>()
+  for (let offset = 0; offset < sourceIds.length; offset += 400) {
+    const chunk = sourceIds.slice(offset, offset + 400)
+    for (const row of db.prepare(`SELECT ${NODE_COLUMNS}, n.root_id AS __root_id FROM nodes n WHERE n.id IN (${chunk.map(() => '?').join(', ')})`).all(...chunk) as (NodeRow & RawRow)[]) rawSources.set(String(row['id']), row)
+  }
+  const sourceNodes = new Map<string, CodegraphNode>()
+  for (const id of sourceIds) {
+    const row = rawSources.get(id)
+    if (row === undefined) malformed(`configuration reference references missing source node "${id}"`)
+    const rawRoot = row['__root_id']
+    const stamp = typeof rawRoot === 'string' ? stampOf(rawRoot) : undefined
+    sourceNodes.set(id, toNode(row, stamp))
   }
 
-  const unmatchedReferences: (CodegraphUnmatchedConfigReference & { line: number; column: number })[] = []
-  const referenceRows = db.prepare('SELECT id, source_node_id, target_node_id, binding_kind, match_kind, lookup, file_path, line, column FROM config_references ORDER BY id').all() as RawRow[]
-  for (const row of referenceRows) {
-    const id = requiredInteger(row, 'id', 'a configuration reference')
-    const what = `configuration reference ${id}`
-    const sourceId = requiredText(row, 'source_node_id', what)
-    const targetId = optionalText(row, 'target_node_id', what)
-    const bindingKind = requiredText(row, 'binding_kind', what)
-    if (!BINDING_KINDS.has(bindingKind)) malformed(`${what} has an invalid binding_kind`)
-    const match = requiredText(row, 'match_kind', what)
-    if (!MATCH_KINDS.has(match)) malformed(`${what} has an invalid match_kind`)
-    const lookup = requiredText(row, 'lookup', what)
-    const filePath = requiredText(row, 'file_path', what)
-    const line = requiredInteger(row, 'line', what)
-    const column = requiredInteger(row, 'column', what)
-    const source = nodeById(sourceId)
-    if (source === undefined) malformed(`${what} references missing source node "${sourceId}"`)
-    const common = {
-      source,
-      filePath,
-      line,
-      column,
-      bindingKind: bindingKind as CodegraphConfigBinding['bindingKind'],
-    }
-    if (targetId === undefined) {
-      unmatchedReferences.push({ ...common, lookup })
-      continue
-    }
-    const target = keyNodesById.get(targetId)
-    if (target === undefined) malformed(`${what} references missing configuration key node "${targetId}"`)
-    const entry = entries.get(target.name)
-    if (entry === undefined) malformed(`${what} targets configuration key "${target.name}" with no definition`)
-    entry.bindings.push({ ...common, match: match as CodegraphConfigBinding['match'], lookup })
-  }
-  for (const entry of entries.values()) {
-    entry.bindings.sort((a, b) => compareText(a.filePath, b.filePath) || a.line - b.line || a.column - b.column
-      || compareText(a.bindingKind, b.bindingKind) || compareText(a.lookup, b.lookup) || compareText(a.source.id, b.source.id))
-  }
+  const gapsWhere = `WHERE 1 = 1${rootWhere('g')}`
+  const gapParams = [...rootWhereParams()]
+  const gapPath = pathWhere('g.file_path')
+  if (gapPath !== undefined) { gapParams.push(...gapPath.params) }
+  const gapsExtra = gapPath === undefined ? '' : ` AND g.file_path IS NOT NULL AND ${gapPath.sql}`
+  const coverage = Number((db.prepare(`SELECT count(*) AS c FROM config_gaps g WHERE 1 = 1${rootWhere('g')}`).get(...rootWhereParams()) as RawRow)['c']) > 0 ? 'partial' : 'complete'
+  const totalGaps = Number((db.prepare(`SELECT count(*) AS c FROM config_gaps g ${gapsWhere}${gapsExtra}`).get(...gapParams) as RawRow)['c'])
+  const gapOrder = rootOrder('g')
+  const gapRows = db.prepare(`SELECT g.id, g.root_id, g.kind, g.file_path, g.line, g.column, g.detail FROM config_gaps g ${gapsWhere}${gapsExtra}
+    ORDER BY ${gapOrder.sql}, (g.file_path IS NULL), g.file_path, (g.line IS NULL), g.line, (g.column IS NULL), g.column, g.kind, g.detail LIMIT ?`)
+    .all(...gapParams, ...gapOrder.params, limit) as RawRow[]
+  const gaps: CodegraphConfigGap[] = gapRows.map(row => {
+    const rootId = String(row['root_id'])
+    const filePath = row['file_path'] === null ? undefined : String(row['file_path'])
+    const line = row['line'] === null ? undefined : Number(row['line'])
+    const column = row['column'] === null ? undefined : Number(row['column'])
+    return { ...stampOf(rootId), kind: row['kind'] as CodegraphConfigGapKind, ...filePath === undefined ? {} : { filePath }, ...line === undefined ? {} : { line }, ...column === undefined ? {} : { column }, detail: String(row['detail']) }
+  })
 
-  let keys: CodegraphConfigKey[] = [...entries.entries()]
-    .map(([key, entry]) => ({
-      key,
-      node: entry.node,
-      definitions: entry.definitions,
-      bindings: entry.bindings.map(binding => ({
-        source: binding.source,
-        filePath: binding.filePath,
-        line: binding.line,
-        column: binding.column,
-        bindingKind: binding.bindingKind,
-        match: binding.match,
-        lookup: binding.lookup,
-      })),
-    }))
-    .sort((a, b) => compareText(a.key, b.key))
-  if (request.key !== undefined) {
-    const key = request.key
-    keys = keys.filter(entry => entry.key === key || entry.key.startsWith(key + '.') || entry.key.startsWith(key + '['))
+  const sourceWhere = rootWhere('s')
+  const sourceWhereParams = rootWhereParams()
+  const sourcePath = pathWhere('s.path')
+  const sourceExtra = sourcePath === undefined ? '' : ` AND ${sourcePath.sql}`
+  const totalSources = Number((db.prepare(`SELECT count(*) AS c FROM config_sources s WHERE 1 = 1${sourceWhere}${sourceExtra}`).get(...sourceWhereParams, ...(sourcePath?.params ?? [])) as RawRow)['c'])
+  const sourceOrder = rootOrder('s')
+  const sourceRows = db.prepare(`SELECT s.root_id, s.path, s.origins_json, s.status FROM config_sources s WHERE 1 = 1${sourceWhere}${sourceExtra} ORDER BY ${sourceOrder.sql}, s.path LIMIT ?`)
+    .all(...sourceWhereParams, ...(sourcePath?.params ?? []), ...sourceOrder.params, limit) as RawRow[]
+  const sources: CodegraphConfigSource[] = sourceRows.map(row => {
+    const rootId = String(row['root_id'])
+    const sourcePathValue = String(row['path'])
+    const named = `configuration source "${sourcePathValue}"`
+    return { ...stampOf(rootId), path: sourcePathValue, origins: parseOrigins(String(row['origins_json']), named), status: row['status'] as CodegraphConfigSource['status'] }
+  })
+
+  // Candidate key identities are selected, ordered and bounded in SQL; full validation already ran.
+  const keyWhere = ['1 = 1']
+  const keyWhereParams: string[] = []
+  if (selectedRootId !== undefined) { keyWhere.push('d.root_id = ?'); keyWhereParams.push(selectedRootId) }
+  if (requestKey !== undefined) {
+    keyWhere.push(`(d.key = ? OR (d.key >= ? AND d.key < ?) OR (d.key >= ? AND d.key < ?))`)
+    keyWhereParams.push(requestKey, requestKey + '.', requestKey + '/', requestKey + '[', requestKey + '\\')
   }
   if (path !== undefined) {
-    keys = keys.filter(entry => entry.definitions.some(definition => inScope(definition.filePath))
-      || entry.bindings.some(binding => inScope(binding.filePath)))
+    keyWhere.push(`(d.file_path = ? OR (d.file_path >= ? AND d.file_path < ?) OR EXISTS (
+      SELECT 1 FROM config_references r JOIN nodes t ON t.id = r.target_node_id
+       WHERE r.root_id = d.root_id AND t.root_id = d.root_id AND t.kind = 'config_key' AND t.name = d.key
+         AND (r.file_path = ? OR (r.file_path >= ? AND r.file_path < ?))))`)
+    keyWhereParams.push(path, path + '/', path + '0', path, path + '/', path + '0')
   }
+  const candidateSql = `SELECT DISTINCT d.root_id AS root_id, d.key AS key FROM config_definitions d WHERE ${keyWhere.join(' AND ')}`
+  const totalKeys = Number((db.prepare(`SELECT count(*) AS c FROM (${candidateSql})`).get(...keyWhereParams) as RawRow)['c'])
+  const keyOrder = rootOrder('d')
+  const candidateRows = db.prepare(`${candidateSql} ORDER BY ${keyOrder.sql}, d.key LIMIT ?`).all(...keyWhereParams, ...keyOrder.params, limit) as RawRow[]
+  const entries = new Map<string, { rootId: string; key: string; node: CodegraphNode; definitions: CodegraphConfigDefinition[]; bindings: (CodegraphConfigBinding & { line: number; column: number })[] }>()
+  for (const row of candidateRows) {
+    const rootId = String(row['root_id'])
+    const key = String(row['key'])
+    entries.set(`${rootId}\0${key}`, { rootId, key, node: keyNodeFor(rootId, key), definitions: [], bindings: [] })
+  }
+  if (entries.size > 0) {
+    const pairs: string[] = []
+    const pairParams: string[] = []
+    const selectedNodeIds: string[] = []
+    for (const entry of entries.values()) {
+      pairs.push('(d.root_id = ? AND d.key = ?)')
+      pairParams.push(entry.rootId, entry.key)
+      selectedNodeIds.push(entry.node.id)
+    }
+    // SQLite caps expression depth at 1000; one OR arm per selected key would exceed that on a
+    // large report. Keep batched reads (no per-key lookup) but bound each OR expression.
+    for (let offset = 0; offset < pairs.length; offset += 200) {
+      const clause = pairs.slice(offset, offset + 200).join(' OR ')
+      const params = pairParams.slice(offset * 2, (offset + 200) * 2)
+      for (const row of db.prepare(`SELECT d.id, d.root_id, d.key, d.file_path, d.line, d.column, d.document, d.file_profile, d.on_profile_json FROM config_definitions d WHERE ${clause}`).all(...params) as RawRow[]) {
+        const rootId = String(row['root_id'])
+        const entry = entries.get(`${rootId}\0${String(row['key'])}`)!
+        const onRaw = row['on_profile_json'] === null ? undefined : String(row['on_profile_json'])
+        entry.definitions.push({
+          ...stampOf(rootId), filePath: String(row['file_path']), line: Number(row['line']), column: Number(row['column']), document: Number(row['document']),
+          ...row['file_profile'] === null ? {} : { fileProfile: String(row['file_profile']) },
+          ...onRaw === undefined ? {} : { onProfile: JSON.parse(onRaw) as string[] },
+        })
+      }
+    }
+    for (const entry of entries.values()) {
+      entry.definitions.sort((a, b) => compareText(a.filePath, b.filePath) || a.line - b.line || a.column - b.column || a.document - b.document)
+      entry.bindings = []
+    }
+    const bindingRows: RawRow[] = []
+    for (let offset = 0; offset < selectedNodeIds.length; offset += 400) {
+      const chunk = selectedNodeIds.slice(offset, offset + 400)
+      bindingRows.push(...db.prepare(`SELECT id, root_id, source_node_id, target_node_id, binding_kind, match_kind, lookup, file_path, line, column FROM config_references WHERE target_node_id IN (${chunk.map(() => '?').join(', ')})`).all(...chunk) as RawRow[])
+    }
+    for (const row of bindingRows) {
+      const rootId = String(row['root_id'])
+      const target = keyNodesById.get(String(row['target_node_id']))!
+      const entry = entries.get(`${rootId}\0${target.name}`)!
+      const source = sourceNodes.get(String(row['source_node_id']))!
+      entry.bindings.push({ ...stampOf(rootId), source, filePath: String(row['file_path']), line: Number(row['line']), column: Number(row['column']), bindingKind: row['binding_kind'] as CodegraphConfigBinding['bindingKind'], match: row['match_kind'] as CodegraphConfigBinding['match'], lookup: String(row['lookup']) })
+    }
+    const bindingCompare = (a: CodegraphConfigBinding & { line: number; column: number }, b: CodegraphConfigBinding & { line: number; column: number }): number => compareText(a.filePath, b.filePath) || a.line - b.line || a.column - b.column || compareText(a.bindingKind, b.bindingKind) || compareText(a.lookup, b.lookup) || compareText(a.source.id, b.source.id)
+    for (const entry of entries.values()) {
+      entry.bindings.sort(bindingCompare)
+      for (const binding of entry.bindings) {
+        if (binding.source.rootId !== entry.rootId) malformed(`configuration reference references source node "${binding.source.id}" from another root`)
+      }
+    }
+  }
+  const keys: CodegraphConfigKey[] = [...entries.values()].map(entry => ({ ...stampOf(entry.rootId), key: entry.key, node: entry.node, definitions: entry.definitions, bindings: entry.bindings }))
 
-  const filteredSources = path === undefined ? sources : sources.filter(source => inScope(source.path))
-  unmatchedReferences.sort((a, b) => compareText(a.filePath, b.filePath) || a.line - b.line || a.column - b.column
-    || compareText(a.bindingKind, b.bindingKind) || compareText(a.lookup, b.lookup) || compareText(a.source.id, b.source.id))
-  const filteredUnmatched: CodegraphUnmatchedConfigReference[] = (path === undefined
-    ? unmatchedReferences
-    : unmatchedReferences.filter(entry => inScope(entry.filePath))
-  ).map(entry => ({
-    source: entry.source,
-    filePath: entry.filePath,
-    line: entry.line,
-    column: entry.column,
-    bindingKind: entry.bindingKind,
-    lookup: entry.lookup,
+  const unmatchedWhere = ['r.target_node_id IS NULL']
+  const unmatchedWhereParams: string[] = []
+  if (selectedRootId !== undefined) { unmatchedWhere.push('r.root_id = ?'); unmatchedWhereParams.push(selectedRootId) }
+  const unmatchedPath = pathWhere('r.file_path')
+  if (unmatchedPath !== undefined) { unmatchedWhere.push(unmatchedPath.sql); unmatchedWhereParams.push(...unmatchedPath.params) }
+  const totalUnmatched = Number((db.prepare(`SELECT count(*) AS c FROM config_references r WHERE ${unmatchedWhere.join(' AND ')}`).get(...unmatchedWhereParams) as RawRow)['c'])
+  const unmatchedOrder = rootOrder('r')
+  const unmatchedRows = db.prepare(`SELECT r.root_id, r.source_node_id, r.binding_kind, r.lookup, r.file_path, r.line, r.column FROM config_references r
+    WHERE ${unmatchedWhere.join(' AND ')} ORDER BY ${unmatchedOrder.sql}, r.file_path, r.line, r.column, r.binding_kind, r.lookup, r.source_node_id LIMIT ?`).all(...unmatchedWhereParams, ...unmatchedOrder.params, limit) as RawRow[]
+  const unmatchedReferences: CodegraphUnmatchedConfigReference[] = unmatchedRows.map(row => ({
+    ...stampOf(String(row['root_id'])), source: sourceNodes.get(String(row['source_node_id']))!, filePath: String(row['file_path']), line: Number(row['line']), column: Number(row['column']),
+    bindingKind: row['binding_kind'] as CodegraphConfigBinding['bindingKind'], lookup: String(row['lookup']),
   }))
-  const filteredGaps = (path === undefined ? allGaps : allGaps.filter(gap => gap.filePath !== undefined && inScope(gap.filePath)))
-    .sort((a, b) => compareOptionalText(a.filePath, b.filePath) || compareOptionalNumber(a.line, b.line)
-      || compareOptionalNumber(a.column, b.column) || compareText(a.kind, b.kind) || compareText(a.detail, b.detail))
 
-  const selectedKeys = keys.slice(0, limit)
-  const selectedSources = filteredSources.slice(0, limit)
-  const selectedUnmatched = filteredUnmatched.slice(0, limit)
-  const selectedGaps = filteredGaps.slice(0, limit)
-  return {
-    kind: 'config',
-    available: true,
-    coverage: allGaps.length > 0 ? 'partial' : 'complete',
-    ...filters,
-    sources: selectedSources,
-    totalSources: filteredSources.length,
-    sourcesTruncated: filteredSources.length > selectedSources.length,
-    keys: selectedKeys,
-    totalKeys: keys.length,
-    truncated: keys.length > selectedKeys.length,
-    unmatchedReferences: selectedUnmatched,
-    totalUnmatchedReferences: filteredUnmatched.length,
-    unmatchedReferencesTruncated: filteredUnmatched.length > selectedUnmatched.length,
-    gaps: selectedGaps,
-    totalGaps: filteredGaps.length,
-    gapsTruncated: filteredGaps.length > selectedGaps.length,
-  }
+  return withWorkspaceScope(workspace, {
+    kind: 'config', available: true, coverage, ...filters,
+    sources, totalSources, sourcesTruncated: totalSources > sources.length,
+    keys, totalKeys, truncated: totalKeys > keys.length,
+    unmatchedReferences, totalUnmatchedReferences: totalUnmatched, unmatchedReferencesTruncated: totalUnmatched > unmatchedReferences.length,
+    gaps, totalGaps, gapsTruncated: totalGaps > gaps.length,
+  })
 }

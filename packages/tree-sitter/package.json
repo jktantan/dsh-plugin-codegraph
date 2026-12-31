@@ -34,6 +34,7 @@
     "check:grammars": "node ../../scripts/vendor-grammars.mjs --check --source node_modules/tree-sitter-wasm"
   },
   "engines": {
+    "node": "^22.19.0 || >=24.0.0",
     "dsh": "^0.4.0-rc.1"
   },
   "main": "lib/index.js",

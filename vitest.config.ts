@@ -25,6 +25,9 @@ type CoverageRow = readonly [statements: number, branches: number, functions: nu
  * The zero-statement re-export facade tree-sitter/src/schema.ts is pinned at 100 so that the first
  * executable code added there must bring full coverage.
  *
+ * R24 recalibration (full suite 2147 passed/5 skipped): overall 93.55/87.67/96.98/96.47;
+ * database/index/traverse/worker rows were raised from that measurement with the same rule.
+ *
  * These are floors, not targets. When a file improves, raise its row once the new value has been
  * measured; never lower a row or remove a file to make a change pass. New files are guarded
  * immediately by their package floor and the global minimum; add a measured row for them as soon
@@ -53,8 +56,8 @@ const coverageRatchet: Readonly<Record<string, CoverageRow>> = {
   'packages/service/src/workspace-store.ts': [95, 100, 91, 96],
   'packages/service/src/workspace.ts': [97, 97, 100, 100],
   'packages/sqlite/src/config.ts': [63, 59, 70, 65],
-  'packages/sqlite/src/database.ts': [95, 89, 100, 94],
-  'packages/sqlite/src/index.ts': [94, 90, 100, 96],
+  'packages/sqlite/src/database.ts': [96, 91, 100, 97],
+  'packages/sqlite/src/index.ts': [100, 100, 100, 100],
   'packages/sqlite/src/invariant.ts': [100, 100, 100, 100],
   'packages/sqlite/src/legacy-v4.ts': [100, 95, 100, 100],
   'packages/sqlite/src/mapping.ts': [98, 93, 100, 100],
@@ -62,8 +65,8 @@ const coverageRatchet: Readonly<Record<string, CoverageRow>> = {
   'packages/sqlite/src/rows.ts': [95, 97, 100, 94],
   'packages/sqlite/src/run.ts': [100, 93, 100, 100],
   'packages/sqlite/src/sql.ts': [100, 100, 100, 100],
-  'packages/sqlite/src/traverse.ts': [95, 91, 100, 96],
-  'packages/sqlite/src/worker.ts': [98, 96, 100, 100],
+  'packages/sqlite/src/traverse.ts': [97, 93, 100, 100],
+  'packages/sqlite/src/worker.ts': [98, 97, 100, 100],
   'packages/sqlite/src/workspace.ts': [92, 73, 100, 91],
   'packages/tool/src/activity-cleanup.ts': [88, 81, 93, 91],
   'packages/tool/src/activity-store.ts': [80, 79, 87, 91],

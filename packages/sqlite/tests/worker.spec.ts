@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Codegraph, { rootGate, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphRequest } from '@jktantan/dsh-plugin-codegraph-service'
 import * as CodegraphSqlite from '../src/index.ts'
-import { databasePath } from '../src/database.ts'
+import { databasePath, gateKeyForRequest } from '../src/database.ts'
 import {
   attachQueryWorker,
   installQueryWorkerConstructorForTests,
@@ -102,6 +102,9 @@ async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
 
 const SEARCH_REQUEST = { operation: 'search', projectRoot: '/repo', query: 'main', limit: 5 } as const
 
+/** Wait for microtasks (root-gate grants and worker dispatch) without depending on timers. */
+const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+
 describe('query worker selection', () => {
   it('offloads only non-status queries above the size threshold', () => {
     expect(shouldOffloadQuery({ operation: 'status', projectRoot: '/repo' }, 100 * 1024 * 1024)).toBe(false)
@@ -131,6 +134,10 @@ describe('the query worker loop', () => {
       expect.objectContaining({ id: 2, ok: true, result: expect.objectContaining({ kind: 'search' }) }),
       expect.objectContaining({ id: 3, ok: true, result: expect.objectContaining({ kind: 'config', available: false, reason: 'config-not-indexed' }) }),
     ]))
+    // Close the worker-side pool explicitly before removing the temporary graph directory.
+    const gateKeys = (responses.find(message => (message as { id?: number }).id === 3) as { gateKeys?: string[] }).gateKeys ?? []
+    for (const [index, gateKey] of gateKeys.entries()) port.emit('message', { type: 'drain', id: 100 + index, gateKey })
+    await waitFor(() => responses.filter(message => (message as { type?: string }).type === 'drained').length === gateKeys.length)
   })
 
   it('serializes structured, plain and non-Error failures across the boundary', async () => {
@@ -161,6 +168,7 @@ describe('the query worker pool', () => {
     const first = pool.query(SEARCH_REQUEST)
     const second = pool.query(SEARCH_REQUEST)
     const third = pool.query(SEARCH_REQUEST)
+    await settle()
     expect(ports).toHaveLength(2)
     expect(ports[0]!.posted).toHaveLength(1)
     expect(ports[1]!.posted).toHaveLength(1)
@@ -168,6 +176,7 @@ describe('the query worker pool', () => {
     ports[0]!.emit('message', { id: 999, ok: true, result: 'wrong' })
     ports[0]!.emit('message', { id: 1, ok: true, result: { kind: 'search', nodes: [], total: 0, truncated: false } })
     await expect(first).resolves.toMatchObject({ kind: 'search' })
+    await settle()
     expect(ports[0]!.posted).toHaveLength(2)
     ports[1]!.emit('message', { id: 2, ok: false, error: { message: 'plain failure' } })
     await expect(second).rejects.toThrow('plain failure')
@@ -186,10 +195,12 @@ describe('the query worker pool', () => {
       return port
     })
     const coded = pool.query(SEARCH_REQUEST)
+    await settle()
     ports[0]!.emit('message', { id: 1, ok: false, error: { message: 'bad code', code: 'E_BAD' } })
     await expect(coded).rejects.toBeInstanceOf(CodegraphError)
     await expect(coded).rejects.toMatchObject({ code: 'E_BAD' })
     const plain = pool.query(SEARCH_REQUEST)
+    await settle()
     ports[0]!.emit('message', { id: 2, ok: false, error: { message: 'no code' } })
     await expect(plain).rejects.toThrow('no code')
     pool.close()
@@ -203,6 +214,7 @@ describe('the query worker pool', () => {
       return port
     })
     const failed = pool.query(SEARCH_REQUEST)
+    await settle()
     ports[0]!.terminateThrows = true
     ports[0]!.emit('error', new Error('worker crashed'))
     await expect(failed).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
@@ -212,6 +224,7 @@ describe('the query worker pool', () => {
     // A second error on the removed slot exercises the missing-index removal path.
     ports[0]!.emit('error', 'second failure')
     const next = pool.query(SEARCH_REQUEST)
+    await settle()
     expect(ports).toHaveLength(2)
     ports[1]!.emit('message', { id: 2, ok: true, result: { kind: 'search', nodes: [], total: 0, truncated: false } })
     await expect(next).resolves.toMatchObject({ kind: 'search' })
@@ -229,6 +242,7 @@ describe('the query worker pool', () => {
       return port
     })
     const pending = pool.query(SEARCH_REQUEST)
+    await settle()
     ports[0]!.emit('exit', 3)
     await expect(pending).rejects.toThrow('query worker exited with code 3')
     pool.close()
@@ -242,6 +256,7 @@ describe('the query worker pool', () => {
       return port
     })
     const pending = pool.query(SEARCH_REQUEST)
+    await settle()
     ports[0]!.emit('error', 'string crash')
     await expect(pending).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
     await expect(pending).rejects.toThrow('string crash')
@@ -257,7 +272,9 @@ describe('the query worker pool', () => {
       return port
     })
     const pending = pool.query(SEARCH_REQUEST)
-    await expect(pending).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
+    const rejected = expect(pending).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
+    await settle()
+    await rejected
     pool.close()
   })
 
@@ -269,10 +286,15 @@ describe('the query worker pool', () => {
       return port
     })
     const running = pool.query(SEARCH_REQUEST)
+    await settle()
+    const otherRunning = pool.query(SEARCH_REQUEST)
+    await settle()
     const queued = pool.query(SEARCH_REQUEST)
+    expect(ports).toHaveLength(2)
     ports[0]!.terminateThrows = true
     pool.close()
     await expect(running).rejects.toThrow('query worker pool closed')
+    await expect(otherRunning).rejects.toThrow('query worker pool closed')
     await expect(queued).rejects.toThrow('query worker pool closed')
     await expect(pool.query(SEARCH_REQUEST)).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
     // Closing an idle worker exercises the no-current-job branch.
@@ -283,6 +305,7 @@ describe('the query worker pool', () => {
       return port
     })
     const done = idlePool.query(SEARCH_REQUEST)
+    await settle()
     idlePorts[0]!.emit('message', { id: 1, ok: true, result: {} })
     await expect(done).resolves.toEqual({})
     idlePool.close()
@@ -290,28 +313,61 @@ describe('the query worker pool', () => {
   })
 
   it('rejects a query that was waiting for the root gate when the pool closes', async () => {
+    const gateKey = gateKeyForRequest(SEARCH_REQUEST)
     const pool = new QueryWorkerPool(CONFIG, 1, () => new FakePort())
     let release!: () => void
-    const gate = rootGate.write(SEARCH_REQUEST.projectRoot, () => new Promise<void>(resolve => { release = resolve }))
+    const gate = rootGate.write(gateKey, () => new Promise<void>(resolve => { release = resolve }))
+    // Let the writer acquire the gate before the worker query asks for a read lease.
+    await Promise.resolve()
     const pending = pool.query(SEARCH_REQUEST)
+    await settle()
+    expect(rootGate.snapshot(gateKey)).toMatchObject({ readers: 0, writer: true, queuedReaders: 1 })
     pool.close()
+    await expect(pending).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
     release()
     await gate
-    await expect(pending).rejects.toBeInstanceOf(QueryWorkerUnavailableError)
+    expect(rootGate.snapshot(gateKey)).toMatchObject({ readers: 0, writer: false, queuedReaders: 0, queuedWriters: 0 })
   })
 
-  it('marks the pool broken when spawning fails with an Error or a non-Error', async () => {
-    const errorPool = new QueryWorkerPool(CONFIG, 1, () => { throw new Error('spawn failed') })
-    await expect(errorPool.query(SEARCH_REQUEST)).rejects.toThrow('spawn failed')
-    await expect(errorPool.query(SEARCH_REQUEST)).rejects.toThrow('query worker pool is unavailable')
+  it('degrades after a spawn failure, reports health, and retries after the cooldown', async () => {
+    let now = 1_000
+    let attempts = 0
+    let fail = true
+    const ports: FakePort[] = []
+    const pool = new QueryWorkerPool(CONFIG, 1, () => {
+      attempts += 1
+      if (fail) throw new Error('spawn failed')
+      const port = new FakePort()
+      ports.push(port)
+      return port
+    }, { retryDelayMs: 100, now: () => now })
+    await expect(pool.query(SEARCH_REQUEST)).rejects.toThrow('spawn failed')
+    expect(pool.health()).toEqual({ state: 'degraded', workers: 0, busyWorkers: 0, queued: 0, consecutiveFailures: 1, lastError: 'spawn failed', retryAfterMs: 100 })
+    now = 1_050
+    await expect(pool.query(SEARCH_REQUEST)).rejects.toThrow('spawn failed')
+    expect(attempts).toBe(1)
+    expect(pool.health()).toMatchObject({ state: 'degraded', consecutiveFailures: 1, retryAfterMs: 50 })
+    now = 1_101
+    fail = false
+    const recovered = pool.query(SEARCH_REQUEST)
+    await settle()
+    expect(attempts).toBe(2)
+    expect(ports).toHaveLength(1)
+    ports[0]!.emit('message', { id: 1, ok: true, result: { kind: 'search', nodes: [], total: 0, truncated: false } })
+    await expect(recovered).resolves.toMatchObject({ kind: 'search' })
+    expect(pool.health()).toEqual({ state: 'healthy', workers: 1, busyWorkers: 0, queued: 0, consecutiveFailures: 0 })
+    pool.close()
+
     const stringPool = new QueryWorkerPool(CONFIG, 1, () => { throw 'string spawn failure' })
     await expect(stringPool.query(SEARCH_REQUEST)).rejects.toThrow('string spawn failure')
+    expect(stringPool.health()).toMatchObject({ state: 'degraded', consecutiveFailures: 1, lastError: 'string spawn failure' })
   })
 
   it('spawns the built worker entry through the default constructor', async () => {
     installQueryWorkerConstructorForTests(FakeWorker)
     const pool = new QueryWorkerPool(CONFIG, 1)
     const pending = pool.query(SEARCH_REQUEST)
+    await settle()
     expect(FakeWorker.instances).toHaveLength(1)
     expect(FakeWorker.lastCode).toContain('worker.js')
     expect(FakeWorker.lastOptions).toEqual({ eval: true })

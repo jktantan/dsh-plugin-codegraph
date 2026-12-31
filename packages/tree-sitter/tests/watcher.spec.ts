@@ -348,7 +348,7 @@ describe('createWatcher over the filesystem seam', () => {
     await settle()
     expect(fake.watches.some(watch => watch.targetKey === '/repo/newdir')).toBe(false)
 
-    listing['/repo'].newdir = directory()
+    listing['/repo']!.newdir = directory()
     listing['/repo/newdir'] = { 'd.ts': file('d1') }
     fake.watches.find(watch => watch.targetKey === '/repo')!.emit()
     await settle()
@@ -370,7 +370,7 @@ describe('createWatcher over the filesystem seam', () => {
     watcher.start()
     await settle()
 
-    listing['/repo'].node_modules = directory()
+    listing['/repo']!.node_modules = directory()
     listing['/repo/node_modules'] = { 'x.js': file('x1') }
     fake.watches.find(watch => watch.targetKey === '/repo')!.emit()
     await settle()

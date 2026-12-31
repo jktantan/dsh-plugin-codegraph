@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { languageFor } from '../src/languages.ts'
+import type { FileExtraction } from '../src/extract.ts'
 import { extractVueFile, extractVueTemplate, scanVueScriptBlocks } from '../src/vue.ts'
 
 const vue = languageFor('.vue')
@@ -275,8 +276,8 @@ describe('Vue SFC extraction', () => {
       '  </div>',
       '</template>',
     ].join('\n')
-    const extraction = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
-    extractVueTemplate(source, extraction as never)
+    const extraction: FileExtraction = { definitions: [], calls: [], imports: [], heritage: [], instantiations: [], typeReferences: [] }
+    extractVueTemplate(source, extraction)
     expect(extraction.typeReferences.map(ref => ref.targetName)).toEqual(['MyComp', 'MyWidget', 'MyComp'])
     expect(extraction.typeReferences.every(ref => ref.template === true && ref.relation === 'references')).toBe(true)
     expect(extraction.calls.map(call => [call.calleeName, call.isMemberCall, call.receiverName])).toEqual([

@@ -9,8 +9,46 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite'
+import { CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphNodeId } from '@jktantan/dsh-plugin-codegraph-service'
 import { toEdge } from './rows.ts'
+
+/**
+ * Cooperative cancellation for one query. Inline queries carry an AbortSignal and/or an absolute
+ * deadline; query workers carry an Atomics-backed `isCancelled` poll so the main thread can stop a
+ * synchronous walk without waiting for the worker's event loop. R22 traversal caches should use
+ * this same control and check it at their own loop boundaries.
+ */
+export interface QueryControl {
+  readonly signal?: AbortSignal
+  readonly deadline?: number
+  readonly isCancelled?: () => boolean
+}
+
+/** Map an aborted signal or expired deadline to the seam's structured cancellation errors. */
+export function queryCancellationError(control?: QueryControl): CodegraphError | undefined {
+  if (control === undefined) return undefined
+  const expired = control.deadline !== undefined && Date.now() >= control.deadline
+  const externallyCancelled = control.isCancelled?.() === true
+  if (externallyCancelled) {
+    if (expired) return new CodegraphError('the code graph query timed out', 'CODEGRAPH_TIMEOUT')
+    return new CodegraphError('the code graph query was cancelled', 'CODEGRAPH_CANCELLED')
+  }
+  if (control.signal?.aborted) {
+    const reason = control.signal.reason
+    if (reason instanceof CodegraphError) return reason
+    if (reason instanceof Error && reason.name === 'TimeoutError') return new CodegraphError('the code graph query timed out', 'CODEGRAPH_TIMEOUT', { cause: reason })
+    return new CodegraphError('the code graph query was cancelled', 'CODEGRAPH_CANCELLED', { cause: reason })
+  }
+  if (expired) return new CodegraphError('the code graph query timed out', 'CODEGRAPH_TIMEOUT')
+  return undefined
+}
+
+/** Throw CODEGRAPH_CANCELLED/CODEGRAPH_TIMEOUT when the query control has fired. */
+export function throwIfQueryCancelled(control?: QueryControl): void {
+  const error = queryCancellationError(control)
+  if (error !== undefined) throw error
+}
 
 /**
  * The relationships that carry dependency for `impact`. `contains` is deliberately absent: a
@@ -174,6 +212,7 @@ function neighbours(
   ids: readonly CodegraphNodeId[],
   kinds: readonly string[],
   reverse: boolean,
+  control?: QueryControl,
 ): Step[] {
   if (ids.length === 0) return []
   const from = reverse ? 'target' : 'source'
@@ -181,6 +220,7 @@ function neighbours(
   const chunkCount = Math.ceil(ids.length / chunkSize)
   const rows: Record<string, unknown>[] = []
   for (let offset = 0; offset < ids.length; offset += chunkSize) {
+    throwIfQueryCancelled(control)
     const chunk = ids.slice(offset, offset + chunkSize)
     const sql = `SELECT e.id AS edge_row_id, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
               e.line AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata
@@ -192,6 +232,9 @@ function neighbours(
       ORDER BY e.id`
     const statement = cachedStatement(db, sql)
     rows.push(...statement.all(...chunk, ...kinds) as Record<string, unknown>[])
+    // A worker cancellation flag can be set while SQLite is still running, even when the query
+    // returns no rows and the step loop below never runs.
+    throwIfQueryCancelled(control)
   }
   if (chunkCount > 1) {
     // Each chunk is already ordered, but concatenating them is not globally ordered: the frontier
@@ -221,7 +264,9 @@ export function walkImpact(
   origin: CodegraphNodeId,
   depth: number,
   budget: number,
+  control?: QueryControl,
 ): { hits: ImpactHit[]; exhausted: boolean } {
+  throwIfQueryCancelled(control)
   const seen = new Set<string>([origin])
   const hits: ImpactHit[] = []
   /**
@@ -251,8 +296,10 @@ export function walkImpact(
   }
   let frontier: CodegraphNodeId[] = [origin]
   for (let distance = 1; distance <= depth && frontier.length > 0; distance += 1) {
+    throwIfQueryCancelled(control)
     const next: CodegraphNodeId[] = []
-    for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true)) {
+    for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true, control)) {
+      throwIfQueryCancelled(control)
       if (seen.has(step.node)) continue
       seen.add(step.node)
       // Following an edge backwards: the edge's target is the already-visited hop this step leaves.
@@ -296,7 +343,9 @@ export function walkTrace(
   maxDepth: number,
   maxPaths: number,
   budget: number,
+  control?: QueryControl,
 ): Step[][] {
+  throwIfQueryCancelled(control)
   if (from === to) return [[]]
   /** For every discovered node, the steps that reached it at its own shortest depth. */
   const arrivals = new Map<string, Step[]>()
@@ -304,8 +353,10 @@ export function walkTrace(
   let frontier: CodegraphNodeId[] = [from]
   let found = false
   for (let distance = 1; distance <= maxDepth && frontier.length > 0 && !found; distance += 1) {
+    throwIfQueryCancelled(control)
     const next: CodegraphNodeId[] = []
-    for (const step of neighbours(db, frontier, TRACE_EDGE_KINDS, false)) {
+    for (const step of neighbours(db, frontier, TRACE_EDGE_KINDS, false, control)) {
+      throwIfQueryCancelled(control)
       const known = depthOf.get(step.node)
       if (known !== undefined && known < distance) continue
       if (known === undefined) {
@@ -314,11 +365,11 @@ export function walkTrace(
       }
       arrivalsAt(arrivals, step.node).push(step)
       if (step.node === to) found = true
-      if (depthOf.size > budget) return found ? enumeratePaths(arrivals, from, to, maxPaths) : []
+      if (depthOf.size > budget) return found ? enumeratePaths(arrivals, from, to, maxPaths, control) : []
     }
     frontier = next
   }
-  return found ? enumeratePaths(arrivals, from, to, maxPaths) : []
+  return found ? enumeratePaths(arrivals, from, to, maxPaths, control) : []
 }
 
 /**
@@ -334,13 +385,16 @@ function enumeratePaths(
   from: CodegraphNodeId,
   to: CodegraphNodeId,
   maxPaths: number,
+  control?: QueryControl,
 ): Step[][] {
+  throwIfQueryCancelled(control)
   const paths: Step[][] = []
   // Two declarations can be joined by several edges of the same kind — one per call site — which
   // would otherwise enumerate as several paths that render identically. A path is identified by the
   // nodes it visits, so the first edge found for each route is the one reported.
   const routes = new Set<string>()
   const expand = (node: CodegraphNodeId, tail: Step[]): void => {
+    throwIfQueryCancelled(control)
     if (paths.length >= maxPaths) return
     if (node === from) {
       const route = tail.map(step => step.node).join('\u0000')
@@ -350,6 +404,7 @@ function enumeratePaths(
       return
     }
     for (const step of arrivalsAt(arrivals, node)) {
+      throwIfQueryCancelled(control)
       // A step's source is the node one hop closer to the origin.
       expand(step.edge.source, [step, ...tail])
       if (paths.length >= maxPaths) return

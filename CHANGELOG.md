@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Changes since `v0.9.0`. No later version or tag has been assigned yet; the P0 remediation and batch B are in commits `a1d68ca` and `0e6548f`, while batch C is in the working tree and not yet committed. The P0 and batch B entries were not part of the dated 0.9.0 section and are recorded here instead of rewriting released history. R28 remains a decision record only (see `benchmarks/r28-decision.md`): no worker-thread build, path-level incremental rebuild, or Rust language expansion is implemented here.
+
+### Added
+
+- **Panel target-error contract:** the panel server distinguishes `panel.sessionTooLarge` (with `maxWorkspaceRoots`) and `panel.rootSessionConflict` from an unavailable session; the client treats current-host errors as terminal and only falls back to `/state?root=` for an unknown/legacy session route with a non-empty root.
+- **Query cancellation and timeout:** `Codegraph.query` accepts `signal` / `timeoutMs` options (or an `AbortSignal`) and reports `CODEGRAPH_CANCELLED` / `CODEGRAPH_TIMEOUT`; waiters leave the root gate cleanly and indexing checks cancellation through walk, resolution, native batches and SQLite writes, rolling back an aborted write without falling back to the JS engine.
+- **Bounded worker recovery and fair scheduling:** the SQLite query pool uses two workers for non-status queries on graphs of at least 4 MiB, queues fairly per graph, takes the root read gate only when work starts, falls back inline for the failed request on a worker crash, and can recover from spawn failure after a one-second cooldown instead of staying permanently degraded.
+- **Cross-platform checks and benchmarks:** CI adds Linux/macOS/Windows and Node 22/24 compatibility jobs plus native macOS-arm64 and Windows-x64 load/parity checks; a separate manual/scheduled benchmark workflow runs the opt-in `pnpm run bench` runner. Release checks add real tarball `check:pack` smoke tests and vendored grammar validation; `pnpm run typecheck` also checks all package tests through `tsconfig.tests.json`.
+- **Test and release gates:** the coverage script uses the repository's configured per-file thresholds rather than CLI overrides, with additional regression suites and coverage ratchets; `check:grammars` validates the sixteen vendored grammars against `tree-sitter-wasm@2.0.5`.
+
+### Changed
+
+- **Connection reuse and SQL pushdown:** the SQLite pool keeps up to four warm connections and returns them after each query lease instead of closing them; file identity is revalidated and replaced graphs are drained. Overview, mapping and configuration queries push filtering and aggregation into SQL where supported, risk analysis reuses its reverse walks and batched test lookups within one request, and overview reports explicit `scope` and `symbolScope` with deterministic root-label/symbol/module ordering. Existing schema-v5 graphs remain readable; the new optional root-aware unresolved indexes are not backfilled automatically, so unindexed old graphs keep the sorted fallback.
+- **Structured budgets and source accounting:** the shared output budget now covers 19 operations, including `config`, `node`, `trace`, `symbol_at`, `mapping`, `status` and `review` (`explain` keeps its own brief); `full: true` is bounded at 4× defaults (48,000 rendered / 96,000 JSON characters) and still reports budget metadata when a limit cannot be met. `review` reserves call-site/test-site source budget from the hunk budget, symbols remain in declaration order, and `site_code_omitted` distinguishes `output_budget` from `unreadable`; `explain` skips an oversized entry and keeps trying shorter later entries while preserving order.
+- **Indexer performance and diagnostics:** watcher debounce gains a `maxWaitMs` trail (default 5,000 ms), the file walk shares one discovery pass with auxiliary sources, parsers are reused from a pool, parse-cache entries are tolerated individually, multi-root cache reuse preserves unavailable roots, Java/ReScript import lookup is indexed, and `indexed_at` only changes when a file changes. Source hints for the model default to English and can be selected as `en`/`zh`.
+- **Documentation and test typing:** both READMEs, package READMEs and tool comments were synchronized with the implementation; test files join type checking, and module documentation now describes incremental compatibility and fallbacks instead of a full rebuild on every write.
+
+### Fixed
+
+- **P0 audit findings:** panel session routing no longer redirects terminal current-host errors or empty roots to a guessed cwd target; watcher rebuild failures are no longer swallowed and reach degradation accounting; `impact`/`changed`/`review` report `production_count`/`test_count` for the full filtered result rather than the returned page; review briefs keep `symbols_total`, `brief_trimmed` and `affected_total`; trace recommends the real `depth` parameter; source identifiers/mocks with parser-ambiguous constructs were corrected and a repository parse-health regression test asserts `parse_error=0`.
+- **Rust extraction partial success:** a failed native batch no longer discards earlier successful batches or re-parses their files in JS; rules are cached between calls, a file that panics is isolated to that file, and cancellation is cooperative.
+- **Tool argument forwarding and validation:** `context`'s `relatedTo` honours the caller's `limit`, `explore` forwards `kind`/`language`, and unknown top-level arguments are rejected with `CODEGRAPH_INVALID_REQUEST` rather than silently ignored.
+- **Chinese search expansion:** the synonym table is larger, generated candidates are filtered without dropping useful English terms such as `file`, and missing terms can be extended per deployment through `contextSynonyms`.
+- **Overview, unresolved and explanation accuracy:** overview returns a real graph scope and stable ordering including legacy/partial results, unresolved reads use optional composite indexes when present, review/explain output omit or trim source with explicit reasons, and summary counts remain consistent under request limits and output trimming.
+
 ## [0.9.0] - 2026-12-30
 
 ### Added

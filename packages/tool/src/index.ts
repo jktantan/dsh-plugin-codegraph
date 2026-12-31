@@ -1004,6 +1004,13 @@ function failureMessage(error: unknown): string {
  * @returns the canonical value for the requested operation.
  */
 async function run(ctx: Context, config: ResolvedConfig, args: CodegraphToolArgs, exec: ToolExecution): Promise<CodegraphQueryValue> {
+    // The implicit parameter map is an open object, so the host schema checks the types of known
+    // fields but cannot reject an unknown field on its own. Never let a misspelled argument look
+    // like it was applied: fail loudly before dispatch.
+    for (const name of Object.keys(args)) {
+        if (!Object.hasOwn(CODEGRAPH_PARAMETERS, name))
+            throw new CodegraphError(`the codegraph tool does not accept the argument "${name}"`, 'CODEGRAPH_INVALID_REQUEST');
+    }
     const target = resolveToolTarget(ctx, args, exec);
     const root = target.projectPath;
     const holder: ScopeHolder = {};
@@ -1872,6 +1879,8 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 projectRoot: root,
                 query: required(args, 'query'),
                 ...args.path === undefined ? {} : { path: args.path },
+                ...args.kind === undefined ? {} : { kind: args.kind },
+                ...args.language === undefined ? {} : { language: args.language },
                 limit,
             }, signal);
             const declarations = declarationsOnly(result.nodes);
@@ -1909,7 +1918,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             }, signal)));
             const merged = mergeByHits(searched.map(result => declarationsOnly(result.nodes)), Number.MAX_SAFE_INTEGER);
             const ranked = merged.slice(0, limit).map(scored => scored.node);
-            const related = await relatedTo(ctx, root, ranked, config, maxSourceFiles, signal);
+            const related = await relatedTo(ctx, root, ranked, limit, maxSourceFiles, signal);
             const filesTotal = countFiles(ranked);
             const groups = groupByFile(ranked, maxSourceFiles);
             const budget = { remaining: config.maxTotalSourceChars };
@@ -2207,21 +2216,21 @@ async function explored(ctx: Context, target: ToolTarget, group: FileGroup, proj
  * @param ctx - the plugin context.
  * @param root - the project root.
  * @param ranked - the task's matched declarations, most relevant first.
- * @param config - the resolved plugin configuration.
-  * @param maxSourceFiles - how many top declarations have their relations expanded.
+ * @param limit - the caller's result limit, already clamped to the configured range; each relation query and the merged list use it.
+ * @param maxSourceFiles - how many top declarations have their relations expanded.
  * @param signal - aborts the queries.
  * @returns the merged relations.
  */
-async function relatedTo(ctx: Context, root: string, ranked: readonly CodegraphNode[], config: ResolvedConfig, maxSourceFiles: number, signal: AbortSignal | undefined): Promise<CodegraphRelation[]> {
+async function relatedTo(ctx: Context, root: string, ranked: readonly CodegraphNode[], limit: number, maxSourceFiles: number, signal: AbortSignal | undefined): Promise<CodegraphRelation[]> {
     const seeds = ranked.slice(0, maxSourceFiles);
     const operations = ['callers', 'callees'] as const;
     const batches = await Promise.all(seeds.flatMap(node => operations.map(async operation => (await ctx.codegraph.query({
         operation,
         projectRoot: root,
         symbol: node.qualifiedName,
-        limit: config.defaultLimit,
+        limit,
     }, signal)).relations)));
-    return mergeRelations(batches, config.defaultLimit);
+    return mergeRelations(batches, limit);
 }
 /** Reject a non-positive-integer config value at load, so misconfiguration fails loud. */
 function assertPositiveInteger(field: string, value: number): void {

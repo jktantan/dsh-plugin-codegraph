@@ -3,6 +3,7 @@
  * and single-root overview/root-restricted source facts over a shared logical SQL layer.
  */
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -312,6 +313,59 @@ describe('schema-v5 workspace relations, overview and mapping', () => {
       expect(frontend.tests).toEqual({ files: 1, symbols: 1, productionTargets: 1, edges: 1 })
       expect(frontend.unresolvedTotal).toBe(1)
       expect(frontend.unresolvedLikelyInternal).toBe(1)
+    } finally { pool.close() }
+  })
+
+  it('uses the incoming-first hub plan for a full page and falls back for zero-incoming nodes', async () => {
+    const fixture = await createFixture(2)
+    const frontendId = fixture.rootIds[1]
+    // Make a test symbol rank on the first hub page as well, so the bounded path proves it both
+    // preserves the test flag and counts outgoing edges from a test node.
+    const raw = new DatabaseSync(workspaceGraphPaths(fixture.scope.storeDir, fixture.scope.graphId).database)
+    try {
+      const insert = raw.prepare('INSERT INTO edges (source, target, kind, metadata, line, col, provenance) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      for (let index = 0; index < 4; index += 1) {
+        insert.run(frontendId + ':src/app.ts:10:0', frontendId + ':src/app.test.ts:1:0', 'calls', null, 2 + index, 0, 'indexer')
+      }
+    } finally { raw.close() }
+    const pool = new GraphPool(4)
+    try {
+      const db = pool.acquireWorkspace(fixture.scope)
+      const statements: string[] = []
+      const probe = new Proxy(db, {
+        get(target, property) {
+          if (property === 'prepare') return (sql: string) => { statements.push(sql); return target.prepare(sql) }
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      }) as typeof db
+      const page = overview(probe, { operation: 'overview', scope: fixture.scope, includeTests: true, limit: 2 })
+      expect(page.hubs.map(hub => ({
+        name: hub.name, kind: hub.kind, root: hub.rootLabel, incoming: hub.incoming,
+        incomingCalls: hub.incomingCalls, outgoing: hub.outgoing, isTest: hub.isTest,
+      }))).toEqual([
+        { name: 'appTest', kind: 'function', root: 'frontend', incoming: 4, incomingCalls: 4, outgoing: 1, isTest: true },
+        { name: 'runB', kind: 'function', root: 'frontend', incoming: 4, incomingCalls: 4, outgoing: 2, isTest: undefined },
+      ])
+      // A full page ranks incoming edges and applies LIMIT before asking for outgoing degrees.
+      // It must not regress to the two-sided scoped_nodes CTE that counted every node's outgoing
+      // edges before sorting. These are deterministic plan/text checks, not wall-clock thresholds.
+      expect(statements.some(sql => sql.includes('WITH scoped_nodes AS'))).toBe(false)
+      const incomingSql = statements.find(sql => sql.includes('GROUP BY e.target') && sql.includes('LIMIT ?'))
+      const outgoingSql = statements.find(sql => sql.includes('e.source IN ('))
+      expect(incomingSql).toBeDefined()
+      expect(outgoingSql).toBeDefined()
+      const plan = (sql: string): string[] => db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => String(row['detail']))
+      expect(plan(incomingSql!)).toEqual(expect.arrayContaining([expect.stringContaining('USING INDEX idx_edges_target_kind')]))
+      expect(plan(incomingSql!).some(detail => detail.includes('MATERIALIZE'))).toBe(false)
+      expect(plan(outgoingSql!)).toEqual(expect.arrayContaining([expect.stringContaining('USING INDEX idx_edges_source_kind')]))
+      // A page larger than the number of nodes with incoming edges still returns every symbol,
+      // including zero-incoming nodes in the established qualified-name order, via the fallback.
+      statements.length = 0
+      const complete = overview(probe, { operation: 'overview', scope: fixture.scope, includeTests: true, limit: 20 })
+      expect(complete.hubs).toHaveLength(19)
+      expect(complete.hubs.some(hub => hub.incoming === 0)).toBe(true)
+      expect(statements.some(sql => sql.includes('WITH scoped_nodes AS'))).toBe(true)
     } finally { pool.close() }
   })
 

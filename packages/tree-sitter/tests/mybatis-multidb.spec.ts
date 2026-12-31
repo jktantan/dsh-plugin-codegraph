@@ -18,7 +18,7 @@ function codeNode(path: string, kind: string, name: string, line = 1): GraphNode
     qualifiedName: `${path}::${name}`,
     filePath: path, language: path.endsWith('.java') ? 'java' : 'unknown',
     startLine: line, endLine: line, startColumn: 0, endColumn: 0,
-    isExported: true, isAsync: false, isStatic: false, isAbstract: false,
+    isExported: true, isTest: false, isAsync: false, isStatic: false, isAbstract: false,
     visibility: null, signature: null, docstring: null, typeParameters: [], decorators: [], updatedAt: 0,
   }
 }
@@ -389,7 +389,7 @@ describe('MyBatis multi-database entity and mapper ownership', () => {
     expect(data.nodes.filter(node => node.kind === 'table' && node.name === 'users').map(node => node.id).sort()).toEqual(['table:report:users', 'table:shop:users'])
 
     const classId = `${USER_ENTITY_PATH}:3:0`
-    const fieldId = (name: string, line: number) => `${USER_ENTITY_PATH}:${line}:0`
+    const fieldId = (_name: string, line: number) => `${USER_ENTITY_PATH}:${line}:0`
     const mapsFrom = (source: string) => data.edges.filter(edge => edge.kind === 'maps' && edge.source === source)
     const classMaps = mapsFrom(classId)
     expect(classMaps.map(edge => edge.target).sort()).toEqual(['table:report:users', 'table:shop:users'])
