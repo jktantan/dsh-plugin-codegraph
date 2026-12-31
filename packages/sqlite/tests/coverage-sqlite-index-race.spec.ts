@@ -11,7 +11,7 @@ import { databasePath } from '../src/database.ts'
 
 const marker = vi.hoisted(() => ({ path: '' }))
 vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>()
+  const actual = (await importOriginal()) as typeof import('node:fs')
   return {
     ...actual,
     statSync: ((path: unknown, ...rest: unknown[]) => {

@@ -44,7 +44,7 @@ import type { GitSpawnPort, GitSpawnSpec } from '../src/changed-files.ts'
 // Probe the reminder-state allocation made by the plugin wiring without changing its behavior.
 const hintStateProbe = vi.hoisted(() => ({ active: false, states: [] as unknown[] }))
 vi.mock('../src/structure-hint.ts', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/structure-hint.ts')>()
+  const actual = (await importOriginal()) as typeof import('../src/structure-hint.ts')
   return {
     ...actual,
     createStructureHintState: () => {
@@ -388,7 +388,7 @@ describe('result rendering', () => {
     ['an unresolved impact', { ...base, operation: 'impact', symbol: null, affected: [], total: 0, truncated: false }, /No declaration matches/],
     ['an impact with no dependents', { ...base, operation: 'impact', symbol, affected: [], total: 0, truncated: false }, /Nothing in the index depends on main/],
     ['an unresolved trace', { ...base, operation: 'trace', from: null, to: symbol, paths: [] }, /No declaration matches/],
-    ['a trace with no route', { ...base, operation: 'trace', from: symbol, to: local, paths: [] }, /dynamic dispatch/],
+    ['a trace with no route', { ...base, operation: 'trace', from: symbol, to: local, paths: [] }, /Try a greater depth/],
     ['an empty file list', { ...base, operation: 'files', files: [], total: 0, truncated: false }, /No indexed file matches/],
     ['an empty explore', { ...base, operation: 'explore', files: [], total: 0, truncated: false }, /No declaration matches/],
     ['an empty context', { ...base, operation: 'context', task: 'ship it', entry_points: [], related: [], files: [] }, /Nothing in the index matches "ship it"/],

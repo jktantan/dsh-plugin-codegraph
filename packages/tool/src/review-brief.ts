@@ -8,6 +8,7 @@ type ReviewFile = ReviewValue['files'][number]
 type ReviewHunk = ReviewValue['hunks'][number]
 type ReviewEntry = ReviewValue['affected'][number]
 type ReviewSkip = ReviewValue['skipped'][number]
+type ReviewTrimmed = NonNullable<ReviewValue['brief_trimmed']>[number]
 
 /** Default character budget for the rendered brief. */
 export const REVIEW_BRIEF_RENDER_CHARS = 12000
@@ -58,7 +59,9 @@ function fits(value: ReviewValue, limits: ReviewBriefLimits): boolean {
 /**
  * Rebuild a review value from the original totals and the currently restored details. Every list
  * keeps its original total, and its truncated flag says whether anything the original answer could
- * have carried is missing from this projection.
+ * have carried is missing from this projection. Full-result counts (production_count, test_count,
+ * affected_total) always come from the original value, never from the trimmed lists; brief_trimmed
+ * names exactly which parts the brief cut.
  */
 function finalize(orig: ReviewValue, state: BriefState): ReviewValue {
   const files = orig.files.map((file, index) => {
@@ -75,12 +78,27 @@ function finalize(orig: ReviewValue, state: BriefState): ReviewValue {
   const listedSymbols = state.files.reduce((sum, file) => sum + file.symbols.length, 0)
   const skippedTotal = orig.skipped_total ?? orig.skipped.length
   const untrackedTotal = orig.untracked_total ?? orig.untracked.length
-  const productionCount = state.affected.filter((entry) => entry.is_test !== true).length
-  const testCount = state.affected.filter((entry) => entry.is_test === true).length
   const tests = state.tests
   const testsTruncated = orig.tests === null || tests === null
     ? null
     : orig.tests_truncated === true || tests.length < (orig.tests_total ?? orig.tests.length)
+  const trimmed: ReviewTrimmed[] = []
+  if (state.files.some((slot, index) => slot.symbols.length < orig.files[index]!.symbols.length)) trimmed.push('symbols')
+  if (state.files.some((slot, index) => slot.spans.length < orig.files[index]!.spans.length)) trimmed.push('spans')
+  if (state.hunks.length < orig.hunks.length) trimmed.push('hunks')
+  if (state.hunks.some((hunk) => {
+    if (hunk.source_omitted === 'brief') return true
+    if (hunk.code === undefined) return false
+    const original = orig.hunks.find((entry) => entry.path === hunk.path
+      && entry.old_start === hunk.old_start && entry.old_lines === hunk.old_lines
+      && entry.new_start === hunk.new_start && entry.new_lines === hunk.new_lines
+      && entry.root_id === hunk.root_id)
+    return original?.code !== undefined && original.code !== hunk.code
+  })) trimmed.push('hunk_source')
+  if (state.affected.length < orig.affected.length) trimmed.push('affected')
+  if (orig.tests !== null && tests !== null && tests.length < orig.tests.length) trimmed.push('tests')
+  if (state.skipped.length < orig.skipped.length) trimmed.push('skipped')
+  if (state.untracked.length < orig.untracked.length) trimmed.push('untracked')
   return {
     ...orig,
     brief: true,
@@ -96,8 +114,10 @@ function finalize(orig: ReviewValue, state: BriefState): ReviewValue {
     tests_truncated: testsTruncated,
     skipped_truncated: orig.skipped_truncated || state.skipped.length < skippedTotal,
     untracked_truncated: orig.untracked_truncated || state.untracked.length < untrackedTotal,
-    production_count: productionCount,
-    test_count: testCount,
+    production_count: orig.production_count,
+    test_count: orig.test_count,
+    affected_total: orig.total,
+    brief_trimmed: trimmed,
   }
 }
 

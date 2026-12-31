@@ -722,7 +722,7 @@ describe('test awareness and change surface', () => {
     expect(result.testsTotal).toBe(2)
     expect(result.testsTruncated).toBe(true)
     expect(result.productionCount).toBe(1)
-    expect(result.testCount).toBe(1)
+    expect(result.testCount).toBe(2)
     db.close()
   })
 
@@ -1499,6 +1499,72 @@ describe('trace path budgets at their boundary', () => {
     const root = await project(SEED)
     const db = openGraph(root)
     expect(walkTrace(db, CodegraphNodeId('fn:main'), CodegraphNodeId('fn:helper'), 3, 0, 100)).toEqual([])
+    db.close()
+  })
+})
+
+describe('full-result classification counts under request limits', () => {
+  it('keeps production and test counts over the whole filtered surface when impact, changed and review are capped', async () => {
+    const production = Array.from({ length: 25 }, (_, index) => 'prod' + String(index).padStart(2, '0'))
+    const tests = Array.from({ length: 4 }, (_, index) => 'test' + String(index).padStart(2, '0'))
+    const root = await project({
+      nodes: [
+        { id: 'file:lib', kind: 'file', name: 'lib.ts', qualifiedName: 'src/lib.ts', filePath: 'src/lib.ts' },
+        { id: 'fn:target', kind: 'function', name: 'target', filePath: 'src/lib.ts', startLine: 10, endLine: 20, isExported: true },
+        { id: 'fn:prodWrapper', kind: 'function', name: 'prodWrapper', filePath: 'src/app.ts', startLine: 30, endLine: 35 },
+        { id: 'fn:testReach', kind: 'function', name: 'testReach', filePath: 'tests/lib.test.ts', startLine: 20, endLine: 25, isTest: true },
+        ...production.map((name, index) => ({ id: 'fn:' + name, kind: 'function', name, filePath: 'src/app.ts', startLine: index + 1, endLine: index + 1 })),
+        ...tests.map((name, index) => ({ id: 'fn:' + name, kind: 'function', name, filePath: 'tests/lib.test.ts', startLine: index + 1, endLine: index + 1, isTest: true })),
+      ],
+      edges: [
+        ...production.map((name, index) => ({ source: 'fn:' + name, target: 'fn:target', kind: 'calls', line: index + 1 })),
+        ...tests.map((name, index) => ({ source: 'fn:' + name, target: 'fn:target', kind: 'calls', line: index + 1 })),
+        { source: 'fn:prodWrapper', target: 'fn:prod00', kind: 'calls', line: 30 },
+        { source: 'fn:testReach', target: 'fn:prodWrapper', kind: 'calls', line: 20 },
+      ],
+      files: [
+        { path: 'src/lib.ts', nodeCount: 1 },
+        { path: 'src/app.ts', nodeCount: 26 },
+        { path: 'tests/lib.test.ts', nodeCount: 5, isTest: true },
+      ],
+    })
+    const db = openGraph(root)
+    // 25 direct production callers + one transitive production caller; 4 direct tests + one transitive test.
+    const fullImpact = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 100 }, impactWalk(db))
+    expect(fullImpact.entries).toHaveLength(31)
+    expect(fullImpact).toMatchObject({ total: 31, truncated: false, productionCount: 26, testCount: 5 })
+    const cappedImpact = impact(db, { operation: 'impact', ...AT(root), symbol: 'target', depth: 5, limit: 7 }, impactWalk(db))
+    expect(cappedImpact.entries).toEqual(fullImpact.entries.slice(0, 7))
+    expect(cappedImpact).toMatchObject({ total: 31, truncated: true, productionCount: 26, testCount: 5 })
+
+    const fullChanged = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 100,
+    }, impactWalk(db))
+    expect(fullChanged.entries).toHaveLength(31)
+    expect(fullChanged).toMatchObject({ total: 31, truncated: false, productionCount: 26, testCount: 5 })
+    const cappedChanged = changed(db, {
+      operation: 'changed', ...AT(root), files: ['src/lib.ts'], source: 'files', depth: 5, limit: 7,
+    }, impactWalk(db))
+    expect(cappedChanged.entries).toEqual(fullChanged.entries.slice(0, 7))
+    expect(cappedChanged).toMatchObject({ total: 31, truncated: true, productionCount: 26, testCount: 5 })
+
+    // Review counts direct production callers (25) and every reachable test (5), each list capped on its own.
+    const fullReview = review(db, {
+      operation: 'review', ...AT(root), files: [{ path: 'src/lib.ts', spans: [{ start: 10, end: 20 }] }], depth: 5, limit: 100,
+    }, impactWalk(db))
+    expect(fullReview.entries).toHaveLength(25)
+    expect(fullReview.tests).toHaveLength(5)
+    expect(fullReview).toMatchObject({
+      total: 25, truncated: false, testsTotal: 5, testsTruncated: false, productionCount: 25, testCount: 5,
+    })
+    const cappedReview = review(db, {
+      operation: 'review', ...AT(root), files: [{ path: 'src/lib.ts', spans: [{ start: 10, end: 20 }] }], depth: 5, limit: 3,
+    }, impactWalk(db))
+    expect(cappedReview.entries).toEqual(fullReview.entries.slice(0, 3))
+    expect(cappedReview.tests).toEqual(fullReview.tests.slice(0, 3))
+    expect(cappedReview).toMatchObject({
+      total: 25, truncated: true, testsTotal: 5, testsTruncated: true, productionCount: 25, testCount: 5,
+    })
     db.close()
   })
 })

@@ -10,7 +10,7 @@ const control = vi.hoisted(() => ({
 }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const actual = (await importOriginal()) as typeof import('node:fs/promises')
   control.realRename = actual.rename
   return {
     ...actual,

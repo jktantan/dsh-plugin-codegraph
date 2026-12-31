@@ -487,15 +487,27 @@ describe('output budget', () => {
     expect(filesResult.files).toHaveLength(1)
   })
 
-  it('recomputes production and test counts when affected entries are trimmed', () => {
+  it('preserves full production and test counts when affected entries are trimmed', () => {
     const testFirst = apply(impactValue([affected('testFirst', { is_test: true }), affected('prod', { is_test: false })]))
     expect(testFirst.affected).toHaveLength(1)
     expect(testFirst.test_count).toBe(1)
-    expect(testFirst.production_count).toBe(0)
+    expect(testFirst.production_count).toBe(1)
+    expect(testFirst.total).toBe(2)
     const prodFirst = apply(impactValue([affected('prod', { is_test: false }), affected('testSecond', { is_test: true })]))
     expect(prodFirst.affected).toHaveLength(1)
-    expect(prodFirst.test_count).toBe(0)
+    expect(prodFirst.test_count).toBe(1)
     expect(prodFirst.production_count).toBe(1)
+    expect(prodFirst.total).toBe(2)
+    const changed = apply(changedValue(2, [
+      affected('testFirst', { is_test: true }),
+      affected('prod0', { is_test: false }),
+      affected('prod1', { is_test: false }),
+      affected('prod2', { is_test: false }),
+    ]))
+    expect(changed.affected.length).toBeLessThan(4)
+    expect(changed.production_count).toBe(3)
+    expect(changed.test_count).toBe(1)
+    expect(changed.total).toBe(4)
   })
 
   it('marks dropped call-site source and routes without claiming the files are unreadable', () => {

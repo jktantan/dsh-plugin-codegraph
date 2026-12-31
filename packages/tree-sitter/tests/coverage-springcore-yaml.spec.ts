@@ -5,7 +5,7 @@ import type { SpringConfigLimits } from '../src/spring-config-model.ts'
 const yamlControl = vi.hoisted(() => ({ throwOnParse: false }))
 
 vi.mock('yaml', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('yaml')>()
+  const actual = (await importOriginal()) as typeof import('yaml')
   return {
     ...actual,
     parseAllDocuments: ((...args: Parameters<typeof actual.parseAllDocuments>) => {

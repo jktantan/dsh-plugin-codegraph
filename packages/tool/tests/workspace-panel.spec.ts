@@ -66,7 +66,7 @@ async function invoke(route: PanelRoute | undefined, req: PanelRequest): Promise
 async function tick(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 10)) }
 
 describe('multi-root command and panel surfaces', () => {
-  async function setup(options: { index?: boolean } = {}) {
+  async function setup(options: { index?: boolean; maxWorkspaceRoots?: number } = {}) {
     const base = await tempDir()
     const a = join(base, 'alpha')
     const b = join(base, 'beta')
@@ -95,7 +95,7 @@ describe('multi-root command and panel surfaces', () => {
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: a })
     ctx.provide('workspaceRegistry' as never, registry as never)
-    await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: 8 })
+    await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: options.maxWorkspaceRoots ?? 8 })
     await ctx.plugin(CodegraphSqlite)
     await ctx.plugin(CodegraphTreeSitter, { watch: false, autoIndexOnSession: false })
     if (options.index !== false) await ctx.codegraph.index(scope as never)
@@ -163,6 +163,59 @@ describe('multi-root command and panel surfaces', () => {
     expect(answer.body).not.toContain('alpha')
   })
 
+  it('distinguishes a session whose workspace exceeds the root limit from an unknown session', async () => {
+    const t = await setup({ index: false, maxWorkspaceRoots: 1 })
+    const state = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(state.statusCode).toBe(400)
+    expect(JSON.parse(state.body)).toMatchObject({
+      ok: false,
+      messageKey: 'panel.sessionTooLarge',
+      messageParams: { maxWorkspaceRoots: 1 },
+    })
+    expect(state.body).not.toContain(t.base)
+    expect(state.body).not.toContain('alpha')
+
+    const reindex = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', JSON.stringify({ sessionId: t.sessionId })))
+    expect(reindex.statusCode).toBe(400)
+    expect(JSON.parse(reindex.body)).toMatchObject({
+      ok: false,
+      messageKey: 'panel.sessionTooLarge',
+      messageParams: { maxWorkspaceRoots: 1 },
+    })
+    expect(reindex.body).not.toContain(t.base)
+  })
+
+  it('resolves a live session without a turn pin through resolveSessionScope, keeping all workspace roots', async () => {
+    const t = await setup({ index: false })
+    t.ctx.codegraph.releaseSessionScope(t.sessionId)
+    expect(t.ctx.codegraph.pinnedSessionScope(t.sessionId)).toBeUndefined()
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body).toMatchObject({ ok: true, root: normalizeRootPath(t.a), scope: { kind: 'graph', graphId: t.graphId } })
+    expect(body.scope.roots.map((root: any) => root.label)).toEqual(['alpha', 'beta'])
+  })
+
+  it('refuses a live session with no pinned or resolvable scope instead of guessing its cwd as a root', async () => {
+    const t = await setup({ index: false })
+    const sessionId = SessionId('sess-unresolvable')
+    const session = fakeSession(sessionId, t.a) as unknown as Session & { snapshotEvents?: unknown }
+    Reflect.deleteProperty(session, 'snapshotEvents')
+    const agentScope = t.ctx.plugin(() => {})
+    const agent = {
+      id: sessionId, options: {}, session, model: {} as Agent['model'], inbox: {} as Agent['inbox'], status: 'idle', ctx: agentScope.ctx,
+      followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+      runMaintenance: (task: (signal: AbortSignal) => Promise<void>) => task(new AbortController().signal), whenIdle: () => Promise.resolve(),
+    } as unknown as Agent
+    t.ctx.agents.enter(agent)
+    expect((t.ctx.agents as unknown as { get(id: string): unknown }).get(sessionId)).toBeDefined()
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${sessionId}`))
+    expect(answer.statusCode).toBe(404)
+    expect(JSON.parse(answer.body)).toMatchObject({ ok: false, messageKey: 'panel.sessionUnavailable' })
+    expect(answer.body).not.toContain(t.base)
+    expect(answer.body).not.toContain('alpha')
+  })
+
   it('keeps GET /state?root and POST /reindex {root} on the single-root unified path', async () => {
     const t = await setup({ index: false })
     await t.ctx.codegraph.index(t.a)
@@ -178,7 +231,7 @@ describe('multi-root command and panel surfaces', () => {
     expect(JSON.parse(reindex.body)).toMatchObject({ ok: true, messageKey: 'panel.reindexSuccess' })
     const both = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/reindex`, 'POST', JSON.stringify({ root: t.a, sessionId: t.sessionId })))
     expect(both.statusCode).toBe(400)
-    expect(JSON.parse(both.body)).toMatchObject({ ok: false, messageKey: 'panel.invalidRoot' })
+    expect(JSON.parse(both.body)).toMatchObject({ ok: false, messageKey: 'panel.rootSessionConflict' })
   })
 
   it('reindexes a whole workspace graph from {sessionId} and deduplicates concurrent runs by graphId', async () => {

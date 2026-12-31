@@ -342,9 +342,20 @@ function changedSourceLabel(source: string): string {
 }
 
 /** How a review answer was reduced to the default brief, and whether its all-files summary alone exceeded the budget. */
-function reviewBriefLines(value: { readonly brief?: boolean | undefined; readonly brief_budget_exceeded?: boolean | undefined }): string[] {
+function reviewBriefLines(value: {
+  readonly brief?: boolean | undefined
+  readonly brief_budget_exceeded?: boolean | undefined
+  readonly brief_trimmed?: readonly string[] | undefined
+  readonly affected_total?: number | undefined
+  readonly production_count?: number | undefined
+  readonly test_count?: number | undefined
+}): string[] {
   if (value.brief !== true) return []
-  const lines = ['Review brief: this answer exceeded the configured character budgets, so details are trimmed while every changed file keeps its summary and totals. Pass full: true for the complete pre-brief detail (still bounded by limit, include_symbols and path), or narrow the review with path/limit/include_symbols.']
+  const lines = ['Review brief: this answer exceeded the configured character budgets, so details are trimmed while every changed file keeps its summary and totals. Full-result counts (production_count, test_count, affected_total) describe the whole filtered result and are never recomputed from the trimmed lists. Pass full: true for the complete pre-brief detail (still bounded by limit, include_symbols and path), or narrow the review with path/limit/include_symbols.']
+  if ((value.brief_trimmed?.length ?? 0) > 0) {
+    lines.push(`Review brief trimmed: ${value.brief_trimmed!.join(', ')}.`)
+  }
+  lines.push(`Full-result counts: production_count=${value.production_count ?? 0}, test_count=${value.test_count ?? 0}, affected_total=${value.affected_total ?? 0}.`)
   if (value.brief_budget_exceeded === true) {
     lines.push('Review brief budget exceeded: the all-files summary alone is larger than the configured budget; no changed file was hidden. Pass path to narrow the file set.')
   }
@@ -846,7 +857,7 @@ function renderBody(value: CodegraphToolValue): string {
         return [noMatchLine(value.project_path), TEXT_SEARCH_HINT].join('\n')
       }
       if (value.paths.length === 0) {
-        return `No call path from ${value.from.name} to ${value.to.name} within the searched depth. The flow may cross a dynamic dispatch the index cannot follow. Try a greater max_depth, check the "unresolved" operation for a missing link, or fall back to a text search (grep/read) for the callee's name.`
+        return `No call path from ${value.from.name} to ${value.to.name} within the searched depth. The flow may cross a dynamic dispatch the index cannot follow. Try a greater depth, check the "unresolved" operation for a missing link, or fall back to a text search (grep/read) for the callee's name.`
       }
       const lines = [`${value.paths.length} path${value.paths.length === 1 ? '' : 's'} from ${value.from.name} to ${value.to.name}:`]
       value.paths.forEach((path, index) => {

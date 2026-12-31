@@ -16,7 +16,8 @@ import { writeWorkspaceGraph } from '../src/schema-v5.ts'
 import { WorkspaceRuntimeManager } from '../src/workspace-manager.ts'
 import * as CodegraphSqlite from '../../sqlite/src/index.ts'
 import * as CodegraphTreeSitter from '../src/index.ts'
-import type { WatchConfig, WatchFileSystem, Watcher } from '../src/watcher.ts'
+import { createWatcher } from '../src/watcher.ts'
+import type { DegradeReason, WatchConfig, WatchFileSystem, Watcher } from '../src/watcher.ts'
 
 const dirs: string[] = []
 afterEach(() => { while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true }) })
@@ -53,10 +54,12 @@ async function until(check: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 interface FakeWatcherRecord { readonly config: WatchConfig; started: number; stopped: number; }
-function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; watchAllowed?: boolean } = {}) {
+function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; watchAllowed?: boolean; realWatcher?: boolean; fs?: WatchFileSystem } = {}) {
   const storeDir = tempDir()
   const builds: { scope: CodegraphScope; signal: AbortSignal }[] = []
   const watchers: FakeWatcherRecord[] = []
+  const realWatchers: Watcher[] = []
+  const degradedReasons: DegradeReason[] = []
   const watched: FakeWatcherRecord[] = []
   const failures: string[] = []
   const logs: string[] = []
@@ -76,9 +79,21 @@ function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?:
     maxWatchedEntries: 100,
     watchAllowed: () => overrides.watchAllowed ?? true,
   }, {
-    fs: fakeFs,
+    fs: overrides.fs ?? fakeFs,
     build: (scope, signal) => { builds.push({ scope, signal }); return buildImpl(scope, signal) },
-    createWatcher: (config) => {
+    createWatcher: (config, fs) => {
+      if (overrides.realWatcher === true) {
+        const observed: WatchConfig = {
+          ...config,
+          onDegraded: (reason) => {
+            degradedReasons.push(reason)
+            config.onDegraded?.(reason)
+          },
+        }
+        const watcher = createWatcher(observed, fs)
+        realWatchers.push(watcher)
+        return watcher
+      }
       const record: FakeWatcherRecord = { config, started: 0, stopped: 0 }
       watchers.push(record)
       return { start: () => { record.started += 1 }, stop: () => { record.stopped += 1 }, isDegraded: () => false, getPendingFiles: () => [] } satisfies Watcher
@@ -88,7 +103,42 @@ function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?:
     log: message => logs.push(message),
     now: () => now,
   })
-  return { manager, storeDir, builds, watchers, watched, failures, logs, gcCalls, watchStates, setNow: (value: number) => { now = value }, setBuild: (fn: typeof buildImpl) => { buildImpl = fn } }
+  return { manager, storeDir, builds, watchers, watched, failures, logs, gcCalls, watchStates, realWatchers, degradedReasons, setNow: (value: number) => { now = value }, setBuild: (fn: typeof buildImpl) => { buildImpl = fn } }
+}
+
+interface WatchFsEntry {
+  readonly type: 'file' | 'directory'
+  readonly version?: string
+}
+interface WatcherFs {
+  readonly fs: WatchFileSystem
+  readonly listing: Record<string, Record<string, WatchFsEntry>>
+  readonly watches: { readonly targetKey: string; readonly emit: () => void }[]
+}
+/** A mutable filesystem double for integration tests that run the real watcher behind the manager. */
+function makeWatcherFs(initialListing: Record<string, Record<string, WatchFsEntry>>): WatcherFs {
+  const watches: { readonly targetKey: string; readonly emit: () => void }[] = []
+  const fs: WatchFileSystem = {
+    async resolve(path) { return { targetKey: path } },
+    async listDir(target) {
+      const entries = initialListing[target.targetKey]
+      if (entries === undefined) throw new Error('no listing for ' + target.targetKey)
+      return Object.entries(entries).map(([name, entry]) => ({
+        name,
+        type: entry.type,
+        target: { targetKey: target.targetKey + '/' + name },
+        ...(entry.version === undefined ? {} : { version: entry.version }),
+      }))
+    },
+    async watch(target, changed) {
+      watches.push({ targetKey: target.targetKey, emit: () => changed() })
+      return async () => undefined
+    },
+  }
+  return { fs, listing: initialListing, watches }
+}
+function fileEntry(version: string): WatchFsEntry {
+  return { type: 'file', version }
 }
 
 describe('workspace runtime manager', () => {
@@ -259,12 +309,213 @@ describe('workspace runtime manager', () => {
     await writeFreshUnified(h.storeDir, scope)
     h.manager.onScopePinned('s1', scope)
     const record = h.watchers[0]!
-    await record.config.sync()
+    await expect(record.config.sync()).resolves.toEqual({ filesChanged: 2, durationMs: 0 })
     expect(h.builds).toHaveLength(1)
     expect(h.builds[0]!.scope.graphId).toBe(scope.graphId)
     record.config.onWatching?.()
     record.config.onDegraded?.({ code: 'WATCH_LIMIT_EXCEEDED' })
     expect(h.watchStates).toEqual([{ watching: true, at: 1_000_000 }, { watching: false, code: 'WATCH_LIMIT_EXCEEDED', at: 1_000_000 }])
+  })
+
+  it('propagates a failed watcher rebuild instead of reporting an empty success', async () => {
+    const h = harness()
+    const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
+    await writeFreshUnified(h.storeDir, scope)
+    h.manager.onScopePinned('s1', scope)
+    h.setBuild(async () => { throw new Error('watch rebuild exploded') })
+    const record = h.watchers[0]!
+    await expect(record.config.sync()).rejects.toThrow('watch rebuild exploded')
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    const failure = JSON.parse(readFileSync(paths.failure, 'utf8')) as { message: string; source: string }
+    expect(failure.source).toBe('watch')
+    expect(failure.message).toContain('watch rebuild exploded')
+    expect(h.manager.isBuilding(scope.graphId)).toBe(false)
+  })
+
+  it('counts real watcher rebuild failures and degrades after three consecutive failures', async () => {
+    const root = normalizeRootPath('/work/alpha')
+    const watchFs = makeWatcherFs({ [root]: { 'a.ts': fileEntry('a1') } })
+    const h = harness({ realWatcher: true, fs: watchFs.fs })
+    const scope = scopeForRoots([root], h.storeDir)
+    await writeFreshUnified(h.storeDir, scope)
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    let attempts = 0
+    h.setBuild(async () => { attempts += 1; throw new Error('watch build failure ' + String(attempts)) })
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.watchStates.length === 1 && watchFs.watches.some(watch => watch.targetKey === root))
+    const watcher = h.realWatchers[0]!
+    const rootWatch = watchFs.watches.find(watch => watch.targetKey === root)!
+    const failureMessage = (): string | undefined => {
+      try {
+        return (JSON.parse(readFileSync(paths.failure, 'utf8')) as { message?: string }).message
+      } catch {
+        return undefined
+      }
+    }
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      watchFs.listing[root] = { 'a.ts': fileEntry('a' + String(attempt + 1)) }
+      rootWatch.emit()
+      await until(() => attempts === attempt)
+      await until(() => failureMessage()?.includes('watch build failure ' + String(attempt)) === true)
+      if (attempt < 3) {
+        await until(() => watcher.getPendingFiles().includes('a.ts'))
+        expect(watcher.isDegraded()).toBe(false)
+        expect(h.watchStates).toEqual([{ watching: true, at: 1_000_000 }])
+      }
+    }
+    await until(() => watcher.isDegraded())
+    expect(h.builds).toHaveLength(3)
+    expect(h.watchStates).toEqual([
+      { watching: true, at: 1_000_000 },
+      { watching: false, code: 'SYNC_FAILURE_LIMIT', at: 1_000_000 },
+    ])
+    const reason = h.degradedReasons[0]!
+    expect(reason.code).toBe('SYNC_FAILURE_LIMIT')
+    expect(((reason as { readonly cause: Error }).cause).message).toBe('watch build failure 3')
+    // A degraded watcher is one-way until a fresh start: later events must not rebuild.
+    watchFs.listing[root] = { 'a.ts': fileEntry('a9') }
+    rootWatch.emit()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(attempts).toBe(3)
+    expect(h.builds).toHaveLength(3)
+  })
+
+  it('does not count an unchanged re-listing as a failed sync', async () => {
+    const root = normalizeRootPath('/work/alpha')
+    const watchFs = makeWatcherFs({ [root]: { 'a.ts': fileEntry('a1') } })
+    const h = harness({ realWatcher: true, fs: watchFs.fs })
+    const scope = scopeForRoots([root], h.storeDir)
+    await writeFreshUnified(h.storeDir, scope)
+    let attempts = 0
+    h.setBuild(async () => { attempts += 1; throw new Error('empty diff guard failure ' + String(attempts)) })
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.watchStates.length === 1 && watchFs.watches.some(watch => watch.targetKey === root))
+    const watcher = h.realWatchers[0]!
+    const rootWatch = watchFs.watches.find(watch => watch.targetKey === root)!
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      watchFs.listing[root] = { 'a.ts': fileEntry('a' + String(attempt + 1)) }
+      rootWatch.emit()
+      await until(() => attempts === attempt && watcher.getPendingFiles().includes('a.ts'))
+    }
+    // The event is real but the listing is identical, so the empty diff schedules no sync at all.
+    rootWatch.emit()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(attempts).toBe(2)
+    expect(watcher.isDegraded()).toBe(false)
+    expect(h.watchStates).toEqual([{ watching: true, at: 1_000_000 }])
+    // Only the next real change is the third consecutive failure.
+    watchFs.listing[root] = { 'a.ts': fileEntry('a4') }
+    rootWatch.emit()
+    await until(() => watcher.isDegraded())
+    expect(attempts).toBe(3)
+    expect(h.degradedReasons).toHaveLength(1)
+    expect(h.degradedReasons[0]!.code).toBe('SYNC_FAILURE_LIMIT')
+  })
+
+  it('shares an in-flight build as one successful sync without counting a failure', async () => {
+    const root = normalizeRootPath('/work/alpha')
+    const watchFs = makeWatcherFs({ [root]: { 'a.ts': fileEntry('a1') } })
+    const h = harness({ realWatcher: true, fs: watchFs.fs })
+    const scope = scopeForRoots([root], h.storeDir)
+    await writeFreshUnified(h.storeDir, scope)
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    let failures = 0
+    h.setBuild(async () => { failures += 1; throw new Error('pre-share failure ' + String(failures)) })
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.watchStates.length === 1 && watchFs.watches.some(watch => watch.targetKey === root))
+    const watcher = h.realWatchers[0]!
+    const rootWatch = watchFs.watches.find(watch => watch.targetKey === root)!
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      watchFs.listing[root] = { 'a.ts': fileEntry('a' + String(attempt + 1)) }
+      rootWatch.emit()
+      await until(() => failures === attempt && watcher.getPendingFiles().includes('a.ts'))
+    }
+    expect(watcher.isDegraded()).toBe(false)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    h.setBuild(async (candidate) => { await gate; return report(candidate.graphId) })
+    const explicit = h.manager.indexExplicit(scope)
+    await until(() => h.builds.length === 3)
+    watchFs.listing[root] = { 'a.ts': fileEntry('a4') }
+    rootWatch.emit()
+    // The debounce fires while the explicit build is held open; the watcher joins it, no fourth build.
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(h.builds).toHaveLength(3)
+    expect(watcher.isDegraded()).toBe(false)
+    release()
+    await explicit
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(h.builds).toHaveLength(3)
+    expect(watcher.isDegraded()).toBe(false)
+    expect(h.degradedReasons).toEqual([])
+    // The shared success reset the count: three fresh consecutive failures are needed to degrade.
+    let postShareFailures = 0
+    h.setBuild(async () => { postShareFailures += 1; throw new Error('post-share failure ' + String(postShareFailures)) })
+    const failureMessage = (): string | undefined => {
+      try {
+        return (JSON.parse(readFileSync(paths.failure, 'utf8')) as { message?: string }).message
+      } catch {
+        return undefined
+      }
+    }
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      watchFs.listing[root] = { 'a.ts': fileEntry('a' + String(attempt + 4)) }
+      rootWatch.emit()
+      await until(() => postShareFailures === attempt)
+      await until(() => failureMessage()?.includes('post-share failure ' + String(attempt)) === true)
+      if (attempt < 3) {
+        await until(() => watcher.getPendingFiles().includes('a.ts'))
+        expect(watcher.isDegraded()).toBe(false)
+      }
+    }
+    await until(() => watcher.isDegraded())
+    expect(h.builds).toHaveLength(6)
+    expect(h.degradedReasons).toHaveLength(1)
+    expect(h.degradedReasons[0]!.code).toBe('SYNC_FAILURE_LIMIT')
+  })
+
+  it('counts a shared in-flight failure once without a duplicate build and preserves its cause', async () => {
+    const root = normalizeRootPath('/work/alpha')
+    const watchFs = makeWatcherFs({ [root]: { 'a.ts': fileEntry('a1') } })
+    const h = harness({ realWatcher: true, fs: watchFs.fs })
+    const scope = scopeForRoots([root], h.storeDir)
+    await writeFreshUnified(h.storeDir, scope)
+    const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
+    let rejectShared!: (error: Error) => void
+    h.setBuild(() => new Promise<CodegraphIndexReport>((_resolve, reject) => { rejectShared = reject }))
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.watchStates.length === 1 && watchFs.watches.some(watch => watch.targetKey === root))
+    const watcher = h.realWatchers[0]!
+    const rootWatch = watchFs.watches.find(watch => watch.targetKey === root)!
+    const explicit = h.manager.indexExplicit(scope)
+    await until(() => h.builds.length === 1 && rejectShared !== undefined)
+    watchFs.listing[root] = { 'a.ts': fileEntry('a2') }
+    rootWatch.emit()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(h.builds).toHaveLength(1)
+    rejectShared(new Error('shared build exploded'))
+    await expect(explicit).rejects.toThrow('shared build exploded')
+    await until(() => watcher.getPendingFiles().includes('a.ts'))
+    const failure = JSON.parse(readFileSync(paths.failure, 'utf8')) as { message: string; source: string }
+    expect(failure.source).toBe('tool')
+    expect(failure.message).toContain('shared build exploded')
+    // Classification: a shared in-flight rejection is still a real failed rebuild for the watcher
+    // waiting on it, so it counts once (the entry keeps its originating 'tool' last-error source).
+    expect(h.builds).toHaveLength(1)
+    expect(watcher.isDegraded()).toBe(false)
+    let watchFailures = 0
+    h.setBuild(async () => { watchFailures += 1; throw new Error('following watch failure ' + String(watchFailures)) })
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      watchFs.listing[root] = { 'a.ts': fileEntry('a' + String(attempt + 2)) }
+      rootWatch.emit()
+      await until(() => watchFailures === attempt && watcher.getPendingFiles().includes('a.ts'))
+      if (attempt === 1) expect(watcher.isDegraded()).toBe(false)
+    }
+    await until(() => watcher.isDegraded())
+    expect(h.builds).toHaveLength(3)
+    const reason = h.degradedReasons[0]!
+    expect(reason.code).toBe('SYNC_FAILURE_LIMIT')
+    expect(((reason as { readonly cause: Error }).cause).message).toBe('following watch failure 2')
   })
 
   it('does not arm a watcher when watch policy disallows it or auto-indexing is off, and stops watching on shutdown', async () => {

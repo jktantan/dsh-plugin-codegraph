@@ -316,7 +316,7 @@ function enumeratePaths(
   const expand = (node: CodegraphNodeId, tail: Step[]): void => {
     if (paths.length >= maxPaths) return
     if (node === from) {
-      const route = tail.map(step => step.node).join(' ')
+      const route = tail.map(step => step.node).join('\u0000')
       if (routes.has(route)) return
       routes.add(route)
       paths.push([...tail])

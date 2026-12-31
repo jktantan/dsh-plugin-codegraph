@@ -13,7 +13,7 @@ const fsControl = vi.hoisted(() => ({
 }))
 
 vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>()
+  const actual = (await importOriginal()) as typeof import('node:fs')
   const statSync = ((
     path: Parameters<typeof actual.statSync>[0],
     options?: Parameters<typeof actual.statSync>[1],

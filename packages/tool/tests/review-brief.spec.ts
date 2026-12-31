@@ -106,7 +106,7 @@ describe('review brief', () => {
     expect(applyReviewBrief(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
   })
 
-  it('keeps every changed file summary and marks lists truncated when only the base fits', () => {
+  it('keeps every changed file summary, full counts and trimmed markers under a tight brief budget', () => {
     const original = review()
     const exceeded = applyReviewBrief(original, { renderChars: 1, jsonChars: 1 })
     expect(exceeded.brief).toBe(true)
@@ -134,19 +134,25 @@ describe('review brief', () => {
     expect(tight.tests_truncated).toBe(true)
     expect(tight.skipped).toEqual([])
     expect(tight.skipped_truncated).toBe(true)
-    expect(tight.untracked).toEqual([])
-    expect(tight.untracked_truncated).toBe(true)
+    // Dropping 'untracked' from brief_trimmed plus the freed budget line lets the tiny path be restored.
+    expect(tight.untracked).toEqual(['notes.txt'])
+    expect(tight.untracked_truncated).toBe(false)
     expect(tight.symbols_total).toBe(3)
     expect(tight.symbols_truncated).toBe(true)
-    expect(tight.production_count).toBe(0)
-    expect(tight.test_count).toBe(0)
+    expect(tight.production_count).toBe(2)
+    expect(tight.test_count).toBe(1)
+    expect(tight.affected_total).toBe(3)
+    expect(tight.brief_trimmed).toEqual(['symbols', 'spans', 'hunks', 'affected', 'tests', 'skipped'])
     const tightText = renderCodegraph(tight)
     expect(tightText).toContain('Review brief:')
+    expect(tightText).toContain('Review brief trimmed: symbols, spans, hunks, affected, tests, skipped.')
+    expect(tightText).toContain('Full-result counts: production_count=2, test_count=1, affected_total=3.')
     expect(tightText).toContain('4 hunks exist but are omitted from this brief')
     expect(tightText).toContain('Direct production callers: 3 exist but are omitted from this brief')
     expect(tightText).toContain('Reachable indexed tests: 2 exist but are omitted from this brief')
     expect(tightText).toContain('Skipped tracked changes: 2 reported, omitted from this brief')
-    expect(tightText).toContain('Untracked files: 1 reported, omitted from this brief')
+    expect(tightText).toContain('Untracked files — no diff hunks, so not matched here:')
+    expect(tightText).toContain('  notes.txt')
     expect(tightText).not.toContain('no hunks matched this path filter')
     expect(tightText).not.toContain('No direct production caller')
     expect(tightText).not.toContain('No indexed test reaches these')
@@ -186,6 +192,8 @@ describe('review brief', () => {
       hunks_truncated: false,
       affected: Array.from({ length: 7 }, (_, index) => entry(`p${index}`, index % 2 === 1)),
       total: 7,
+      production_count: 4,
+      test_count: 3,
       truncated: false,
       tests: [entry('t0', true), entry('t1', true), entry('t2', true), entry('t3', true)],
       tests_total: 4,
@@ -218,8 +226,10 @@ describe('review brief', () => {
     expect(brief.hunks[2].source_omitted).toBeUndefined()
     expect(brief.hunks_truncated).toBe(true)
     expect(brief.affected).toHaveLength(5)
-    expect(brief.production_count).toBe(3)
-    expect(brief.test_count).toBe(2)
+    expect(brief.production_count).toBe(4)
+    expect(brief.test_count).toBe(3)
+    expect(brief.affected_total).toBe(7)
+    expect(brief.brief_trimmed).toEqual(['symbols', 'spans', 'hunks', 'hunk_source', 'affected', 'tests', 'skipped', 'untracked'])
     expect(brief.truncated).toBe(true)
     expect(brief.tests).toHaveLength(3)
     expect(brief.tests_truncated).toBe(true)
@@ -236,6 +246,8 @@ describe('review brief', () => {
     expect(rendered).toContain('more hunks not shown in this brief')
     expect(rendered).toContain('per-file lists capped in this brief')
     expect(rendered).toContain('showing 2 of 20 intersecting declarations in this brief')
+    expect(rendered).toContain('Review brief trimmed: symbols, spans, hunks, hunk_source, affected, tests, skipped, untracked.')
+    expect(rendered).toContain('Full-result counts: production_count=4, test_count=3, affected_total=7.')
     expect(rendered).toContain('test list trimmed by this brief or the walk budget')
     expect(rendered).toContain('more skipped paths not shown in this brief')
     expect(rendered).toContain('more untracked paths not shown in this brief')
@@ -270,6 +282,10 @@ describe('review brief', () => {
       jsonChars: JSON.stringify(original).length - 1,
     })
     expect(brief.brief).toBe(true)
+    expect(brief.production_count).toBe(2)
+    expect(brief.test_count).toBe(1)
+    expect(brief.affected_total).toBe(2)
+    expect(brief.brief_trimmed).toEqual(['symbols'])
     expect(brief.files[0].symbols).toHaveLength(2)
     expect(brief.files[0].symbols_truncated).toBe(true)
     expect(brief.hunks).toHaveLength(2)
@@ -319,6 +335,10 @@ describe('review brief', () => {
     expect(brief.hunks[0].source_omitted).toBe('brief')
     expect(brief.symbols_truncated).toBe(false)
     expect(brief.hunks_truncated).toBe(false)
+    expect(brief.brief_trimmed).toEqual(['hunk_source'])
+    expect(brief.affected_total).toBe(1)
+    expect(brief.production_count).toBe(2)
+    expect(brief.test_count).toBe(1)
     expect(renderCodegraph(brief)).toContain('hunk source omitted from this brief')
   })
 
@@ -333,6 +353,10 @@ describe('review brief', () => {
     expect(brief.files[0].symbols_total).toBe(3)
     expect(brief.files[0].symbols_truncated).toBe(true)
     expect(brief.symbols_truncated).toBe(true)
+    expect(brief.brief_trimmed).toContain('symbols')
+    expect(brief.affected_total).toBe(3)
+    expect(brief.production_count).toBe(2)
+    expect(brief.test_count).toBe(1)
     expect(renderCodegraph(brief)).toContain('3 intersecting declarations omitted from this brief')
   })
 
@@ -369,6 +393,8 @@ describe('review brief', () => {
     expect(brief.untracked_truncated).toBe(false)
     expect(brief.files[0].symbols).toHaveLength(2)
     expect(brief.files[0].symbols_truncated).toBe(true)
+    expect(brief.brief_trimmed).toEqual(['symbols'])
+    expect(brief.affected_total).toBe(0)
     expect(renderCodegraph(brief)).toContain('Untracked files: unknown (git could not be queried).')
   })
 
@@ -413,6 +439,8 @@ describe('review brief', () => {
     expect(brief.untracked).toHaveLength(5)
     expect(brief.untracked_truncated).toBe(true)
     expect(brief.symbols_truncated).toBe(true)
+    expect(brief.brief_trimmed).toEqual(['symbols', 'skipped', 'untracked'])
+    expect(brief.affected_total).toBe(2)
     const rendered = renderCodegraph(brief)
     expect(rendered).toContain('Review fallback (no_hunks):')
     expect(rendered).toContain('Review brief:')

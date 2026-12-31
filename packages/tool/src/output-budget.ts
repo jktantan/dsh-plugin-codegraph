@@ -246,12 +246,12 @@ function trimChangedFileSymbols(
 }
 
 function trimmedAffected(base: BudgetedValue, kept: any[]): BudgetedValue {
+  // production_count/test_count describe the full filtered surface from dispatch; trimming the
+  // returned entries for the output budget must never rewrite those counts.
   return {
     ...base,
     affected: kept,
     truncated: true,
-    production_count: kept.filter(entry => entry.is_test !== true).length,
-    test_count: kept.filter(entry => entry.is_test === true).length,
   } as BudgetedValue
 }
 

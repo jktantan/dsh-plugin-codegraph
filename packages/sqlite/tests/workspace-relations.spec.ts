@@ -10,7 +10,7 @@ import { normalizeRootPath, rootId as workspaceRootId, workspaceGraphId, workspa
 import type { CodegraphNodeId, CodegraphScope } from '@jktantan/dsh-plugin-codegraph-service'
 import { writeWorkspaceGraph, type WorkspaceNodeRow, type WorkspaceWriteInput } from '../../tree-sitter/src/schema-v5.ts'
 import { GraphPool } from '../src/database.ts'
-import { explain, impact, overview, relations, tests, trace, unresolved } from '../src/queries.ts'
+import { changedAsync, explain, impact, overview, relations, review, tests, trace, unresolved, workspaceFor } from '../src/queries.ts'
 import { mapping } from '../src/mapping.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
 
@@ -53,7 +53,7 @@ function makeNode(rootId: string | null, baseId: string, name: string, filePath:
   }
 }
 
-async function createFixture(): Promise<Fixture> {
+async function createFixture(extraTestCallers = 0): Promise<Fixture> {
   const base = await mkdtemp(join(tmpdir(), 'cg-v5-rel-'))
   dirs.push(base)
   const rootA = join(base, 'backend')
@@ -67,12 +67,16 @@ async function createFixture(): Promise<Fixture> {
   const [a, b]: [string, string] = [workspaceRootId(normalizedA), workspaceRootId(normalizedB)]
   const storeDir = join(base, 'store')
   const graphId = workspaceGraphId([a, b])
-  const scope: CodegraphScope = { kind: 'graph', roots: [normalizedA, normalizedB], graphId, storeDir }
+  const scope: CodegraphScope = { roots: [normalizedA, normalizedB], graphId, storeDir }
   const database = workspaceGraphPaths(storeDir, graphId).database
   const node = (rootId: string | null, baseId: string, name: string, filePath: string, line: number, kind = 'function', extra: Partial<WorkspaceNodeRow> = {}) => makeNode(rootId, baseId, name, filePath, line, kind, extra)
   const id = (rootId: string | null, baseId: string) => rootId === null ? baseId : `${rootId}:${baseId}`
   const edge = (sourceRoot: string | null, sourceBase: string, targetRoot: string | null, targetBase: string, kind: string, line: number) => ({
     source: id(sourceRoot, sourceBase), target: id(targetRoot, targetBase), kind, provenance: 'indexer', line,
+  })
+  const extraTests = Array.from({ length: extraTestCallers }, (_, index) => {
+    const path = 'src/extra' + index + '.test.ts'
+    return { path, nodeId: id(b, path + ':1:0'), name: 'extraTest' + index }
   })
   const input: WorkspaceWriteInput = {
     graphId,
@@ -83,6 +87,7 @@ async function createFixture(): Promise<Fixture> {
     files: [
       ...[['src/shared.ts', 'ha1'], ['src/entry.ts', 'ha2'], ['src/entity/UserA.ts', 'ha3']].map(([path, hash]) => ({ rootId: a, path: path!, contentHash: hash!, language: 'typescript', size: 10, modifiedAt: 4_000_000_000_000 })),
       ...[['src/app.ts', 'hb1'], ['src/app.test.ts', 'hb2'], ['src/entity/UserB.ts', 'hb3']].map(([path, hash]) => ({ rootId: b, path: path!, contentHash: hash!, language: 'typescript', size: 10, modifiedAt: 4_000_000_000_000 })),
+      ...extraTests.map((test, index) => ({ rootId: b, path: test.path, contentHash: 'he' + index, language: 'typescript', size: 10, modifiedAt: 4_000_000_000_000 })),
     ],
     nodes: [
       node(a, 'src/shared.ts:1:0', 'parse', 'src/shared.ts', 1),
@@ -91,6 +96,7 @@ async function createFixture(): Promise<Fixture> {
       node(b, 'src/app.ts:5:0', 'runB', 'src/app.ts', 5),
       node(b, 'src/app.ts:10:0', 'handler', 'src/app.ts', 10),
       node(b, 'src/app.test.ts:1:0', 'appTest', 'src/app.test.ts', 1),
+      ...extraTests.map(test => node(b, test.path + ':1:0', test.name, test.path, 1)),
       node(a, 'src/entity/UserA.ts:1:0', 'UserA', 'src/entity/UserA.ts', 1, 'class'),
       node(a, 'src/entity/UserA.ts:3:0', 'idA', 'src/entity/UserA.ts', 3, 'field'),
       node(b, 'src/entity/UserB.ts:1:0', 'UserB', 'src/entity/UserB.ts', 1, 'class'),
@@ -109,6 +115,7 @@ async function createFixture(): Promise<Fixture> {
       edge(b, 'src/app.ts:5:0', a, 'src/shared.ts:1:0', 'calls', 7),
       edge(b, 'src/app.ts:10:0', b, 'src/app.ts:5:0', 'calls', 11),
       edge(b, 'src/app.test.ts:1:0', b, 'src/app.ts:5:0', 'calls', 2),
+      ...extraTests.map((test, index) => edge(b, test.path + ':1:0', b, 'src/app.ts:5:0', 'calls', 2 + index)),
       edge(a, 'src/entity/UserA.ts:1:0', null, 'table:default:users', 'maps', 2),
       edge(b, 'src/entity/UserB.ts:1:0', null, 'table:default:users', 'maps', 2),
       edge(a, 'src/entity/UserA.ts:3:0', null, 'column:default:users.id', 'maps', 3),
@@ -119,8 +126,8 @@ async function createFixture(): Promise<Fixture> {
       edge(null, 'table:default:orders', null, 'column:default:orders.id', 'defines', 1),
       edge(null, 'table:default:users', null, 'column:default:users.missing', 'defines', 1),
     ],
-    testFiles: [{ rootId: b, path: 'src/app.test.ts' }],
-    testNodes: [id(b, 'src/app.test.ts:1:0')],
+    testFiles: [{ rootId: b, path: 'src/app.test.ts' }, ...extraTests.map(test => ({ rootId: b, path: test.path }))],
+    testNodes: [id(b, 'src/app.test.ts:1:0'), ...extraTests.map(test => test.nodeId)],
     unresolved: [
       { rootId: a, source: id(a, 'src/entry.ts:5:0'), filePath: 'src/entry.ts', calleeName: 'ExternalA', line: 7, col: 1, likelyExternal: true },
       { rootId: b, source: id(b, 'src/app.ts:5:0'), filePath: 'src/app.ts', calleeName: 'InternalB', line: 8, col: 1, likelyExternal: false },
@@ -170,6 +177,54 @@ describe('schema-v5 workspace relations, overview and mapping', () => {
       expect(dependents.tests.map(entry => [entry.node.name, entry.node.rootLabel])).toEqual([['appTest', 'frontend']])
       expect(dependents.tests[0]?.node.isTest).toBe(true)
       expect(dependents.scope?.kind).toBe('graph')
+    } finally { pool.close() }
+  })
+
+  it('keeps full pre-limit production and test counts on limited workspace impact, changed and review answers', async () => {
+    const fixture = await createFixture(2)
+    const pool = new GraphPool(4)
+    try {
+      const db = pool.acquireWorkspace(fixture.scope)
+      const impactWalk = (origin: CodegraphNodeId, depth: number) => walkImpact(db, origin, depth, 20000)
+
+      const fullImpact = impact(db, { operation: 'impact', scope: fixture.scope, root: 'backend', symbol: 'parse', depth: 3, limit: 20 }, impactWalk)
+      expect(fullImpact.entries).toHaveLength(6)
+      expect(fullImpact).toMatchObject({ total: 6, truncated: false, productionCount: 3, testCount: 3 })
+      const cappedImpact = impact(db, { operation: 'impact', scope: fixture.scope, root: 'backend', symbol: 'parse', depth: 3, limit: 1 }, impactWalk)
+      expect(cappedImpact.entries).toEqual(fullImpact.entries.slice(0, 1))
+      expect(cappedImpact).toMatchObject({ total: 6, truncated: true, productionCount: 3, testCount: 3 })
+
+      const changedRequest = {
+        operation: 'changed' as const, scope: fixture.scope,
+        workspaceFiles: [{ rootId: fixture.rootIds[0], path: 'src/shared.ts' }],
+        depth: 3,
+      }
+      const workspace = workspaceFor(db, changedRequest)
+      const fullChanged = await changedAsync(db, { ...changedRequest, limit: 20 }, impactWalk, workspace)
+      expect(fullChanged.entries).toHaveLength(6)
+      expect(fullChanged).toMatchObject({ total: 6, truncated: false, productionCount: 3, testCount: 3 })
+      const cappedChanged = await changedAsync(db, { ...changedRequest, limit: 1 }, impactWalk, workspace)
+      expect(cappedChanged.entries).toEqual(fullChanged.entries.slice(0, 1))
+      expect(cappedChanged).toMatchObject({ total: 6, truncated: true, productionCount: 3, testCount: 3 })
+
+      const reviewRequest = {
+        operation: 'review' as const, scope: fixture.scope,
+        workspaceFiles: [{ rootId: fixture.rootIds[0], path: 'src/shared.ts', spans: [{ start: 1, end: 1 }] }],
+        depth: 3,
+      }
+      const workspaceReview = workspaceFor(db, reviewRequest)
+      const fullReview = review(db, { ...reviewRequest, limit: 20 }, impactWalk, workspaceReview)
+      expect(fullReview.entries).toHaveLength(2)
+      expect(fullReview.tests).toHaveLength(3)
+      expect(fullReview).toMatchObject({
+        total: 2, truncated: false, testsTotal: 3, testsTruncated: false, productionCount: 2, testCount: 3,
+      })
+      const cappedReview = review(db, { ...reviewRequest, limit: 1 }, impactWalk, workspaceReview)
+      expect(cappedReview.entries).toEqual(fullReview.entries.slice(0, 1))
+      expect(cappedReview.tests).toEqual(fullReview.tests.slice(0, 1))
+      expect(cappedReview).toMatchObject({
+        total: 2, truncated: true, testsTotal: 3, testsTruncated: true, productionCount: 2, testCount: 3,
+      })
     } finally { pool.close() }
   })
 

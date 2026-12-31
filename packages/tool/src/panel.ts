@@ -190,6 +190,8 @@ export type PanelMessageKey =
   | 'panel.requestFailed'
   | 'panel.invalidRoot'
   | 'panel.sessionUnavailable'
+  | 'panel.sessionTooLarge'
+  | 'panel.rootSessionConflict'
   | 'panel.stateUnreadable'
   | 'panel.stateLegacy'
   | 'panel.stateMissing'
@@ -305,7 +307,11 @@ async function handleRequest(ctx: Context, req: PanelRequest, res: PanelResponse
         // A session-scoped request is authorized by the session itself (its live pin, or a live agent
         // resolved now). Client-supplied roots are ignored so a crafted root cannot redirect it.
         const target = resolvePanelSession(ctx, sessionId)
-        if (target === undefined || target === 'invalid') {
+        if (target === 'too-large') {
+          respond(res, sessionTooLarge(ctx))
+          return
+        }
+        if (target === undefined) {
           respond(res, sessionUnavailable())
           return
         }
@@ -354,10 +360,13 @@ interface PanelSessionScopeApi {
   resolveSessionScope?(session: SessionScopeInput & { readonly session?: unknown }): SessionScopeResolution
 }
 
-/** Resolve one browser-supplied session id to an authorized panel target, or a generic refusal. */
+/**
+ * Resolve one browser-supplied session id to an authorized panel target.
+ * `'too-large'` stays distinct from an unknown session so the browser can explain the real cause.
+ */
 type PanelSessionTarget =
   | { readonly scope: CodegraphScope; readonly root: string }
-  | 'invalid'
+  | 'too-large'
 
 function panelService<T>(ctx: Context, name: string): T | undefined {
   const getter = (ctx as unknown as { get?: (key: string) => unknown }).get
@@ -379,7 +388,6 @@ function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTa
   const agent = agents?.get?.(sessionId)
   const session = agent?.session
   const parentSession = (session?.header as { readonly parentSession?: unknown } | undefined)?.parentSession
-  const live = session !== undefined
   let resolution: SessionScopeResolution | undefined = codegraph?.pinnedSessionScope?.(sessionId)
   if (resolution === undefined && session !== undefined && typeof codegraph?.resolveSessionScope === 'function' && typeof session.snapshotEvents === 'function') {
     try {
@@ -396,11 +404,11 @@ function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTa
     }
   }
   if (resolution === undefined) {
-    // Non-agent sessions still have a pin once their agent event fired; an entirely unknown id has none.
-    if (!live || typeof session?.header?.cwd !== 'string') return undefined
-    return { scope: scopeForRoot(ctx, session.header.cwd), root: session.header.cwd }
+    // A live agent without a pinned or resolvable session scope gets no target. Its cwd is never
+    // promoted to a single-root target here: that bypassed workspace root lists and scope limits.
+    return undefined
   }
-  if (resolution.reason === 'too-large') return 'invalid'
+  if (resolution.reason === 'too-large') return 'too-large'
   const scope: CodegraphScope = resolution.scope
   const root = typeof session?.header?.cwd === 'string' && scope.roots.includes(session.header.cwd)
     ? session.header.cwd
@@ -408,10 +416,15 @@ function resolvePanelSession(ctx: Context, rawSessionId: string): PanelSessionTa
   return root === undefined ? undefined : { scope, root }
 }
 
+/** The workspace options the codegraph service exposes, when present. */
+function workspaceOptions(ctx: Context): { readonly storeDir?: string; readonly maxWorkspaceRoots?: number } | undefined {
+  const codegraph = panelService<{ workspaceStoreOptions?: () => { readonly storeDir?: string; readonly maxWorkspaceRoots?: number } }>(ctx, 'codegraph')
+  return codegraph?.workspaceStoreOptions?.()
+}
+
 /** The effective store directory, honoring the service's own deployment config. */
 function scopeForRoot(ctx: Context, root: string): CodegraphScope {
-  const codegraph = panelService<{ workspaceStoreOptions?: () => { storeDir: string } }>(ctx, 'codegraph')
-  const storeDir = codegraph?.workspaceStoreOptions?.().storeDir ?? resolveWorkspaceStoreDir(process.env)
+  const storeDir = workspaceOptions(ctx)?.storeDir ?? resolveWorkspaceStoreDir(process.env)
   return scopeForRoots([root], storeDir)
 }
 
@@ -441,6 +454,22 @@ function sessionUnavailable(): RouteResult {
       ok: false,
       message: '会话不存在或当前进程无法访问该会话',
       messageKey: 'panel.sessionUnavailable',
+    },
+  }
+}
+
+/** The answer for a session whose workspace exceeds the configured root limit; it names no path. */
+function sessionTooLarge(ctx: Context): RouteResult {
+  const limit = workspaceOptions(ctx)?.maxWorkspaceRoots
+  return {
+    code: 400,
+    body: {
+      ok: false,
+      message: typeof limit === 'number'
+        ? `会话工作区包含的根目录过多（最多 ${limit} 个）`
+        : '会话工作区包含的根目录过多',
+      messageKey: 'panel.sessionTooLarge',
+      ...(typeof limit === 'number' ? { messageParams: { maxWorkspaceRoots: limit } } : {}),
     },
   }
 }
@@ -512,10 +541,11 @@ async function reindexResult(ctx: Context, req: PanelRequest): Promise<RouteResu
   let target: { readonly key: string; readonly root: string; readonly scope: CodegraphScope } | undefined
   if (sessionId !== undefined) {
     if (rootField(read.value) !== undefined) {
-      return { code: 400, body: { ok: false, message: 'root 与 sessionId 只能提供一个', messageKey: 'panel.invalidRoot' } }
+      return { code: 400, body: { ok: false, message: 'root 与 sessionId 只能提供一个', messageKey: 'panel.rootSessionConflict' } }
     }
     const resolved = resolvePanelSession(ctx, sessionId)
-    if (resolved === undefined || resolved === 'invalid') return sessionUnavailable()
+    if (resolved === 'too-large') return sessionTooLarge(ctx)
+    if (resolved === undefined) return sessionUnavailable()
     target = { key: `graph:${resolved.scope.graphId}`, root: resolved.root, scope: resolved.scope }
   } else {
     const root = workspaceRoot(rootField(read.value))

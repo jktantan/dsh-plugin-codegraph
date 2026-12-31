@@ -622,9 +622,9 @@ export interface CodegraphImpactResult extends CodegraphScopedResult {
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations when {@link ambiguous}; empty otherwise. */
   readonly candidates: readonly CodegraphNode[]
-  /** Production affectors among the returned entries (or all found when unambiguous). */
+  /** Production affectors among all found entries, after any path filter and before the request limit. */
   readonly productionCount?: number
-  /** Test affectors among the returned entries. */
+  /** Test affectors among all found entries, after any path filter and before the request limit. */
   readonly testCount?: number
   /** Compact graph-only risk facts; omitted when no subject matched or the name is ambiguous. */
   readonly risk?: CodegraphRisk
@@ -652,7 +652,9 @@ export interface CodegraphChangedResult extends CodegraphScopedResult {
   readonly truncated: boolean
   readonly ambiguous: false
   readonly candidates: readonly CodegraphNode[]
+  /** Production affectors among all filtered entries, before the request limit. */
   readonly productionCount: number
+  /** Test affectors among all filtered entries, before the request limit. */
   readonly testCount: number
   /** Compact graph-only risk facts, computed before the request limit and after any path filter. */
   readonly risk?: CodegraphRisk
@@ -680,7 +682,9 @@ export interface CodegraphReviewResult extends CodegraphScopedResult {
   readonly tests: readonly CodegraphImpactEntry[]
   readonly testsTotal: number
   readonly testsTruncated: boolean
+  /** Direct production callers (distance 1) among all filtered declarations, before the request limit. */
   readonly productionCount: number
+  /** Indexed tests reachable from any matched declaration, before the request limit. */
   readonly testCount: number
   /** Risk across all matched declarations, computed after any path filter and before limits. */
   readonly risk: CodegraphRisk

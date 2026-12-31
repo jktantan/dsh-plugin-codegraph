@@ -120,6 +120,8 @@ window.__ModuleLoader__.load({
         "panel.requestFailed": "面板请求失败",
         "panel.invalidRoot": "root 必须是一个存在的绝对路径",
         "panel.sessionUnavailable": "会话不存在或当前进程无法访问该会话",
+        "panel.sessionTooLarge": "会话工作区包含的根目录过多（最多 {maxWorkspaceRoots} 个）",
+        "panel.rootSessionConflict": "root 与 sessionId 只能提供一个",
         "panel.stateUnreadable": "索引状态文件无法解析，先跑一次 codegraph_index 重建",
         "panel.stateLegacy": "这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建",
         "panel.stateMissing": "这个工作区还没有索引，先跑一次 codegraph_index",
@@ -225,6 +227,8 @@ window.__ModuleLoader__.load({
         "panel.requestFailed": "Panel request failed",
         "panel.invalidRoot": "root must be an existing absolute path",
         "panel.sessionUnavailable": "The session does not exist or is not accessible in this process",
+        "panel.sessionTooLarge": "The session workspace has too many roots (limit: {maxWorkspaceRoots})",
+        "panel.rootSessionConflict": "Provide either root or sessionId, not both",
         "panel.stateUnreadable": "The index status file could not be read; run codegraph_index to rebuild it",
         "panel.stateLegacy": "This workspace has a legacy index with no status summary; run codegraph_index to rebuild it",
         "panel.stateMissing": "This workspace has no index yet; run codegraph_index first",
@@ -598,6 +602,7 @@ window.__ModuleLoader__.load({
     /** 当前服务端会发送的消息键白名单；旧响应没有键时走下面的兼容路径。 */
     const SERVER_MESSAGE_KEYS = [
       "panel.unknownEndpoint", "panel.requestFailed", "panel.invalidRoot", "panel.sessionUnavailable",
+      "panel.sessionTooLarge", "panel.rootSessionConflict",
       "panel.stateUnreadable", "panel.stateLegacy", "panel.stateMissing",
       "panel.reindexBusy", "panel.reindexSuccess", "panel.reindexFailed",
       "panel.bodyTooLarge", "panel.bodyInvalidJson",
@@ -696,15 +701,18 @@ window.__ModuleLoader__.load({
      * （旧宿主）时给 null，而不是 0——「不知道」与「没有待更新文件」必须能区分。
      */
     /**
-     * Read one state response from the host. A session id request is preferred; an older host that
-     * rejects it falls back to the legacy explicit-root request so an old panel server keeps working.
+     * Read one state response from the host. A session id request is preferred; only an older host
+     * that rejects it without a recognized messageKey falls back to the legacy explicit-root
+     * request. A current host answer (session unavailable, invalid root, too-large, conflict) is
+     * final, and an empty root never sends a `?root=` request of its own.
      */
     async function fetchState(root, sessionId) {
       var id = typeof sessionId === "string" ? sessionId : "";
       var first = id !== ""
         ? await requestState(API + "/state?sessionId=" + encodeURIComponent(id))
         : null;
-      var useFirst = first !== null && first.retryWithRoot !== true;
+      var hasRoot = typeof root === "string" && root.trim() !== "";
+      var useFirst = first !== null && (first.retryWithRoot !== true || !hasRoot);
       var answer = useFirst ? first : await requestState(API + "/state?root=" + encodeURIComponent(root));
       if (answer.networkError) {
         return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
@@ -808,9 +816,11 @@ window.__ModuleLoader__.load({
         parseFailed = true;
       }
       var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
-      var sessionRejected = response.ok !== true && (response.status === 400 || response.status === 404)
-        && bodyObject !== null && (bodyObject.messageKey === "panel.sessionUnavailable" || bodyObject.messageKey === "panel.invalidRoot");
-      return { response: response, body: body, parseFailed: parseFailed, retryWithRoot: sessionRejected };
+      // Only a 404 without a messageKey this client knows can be an older host that has no session
+      // route. Every current server key, including the session errors, is terminal.
+      var legacyHostRejected = response.ok !== true && response.status === 404
+        && (bodyObject === null || !isServerMessageKey(bodyObject.messageKey));
+      return { response: response, body: body, parseFailed: parseFailed, retryWithRoot: legacyHostRejected };
     }
 
     /** 校验并裁剪服务端返回的会话调用统计；旧宿主没有该字段时返回 null。 */

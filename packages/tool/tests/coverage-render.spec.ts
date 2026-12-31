@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { renderCodegraph as renderCodegraphTyped } from '../src/render.ts'
+import { CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from '../src/schema.ts'
 import type { CodegraphToolValue } from '../src/schema.ts'
 
 function render(value: unknown): string {
@@ -145,5 +147,120 @@ describe('render coverage edges', () => {
     })
     expect(named).toContain('Workspace graph g-abc (1 roots, 1 indexed, partial coverage):')
     expect(named).toContain('  - Only (r9) [indexed] /only')
+  })
+
+  it('renders review brief trim markers and full-result counts separately from omitted lists', () => {
+    const risk = {
+      test_metadata: true,
+      exported: true,
+      direct_production: 3,
+      transitive_production: 0,
+      indexed_tests: 2,
+      direct_tests: 0,
+      transitive_tests: 2,
+      direct_callers_without_indexed_test: 3,
+      direct_callers_checked: 3,
+      walk_exhausted: false,
+      unresolved_likely_internal: 0,
+    }
+    const text = render({
+      operation: 'review',
+      project_path: '/repo',
+      mode: 'hunks',
+      source: 'git',
+      files: [],
+      hunks: [],
+      hunks_total: 4,
+      hunks_truncated: true,
+      affected: [],
+      total: 5,
+      truncated: true,
+      tests: [],
+      tests_total: 2,
+      tests_truncated: true,
+      skipped: [],
+      skipped_total: 0,
+      skipped_truncated: false,
+      untracked: [],
+      untracked_total: 0,
+      untracked_truncated: false,
+      symbols_total: 0,
+      symbols_truncated: false,
+      production_count: 3,
+      test_count: 2,
+      brief: true,
+      brief_trimmed: ['hunks', 'affected', 'tests'],
+      affected_total: 5,
+      risk,
+    })
+    expect(text).toContain('Review brief:')
+    expect(text).toContain('Review brief trimmed: hunks, affected, tests.')
+    expect(text).toContain('Full-result counts: production_count=3, test_count=2, affected_total=5.')
+    expect(text).toContain('Full-result counts (production_count, test_count, affected_total) describe the whole filtered result')
+    expect(text).toContain('4 hunks exist but are omitted from this brief')
+    expect(text).toContain('Direct production callers: 5 exist but are omitted from this brief')
+    expect(text).toContain('Reachable indexed tests: 2 exist but are omitted from this brief')
+  })
+
+  it('accepts review brief trim markers and full-result counts in the tool output schema', () => {
+    const value = {
+      operation: 'review',
+      project_path: '/repo',
+      mode: 'hunks',
+      source: 'git',
+      files: [],
+      hunks: [],
+      hunks_total: 4,
+      hunks_truncated: true,
+      affected: [],
+      total: 5,
+      truncated: true,
+      tests: [],
+      tests_total: 2,
+      tests_truncated: true,
+      skipped: [],
+      skipped_total: 0,
+      skipped_truncated: false,
+      untracked: [],
+      untracked_total: 0,
+      untracked_truncated: false,
+      symbols_total: 0,
+      symbols_truncated: false,
+      production_count: 3,
+      test_count: 2,
+      brief: true,
+      brief_trimmed: ['symbols', 'spans', 'hunks', 'hunk_source', 'affected', 'tests', 'skipped', 'untracked'],
+      affected_total: 5,
+      risk: {
+        test_metadata: true,
+        exported: true,
+        direct_production: 3,
+        transitive_production: 0,
+        indexed_tests: 2,
+        direct_tests: 0,
+        transitive_tests: 2,
+        direct_callers_without_indexed_test: 3,
+        direct_callers_checked: 3,
+        walk_exhausted: false,
+        unresolved_likely_internal: 0,
+      },
+    }
+    const schema = CODEGRAPH_QUERY_OUTPUT_SCHEMA as never
+    expect(validateJsonSchemaValue(schema, value as never)).toEqual([])
+    expect(validateJsonSchemaValue(schema, { ...value, brief_trimmed: ['not-a-marker'] } as never).length).toBeGreaterThan(0)
+  })
+
+  it('suggests the real trace parameter name when no call path is found', () => {
+    const text = render({
+      operation: 'trace',
+      project_path: '/repo',
+      from: { name: 'caller' },
+      to: { name: 'callee' },
+      paths: [],
+    })
+    expect(text).toContain('Try a greater depth,')
+    expect(text).not.toContain('max_depth')
+    expect(Object.hasOwn(CODEGRAPH_PARAMETERS, 'depth')).toBe(true)
+    expect(Object.hasOwn(CODEGRAPH_PARAMETERS, 'max_depth')).toBe(false)
   })
 })

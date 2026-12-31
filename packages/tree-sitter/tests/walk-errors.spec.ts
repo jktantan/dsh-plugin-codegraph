@@ -9,7 +9,7 @@ import { writeProject } from './fixture.ts'
 const fsControl = vi.hoisted(() => ({ readFile: null as null | (() => Promise<never>) }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const actual = (await importOriginal()) as typeof import('node:fs/promises')
   return {
     ...actual,
     readFile: async (...args: Parameters<typeof actual.readFile>) => {

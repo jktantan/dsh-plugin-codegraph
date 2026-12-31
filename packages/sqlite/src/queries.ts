@@ -588,6 +588,18 @@ function impactEntries(db: DatabaseSync, subject: CodegraphNode, hits: readonly 
 }
 
 /**
+ * Split a full pre-limit set of affected node ids into production and test counts.
+ * Counts describe the filtered surface, never the slice returned under a request limit.
+ */
+function splitTestCounts(db: DatabaseSync, ids: readonly CodegraphNodeId[]): { readonly productionCount: number; readonly testCount: number } {
+  const uniqueIds = [...new Set(ids)]
+  const testIds = testNodeIds(db, uniqueIds)
+  let testCount = 0
+  for (const id of uniqueIds) if (testIds.has(id)) testCount += 1
+  return { productionCount: uniqueIds.length - testCount, testCount }
+}
+
+/**
  * Walk dependents transitively.
  * @param db - the open graph connection.
  * @param request - the impact query.
@@ -621,6 +633,7 @@ export function impact(
   }
   const { hits, exhausted } = walk(subject.id, request.depth)
   const entries = impactEntries(db, subject, hits.slice(0, request.limit), workspace)
+  const counts = splitTestCounts(db, hits.map(hit => hit.node))
   const result: CodegraphImpactResult = {
     kind: 'impact',
     subject,
@@ -629,8 +642,8 @@ export function impact(
     truncated: exhausted || hits.length > entries.length,
     ambiguous: false,
     candidates: [],
-    productionCount: entries.filter(entry => entry.isTest !== true).length,
-    testCount: entries.filter(entry => entry.isTest === true).length,
+    productionCount: counts.productionCount,
+    testCount: counts.testCount,
     risk: subjectRisk(db, subject, hits, request.depth, exhausted, walk),
   }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
@@ -1204,9 +1217,9 @@ export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest
 function testNodeIds(db: DatabaseSync, ids: readonly CodegraphNodeId[]): Set<string> {
   const tests = new Set<string>()
   if (ids.length === 0 || !hasTable(db, 'test_nodes')) return tests
-  const unique = [...new Set(ids)]
-  for (let offset = 0; offset < unique.length; offset += 500) {
-    const chunk = unique.slice(offset, offset + 500)
+  const uniqueIds = [...new Set(ids)]
+  for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+    const chunk = uniqueIds.slice(offset, offset + 500)
     const found = rows(
       db,
       `SELECT node_id FROM test_nodes WHERE node_id IN (${new Array(chunk.length).fill('?').join(', ')})`,
@@ -1700,6 +1713,7 @@ function changedFromPaths(
     if (entry !== null) entries.push(entry)
   }
   const total = filtered.length
+  const counts = splitTestCounts(db, filtered.map(candidate => candidate.hit.node))
   const risk = changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk)
   return {
     kind: 'changed',
@@ -1710,8 +1724,8 @@ function changedFromPaths(
     truncated: exhaustedWalk || total > entries.length,
     ambiguous: false,
     candidates: [],
-    productionCount: entries.filter(entry => entry.isTest !== true).length,
-    testCount: entries.filter(entry => entry.isTest === true).length,
+    productionCount: counts.productionCount,
+    testCount: counts.testCount,
     risk,
   }
 }
@@ -1805,8 +1819,8 @@ export function review(
     tests,
     testsTotal: reachableTests.length,
     testsTruncated: exhaustedWalk || reachableTests.length > tests.length,
-    productionCount: entries.length,
-    testCount: tests.length,
+    productionCount: directCallersAll.length,
+    testCount: reachableTests.length,
     risk: changedRiskFor(db, changedSymbols, symbolHitIds, filtered, request.depth, walk, metadata, exhaustedWalk),
   }
 }
@@ -1963,6 +1977,7 @@ function changedWorkspace(
     if (entry !== null) result.push(entry)
   }
   const total = surface.filtered.length
+  const counts = splitTestCounts(db, surface.filtered.map(candidate => candidate.hit.node))
   return withWorkspaceScope(workspace, {
     kind: 'changed' as const,
     source: explicitSource ?? (explicit !== undefined || request.workspaceFiles !== undefined ? (request.source ?? 'files' as const) : 'staleness' as const),
@@ -1972,8 +1987,8 @@ function changedWorkspace(
     truncated: surface.exhaustedWalk || total > result.length,
     ambiguous: false as const,
     candidates: [],
-    productionCount: result.filter(entry => entry.isTest !== true).length,
-    testCount: result.filter(entry => entry.isTest === true).length,
+    productionCount: counts.productionCount,
+    testCount: counts.testCount,
     risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
   })
 }
@@ -2058,8 +2073,8 @@ function reviewWorkspace(
     tests,
     testsTotal: reachableTests.length,
     testsTruncated: surface.exhaustedWalk || reachableTests.length > tests.length,
-    productionCount: entries.length,
-    testCount: tests.length,
+    productionCount: directCallersAll.length,
+    testCount: reachableTests.length,
     risk: changedRiskFor(db, surface.changedSymbols, surface.symbolHitIds, surface.filtered, request.depth, walk, surface.metadata, surface.exhaustedWalk),
   })
 }

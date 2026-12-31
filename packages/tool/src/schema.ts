@@ -976,6 +976,8 @@ const QUERY_OUTPUT_MEMBERS = [
       risk: RISK,
       brief: { type: 'boolean' },
       brief_budget_exceeded: { type: 'boolean' },
+      affected_total: { type: 'integer' },
+      brief_trimmed: { type: 'array', items: { type: 'string', enum: ['symbols', 'spans', 'hunks', 'hunk_source', 'affected', 'tests', 'skipped', 'untracked'] } },
       ...COUNTS,
       freshness: FRESHNESS,
     }),

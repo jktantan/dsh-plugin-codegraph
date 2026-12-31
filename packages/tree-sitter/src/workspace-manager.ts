@@ -359,14 +359,16 @@ export class WorkspaceRuntimeManager {
 
   private async rebuildFromWatch(scope: CodegraphScope): Promise<{ filesChanged: number; durationMs: number }> {
     const started = this.now()
-    try {
-      const existing = this.inFlight.get(scope.graphId)
-      const entry = existing ?? this.startBuild(scope, 'watch')
-      const report = await entry.promise
-      return { filesChanged: report.filesIndexed, durationMs: this.now() - started }
-    } catch {
-      return { filesChanged: 0, durationMs: this.now() - started }
-    }
+    // A watcher-driven sync is successful only when the rebuild it awaited commits. Let a real
+    // build failure reject into the watcher so it can requeue the batch, count the failure and
+    // degrade at SYNC_FAILURE_LIMIT; swallowing it as an empty diff would reset that count forever.
+    // A shared in-flight build keeps its one entry and settles exactly once: its success counts as
+    // this sync's success, and its rejection is a real failed rebuild for every waiter (including
+    // the watcher), classified once per sync round with the original error preserved as the cause.
+    const existing = this.inFlight.get(scope.graphId)
+    const entry = existing ?? this.startBuild(scope, 'watch')
+    const report = await entry.promise
+    return { filesChanged: report.filesIndexed, durationMs: this.now() - started }
   }
 
   /** Whether a watcher is currently armed for a graph (test/diagnostic surface). */

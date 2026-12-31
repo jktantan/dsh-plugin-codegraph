@@ -568,6 +568,117 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(pillOf(tree))).toBe('图谱 未建立')
     expect(toneOf(tree)).toBe('muted')
   })
+  it.each([
+    [404, 'panel.sessionUnavailable', '会话不存在或当前进程无法访问该会话'],
+    [400, 'panel.sessionUnavailable', '会话不存在或当前进程无法访问该会话'],
+    [404, 'panel.invalidRoot', 'root 必须是一个存在的绝对路径'],
+    [400, 'panel.invalidRoot', 'root 必须是一个存在的绝对路径'],
+  ] as const)('当前宿主 %i %s 是终态：不向 ?root= 回退，并按 messageKey 展示原因', async (status, messageKey, message) => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({
+      ok: false, root: '/tmp/ws', message: '服务端旧中文不应显示', messageKey, failure: null,
+    }, status))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-1'])
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+    tree = await openPanel(app, tree)
+    const dialogText = textOf(dialogOf(tree)!)
+    expect(dialogText).toContain(message)
+    expect(dialogText).not.toContain('服务端旧中文不应显示')
+    // 打开弹层会安静刷新当前 sessionId；两次都不得改成 ?root=。
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([
+      API + '/state?sessionId=session-1',
+      API + '/state?sessionId=session-1',
+    ])
+  })
+
+  it.each([
+    [400, 'zh', '会话工作区包含的根目录过多（最多 1 个）'],
+    [404, 'zh', '会话工作区包含的根目录过多（最多 1 个）'],
+    [400, 'en', 'The session workspace has too many roots (limit: 1)'],
+  ] as const)('当前宿主 panel.sessionTooLarge（HTTP %i，%s）按参数本地化，且不回退 root', async (status, locale, expected) => {
+    const app = setup({ locale })
+    const fetchMock = makeFetch(() => jsonResponse({
+      ok: false, root: '/tmp/ws', message: '服务端旧中文不应显示', messageKey: 'panel.sessionTooLarge',
+      messageParams: { maxWorkspaceRoots: 1 }, failure: null,
+    }, status))
+    app.sandbox.fetch = fetchMock.fn
+
+    let tree = await boot(app)
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-1'])
+    expect(textOf(pillOf(tree))).toBe(locale === 'en' ? 'Codegraph: failed' : '图谱 失败')
+    tree = await openPanel(app, tree)
+    const dialogText = textOf(dialogOf(tree)!)
+    expect(dialogText).toContain(expected)
+    expect(dialogText).not.toContain('服务端旧中文不应显示')
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([
+      API + '/state?sessionId=session-1',
+      API + '/state?sessionId=session-1',
+    ])
+  })
+
+  it('旧宿主 400（缺少 messageKey）不是会话路由缺失，不回退 ?root=', async () => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({ ok: false, message: 'Bad Request' }, 400))
+    app.sandbox.fetch = fetchMock.fn
+
+    const tree = await boot(app)
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-1'])
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    expect(toneOf(tree)).toBe('danger')
+  })
+
+  it.each([
+    ['缺少 messageKey', { ok: false, message: 'Not Found' }],
+    ['未知 messageKey', { ok: false, message: 'future host error', messageKey: 'panel.futureError' }],
+  ] as const)('旧宿主 404（%s）在存在工作区时只回退一次 ?root= 并恢复显示', async (_label, errorBody) => {
+    const app = setup({ cwd: '/tmp/ws' })
+    const fetchMock = makeFetch((url) => {
+      if (url.indexOf('sessionId=') >= 0) return jsonResponse(errorBody, 404)
+      return jsonResponse(okBody())
+    })
+    app.sandbox.fetch = fetchMock.fn
+
+    const tree = await boot(app)
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([
+      API + '/state?sessionId=session-1',
+      API + '/state?root=' + encodeURIComponent('/tmp/ws'),
+    ])
+    expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+    expect(toneOf(tree)).toBe('ok')
+  })
+
+  it('看板只有 sessionId、没有 root：旧宿主 404 也不发起 ?root= 请求并显示失败原因', async () => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({ ok: false, message: '旧宿主没有会话路由' }, 404))
+    app.sandbox.fetch = fetchMock.fn
+
+    const tree = await bootView(app)
+    expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-1'])
+    const text = textOf(tree)
+    expect(text).toContain('异常')
+    expect(text).toContain('旧宿主没有会话路由')
+  })
+
+  it('reindex 的 root/sessionId 冲突错误键由客户端映射为可读文案', async () => {
+    const app = setup({ locale: 'en' })
+    app.sandbox.fetch = makeFetch((url) => {
+      if (url === API + '/reindex') {
+        return jsonResponse({ ok: false, message: '服务端中文不应显示', messageKey: 'panel.rootSessionConflict' }, 400)
+      }
+      return jsonResponse(okBody())
+    }).fn
+    let tree = await boot(app)
+    tree = await openPanel(app, tree)
+    await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
+    tree = app.render()
+    const dialogText = textOf(dialogOf(tree)!)
+    expect(dialogText).toContain('Provide either root or sessionId, not both')
+    expect(dialogText).not.toContain('服务端中文不应显示')
+  })
 
   it.each([
     [false, 3, '图谱 34 符号 · 3 文件待更新', '待更新文件 3'],
