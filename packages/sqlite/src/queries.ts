@@ -180,6 +180,79 @@ function readGraphStats(db: DatabaseSync): GraphStats | null {
   }
 }
 
+interface RootUnresolvedStats {
+  readonly unresolvedTotal: number
+  readonly unresolvedLikelyInternal: number
+}
+
+/**
+ * Read per-root unresolved summaries only when every row belongs to a current graph root, is well
+ * formed, and the rows' totals agree with the validated graph summary. A missing table, malformed
+ * row, impossible count, stale root identity or disagreement returns null so callers recompute
+ * from unresolved_refs instead of trusting a partial or stale summary. Node and edge totals are
+ * deliberately not matched to the graph summary: those include root-less shared rows, while
+ * unresolved references always belong to exactly one root.
+ */
+function readRootUnresolvedStats(db: DatabaseSync): ReadonlyMap<string, RootUnresolvedStats> | null {
+  if (!hasTable(db, 'sg_root_stats')) return null
+  const graph = readGraphStats(db)
+  if (graph === null) return null
+  let rootRows: Array<Record<string, unknown>>
+  let graphRootIds: string[]
+  try {
+    graphRootIds = (db.prepare('SELECT root_id FROM graph_roots').all() as Array<Record<string, unknown>>)
+      .map(row => row['root_id']).filter((id): id is string => typeof id === 'string' && id !== '')
+    if (graphRootIds.length !== (db.prepare('SELECT count(*) AS total FROM graph_roots').get() as { total: number }).total) return null
+    rootRows = db.prepare(
+      'SELECT root_id, files, nodes, edges, unresolved_refs, unresolved_likely_internal, data_gaps, file_issues FROM sg_root_stats',
+    ).all() as Array<Record<string, unknown>>
+  } catch { return null }
+  const currentRoots = new Set(graphRootIds)
+  if (currentRoots.size !== graphRootIds.length || rootRows.length !== currentRoots.size) return null
+  const stats = new Map<string, RootUnresolvedStats>()
+  let total = 0
+  let likelyInternal = 0
+  for (const row of rootRows) {
+    const rootId = row['root_id']
+    if (typeof rootId !== 'string' || rootId === '' || !currentRoots.has(rootId) || stats.has(rootId)) return null
+    const counts = [
+      'files', 'nodes', 'edges', 'unresolved_refs', 'unresolved_likely_internal', 'data_gaps', 'file_issues',
+    ].map(key => row[key])
+    if (!counts.every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)) return null
+    const unresolvedTotal = row['unresolved_refs'] as number
+    const unresolvedLikelyInternal = row['unresolved_likely_internal'] as number
+    if (unresolvedLikelyInternal > unresolvedTotal) return null
+    total += unresolvedTotal
+    likelyInternal += unresolvedLikelyInternal
+    if (!Number.isSafeInteger(total) || !Number.isSafeInteger(likelyInternal)) return null
+    stats.set(rootId, { unresolvedTotal, unresolvedLikelyInternal })
+  }
+  if (total !== graph.unresolvedTotal || likelyInternal !== graph.unresolvedLikelyInternal) return null
+  return stats
+}
+
+interface UnresolvedTotals {
+  readonly total: number
+  readonly likelyInternal: number
+}
+
+/**
+ * Count a filtered unresolved surface once: count(*) and the likely-internal share come from one
+ * pass, and an empty set explicitly sums to zero. Used whenever no validated summary applies.
+ */
+function unresolvedTotals(db: DatabaseSync, externalFlag: string | undefined, where: string, params: readonly string[]): UnresolvedTotals {
+  // Without the column every site is treated as possibly internal; never compare a literal to zero.
+  const likelyInternal = externalFlag === undefined
+    ? 'count(*)'
+    : `COALESCE(SUM(CASE WHEN (${externalFlag}) = 0 THEN 1 ELSE 0 END), 0)`
+  const row = db.prepare(
+    `SELECT count(*) AS total,
+            ${likelyInternal} AS likely_internal
+       FROM unresolved_refs u ${where}`,
+  ).get(...params as never[]) as Record<string, unknown> | undefined
+  return { total: Number(row?.['total'] ?? 0), likelyInternal: Number(row?.['likely_internal'] ?? 0) }
+}
+
 /** Projection of the node columns plus the test marker when this graph records test nodes. */
 function nodeColumns(db: DatabaseSync, withRoot = false): string {
   const base = withRoot ? `${NODE_COLUMNS}, n.root_id AS root_id` : NODE_COLUMNS
@@ -201,10 +274,10 @@ function rowStamp(workspace: WorkspaceContext | undefined, row: NodeRow): RootSt
 }
 
 /** Workspace tie-breaking order for symbol candidates: relevance first, then root, file and line. */
-const WORKSPACE_SYMBOL_ORDER = 'symbol_tier, kind_rank, n.is_exported DESC, n.root_id, n.file_path, n.start_line'
+const WORKSPACE_SYMBOL_ORDER = 'symbol_tier, kind_rank, n.is_exported DESC, n.root_id, n.file_path, n.start_line, n.id'
 
 /** Workspace tie-breaking order for search hits. Binds the query four times like SEARCH_ORDER. */
-const WORKSPACE_SEARCH_ORDER = `${SEARCH_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.root_id, n.file_path, n.start_line`
+const WORKSPACE_SEARCH_ORDER = `${SEARCH_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.root_id, n.file_path, n.start_line, n.id`
 
 /**
  * The outcome of resolving a requested symbol name against the index.
@@ -383,7 +456,7 @@ function relationsOf(
   id: CodegraphNodeId,
   direction: 'incoming' | 'outgoing',
   edgeKind: string | null,
-  limit: number,
+  limit: number | null,
   testFilter: 'production' | 'test' | null = null,
   workspace?: WorkspaceContext,
 ): { relations: CodegraphRelation[]; total: number } {
@@ -392,35 +465,47 @@ function relationsOf(
   const testClause = testFilter === null
     ? ''
     : ` AND ${testFilter === 'test' ? 'EXISTS' : 'NOT EXISTS'} (SELECT 1 FROM test_nodes tn WHERE tn.node_id = e.${far})`
-  const where = `WHERE e.${anchor} = ? AND (? IS NULL OR e.kind = ?)${testClause}`
+  // A concrete kind uses the kind-indexable equality instead of an OR/IS NULL predicate. A null
+  // kind keeps the unfiltered branch for node's mixed neighbourhood.
+  const kindClause = edgeKind === null ? '' : ' AND e.kind = ?'
+  const where = `WHERE e.${anchor} = ?${kindClause}${testClause}`
+  const kindParams = edgeKind === null ? [] : [edgeKind]
   // Grouping by the far node AND the edge kind is what makes a relation distinct: five calls from
   // one function collapse to one relation, while a node that both calls and contains another stays
-  // two, because those are different facts about the pair.
+  // two, because those are different facts about the pair. One window ranks the real edge rows in
+  // each group by site, so the reported line and column come from the same deterministic row rather
+  // than a bare column paired with MIN(line).
   const grouping = `GROUP BY e.${far}, e.kind`
   const relations = rows(
     db,
-    // MIN(e.line) both picks the earliest site and, per SQLite's bare-column rule for a query with a
-    // single MIN aggregate, makes every other `e.` column come from that same earliest row.
-    `SELECT ${nodeColumns(db, workspace !== undefined)}, e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
-            MIN(e.line) AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata,
-            count(*) AS site_count
-       FROM edges e
-       JOIN nodes n ON n.id = e.${far}
-       ${where}
-       ${grouping}
-       ORDER BY ${workspace !== undefined ? 'n.root_id, ' : ''}n.file_path, MIN(e.line), n.start_line, n.start_column, n.id, e.kind
-       LIMIT ?`,
-    id, edgeKind, edgeKind, limit,
+    `SELECT ${nodeColumns(db, workspace !== undefined)}, r.edge_source, r.edge_target, r.edge_kind,
+            r.edge_line, r.edge_col, r.edge_provenance, r.edge_metadata, r.site_count
+       FROM (
+         SELECT e.source AS edge_source, e.target AS edge_target, e.kind AS edge_kind,
+                e.line AS edge_line, e.col AS edge_col, e.provenance AS edge_provenance, e.metadata AS edge_metadata,
+                ROW_NUMBER() OVER (
+                  PARTITION BY e.${far}, e.kind
+                  ORDER BY (e.line IS NULL), e.line, (e.col IS NULL), e.col, e.id
+                ) AS site_rank,
+                COUNT(*) OVER (PARTITION BY e.${far}, e.kind) AS site_count
+           FROM edges e
+           ${where}
+       ) r
+       JOIN nodes n ON n.id = r.edge_${far}
+      WHERE r.site_rank = 1
+      ORDER BY ${workspace !== undefined ? 'n.root_id, ' : ''}n.file_path, r.edge_line, n.start_line, n.start_column, n.id, r.edge_kind
+      ${limit === null ? '' : 'LIMIT ?'}`,
+    id, ...kindParams, ...(limit === null ? [] : [limit]),
   ).map(row => ({
     node: toNode(row, rowStamp(workspace, row)),
     edge: toEdge(row),
     siteCount: Number(row['site_count']),
   }))
   // When the page is short every group fit, so its length is already the total; only a full page
-  // needs the second (full-set) count statement.
-  const total = relations.length < limit
+  // (or an internal unlimited read) needs the full-set count.
+  const total = limit === null || relations.length < limit
     ? relations.length
-    : scalar(db, `SELECT count(*) AS total FROM (SELECT 1 FROM edges e ${where} ${grouping})`, id, edgeKind, edgeKind)
+    : scalar(db, `SELECT count(*) AS total FROM (SELECT 1 FROM edges e ${where} ${grouping})`, id, ...kindParams)
   return { relations, total }
 }
 
@@ -806,10 +891,21 @@ export function symbolAt(db: DatabaseSync, request: CodegraphSymbolAtRequest): C
 export function files(db: DatabaseSync, request: CodegraphFilesRequest): CodegraphFilesResult {
   const workspace = workspaceFor(db, request)
   if (workspace !== undefined) return workspaceFiles(db, workspace, request)
-  const prefix = request.path === undefined ? null : `${request.path.replace(/\/+$/, '')}/%`
+  const normalizedPath = normalizeScope(request.path)
   const pattern = request.pattern ?? null
-  const where = 'WHERE (? IS NULL OR path LIKE ?) AND (? IS NULL OR path GLOB ?)'
-  const filters = [prefix, prefix, pattern, pattern]
+  const conditions: string[] = []
+  const filters: unknown[] = []
+  if (normalizedPath !== undefined) {
+    // Lexicographic half-open range: '0' is the code unit after '/', so every descendant of the
+    // directory sorts inside [prefix/, prefix0) and the files(path) index can seek directly.
+    conditions.push('path >= ? AND path < ?')
+    filters.push(`${normalizedPath}/`, `${normalizedPath}0`)
+  }
+  if (pattern !== null) {
+    conditions.push('path GLOB ?')
+    filters.push(pattern)
+  }
+  const where = conditions.length === 0 ? '' : `WHERE ${conditions.join(' AND ')}`
   const total = scalar(db, `SELECT count(*) AS total FROM files ${where}`, ...filters)
   const fileColumns = hasTable(db, 'test_files')
     ? ', EXISTS (SELECT 1 FROM test_files tf WHERE tf.path = files.path) AS is_test'
@@ -847,8 +943,10 @@ function workspaceFiles(db: DatabaseSync, workspace: WorkspaceContext, request: 
     filters.push(rootId)
   }
   if (normalizedPath !== undefined) {
-    conditions.push("path LIKE ? ESCAPE '\\'")
-    filters.push(`${normalizedPath.replaceAll('%', '\\%').replaceAll('_', '\\_')}/%`)
+    // A half-open range on the normalized path is sargable for (root_id, path) and has no LIKE
+    // wildcard semantics to escape: '_' and '%' are ordinary characters; '/' is 0x2F and '0' 0x30.
+    conditions.push('path >= ? AND path < ?')
+    filters.push(`${normalizedPath}/`, `${normalizedPath}0`)
   }
   if (pattern !== null) {
     conditions.push('path GLOB ?')
@@ -1094,38 +1192,83 @@ function unresolvedWorkspace(
   }
   const columns = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<Record<string, unknown>>
   const hasLikelyExternal = columns.some(column => column['name'] === 'likely_external')
+  // Only an actual column gets an expression: SQLite reads a bare integer in ORDER BY as an
+  // ordinal, so a legacy table without likely_external must omit the external sort key entirely.
   const externalFlag = hasLikelyExternal
     ? 'CASE WHEN COALESCE(u.likely_external, 0) <> 0 THEN 1 ELSE 0 END'
-    : '0'
+    : undefined
+  // The read-only v4 projection has no unresolved row id; its source site id is the stable tie-breaker.
+  const siteTieBreaker = columns.some(column => column['name'] === 'id') ? 'u.id' : 'u.source'
   const conditions: string[] = []
   const params: string[] = []
   if (prefix !== undefined) {
     if (/[A-Z]/.test(prefix)) {
       conditions.push("(u.file_path = ? OR u.file_path LIKE ? ESCAPE '\\')")
+      params.push(...fileScopeParams(prefix))
     } else {
-      conditions.push('(u.file_path = ? OR (u.file_path >= ? AND u.file_path < ?))')
+      // Exact file or anything beneath prefix + '/'. The direct range is indexable; the trailing
+      // predicate drops sibling names such as prefix + '-old' that sort between prefix and prefix + '/'.
+      conditions.push('u.file_path >= ? AND u.file_path < ? AND (u.file_path = ? OR u.file_path >= ?)')
+      params.push(prefix, prefix + '0', prefix, prefix + '/')
     }
-    for (const value of prefix === undefined ? [] : /[A-Z]/.test(prefix) ? fileScopeParams(prefix) : [prefix, prefix + '/', prefix + '0']) params.push(value)
   }
   if (selectedRoot !== undefined) {
     conditions.push('u.root_id = ?')
     params.push(selectedRoot)
   }
   const where = conditions.length === 0 ? '' : `WHERE ${conditions.join(' AND ')}`
-  const internalWhere = conditions.length === 0 ? 'WHERE' : `${where} AND`
-  const stats = readGraphStats(db)
-  const total = conditions.length === 0 && stats !== null
-    ? stats.unresolvedTotal
-    : scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${where}`, ...params)
-  const likelyInternalTotal = conditions.length === 0 && stats !== null
-    ? stats.unresolvedLikelyInternal
-    : scalar(db, `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`, ...params)
-  const found = db.prepare(
-    `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, u.root_id, ${externalFlag} AS likely_external
-      FROM unresolved_refs u ${where}
-      ORDER BY likely_external ASC, u.root_id, u.file_path, u.line, u.col, u.id
+  const stats = prefix === undefined ? readGraphStats(db) : null
+  let totals: UnresolvedTotals
+  if (prefix === undefined && selectedRoot === undefined && stats !== null) {
+    totals = { total: stats.unresolvedTotal, likelyInternal: stats.unresolvedLikelyInternal }
+  } else {
+    const rootStats = prefix === undefined && selectedRoot !== undefined
+      ? readRootUnresolvedStats(db)?.get(selectedRoot)
+      : undefined
+    totals = rootStats !== undefined
+      ? { total: rootStats.unresolvedTotal, likelyInternal: rootStats.unresolvedLikelyInternal }
+      : unresolvedTotals(db, externalFlag, where, params)
+  }
+  const { total, likelyInternal: likelyInternalTotal } = totals
+  const projection = `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, u.root_id, ${externalFlag ?? '0'} AS likely_external
+      FROM unresolved_refs u`
+  let found: Array<Record<string, unknown>>
+  if (selectedRoot === undefined) {
+    // Global order starts with the external flag when the column exists, matching
+    // idx_unresolved_root_order; reference the expression rather than the alias for that index.
+    // Without the column every row is internal, so root/path/site order is the whole order.
+    const externalOrder = externalFlag === undefined ? '' : `(${externalFlag}) ASC, `
+    found = db.prepare(
+      `${projection}
+      ORDER BY ${externalOrder}u.root_id, u.file_path, u.line, u.col, ${siteTieBreaker}
       LIMIT ?`,
-  ).all(...params as never[], request.limit) as Array<Record<string, unknown>>
+    ).all(...params as never[], request.limit) as Array<Record<string, unknown>>
+  } else if (externalFlag === undefined) {
+    // A legacy table without likely_external has only the internal bucket: one ordered page,
+    // with no predicate or sort key built from a literal zero.
+    found = db.prepare(
+      `${projection}
+      ${where}
+      ORDER BY u.file_path, u.line, u.col, ${siteTieBreaker}
+      LIMIT ?`,
+    ).all(...params as never[], request.limit) as Array<Record<string, unknown>>
+  } else {
+    // root_id is fixed. Read the internal bucket first and the external bucket only when the page
+    // still needs rows; inside each, idx_unresolved_root_scope_order supplies path/site order and
+    // idx_unresolved_root_path supplies the prefix range used by the count above.
+    found = []
+    const bucket = db.prepare(
+      `${projection}
+      ${where} AND (${externalFlag}) = ?
+      ORDER BY u.file_path, u.line, u.col, ${siteTieBreaker}
+      LIMIT ?`,
+    )
+    const internal = bucket.all(...params as never[], 0, request.limit) as Array<Record<string, unknown>>
+    found.push(...internal)
+    if (found.length < request.limit) {
+      found.push(...bucket.all(...params as never[], 1, request.limit - found.length) as Array<Record<string, unknown>>)
+    }
+  }
   const sites: CodegraphUnresolvedSite[] = found.map((row) => {
     const source = row['source']
     const file = row['file_path']
@@ -1162,7 +1305,7 @@ export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest
   const hasLikelyExternal = columns.some(column => column['name'] === 'likely_external')
   const externalFlag = hasLikelyExternal
     ? 'CASE WHEN COALESCE(u.likely_external, 0) <> 0 THEN 1 ELSE 0 END'
-    : '0'
+    : undefined
   const prefix = normalizeScope(request.path)
   // Plain SQLite LIKE treats backslash literally and '_'/'%' as wildcards, so a directory filter is a
   // byte-range predicate: the exact file, or anything under `prefix + '/'`. With the binary
@@ -1180,16 +1323,20 @@ export function unresolved(db: DatabaseSync, request: CodegraphUnresolvedRequest
   const internalWhere = scope === '' ? 'WHERE' : scope + ' AND'
   const likelyInternalTotal = prefix === undefined && stats !== null
     ? stats.unresolvedLikelyInternal
-    : scalar(
-      db,
-      `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`,
-      ...scopeParams,
-    )
+    : externalFlag === undefined
+      ? total
+      : scalar(
+        db,
+        `SELECT count(*) AS c FROM unresolved_refs u ${internalWhere} (${externalFlag}) = 0`,
+        ...scopeParams,
+      )
 
+  // A table without likely_external has no external bucket to sort first; an alias would always be 0.
+  const externalOrder = externalFlag === undefined ? '' : 'likely_external ASC, '
   const found = db.prepare(
-    `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, ${externalFlag} AS likely_external
+    `SELECT u.source, u.file_path, u.callee_name, u.line, u.col, ${externalFlag ?? '0'} AS likely_external
       FROM unresolved_refs u ${scope}
-      ORDER BY likely_external ASC, u.file_path, u.line, u.col, u.id
+      ORDER BY ${externalOrder}u.file_path, u.line, u.col, u.id
       LIMIT ?`,
   ).all(...scopeParams as never[], request.limit) as Array<Record<string, unknown>>
   const sites: CodegraphUnresolvedSite[] = found.map((row) => {
@@ -1407,6 +1554,18 @@ export function tests(
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 
+/** Partition already site-ordered calls by the far node's recorded test marker. */
+function partitionTestRelations(
+  relations: readonly CodegraphRelation[],
+  testMetadata: boolean,
+): { production: CodegraphRelation[]; test: CodegraphRelation[] | null } {
+  if (!testMetadata) return { production: [...relations], test: null }
+  return {
+    production: relations.filter(relation => relation.node.isTest !== true),
+    test: relations.filter(relation => relation.node.isTest === true),
+  }
+}
+
 /**
  * One compact symbol briefing. Callers and callees are direct `calls` relations; production/test
  * groups come from the same test metadata tables as risk, and an absent metadata pair leaves every
@@ -1451,10 +1610,17 @@ export function explain(
     }
     return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
-  const callers = relationsOf(db, subject.id, 'incoming', 'calls', request.limit, testMetadata ? 'production' : null, workspace)
-  const callees = relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, testMetadata ? 'production' : null, workspace)
-  const testCallers = testMetadata ? relationsOf(db, subject.id, 'incoming', 'calls', request.limit, 'test', workspace) : null
-  const testCallees = testMetadata ? relationsOf(db, subject.id, 'outgoing', 'calls', request.limit, 'test', workspace) : null
+  // Read each direction once with the far node's test marker, then partition production and test
+  // callers in memory. Filtering preserves the SQL site order, and each group's total is its
+  // pre-limit length rather than the length of the returned page.
+  const incoming = relationsOf(db, subject.id, 'incoming', 'calls', null, null, workspace).relations
+  const outgoing = relationsOf(db, subject.id, 'outgoing', 'calls', null, null, workspace).relations
+  const callerGroups = partitionTestRelations(incoming, testMetadata)
+  const calleeGroups = partitionTestRelations(outgoing, testMetadata)
+  const callers = callerGroups.production
+  const callees = calleeGroups.production
+  const testCallers = callerGroups.test
+  const testCallees = calleeGroups.test
   const { hits, exhausted } = walk(subject.id, request.depth)
   const testIds = testNodeIds(db, hits.map(hit => hit.node))
   const matching = hits.filter(hit => testIds.has(hit.node))
@@ -1465,14 +1631,14 @@ export function explain(
     ambiguous: false,
     candidates: [],
     testMetadata,
-    callers: callers.relations,
-    callersTotal: callers.total,
-    testCallers: testCallers === null ? null : testCallers.relations,
-    testCallersTotal: testCallers === null ? null : testCallers.total,
-    callees: callees.relations,
-    calleesTotal: callees.total,
-    testCallees: testCallees === null ? null : testCallees.relations,
-    testCalleesTotal: testCallees === null ? null : testCallees.total,
+    callers: callers.slice(0, request.limit),
+    callersTotal: callers.length,
+    testCallers: testCallers === null ? null : testCallers.slice(0, request.limit),
+    testCallersTotal: testCallers === null ? null : testCallers.length,
+    callees: callees.slice(0, request.limit),
+    calleesTotal: callees.length,
+    testCallees: testCallees === null ? null : testCallees.slice(0, request.limit),
+    testCalleesTotal: testCallees === null ? null : testCallees.length,
     tests: testMetadata ? reachableTests : null,
     testsTotal: testMetadata ? matching.length : null,
     testsTruncated: testMetadata ? exhausted || matching.length > reachableTests.length : null,
@@ -2298,9 +2464,23 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   }
 
   const sortedModules = [...modules.values()].sort((left, right) => {
-    const leftRoot = left.rootLabel ?? left.rootId ?? '\uffff'
-    const rightRoot = right.rootLabel ?? right.rootId ?? '\uffff'
-    return compareCodeUnits(leftRoot, rightRoot) || compareCodeUnits(left.module, right.module)
+    // Group by root label in code-unit order; a root without a label (or a global root-less
+    // module) sorts last, and root ids break ties between labels or label-less roots.
+    const leftLabel = left.rootLabel ?? ''
+    const rightLabel = right.rootLabel ?? ''
+    const labelOrder = leftLabel === rightLabel
+      ? 0
+      : leftLabel === ''
+        ? 1
+        : rightLabel === ''
+          ? -1
+          : compareCodeUnits(leftLabel, rightLabel)
+    // Inside one root, larger modules lead and the module name is the deterministic tie-breaker,
+    // matching the documented symbols-desc/module-asc contract.
+    return labelOrder
+      || compareCodeUnits(left.rootId ?? '', right.rootId ?? '')
+      || right.symbols - left.symbols
+      || compareCodeUnits(left.module, right.module)
   })
   const moduleTotal = sortedModules.length
   const keptModules = sortedModules.slice(0, request.limit)
@@ -2385,7 +2565,10 @@ function overviewWorkspace(db: DatabaseSync, request: CodegraphOverviewRequest, 
   return {
     kind: 'overview',
     testMetadata,
-    scope,
+    scope: workspace.scopeInfo,
+    symbolScope: scope,
+    // Deprecated compatibility alias for readers between the old workspaceScope field and the
+    // unified graph scope. New readers use scope (standard graph scope) and symbolScope.
     workspaceScope: workspace.scopeInfo,
     ...(selectedRootInfo === undefined ? {} : { root: { rootId: selectedRootInfo.rootId, rootLabel: selectedRootInfo.label } }),
     ...(crossRootEdgesExcluded === undefined ? {} : { crossRootEdgesExcluded }),
@@ -2575,10 +2758,20 @@ export function overview(db: DatabaseSync, request: CodegraphOverviewRequest): C
 
   const unresolved = unresolvedCounts(db)
 
+  // The workspace adapter handles every graph this store can open; this branch is a defensive
+  // legacy-shaped return kept for standalone callers of the old single-root layout.
+  const legacyScope: CodegraphOverviewResult['scope'] = {
+    kind: 'graph',
+    graphId: request.scope?.graphId ?? 'legacy',
+    legacy: true,
+    roots: [],
+    partial: false,
+  }
   return {
     kind: 'overview',
     testMetadata,
-    scope,
+    scope: legacyScope,
+    symbolScope: scope,
     graphFiles,
     graphNodes,
     graphEdges,

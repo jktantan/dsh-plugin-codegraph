@@ -115,9 +115,10 @@ export interface PanelStateResponse {
   /** The workspace this answer describes, echoed back so the client can name its source. */
   readonly root: string
   /**
-   * The persisted summary, returned as-is so the client renders what the indexer wrote. The sidecar
-   * carries no language breakdown, so the client omits that row rather than showing an empty label;
-   * deriving one is more work than this route — a fixed relative-path file read — is meant to do.
+   * The persisted summary, returned as-is so the client renders what the indexer wrote. When the
+   * indexer recorded a language breakdown the sidecar includes the optional `languages`, so the
+   * client renders that row; when it is absent the client omits the row rather than showing an
+   * empty label. This route only performs a fixed relative-path file read.
    */
   readonly status: IndexStatusFile
   /**

@@ -1,14 +1,16 @@
 // Coverage for OS failures that are hard to provoke on every platform without a seam:
-// a directory disappearing between discovery and the auxiliary scan, and an abort
-// observed inside a candidate read failure. Only node:fs/promises readdir/readFile are
-// wrapped; real files and the rest of the walk run normally.
+// an unreadable auxiliary directory during the single directory-enumeration pass, and
+// an abort observed inside a candidate read failure. Directory readdir failures keep
+// the original discover() semantics and propagate out of walkAndExtract. Only
+// node:fs/promises readdir/readFile are wrapped; real files and the rest of the walk
+// run normally.
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ParseCacheFileSystem } from '../src/cache.ts'
 import { walkAndExtract } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
 
 const control = vi.hoisted(() => ({
-  failSecondAuxReaddir: false,
+  failAuxReaddir: false,
   readdirCalls: new Map<string, number>(),
   abortController: null as AbortController | null,
   readError: null as Error | null,
@@ -22,7 +24,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const key = String(args[0])
       const count = (control.readdirCalls.get(key) ?? 0) + 1
       control.readdirCalls.set(key, count)
-      if (control.failSecondAuxReaddir && key.replaceAll('\\', '/').endsWith('/aux') && count === 2) {
+      if (control.failAuxReaddir && key.replaceAll('\\', '/').endsWith('/aux') && count === 1) {
         throw Object.assign(new Error('auxiliary directory became unavailable'), { code: 'EACCES' })
       }
       return actual.readdir(...args)
@@ -50,21 +52,30 @@ const BASE = {
 }
 
 afterEach(() => {
-  control.failSecondAuxReaddir = false
+  control.failAuxReaddir = false
   control.readdirCalls.clear()
   control.abortController = null
   control.readError = null
 })
 
-describe('walkAndExtract transient filesystem failures', () => {
-  it('omits an auxiliary directory that becomes unreadable after discovery without failing the walk', async () => {
+describe('walkAndExtract filesystem failures', () => {
+  it('propagates EACCES when the first and only readdir of an auxiliary directory fails', async () => {
     const root = await writeProject({
       'src/Main.java': 'class Main {}',
       'aux/Hidden.java': 'class Hidden {}',
     })
-    control.failSecondAuxReaddir = true
-    const result = await walkAndExtract(root, BASE, fs)
-    expect(result.auxiliarySources.map(source => source.path)).toEqual(['src/Main.java'])
+    control.failAuxReaddir = true
+    let failure: unknown
+    try {
+      await walkAndExtract(root, BASE, fs)
+    } catch (cause) {
+      failure = cause
+    }
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure).toMatchObject({ message: 'auxiliary directory became unavailable', code: 'EACCES' })
+    const auxKey = [...control.readdirCalls.keys()].find(key => key.replaceAll('\\', '/').endsWith('/aux'))
+    expect(auxKey).toBeDefined()
+    expect(control.readdirCalls.get(auxKey!)).toBe(1)
   })
 
   it('propagates a read error when the caller aborted while it was in flight', async () => {

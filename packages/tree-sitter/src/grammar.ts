@@ -17,9 +17,18 @@ import type { LanguageSpec } from './languages.ts'
 
 let initialized: Promise<void> | undefined
 
-/** Boot the shared Emscripten runtime exactly once per process. */
+/**
+ * Boot the shared Emscripten runtime once per process. A failed boot is not cached: clearing the
+ * entry lets a later attempt retry instead of pinning every grammar to one transient failure.
+ */
 function ensureInitialized(): Promise<void> {
-  initialized ??= Parser.init()
+  if (initialized === undefined) {
+    const pending = Parser.init()
+    initialized = pending
+    void pending.catch(() => {
+      if (initialized === pending) initialized = undefined
+    })
+  }
   return initialized
 }
 
@@ -37,7 +46,7 @@ export async function loadGrammar(spec: LanguageSpec): Promise<Language> {
     if (wasmFile === undefined) {
       throw new Error(`codegraph-tree-sitter: ${spec.language} has no standalone grammar; embedded scripts must be parsed by their own language grammar`)
     }
-    pending = (async () => {
+    const attempt = (async () => {
       await ensureInitialized()
       if (spec.vendoredWasmPath === undefined) {
         throw new Error(`codegraph-tree-sitter: ${spec.language} names ${wasmFile} but has no vendoredWasmPath`)
@@ -45,14 +54,23 @@ export async function loadGrammar(spec: LanguageSpec): Promise<Language> {
       const wasmPath = fileURLToPath(new URL(`../${spec.vendoredWasmPath}`, import.meta.url))
       return Language.load(wasmPath)
     })()
-    loaded.set(spec.language, pending)
+    loaded.set(spec.language, attempt)
+    // A rejected load is evicted so a later call can retry, and reported exactly once for the whole
+    // attempt regardless of how many callers awaited it. The original rejection still reaches callers.
+    void attempt.catch((cause: unknown) => {
+      if (loaded.get(spec.language) === attempt) loaded.delete(spec.language)
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      console.warn(`[codegraph] failed to load grammar for ${spec.language}: ${detail}`)
+    })
+    pending = attempt
   }
   return pending
 }
 
 /**
- * A parser configured for one language, built fresh per call because `Parser` carries mutable parse
- * state a concurrent caller must not share.
+ * A parser configured for one language. `Parser` carries mutable parse state, so callers that
+ * reuse one across files must never use it concurrently; callers that need concurrency build a
+ * separate parser per worker.
  * @param spec - the language's extraction table entry.
  * @returns a parser ready to parse source in this language.
  */

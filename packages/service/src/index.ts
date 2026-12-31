@@ -663,10 +663,42 @@ export class Codegraph extends Service implements CodegraphService {
     const target: CodegraphScope = scope
     const result = await (await this.select(target, signal)).query(normalized, signal)
     this.noteWorkspaceQuery(scope)
-    if (result !== null && typeof result === 'object' && !('scope' in result)) {
-      return { ...(result as object), scope: this.scopeInfo(scope) } as unknown as CodegraphResultFor<R>
+    if (result !== null && typeof result === 'object') {
+      const record = result as unknown as Record<string, unknown>
+      const missingScope = !('scope' in record) || record['scope'] === undefined
+      if (record['kind'] === 'overview') {
+        const answerScope = record['scope']
+        // A current store returns the real graph scope object; preserve it verbatim, including
+        // partial/legacy coverage and unavailable roots.
+        if (answerScope !== null && typeof answerScope === 'object') return result
+        // An older v5 store returned its symbol filter in `scope` and the real graph scope in the
+        // deprecated `workspaceScope` alias. Keep that actual coverage rather than synthesising
+        // an all-indexed scope.
+        const workspaceScope = record['workspaceScope']
+        const legacyFilter = typeof answerScope === 'string' ? answerScope : undefined
+        const resolvedScope = workspaceScope !== null && typeof workspaceScope === 'object'
+          ? workspaceScope
+          : legacyFilter !== undefined
+            // A legacy v4 single-root answer had only the symbol filter in `scope`; it was served
+            // by the read-only legacy adapter and its one root is indexed.
+            ? this.legacyScopeInfo(scope)
+            : this.scopeInfo(scope)
+        const symbolScope = record['symbolScope'] ?? legacyFilter
+        return {
+          ...record,
+          scope: resolvedScope,
+          ...(typeof symbolScope === 'string' ? { symbolScope } : {}),
+        } as unknown as CodegraphResultFor<R>
+      }
+      if (missingScope) {
+        return { ...record, scope: this.scopeInfo(scope) } as unknown as CodegraphResultFor<R>
+      }
     }
     return result
+  }
+
+  private legacyScopeInfo(scope: { graphId: string; roots: readonly string[] }): { kind: 'graph'; graphId: string; legacy: true; roots: { rootId: string; label: string; path: string; coverage: 'indexed' | 'unindexed' | 'unavailable' }[]; partial: boolean } {
+    return { ...this.scopeInfo(scope), legacy: true }
   }
 
   private scopeInfo(scope: { graphId: string; roots: readonly string[] }): { kind: 'graph'; graphId: string; legacy: false; roots: { rootId: string; label: string; path: string; coverage: 'indexed' | 'unindexed' | 'unavailable' }[]; partial: boolean } {

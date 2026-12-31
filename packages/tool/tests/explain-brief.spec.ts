@@ -179,7 +179,7 @@ describe('explain brief', () => {
     expect(brief.callers).toHaveLength(1)
     expect(brief.callees).toHaveLength(1)
     expect(brief.callers_truncated).toBe(true)
-    expect(brief.tests.length).toBeLessThan(30)
+    expect(brief.tests!.length).toBeLessThan(30)
     expect(brief.brief_trimmed).toContain('tests')
     expect(brief.brief_trimmed).not.toContain('callers')
     const text = renderCodegraph(brief)
@@ -253,7 +253,7 @@ describe('explain brief', () => {
     expect(brief.test_callees).toEqual([])
     expect(brief.test_callees_total).toBe(0)
     expect(brief.test_callees_truncated).toBeNull()
-    expect(brief.tests.length).toBeLessThan(30)
+    expect(brief.tests!.length).toBeLessThan(30)
     expect(brief.tests_total).toBeNull()
     expect(brief.tests_truncated).toBeNull()
   })
@@ -287,5 +287,66 @@ describe('explain brief', () => {
     const text = renderCodegraph(value)
     expect(text).toContain('  tests/a.spec.ts:1  function testA (test)  [2 hops, via calls]')
     expect(text).not.toContain('call at tests/a.spec.ts')
+  })
+
+  it('skips an oversized list item and still admits a later shorter item from the same list', () => {
+    const small = rel('smallCaller')
+    const oversized = rel('z'.repeat(1200))
+    const emptyLists = {
+      test_callers: [], test_callers_total: 0, test_callers_truncated: false,
+      callees: [], callees_total: 0, callees_truncated: false,
+      test_callees: [], test_callees_total: 0, test_callees_truncated: false,
+      tests: [], tests_total: 0, tests_truncated: false,
+      candidates: [], candidates_total: 0, candidates_truncated: false,
+      test_metadata: false,
+    }
+    const original = explain({ ...emptyLists, test_metadata: true, callers: [oversized, small], callers_total: 2 })
+    const exceeded = applyExplainBrief(original, { renderChars: 1, jsonChars: 1 })
+    expect(exceeded.brief_budget_exceeded).toBe(true)
+    const limits = {
+      renderChars: renderCodegraph(exceeded).length + 600,
+      jsonChars: JSON.stringify(exceeded).length + 900,
+    }
+    expect(renderCodegraph(original).length).toBeGreaterThan(limits.renderChars)
+    expect(JSON.stringify(original).length).toBeGreaterThan(limits.jsonChars)
+    const brief = applyExplainBrief(original, limits)
+    expect(brief.brief).toBe(true)
+    expect(brief.callers.map(item => item.name)).toEqual(['smallCaller'])
+    expect(brief.callers_total).toBe(2)
+    expect(brief.callers_truncated).toBe(true)
+    expect(brief.brief_trimmed).toEqual(['callers'])
+    const text = renderCodegraph(brief)
+    expect(text).toContain('Direct production callers (1 of 2 shown):')
+    expect(text).toContain('smallCaller')
+    expect(text).toContain('trimmed to fit the brief character budget')
+    expect(text).not.toContain('zzzzzzzzzzzzzzzz')
+    expect(text.length).toBeLessThanOrEqual(limits.renderChars)
+    expect(JSON.stringify(brief).length).toBeLessThanOrEqual(limits.jsonChars)
+  })
+
+  it('reports an accurate empty brief and truncation flags when no item in a list fits', () => {
+    const oversized = rel('z'.repeat(1200))
+    const original = explain({
+      test_callers: [], test_callers_total: 0, test_callers_truncated: false,
+      callees: [], callees_total: 0, callees_truncated: false,
+      test_callees: [], test_callees_total: 0, test_callees_truncated: false,
+      tests: [], tests_total: 0, tests_truncated: false,
+      candidates: [], candidates_total: 0, candidates_truncated: false,
+      test_metadata: false,
+      callers: [oversized, oversized], callers_total: 5, callers_truncated: false,
+    })
+    const exceeded = applyExplainBrief(original, { renderChars: 1, jsonChars: 1 })
+    const skeleton = { ...exceeded }
+    delete skeleton.brief_budget_exceeded
+    const limits = { renderChars: renderCodegraph(skeleton).length, jsonChars: JSON.stringify(skeleton).length }
+    const brief = applyExplainBrief(original, limits)
+    expect(brief.brief).toBe(true)
+    expect(brief.brief_budget_exceeded).toBeUndefined()
+    expect(brief.callers).toEqual([])
+    expect(brief.callers_total).toBe(5)
+    expect(brief.callers_truncated).toBe(true)
+    expect(brief.brief_trimmed).toEqual(['callers'])
+    expect(renderCodegraph(brief).length).toBeLessThanOrEqual(limits.renderChars)
+    expect(JSON.stringify(brief).length).toBeLessThanOrEqual(limits.jsonChars)
   })
 })

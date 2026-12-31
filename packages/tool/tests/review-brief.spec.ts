@@ -452,4 +452,30 @@ describe('review brief', () => {
     expect(rendered).toContain('more skipped paths not shown in this brief')
     expect(rendered).toContain('more untracked paths not shown in this brief')
   })
+
+  it('keeps the original declaration order for file symbols instead of ranking exported declarations first', () => {
+    const original = review({
+      files: [{
+        path: 'src/a.ts', indexed: true,
+        symbols: [sym('local', { exported: false }), sym('public', { exported: true })],
+        symbols_total: 2, symbols_truncated: false, spans: [],
+      }],
+    })
+    const limits = {
+      renderChars: renderCodegraph(original).length - 1,
+      jsonChars: JSON.stringify(original).length - 1,
+    }
+    const brief = applyReviewBrief(original, limits, { symbolsPerFile: 1 })
+    expect(brief.brief).toBe(true)
+    expect(brief.files[0].symbols.map(symbol => symbol.name)).toEqual(['local'])
+    expect(brief.files[0].symbols_total).toBe(2)
+    expect(brief.files[0].symbols_truncated).toBe(true)
+    expect(brief.symbols_total).toBe(original.symbols_total)
+    expect(brief.brief_trimmed).toContain('symbols')
+    const text = renderCodegraph(brief)
+    expect(text).toContain('local')
+    expect(text).not.toContain(' public')
+    expect(text.length).toBeLessThanOrEqual(limits.renderChars)
+    expect(JSON.stringify(brief).length).toBeLessThanOrEqual(limits.jsonChars)
+  })
 })

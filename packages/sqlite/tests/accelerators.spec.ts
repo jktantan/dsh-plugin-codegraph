@@ -282,7 +282,8 @@ describe('large-graph query accelerators', () => {
       unresolvedTotal: 36, unresolvedLikelyInternal: 26, moduleTotal: 1, hubTotal: input.nodes.length,
     })
     expect(names(accelerated, 'case-fold').sort()).toEqual(['handleWidget', 'handleWidgetClass', 'handleWidgetDocs', 'handleWidgetFactory'])
-    expect(names(accelerated, 'percent-100')).toEqual(['filler_symbol_100', 'Widget_100%', 'Widget_100x'])
+    // Widget_100% and Widget_100x share file and line; node id is the deterministic final tie-break.
+    expect(names(accelerated, 'percent-100')).toEqual(['filler_symbol_100', 'Widget_100x', 'Widget_100%'])
     expect(names(accelerated, 'percent-underscore')).toEqual(['literal%_%marker'])
     expect(names(accelerated, 'literal-marker')).toEqual(['literal%_%marker'])
     expect(names(accelerated, 'underscore')).toEqual(['alpha_beta_gamma'])

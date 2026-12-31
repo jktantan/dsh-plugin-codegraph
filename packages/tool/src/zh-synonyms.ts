@@ -70,6 +70,31 @@ export const ZH_SYNONYMS: ReadonlyMap<string, readonly string[]> = new Map<strin
   ['加载', ['loading', 'load']],
   ['刷新', ['refresh', 'reload']],
   ['测试', ['test', 'spec']],
+
+  // Development actions and code concepts, so a Chinese task can name the relationship or change
+  // it asks about rather than only the feature noun or CRUD verb. The longest keyword is listed
+  // before its shorter root (`调用方` before `调用`) so the more specific reading is spent first.
+  ['调用方', ['caller', 'callers']],
+  ['调用', ['call', 'invoke']],
+  ['引用', ['reference', 'references', 'ref']],
+  ['影响', ['impact', 'affected']],
+  ['审查', ['review', 'audit']],
+  ['评审', ['review', 'audit']],
+  ['依赖', ['dependency', 'dependencies', 'depend']],
+  ['函数', ['function', 'func']],
+  ['方法', ['method', 'function']],
+  ['类型', ['type', 'kind']],
+  ['模块', ['module', 'package']],
+  ['仓库', ['repository', 'repo']],
+  ['变更', ['change', 'changed', 'changes']],
+  ['修复', ['fix', 'repair']],
+  ['重构', ['refactor', 'restructure']],
+  ['声明', ['declaration', 'declare', 'declarations']],
+  ['字段', ['field', 'column']],
+  ['实现', ['implementation', 'implements', 'impl']],
+  ['索引', ['index', 'indexer', 'indexed']],
+  ['图谱', ['graph', 'codegraph']],
+  ['符号', ['symbol', 'symbols']],
 ])
 
 /**

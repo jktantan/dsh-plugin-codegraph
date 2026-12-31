@@ -108,6 +108,45 @@ describe('schema v5 workspace writer', () => {
     } finally { db.close() }
   })
 
+  it('adds root-aware unresolved indexes while keeping older v5 graphs without them valid and writable', async () => {
+    const dbPath = join(await tempDir(), 'codegraph.db')
+    await writeWorkspaceGraph(dbPath, input())
+    const added = ['idx_unresolved_root_order', 'idx_unresolved_root_scope_order', 'idx_unresolved_root_path']
+    const indexNames = (db: DatabaseSync): string[] => (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_unresolved_%' ORDER BY name",
+    ).all() as { name: string }[]).map(row => row.name)
+    const db = new DatabaseSync(dbPath)
+    try {
+      expect(indexNames(db)).toEqual([
+        'idx_unresolved_order', 'idx_unresolved_root_order', 'idx_unresolved_root_path',
+        'idx_unresolved_root_scope_order', 'idx_unresolved_scope_order',
+      ])
+      // Emulate a schema-v5 graph written before the additive root-aware indexes existed.
+      for (const name of added) db.exec('DROP INDEX ' + name)
+      expect(isWorkspaceDatabaseV5(db)).toBe(true)
+    } finally { db.close() }
+
+    // The older graph stays updatable in place: the writer does not demand or silently add optional
+    // indexes, and existing/new unresolved rows retain their root and ordering columns.
+    const changed = input({
+      indexedAt: 2000,
+      unresolved: [
+        ...input().unresolved,
+        { rootId: 'r-aaa', source: 'r-aaa:src/index.ts:1:0', filePath: 'src/index.ts', calleeName: 'Delta', line: 4, col: 1, likelyExternal: true },
+      ],
+    })
+    await writeWorkspaceGraph(dbPath, changed)
+    const after = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      expect(isWorkspaceDatabaseV5(after)).toBe(true)
+      expect(indexNames(after)).toEqual(['idx_unresolved_order', 'idx_unresolved_scope_order'])
+      expect(after.prepare('SELECT root_id, callee_name, likely_external FROM unresolved_refs ORDER BY callee_name').all()).toEqual([
+        { root_id: 'r-aaa', callee_name: 'Delta', likely_external: 1 },
+        { root_id: 'r-bbb', callee_name: 'Gamma', likely_external: 0 },
+      ])
+    } finally { after.close() }
+  })
+
   it('keeps both FTS tables synchronized through update and delete triggers', async () => {
     const dbPath = join(await tempDir(), 'codegraph.db')
     await writeWorkspaceGraph(dbPath, input())
@@ -229,7 +268,8 @@ describe('schema v5 workspace writer', () => {
         expect((db.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check).toBe('ok')
         db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')")
         db.exec("INSERT INTO nodes_trigram(nodes_trigram) VALUES('integrity-check')")
-        expect(snapshotTables(db)).toEqual(snapshotTables(freshDb))
+        // In-place updates preserve unchanged files' indexed_at; every other table matches a fresh build.
+        expect(snapshotTables(db, true)).toEqual(snapshotTables(freshDb, true))
         expect(ftsIds(db, 'nodes_fts', 'Alpha')).toEqual(['r-aaa:src/index.ts:1:0'])
         expect(ftsIds(db, 'nodes_fts', 'BetaRenamed')).toEqual(['r-bbb:src/index.ts:1:0'])
         expect(ftsIds(db, 'nodes_fts', 'Delta')).toEqual(['r-bbb:src/new.ts:1:0'])
@@ -244,7 +284,7 @@ describe('schema v5 workspace writer', () => {
         const files = db.prepare('SELECT root_id, path, content_hash, node_count, indexed_at FROM files ORDER BY root_id, path').all() as Record<string, unknown>[]
         expect(files).toEqual([
           { root_id: 'r-aaa', path: 'src/index.ts', content_hash: 'h1-changed', node_count: 1, indexed_at: 2000 },
-          { root_id: 'r-bbb', path: 'src/index.ts', content_hash: 'h2', node_count: 1, indexed_at: 2000 },
+          { root_id: 'r-bbb', path: 'src/index.ts', content_hash: 'h2', node_count: 1, indexed_at: 1000 },
           { root_id: 'r-bbb', path: 'src/new.ts', content_hash: 'h3', node_count: 1, indexed_at: 2000 },
         ])
         const edges = db.prepare('SELECT id, line FROM edges ORDER BY id').all()
@@ -255,13 +295,14 @@ describe('schema v5 workspace writer', () => {
     } finally { freshDb.close() }
   })
 
-  it('skips unchanged node rows and their FTS work when only updated_at changes', async () => {
+  it('skips unchanged node and file rows when only updated_at changes', async () => {
     const dir = await tempDir()
     const dbPath = join(dir, 'codegraph.db')
     const base = input()
     await writeWorkspaceGraph(dbPath, base)
     const beforeFile = await stat(dbPath)
     const beforeRows = openRows(dbPath, db => nodeRowsWithRowid(db))
+    const beforeFiles = openRows(dbPath, db => db.prepare('SELECT rowid AS rid, root_id, path, indexed_at FROM files ORDER BY root_id, path').all())
     await writeWorkspaceGraph(dbPath, input({
       indexedAt: 2000,
       nodes: base.nodes.map(row => ({ ...row, updatedAt: 5000 })),
@@ -271,7 +312,9 @@ describe('schema v5 workspace writer', () => {
     try {
       expect(nodeRowsWithRowid(db)).toEqual(beforeRows)
       expect(db.prepare('SELECT DISTINCT updated_at FROM nodes').all()).toEqual([{ updated_at: 1 }])
-      expect(db.prepare('SELECT DISTINCT indexed_at FROM files').all()).toEqual([{ indexed_at: 2000 }])
+      // Neither value rewrites an unchanged file row; the graph-level timestamp still advances.
+      expect(db.prepare('SELECT rowid AS rid, root_id, path, indexed_at FROM files ORDER BY root_id, path').all()).toEqual(beforeFiles)
+      expect((db.prepare('SELECT indexed_at FROM sg_graph_stats').get() as { indexed_at: number }).indexed_at).toBe(2000)
     } finally { db.close() }
   })
 
@@ -325,11 +368,18 @@ function nodeRowsWithRowid(db: DatabaseSync): Map<string, number> {
   return new Map((db.prepare('SELECT id, rowid AS rid FROM nodes ORDER BY id').all() as { id: string; rid: number }[]).map(row => [row.id, row.rid]))
 }
 
-function snapshotTables(db: DatabaseSync): Record<string, string[]> {
+function snapshotTables(db: DatabaseSync, ignoreFileIndexedAt = false): Record<string, string[]> {
   const tables = ['schema_versions', 'workspace_meta', 'graph_roots', 'nodes', 'edges', 'files', 'unresolved_refs', 'test_nodes', 'test_files', 'file_issues', 'data_gaps', 'config_sources', 'config_definitions', 'config_references', 'config_gaps', 'sg_graph_stats', 'sg_root_stats', 'sqlite_sequence']
   return Object.fromEntries(tables.map(table => [
     table,
-    (db.prepare('SELECT * FROM ' + table).all() as Record<string, unknown>[]).map(row => JSON.stringify(row)).sort(),
+    (db.prepare('SELECT * FROM ' + table).all() as Record<string, unknown>[]).map(row => {
+      if (table === 'files' && ignoreFileIndexedAt) {
+        const comparable = { ...row }
+        delete comparable['indexed_at']
+        return JSON.stringify(comparable)
+      }
+      return JSON.stringify(row)
+    }).sort(),
   ]))
 }
 

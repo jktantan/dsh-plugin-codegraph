@@ -12,8 +12,8 @@
 import type { InferArgs, InferValue } from '@deepseek-ai/dsh-tools'
 
 /**
-* Operations the primary `codegraph` tool accepts. Fifteen map to a seam query (including
- * `overview`, `review` and `explain`); `explore` and `context` compose. `index` is deliberately absent: it runs through the dedicated `codegraph_index` tool, which
+* Operations the primary `codegraph` tool accepts. Eighteen map to a seam query (including
+ * `overview`, `review` and `explain`); `explore` and `context` compose on top of seam queries. `index` is deliberately absent: it runs through the dedicated `codegraph_index` tool, which
  * carries its own (much larger) timeout budget instead of this tool's query-sized one.
  */
 const QUERY_OPERATIONS = [
@@ -94,7 +94,7 @@ const WORKSPACE_SCOPE = {
   },
 } as const
 
-/** Legacy overview filter scope, retained beside the v5 workspace scope. */
+/** Overview symbol filter (production excludes test declarations); distinct from the graph scope. */
 const SYMBOL_SCOPE = { type: 'string', enum: ['production', 'all'] } as const
 
 /** The model-facing projection of one declaration. */
@@ -129,7 +129,7 @@ const RELATION = {
     site_path: { type: 'string' },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
-    site_code_omitted: { type: 'string', enum: ['output_budget'] },
+    site_code_omitted: { type: 'string', enum: ['output_budget', 'unreadable'] },
   },
 } as const
 
@@ -144,7 +144,7 @@ const HOP = {
     site_path: { type: 'string' },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
-    site_code_omitted: { type: 'string', enum: ['output_budget'] },
+    site_code_omitted: { type: 'string', enum: ['output_budget', 'unreadable'] },
   },
 } as const
 
@@ -173,7 +173,7 @@ const AFFECTED = {
     route: { type: 'array', required: true, items: HOP },
     site_code: { type: 'string' },
     site_code_truncated: { type: 'boolean' },
-    site_code_omitted: { type: 'string', enum: ['output_budget'] },
+    site_code_omitted: { type: 'string', enum: ['output_budget', 'unreadable'] },
   },
 } as const
 
@@ -255,7 +255,7 @@ const REVIEW_HUNK = {
     code: { type: 'string' },
     code_start_line: { type: 'integer' },
     code_truncated: { type: 'boolean' },
-    source_omitted: { type: 'string', enum: ['deletion_only', 'budget', 'unreadable', 'brief'] },
+    source_omitted: { type: 'string', enum: ['deletion_only', 'budget', 'unreadable', 'brief', 'output_budget'] },
     ...ROOT_STAMP,
   },
 } as const
@@ -326,6 +326,8 @@ const MAPPING_COLUMN = {
     column: { type: 'string', required: true },
     has_ddl: { type: 'boolean', required: true },
     fields: { type: 'array', required: true, items: MAPPING_FIELD },
+    fields_total: { type: 'integer' },
+    fields_truncated: { type: 'boolean' },
   },
 } as const
 
@@ -337,7 +339,11 @@ const MAPPING_TABLE = {
     database: { type: 'string' },
     table: { type: 'string', required: true },
     entities: { type: 'array', required: true, items: MAPPING_ENTITY },
+    entities_total: { type: 'integer' },
+    entities_truncated: { type: 'boolean' },
     columns: { type: 'array', required: true, items: MAPPING_COLUMN },
+    columns_total: { type: 'integer' },
+    columns_truncated: { type: 'boolean' },
   },
 } as const
 
@@ -721,6 +727,9 @@ const QUERY_OUTPUT_MEMBERS = [
       ambiguous: { type: 'boolean', required: true },
       candidates: { type: 'array', required: true, items: SYMBOL },
       code: { required: true, oneOf: [{ type: 'null' }, { type: 'string' }] },
+      code_truncated: { type: 'boolean' },
+      code_omitted: { type: 'string', enum: ['output_budget'] },
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('callers', {
@@ -810,9 +819,12 @@ const QUERY_OUTPUT_MEMBERS = [
       from: MAYBE_SYMBOL,
       to: MAYBE_SYMBOL,
       paths: { type: 'array', required: true, items: { type: 'array', items: HOP } },
+      paths_total: { type: 'integer' },
+      paths_truncated: { type: 'boolean' },
       ambiguous: { type: 'boolean', required: true },
       from_candidates: { type: 'array', required: true, items: SYMBOL },
       to_candidates: { type: 'array', required: true, items: SYMBOL },
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('files', {
@@ -834,6 +846,8 @@ const QUERY_OUTPUT_MEMBERS = [
       format_version: { type: 'integer' },
       indexed_at: { oneOf: [{ type: 'null' }, { type: 'integer' }] },
       languages: { type: 'array', items: LANGUAGE_COUNT },
+      languages_total: { type: 'integer' },
+      languages_truncated: { type: 'boolean' },
       stale_file_count: { type: 'integer' },
       stale_file_count_truncated: { type: 'boolean' },
       file_issue_count: { type: 'integer' },
@@ -841,6 +855,7 @@ const QUERY_OUTPUT_MEMBERS = [
       last_failure: INDEX_FAILURE,
       watch: WATCH_STATE,
       engine: ENGINE_USAGE,
+      ...BUDGET,
     }),
     member('outline', {
       file: { type: 'string', required: true },
@@ -855,6 +870,9 @@ const QUERY_OUTPUT_MEMBERS = [
       symbol: MAYBE_SYMBOL,
       ambiguous: { type: 'boolean', required: true },
       candidates: { type: 'array', required: true, items: SYMBOL },
+      candidates_total: { type: 'integer' },
+      candidates_truncated: { type: 'boolean' },
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('unresolved', {
@@ -889,8 +907,8 @@ const QUERY_OUTPUT_MEMBERS = [
     }),
     member('overview', {
       test_metadata: { type: 'boolean', required: true },
-      scope: { required: true, oneOf: [SYMBOL_SCOPE, WORKSPACE_SCOPE] },
-      symbol_scope: SYMBOL_SCOPE,
+      scope: { ...WORKSPACE_SCOPE, required: true },
+      symbol_scope: { ...SYMBOL_SCOPE, required: true },
       root: {
         type: 'object',
         additionalProperties: false,
@@ -925,8 +943,19 @@ const QUERY_OUTPUT_MEMBERS = [
       tables: { type: 'array', required: true, items: MAPPING_TABLE },
       total_tables: { type: 'integer', required: true },
       truncated: { type: 'boolean', required: true },
+      tables_total: { type: 'integer' },
+      tables_truncated: { type: 'boolean' },
+      columns_total: { type: 'integer' },
+      columns_truncated: { type: 'boolean' },
+      entities_total: { type: 'integer' },
+      entities_truncated: { type: 'boolean' },
       issues: { type: 'array', required: true, items: MAPPING_ISSUE },
+      issues_total: { type: 'integer' },
+      issues_truncated: { type: 'boolean' },
       gaps: { type: 'array', required: true, items: MAPPING_GAP },
+      gaps_total: { type: 'integer' },
+      gaps_truncated: { type: 'boolean' },
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
     member('config', {
@@ -979,6 +1008,7 @@ const QUERY_OUTPUT_MEMBERS = [
       affected_total: { type: 'integer' },
       brief_trimmed: { type: 'array', items: { type: 'string', enum: ['symbols', 'spans', 'hunks', 'hunk_source', 'affected', 'tests', 'skipped', 'untracked'] } },
       ...COUNTS,
+      ...BUDGET,
       freshness: FRESHNESS,
     }),
 ] as const
@@ -1078,7 +1108,7 @@ export const CODEGRAPH_PARAMETERS = {
   },
   full: {
     type: 'boolean',
-    description: 'Skip the default output-budget trim for list-heavy queries (still bounded by limit, include_symbols, path and source caps). For review, true returns the pre-brief detail; for explain there is no full switch.',
+    description: 'Keep full pre-brief detail for budgeted queries, but still within a finite hard cap of 4x the configured output budget (and limit, include_symbols, path and source caps). Over that cap the same budget trimming applies and reports budget_exceeded. For review, true returns the pre-brief detail within that cap; for explain there is no full switch.',
   },
   max_source_files: {
     type: 'number',

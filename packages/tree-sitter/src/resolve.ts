@@ -142,8 +142,8 @@ interface ResolverNamespace {
   key(file: ExtractedFile): string
   prefix(file: ExtractedFile): string
   rootId(file: ExtractedFile): string | undefined
-  resolveImport(file: ExtractedFile, specifier: string, language: string, indexed: ReadonlySet<string>, pathAliases: readonly PathAlias[]): string | undefined
-  resolveJavaImport(file: ExtractedFile, specifier: string, indexed: ReadonlySet<string>): string[]
+  resolveImport(file: ExtractedFile, specifier: string, language: string, indexed: ReadonlySet<string>, pathAliases: readonly PathAlias[], index: ResolverImportIndex): string | undefined
+  resolveJavaImport(file: ExtractedFile, specifier: string, index: ResolverImportIndex): string[]
 }
 
 /** File extensions tried, in order, when a relative specifier names no extension of its own. */
@@ -223,11 +223,12 @@ function resolveSpecifier(
   language: string,
   indexed: ReadonlySet<string>,
   pathAliases: readonly PathAlias[],
+  importIndex: ResolverImportIndex,
 ): string | undefined {
   // ReScript modules are compile-time paths rooted at a source file, not relative to the importing
   // file. `open Foo.Bar` / `include Helper` names the first module segment and the resolver maps it
-  // to a uniquely named `Foo.res`/`Helper.res` in the workspace (see `rescriptModuleTarget`).
-  if (language === 'rescript') return rescriptModuleTarget(specifier, indexed)
+  // to a uniquely named `Foo.res`/`Helper.res` in the workspace (see `rescriptTarget`).
+  if (language === 'rescript') return rescriptTarget(specifier, importIndex)
   const suffixes = RESOLUTION_SUFFIXES[language]
   if (suffixes === undefined) return undefined
   const fromDir = posix.dirname(fromPath)
@@ -240,28 +241,6 @@ function resolveSpecifier(
     }
   }
   return resolveAliasSpecifier(specifier, language, pathAliases, indexed)
-}
-
-/**
- * Resolve a ReScript module path (`Foo` or `Foo.Bar` from `open`/`include`) to an indexed source
- * file. ReScript resolves modules by their unit name, not relative to the importer, so every indexed
- * basename matching `<first-segment>.res` or `<first-segment>.resi` is a candidate. A unique
- * candidate directory yields the implementation file when both variants exist, otherwise the
- * interface; zero candidates (external package, or a module not in this workspace) and candidates
- * in two directories both yield `undefined` — a missing edge is preferable to guessing a path.
- * This models top-level compilation units only; nested modules, `module type` references, path
- * aliases and compiler build configuration are not inspected.
- */
-function rescriptModuleTarget(specifier: string, indexed: ReadonlySet<string>): string | undefined {
-  const moduleName = specifier.split('.')[0] as string
-  const candidates = [...indexed].filter((path) => {
-    const base = posix.basename(path)
-    return base === `${moduleName}.res` || base === `${moduleName}.resi`
-  })
-  if (candidates.length === 0) return undefined
-  const directories = new Set(candidates.map(path => posix.dirname(path)))
-  if (directories.size !== 1) return undefined
-  return candidates.find(path => path.endsWith('.res')) ?? candidates[0]
 }
 
 /** The ECMAScript relative-import base path, or `undefined` when `specifier` is not relative. */
@@ -370,36 +349,138 @@ function buildKindNameIndex(
 }
 
 /**
- * Resolve one Java import specifier to indexed source files. Java imports are package paths, not
- * relative paths: try the longest prefix that names a single `<path>.java` file (so a class import
- * `com.example.Foo`, a nested class `com.example.Outer.Inner` and a static method import
- * `com.example.Foo.bar` all reach the declaring file), then fall back to every Java file in the
- * package directory for a wildcard package import such as `com.example.*`.
- * @param specifier - the dotted import specifier as extracted.
- * @param indexed - every project-relative path this run indexed.
- * @returns the target files, or an empty array when the import names nothing in the workspace.
+ * One reusable source index for Java and ReScript imports, built once per resolution pass. Java
+ * lookups use precomputed slash-bounded path suffixes and contiguous package paths; repeated
+ * imports never rescan every indexed file.
  */
-function javaImportTargets(specifier: string, indexed: ReadonlySet<string>): string[] {
-  const parts = specifier.split('.')
-  for (let keep = parts.length; keep >= 1; keep -= 1) {
-    const candidate = `${parts.slice(0, keep).join('/')}.java`
-    const matches = [...indexed].filter(path => path === candidate || path.endsWith(`/${candidate}`))
-    if (matches.length === 1) return matches
-  }
-  const marker = `/${parts.join('/')}/`
-  return [...indexed].filter(path => path.endsWith('.java') && `/${path}`.includes(marker))
+interface ResolverRescriptModule {
+  readonly key: string
+  readonly rootId: string | undefined
+  readonly relPath: string
+  readonly directory: string
+  readonly implementation: boolean
 }
 
-/** The FileRef form of {@link javaImportTargets}, keeping distinct roots' equal relative paths apart. */
-function javaImportTargetRefs(specifier: string, files: readonly FileRef[]): FileRef[] {
-  const parts = specifier.split('.')
-  for (let keep = parts.length; keep >= 1; keep -= 1) {
-    const candidate = `${parts.slice(0, keep).join('/')}.java`
-    const matches = files.filter(file => file.relPath === candidate || file.relPath.endsWith(`/${candidate}`))
-    if (matches.length === 1) return matches
+interface JavaImportTargetEntry {
+  readonly key: string
+  readonly relPath: string
+  readonly rootId: string | undefined
+}
+
+/** Search structure over one set of Java files (the whole workspace, or one root's files). */
+class JavaImportIndex {
+  private readonly byFileSuffix = new Map<string, JavaImportTargetEntry[]>()
+  private readonly byPackagePath = new Map<string, JavaImportTargetEntry[]>()
+
+  constructor(entries: readonly JavaImportTargetEntry[]) {
+    for (const entry of entries) {
+      if (!entry.relPath.endsWith('.java')) continue
+      const suffixes = new Set<string>()
+      suffixes.add(entry.relPath)
+      for (let slash = entry.relPath.indexOf('/'); slash >= 0; slash = entry.relPath.indexOf('/', slash + 1)) {
+        suffixes.add(entry.relPath.slice(slash + 1))
+      }
+      for (const suffix of suffixes) this.add(this.byFileSuffix, suffix, entry)
+
+      const directory = posix.dirname(entry.relPath)
+      if (directory !== '.' && directory !== '') {
+        const segments = directory.split('/')
+        const packagePaths = new Set<string>()
+        for (let start = 0; start < segments.length; start += 1) {
+          let joined = ''
+          for (let end = start; end < segments.length; end += 1) {
+            joined = joined === '' ? segments[end]! : `${joined}/${segments[end]!}`
+            packagePaths.add(joined)
+          }
+        }
+        for (const packagePath of packagePaths) this.add(this.byPackagePath, packagePath, entry)
+      }
+    }
   }
-  const marker = `/${parts.join('/')}/`
-  return files.filter(file => file.relPath.endsWith('.java') && `/${file.relPath}`.includes(marker))
+
+  private add(bucket: Map<string, JavaImportTargetEntry[]>, lookup: string, entry: JavaImportTargetEntry): void {
+    let entries = bucket.get(lookup)
+    if (entries === undefined) {
+      entries = []
+      bucket.set(lookup, entries)
+    }
+    entries.push(entry)
+  }
+
+  /**
+   * Same policy as the former linear scan: longest dotted prefix naming one Java file wins; when no
+   * prefix is unique, every Java file whose directory path contains the full import path is returned.
+   */
+  targets(specifier: string): readonly JavaImportTargetEntry[] {
+    const parts = specifier.split('.')
+    for (let keep = parts.length; keep >= 1; keep -= 1) {
+      const candidate = `${parts.slice(0, keep).join('/')}.java`
+      const matches = this.byFileSuffix.get(candidate)
+      if (matches !== undefined && matches.length === 1) return matches
+    }
+    return this.byPackagePath.get(parts.join('/')) ?? []
+  }
+}
+
+interface ResolverImportIndex {
+  readonly javaAll: JavaImportIndex
+  readonly javaByRoot: ReadonlyMap<string, JavaImportIndex>
+  readonly rescriptModules: ReadonlyMap<string, readonly ResolverRescriptModule[]>
+}
+
+/** Build the Java language/package and ReScript module indexes once at `resolveCore` entry. */
+function buildResolverImportIndex(files: readonly ExtractedFile[], ns: ResolverNamespace): ResolverImportIndex {
+  const javaEntries: JavaImportTargetEntry[] = []
+  const javaByRootEntries = new Map<string, JavaImportTargetEntry[]>()
+  const rescriptModules = new Map<string, ResolverRescriptModule[]>()
+  const seen = new Set<string>()
+  for (const file of files) {
+    const key = ns.key(file)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const rootId = ns.rootId(file)
+    const entry: JavaImportTargetEntry = { key, relPath: file.path, rootId }
+    javaEntries.push(entry)
+    if (rootId !== undefined) {
+      let rootEntries = javaByRootEntries.get(rootId)
+      if (rootEntries === undefined) {
+        rootEntries = []
+        javaByRootEntries.set(rootId, rootEntries)
+      }
+      rootEntries.push(entry)
+    }
+    const base = posix.basename(file.path)
+    const implementation = base.endsWith('.res')
+    const moduleName = implementation ? base.slice(0, -4) : base.endsWith('.resi') ? base.slice(0, -5) : undefined
+    if (moduleName === undefined) continue
+    const directory = rootId === undefined
+      ? posix.dirname(file.path)
+      : `${rootId}\u0000${posix.dirname(file.path)}`
+    let modules = rescriptModules.get(moduleName)
+    if (modules === undefined) {
+      modules = []
+      rescriptModules.set(moduleName, modules)
+    }
+    modules.push({ key, rootId, relPath: file.path, directory, implementation })
+  }
+  const javaByRoot = new Map<string, JavaImportIndex>()
+  for (const [rootId, entries] of javaByRootEntries) javaByRoot.set(rootId, new JavaImportIndex(entries))
+  return { javaAll: new JavaImportIndex(javaEntries), javaByRoot, rescriptModules }
+}
+
+/** Resolve a ReScript module specifier to the winning prebuilt module entry, if unambiguous. */
+function rescriptTargetEntry(specifier: string, index: ResolverImportIndex): ResolverRescriptModule | undefined {
+  const moduleName = specifier.split('.')[0] as string
+  const candidates = index.rescriptModules.get(moduleName)
+  if (candidates === undefined || candidates.length === 0) return undefined
+  const directory = candidates[0]!.directory
+  if (candidates.some(candidate => candidate.directory !== directory)) return undefined
+  return candidates.find(candidate => candidate.implementation) ?? candidates[0]!
+}
+
+/** Single-root namespace key for the winning ReScript module. */
+function rescriptTarget(specifier: string, index: ResolverImportIndex): string | undefined {
+  return rescriptTargetEntry(specifier, index)?.key
 }
 
 /** One file's import bindings resolved to a workspace file, keyed by the local name they bind. */
@@ -415,13 +496,14 @@ function resolveImports(
   indexed: ReadonlySet<string>,
   pathAliases: readonly PathAlias[],
   ns: ResolverNamespace,
+  index: ResolverImportIndex,
 ): FileImportBindings {
   const byLocalName = new Map<string, { targetFile: string; importedName: string }>()
   const targetFiles = new Set<string>()
   const ownKey = ns.key(file)
   for (const binding of imports) {
     if (file.language === 'java') {
-      const targets = ns.resolveJavaImport(file, binding.specifier, indexed).filter(target => target !== ownKey)
+      const targets = ns.resolveJavaImport(file, binding.specifier, index).filter(target => target !== ownKey)
       for (const target of targets) targetFiles.add(target)
       const [only] = targets
       if (binding.localName !== '' && targets.length === 1 && only !== undefined) {
@@ -429,7 +511,7 @@ function resolveImports(
       }
       continue
     }
-    const targetFile = ns.resolveImport(file, binding.specifier, file.language, indexed, pathAliases)
+    const targetFile = ns.resolveImport(file, binding.specifier, file.language, indexed, pathAliases, index)
     if (targetFile === undefined) continue
     targetFiles.add(targetFile)
     if (binding.importedName !== '*') byLocalName.set(binding.localName, { targetFile, importedName: binding.importedName })
@@ -445,6 +527,7 @@ function resolveCore(
   ns: ResolverNamespace,
 ): ResolvedGraph {
   const indexed = new Set(files.map(file => ns.key(file)))
+  const importIndex = buildResolverImportIndex(files, ns)
   const nodesByFile = new Map<string, GraphNode[]>()
   const parameterCounts = new Map<string, number>()
   const fileNodeId = new Map<string, string>()
@@ -647,7 +730,7 @@ function resolveCore(
   for (const file of files) {
     const fileKeyValue = ns.key(file)
     const rootId = ns.rootId(file)
-    const bindings = resolveImports(file, file.extraction.imports, indexed, pathAliases, ns)
+    const bindings = resolveImports(file, file.extraction.imports, indexed, pathAliases, ns, importIndex)
     for (const target of bindings.targetFiles) {
       edges.push({ source: mustGet(fileNodeId, fileKeyValue), target: mustGet(fileNodeId, target), kind: 'imports', provenance: 'tree-sitter' })
     }
@@ -765,8 +848,8 @@ const SINGLE_ROOT_NAMESPACE: ResolverNamespace = {
   key: file => file.path,
   prefix: () => '',
   rootId: () => undefined,
-  resolveImport: (file, specifier, language, indexed, pathAliases) => resolveSpecifier(file.path, specifier, language, indexed, pathAliases),
-  resolveJavaImport: (_file, specifier, indexed) => javaImportTargets(specifier, indexed),
+  resolveImport: (file, specifier, language, indexed, pathAliases, index) => resolveSpecifier(file.path, specifier, language, indexed, pathAliases, index),
+  resolveJavaImport: (_file, specifier, index) => index.javaAll.targets(specifier).map(entry => entry.key),
 }
 
 /**
@@ -832,17 +915,11 @@ function resolveWorkspaceImport(
   universe: SourceFileUniverse,
   packages: WorkspacePackageIndex | undefined,
   aliases: readonly AbsolutePathAlias[],
+  importIndex: ResolverImportIndex,
 ): FileRef | undefined {
   if (language === 'rescript') {
-    const moduleName = specifier.split('.')[0] as string
-    const candidates = universe.all().filter((file) => {
-      const base = posix.basename(file.relPath)
-      return base === `${moduleName}.res` || base === `${moduleName}.resi`
-    })
-    if (candidates.length === 0) return undefined
-    const directories = new Set(candidates.map(file => `${file.rootId}\u0000${posix.dirname(file.relPath)}`))
-    if (directories.size !== 1) return undefined
-    return candidates.find(file => file.relPath.endsWith('.res')) ?? candidates[0]
+    const target = rescriptTargetEntry(specifier, importIndex)
+    return target === undefined || target.rootId === undefined ? undefined : universe.fromKey(target.rootId, target.relPath)
   }
   const suffixes = RESOLUTION_SUFFIXES[language]
   if (suffixes === undefined) return undefined
@@ -870,14 +947,13 @@ function resolveWorkspaceImport(
 }
 
 /** Java resolves inside the importing file's root first, then accepts only a workspace-wide unique match. */
-function workspaceJavaTargets(importer: FileRef, specifier: string, universe: SourceFileUniverse): string[] {
-  const javaFiles = universe.all().filter(file => file.relPath.endsWith('.java'))
-  const sameRoot = javaImportTargetRefs(specifier, javaFiles.filter(file => file.rootId === importer.rootId))
-    .filter(file => !(file.rootId === importer.rootId && file.relPath === importer.relPath))
-  if (sameRoot.length > 0) return sameRoot.map(file => fileKey(file.rootId, file.relPath))
-  const global = javaImportTargetRefs(specifier, javaFiles)
-    .filter(file => !(file.rootId === importer.rootId && file.relPath === importer.relPath))
-  return global.length === 1 ? [fileKey(global[0]!.rootId, global[0]!.relPath)] : []
+function workspaceJavaTargets(importer: FileRef, specifier: string, importIndex: ResolverImportIndex): string[] {
+  const selfKey = fileKey(importer.rootId, importer.relPath)
+  const sameRoot = (importIndex.javaByRoot.get(importer.rootId)?.targets(specifier) ?? [])
+    .filter(entry => entry.key !== selfKey)
+  if (sameRoot.length > 0) return sameRoot.map(entry => entry.key)
+  const global = importIndex.javaAll.targets(specifier).filter(entry => entry.key !== selfKey)
+  return global.length === 1 ? [global[0]!.key] : []
 }
 
 /**
@@ -904,17 +980,17 @@ export function resolveWorkspaceEdges(
     key: file => fileKey((file as WorkspaceResolverFile).rootId, file.path),
     prefix: file => `${(file as WorkspaceResolverFile).rootId}:`,
     rootId: file => (file as WorkspaceResolverFile).rootId,
-    resolveImport: (file, specifier, language) => {
+    resolveImport: (file, specifier, language, _indexed, _pathAliases, importIndex) => {
       const input = file as WorkspaceResolverFile
       const ref = universe.fromKey(input.rootId, input.path)
       if (ref === undefined) return undefined
-      const target = resolveWorkspaceImport(ref, specifier, language, universe, packages, aliasesByRoot.get(input.rootId) ?? [])
+      const target = resolveWorkspaceImport(ref, specifier, language, universe, packages, aliasesByRoot.get(input.rootId) ?? [], importIndex)
       return target === undefined ? undefined : fileKey(target.rootId, target.relPath)
     },
-    resolveJavaImport: (file, specifier) => {
+    resolveJavaImport: (file, specifier, importIndex) => {
       const input = file as WorkspaceResolverFile
       const ref = universe.fromKey(input.rootId, input.path)
-      return ref === undefined ? [] : workspaceJavaTargets(ref, specifier, universe)
+      return ref === undefined ? [] : workspaceJavaTargets(ref, specifier, importIndex)
     },
   }
   return resolveCore(files, now, [], ns)

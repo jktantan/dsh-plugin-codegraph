@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { rootId as rootIdOf, scopeForRoots } from '@jktantan/dsh-plugin-codegraph-service'
 import { openLegacyV4Graph } from '../src/legacy-v4.ts'
+import { unresolved } from '../src/queries.ts'
 
 const dirs: string[] = []
 const dbs: DatabaseSync[] = []
@@ -92,6 +93,15 @@ describe('legacy-v4 projection coverage', () => {
     expect(db.prepare('SELECT source, target FROM edges').all()).toEqual([{ source: 'src/a.ts:1:0', target: 'src/a.ts:2:0' }])
     expect(db.prepare('SELECT root_id, path, node_count FROM files').all()).toEqual([{ root_id: rootId, path: 'src/a.ts', node_count: 1 }])
     expect(db.prepare('SELECT root_id, source FROM unresolved_refs').all()).toEqual([{ root_id: rootId, source: 'src/a.ts:1:0' }])
+    // The read-only v4 adapter still answers unresolved queries without v5 stats or indexes.
+    expect(unresolved(db, { operation: 'unresolved', limit: 10 })).toMatchObject({
+      kind: 'unresolved',
+      sites: [{ file: 'src/a.ts', name: 'Missing', source: 'src/a.ts:1:0', rootId, rootLabel: 'root', line: 3, column: 4, likelyExternal: false }],
+      total: 1,
+      truncated: false,
+      likelyInternalTotal: 1,
+      scope: { kind: 'graph', graphId: scope.graphId, legacy: true, partial: false, roots: [{ rootId, label: 'root', coverage: 'indexed', filesIndexed: 1 }] },
+    })
     expect(db.prepare('SELECT node_id FROM test_nodes').all()).toEqual([{ node_id: 'src/a.spec.ts:1:0' }])
     expect(db.prepare('SELECT root_id, path FROM test_files').all()).toEqual([{ root_id: rootId, path: 'src/a.spec.ts' }])
     expect(db.prepare('SELECT root_id, reason, indexed FROM file_issues').all()).toEqual([{ root_id: rootId, reason: 'parse_error', indexed: 1 }])

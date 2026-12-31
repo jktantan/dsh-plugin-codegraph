@@ -26,8 +26,14 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      - name: Validate vendored grammars
+        run: pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars
+
       - name: Test
         run: pnpm run test:coverage
+
+      - name: Pack and smoke-test release artifacts
+        run: pnpm run check:pack
 
   native:
     runs-on: ubuntu-latest

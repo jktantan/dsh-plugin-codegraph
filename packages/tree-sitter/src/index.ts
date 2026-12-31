@@ -88,13 +88,6 @@ export type { EngineMode, WalkConfig, WalkResult } from './walk.ts'
 // deployment that wants to know *why* the faster path is not running can call `loadRustEngine()`
 // itself and read the answer, instead of inferring it from timings.
 export { extractWithRust, loadRustEngine, RUST_BATCH_SIZE, RUST_LANGUAGES } from './rust-engine.ts'
-
-/**
- * Smallest file count whose resolve+write is moved to the graph worker. Below this the worker's
- * startup and structured-clone cost outweighs the few milliseconds of synchronous work; above it the
- * write can block the event loop for hundreds of milliseconds or more.
- */
-export const GRAPH_WORKER_MIN_FILES = 200
 export type { LoadRustEngineOptions, RustEngine, RustExtractInput } from './rust-engine.ts'
 export { createWatcher } from './watcher.ts'
 export type {

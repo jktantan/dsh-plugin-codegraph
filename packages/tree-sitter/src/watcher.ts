@@ -129,6 +129,9 @@ const RESOURCE_EXHAUSTION_CODES = new Set(['EMFILE', 'ENFILE', 'ENOSPC'])
 /** Consecutive sync failures tolerated before a watcher gives up and degrades. */
 const SYNC_FAILURE_LIMIT = 3
 
+/** Default upper bound on how long continuous change events may postpone a sync. */
+export const DEFAULT_WATCH_MAX_WAIT_MS = 5_000
+
 /** Configuration a watcher needs to run: scope, timing, and the sync it drives. */
 export interface WatchConfig {
   /** Absolute path of the workspace root to watch (the first root when `roots` is given). */
@@ -141,6 +144,12 @@ export interface WatchConfig {
   readonly respectGitignore: boolean
   /** Milliseconds of quiet after the last change before `sync` runs. */
   readonly debounceMs: number
+  /**
+   * Maximum milliseconds between the first un-synced change and the sync that covers it. Defaults
+   * to {@link DEFAULT_WATCH_MAX_WAIT_MS}. Debouncing still coalesces bursts; this bound guarantees a
+   * stream of events cannot starve the rebuild forever.
+   */
+  readonly maxWaitMs?: number
   /** Hard cap on directories watched individually; exceeding it degrades the watcher. */
   readonly maxWatchedDirectories: number
   /**
@@ -244,6 +253,7 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
   let generation = 0
   let controller: AbortController | undefined
   let debounceTimer: NodeJS.Timeout | undefined
+  let maxWaitTimer: NodeJS.Timeout | undefined
   let syncing = false
   let rerunNeeded = false
   let syncFailureCount = 0
@@ -301,6 +311,10 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
       clearTimeout(debounceTimer)
       debounceTimer = undefined
     }
+    if (maxWaitTimer !== undefined) {
+      clearTimeout(maxWaitTimer)
+      maxWaitTimer = undefined
+    }
   }
 
   /**
@@ -355,16 +369,25 @@ export function createWatcher(config: WatchConfig, fs: WatchFileSystem): Watcher
   }
 
   function scheduleSync(): void {
+    // Trailing debounce: every event pushes the quiet window out. The max-wait timer is armed only
+    // on the first event of a burst, so it fires at most maxWaitMs later even while events continue.
     if (debounceTimer !== undefined) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(runSync, config.debounceMs)
+    if (maxWaitTimer === undefined) {
+      maxWaitTimer = setTimeout(runSync, config.maxWaitMs ?? DEFAULT_WATCH_MAX_WAIT_MS)
+    }
   }
 
   function runSync(): void {
     // Also called directly (not just as the timer callback) when a queued rerun fires immediately;
-    // clear any timer a later change armed in the meantime so it can't fire a redundant, empty sync.
+    // clear any timers later changes armed in the meantime so they can't fire a redundant, empty sync.
     if (debounceTimer !== undefined) {
       clearTimeout(debounceTimer)
       debounceTimer = undefined
+    }
+    if (maxWaitTimer !== undefined) {
+      clearTimeout(maxWaitTimer)
+      maxWaitTimer = undefined
     }
     if (syncing) {
       // A sync already in flight will miss whatever just fired this timer; ask for one more round

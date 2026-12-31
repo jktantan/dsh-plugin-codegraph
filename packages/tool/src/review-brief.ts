@@ -152,7 +152,8 @@ export function applyReviewBrief(orig: ReviewValue, limits: ReviewBriefLimits, o
     return true
   }
 
-  // Symbols first: exported declarations and small files are the most useful orientation.
+  // Symbols first, in each changed file's original declaration order (no export or file-size
+  // ranking): attempt the first symbolCap entries of every file, stopping a file when one does not fit.
   const symbolCap = options.symbolsPerFile ?? REVIEW_BRIEF_SYMBOLS_PER_FILE
   if (symbolCap > 0) {
     for (let fi = 0; fi < orig.files.length; fi++) {

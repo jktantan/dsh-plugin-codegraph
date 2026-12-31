@@ -70,6 +70,7 @@ const EXPLORE_TOOLS = new Set([
   'ops_inspect_local_file',
   'ops_read',
   'ops_read_file',
+  'ops_read_files',
 ])
 
 const EDIT_TOOLS = new Set([
@@ -143,35 +144,91 @@ export interface StructureHintMessage {
   }
 }
 
-/** Stage 1: which graph operations answer an exploration question, and the text-search fallback. */
-export const STRUCTURE_HINT_TEXT =
-  '[代码图谱提醒] 开始查代码前，先用 codegraph 查已有索引，而不是只靠 grep/read：'
-  + 'search/node 找声明与调用方，outline/symbol_at 定位文件某处，explain 看紧凑符号说明，trace 看调用链；'
-  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
-  + '工作区还没建索引时先调 codegraph_index；建索引不等于查询，之后仍要用 codegraph 查询。'
-  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
+/** Language of the model-facing reminders. English is the default model-facing contract. */
+export type StructureHintLanguage = 'en' | 'zh'
 
-/** Stage 2: what to check before changing code, including what to do if the edit already happened. */
-export const STRUCTURE_EDIT_HINT_TEXT =
-  '[代码图谱提醒] 修改代码前先用 codegraph 看清调用方和影响面：'
-  + 'impact 看改动会到达哪些调用点与路径，callers/callees 看直接上下游，tests 看可达测试；'
-  + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
-  + '如果刚才已经改过文件而此前还没查过图谱，先补查影响面再继续修改；'
-  + '改完后先调 codegraph_index 刷新索引并重新查询受影响符号。'
-  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
-
-/** Stage 3: refresh the graph after an edit, then re-query; an index alone is not a query. */
-export const STRUCTURE_REFRESH_HINT_TEXT =
-  '[代码图谱提醒] 文件已改动。查询前先调 codegraph_index 刷新索引，再重新查询受影响符号的调用方、影响面和测试；'
-  + '建索引不等于查询，刷新后仍要重新调用 codegraph。'
-  + '若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
-  + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。'
-
-const HINT_COPY: Record<StructureHintStage, { readonly text: string; readonly summary: string }> = {
-  explore: { text: STRUCTURE_HINT_TEXT, summary: 'codegraph: 查代码前先查询代码图谱' },
-  edit: { text: STRUCTURE_EDIT_HINT_TEXT, summary: 'codegraph: 修改前先查调用方和影响面' },
-  refresh: { text: STRUCTURE_REFRESH_HINT_TEXT, summary: 'codegraph: 修改后刷新索引并重新查询' },
+interface StructureHintCopy {
+  readonly text: string
+  readonly summary: string
 }
+
+/**
+ * Every reminder sentence for one language.
+ *
+ * The routing sentence is repeated in all three stages so any single reminder teaches the full
+ * workflow: overview/context for broad tasks, changed for file changes, config for Spring keys,
+ * impact before edits, review before wrap-up. The original safety instructions (path disambiguation,
+ * indexing is not querying, freshness, and text-search fallback) stay in every language.
+ */
+const HINT_COPY: Record<StructureHintLanguage, Record<StructureHintStage, StructureHintCopy>> = {
+  en: {
+    explore: {
+      text: '[codegraph reminder] Before searching code, query the existing index with codegraph instead of relying only on grep/read: '
+        + 'use search/node to find declarations and callers, outline/symbol_at to locate a place in a file, explain for a compact symbol briefing, and trace for call chains; '
+        + 'when a name is ambiguous, narrow it with path (from_path/to_path for trace). '
+        + 'For broad tasks, use overview or context; inspect file changes with changed; read Spring configuration keys with config; check impact before changing code; and use review before wrapping up. '
+        + 'If the workspace has no index yet, call codegraph_index first; indexing is not querying, so still call codegraph afterwards. '
+        + 'When an empty result or an unresolved note may mean a missing edge, fall back to text search (grep/read) to confirm.',
+      summary: 'codegraph: query the code graph before searching code',
+    },
+    edit: {
+      text: '[codegraph reminder] Before changing code, use codegraph to see call sites and the impact surface: '
+        + 'impact shows which call sites and paths a change can reach, callers/callees show direct upstream and downstream symbols, and tests shows reachable tests; '
+        + 'when a name is ambiguous, narrow it with path (from_path/to_path for trace). '
+        + 'For broad tasks, use overview or context; inspect file changes with changed; read Spring configuration keys with config; check impact before changing code; and use review before wrapping up. '
+        + 'If you already edited a file before querying the graph, check impact before continuing; '
+        + 'after editing, call codegraph_index to refresh the index and re-query affected symbols. '
+        + 'When an empty result or an unresolved note may mean a missing edge, fall back to text search (grep/read) to confirm.',
+      summary: 'codegraph: check callers and impact before editing',
+    },
+    refresh: {
+      text: '[codegraph reminder] Files changed. Before querying, call codegraph_index to refresh the index, then re-query callers, impact and tests for affected symbols; '
+        + 'indexing is not querying, so call codegraph again after refreshing. '
+        + 'If a result carries a [graph freshness] stale/rebuilding note, old line numbers and edges may have changed; refresh and re-run. '
+        + 'For broad tasks, use overview or context; inspect file changes with changed; read Spring configuration keys with config; check impact before changing code; and use review before wrapping up. '
+        + 'When an empty result or an unresolved note may mean a missing edge, fall back to text search (grep/read) to confirm.',
+      summary: 'codegraph: refresh the index and re-query after editing',
+    },
+  },
+  zh: {
+    explore: {
+      text: '[代码图谱提醒] 开始查代码前，先用 codegraph 查已有索引，而不是只靠 grep/read：'
+        + 'search/node 找声明与调用方，outline/symbol_at 定位文件某处，explain 看紧凑符号说明，trace 看调用链；'
+        + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
+        + '大范围任务先用 overview 或 context 了解模块、中心符号和相关源码，文件改动看 changed，Spring 配置键看 config；改动前用 impact，收尾前用 review。'
+        + '工作区还没建索引时先调 codegraph_index；建索引不等于查询，之后仍要用 codegraph 查询。'
+        + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。',
+      summary: 'codegraph: 查代码前先查询代码图谱',
+    },
+    edit: {
+      text: '[代码图谱提醒] 修改代码前先用 codegraph 看清调用方和影响面：'
+        + 'impact 看改动会到达哪些调用点与路径，callers/callees 看直接上下游，tests 看可达测试；'
+        + '名字有歧义时加 path（trace 用 from_path/to_path）限定。'
+        + '大范围任务先用 overview 或 context 了解模块、中心符号和相关源码，文件改动看 changed，Spring 配置键看 config；改动前用 impact，收尾前用 review。'
+        + '如果刚才已经改过文件而此前还没查过图谱，先补查影响面再继续修改；'
+        + '改完后先调 codegraph_index 刷新索引并重新查询受影响符号。'
+        + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。',
+      summary: 'codegraph: 修改前先查调用方和影响面',
+    },
+    refresh: {
+      text: '[代码图谱提醒] 文件已改动。查询前先调 codegraph_index 刷新索引，再重新查询受影响符号的调用方、影响面和测试；'
+        + '建索引不等于查询，刷新后仍要重新调用 codegraph。'
+        + '若结果带 [graph freshness] 的 stale/rebuilding 提示，旧行号与旧边可能已被改动，刷新后重跑。'
+        + '大范围任务先用 overview 或 context 了解模块、中心符号和相关源码，文件改动看 changed，Spring 配置键看 config；改动前用 impact，收尾前用 review。'
+        + '空结果或 unresolved 提示可能漏边时，回退到文本搜索（grep/read）确认。',
+      summary: 'codegraph: 修改后刷新索引并重新查询',
+    },
+  },
+}
+
+/** Stage 1 (English default): which graph operations answer an exploration question, and the text-search fallback. */
+export const STRUCTURE_HINT_TEXT = HINT_COPY.en.explore.text
+
+/** Stage 2 (English default): what to check before changing code, including what to do if the edit already happened. */
+export const STRUCTURE_EDIT_HINT_TEXT = HINT_COPY.en.edit.text
+
+/** Stage 3 (English default): refresh the graph after an edit, then re-query; an index alone is not a query. */
+export const STRUCTURE_REFRESH_HINT_TEXT = HINT_COPY.en.refresh.text
 
 /** What one agent has done in its current user task. */
 export interface StructureHintAgentState {
@@ -211,6 +268,8 @@ export interface TrackedStructureIndexCall {
 
 /** Per-registration bookkeeping shared by the hook and the graph tools. */
 export interface StructureHintState {
+  /** Language of every reminder built from this state. */
+  readonly language: StructureHintLanguage
   readonly agents: Map<string, StructureHintAgentState>
   /**
    * Background index calls whose final outcome and job settlement have not both been observed.
@@ -222,8 +281,8 @@ export interface StructureHintState {
 }
 
 /** A fresh state object; one per plugin registration. */
-export function createStructureHintState(): StructureHintState {
-  return { agents: new Map(), trackedIndexCalls: new Map() }
+export function createStructureHintState(language: StructureHintLanguage = 'en'): StructureHintState {
+  return { language, agents: new Map(), trackedIndexCalls: new Map() }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -472,10 +531,11 @@ export function lastStructureUserText(messages: readonly unknown[] | undefined):
 /**
  * Build a reminder for one stage.
  * @param stage - which moment the reminder belongs to (default explore).
+ * @param language - reminder language (default en, the model-facing contract).
  * @returns a message-shaped notice with its own id and stage summary.
  */
-export function buildStructureHint(stage: StructureHintStage = 'explore'): StructureHintMessage {
-  const copy = HINT_COPY[stage]
+export function buildStructureHint(stage: StructureHintStage = 'explore', language: StructureHintLanguage = 'en'): StructureHintMessage {
+  const copy = HINT_COPY[language][stage]
   return {
     id: randomUUID(),
     role: 'user',
@@ -508,7 +568,7 @@ function takeStructureHint(state: StructureHintState, key: string): StructureHin
   }
   if (stage === undefined) return undefined
   agent.hinted.add(stage)
-  return buildStructureHint(stage)
+  return buildStructureHint(stage, state.language)
 }
 
 /** The agent lifecycle surface this module listens to; declared locally rather than imported. */

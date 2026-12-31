@@ -64,7 +64,8 @@ describe('overview', () => {
     const db = openGraph(root)
     const result = overview(db, { operation: 'overview', ...AT(root), limit: 10 })
     expect(result).toMatchObject({
-      kind: 'overview', testMetadata: true, scope: 'production',
+      kind: 'overview', testMetadata: true, symbolScope: 'production',
+      scope: { kind: 'graph', legacy: true, partial: false },
       graphFiles: 7, graphNodes: 9, graphEdges: 12,
       files: 6, symbols: 6, exported: 2,
       moduleTotal: 5, modulesTruncated: false,
@@ -73,6 +74,9 @@ describe('overview', () => {
       unresolvedTotal: null, unresolvedLikelyInternal: null,
     })
     expect(result.modules).toEqual([
+      { module: 'packages/tool', files: 2, symbols: 2, exported: 1, ...legacyRootStamp(root),
+        outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 1, outOther: 0,
+        inCalls: 0, inImports: 0, inReferences: 1, inTypeOf: 0, inOther: 0 },
       { module: '.', files: 1, symbols: 1, exported: 0, ...legacyRootStamp(root),
         outCalls: 0, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 1,
         inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 1, inOther: 0 },
@@ -85,9 +89,6 @@ describe('overview', () => {
       { module: 'packages/sqlite', files: 1, symbols: 1, exported: 0, ...legacyRootStamp(root),
         outCalls: 0, outImports: 1, outReferences: 0, outTypeOf: 0, outOther: 0,
         inCalls: 1, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0 },
-      { module: 'packages/tool', files: 2, symbols: 2, exported: 1, ...legacyRootStamp(root),
-        outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 1, outOther: 0,
-        inCalls: 0, inImports: 0, inReferences: 1, inTypeOf: 0, inOther: 0 },
     ])
     expect(result.hubs.map(hub => [hub.name, hub.incoming, hub.incomingCalls, hub.outgoing])).toEqual([
       ['alpha', 2, 1, 2],
@@ -123,7 +124,8 @@ describe('overview', () => {
     const root = await project(SEED)
     const db = openGraph(root)
     const result = overview(db, { operation: 'overview', ...AT(root), includeTests: true, limit: 20 })
-    expect(result.scope).toBe('all')
+    expect(result.symbolScope).toBe('all')
+    expect(result.scope).toMatchObject({ kind: 'graph', legacy: true, partial: false })
     expect(result.files).toBe(7)
     expect(result.symbols).toBe(8)
     expect(result.moduleTotal).toBe(5)
@@ -145,7 +147,8 @@ describe('overview', () => {
     const db = openGraph(root)
     const result = overview(db, { operation: 'overview', ...AT(root), limit: 20 })
     expect(result.testMetadata).toBe(false)
-    expect(result.scope).toBe('all')
+    expect(result.symbolScope).toBe('all')
+    expect(result.scope).toMatchObject({ kind: 'graph', legacy: true, partial: false })
     expect(result.tests).toBeNull()
     expect(result.symbols).toBe(8)
     expect(result.files).toBe(7)

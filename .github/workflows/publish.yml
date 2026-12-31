@@ -170,6 +170,9 @@ jobs:
       - name: Typecheck
         run: pnpm --config.verifyDepsBeforeRun=false run typecheck
 
+      - name: Validate vendored grammars
+        run: pnpm --config.verifyDepsBeforeRun=false --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars
+
       - name: Test
         env:
           CODEGRAPH_REQUIRE_NATIVE: '1'
@@ -183,6 +186,12 @@ jobs:
       # two can never drift apart.
       - name: Stage bundle README
         run: cp README.md packages/bundle/README.md
+
+      # Smoke the real release tarballs before workspace ranges are rewritten.
+      # The gate starts with a clean rebuild, so ignored stale output cannot leak
+      # into an archive; it also validates every vendored grammar is packed.
+      - name: Pack and smoke-test release artifacts
+        run: pnpm --config.verifyDepsBeforeRun=false run check:pack
 
       # npm publish includes the package README in the npm registry metadata; pnpm 11's publish did
       # not, even though its tarball contained the file. npm does not understand pnpm's `workspace:`

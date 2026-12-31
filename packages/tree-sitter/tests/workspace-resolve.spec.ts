@@ -158,6 +158,41 @@ describe('multi-root resolver (workspace graph v5)', () => {
     expect(edges.filter(edge => edge.callee === 'go')).toEqual([])
   })
 
+  it('resolves repeated ReScript opens across roots while refusing cross-root and cross-directory ambiguity', async () => {
+    const rootA = await writeProject({
+      'src/App.res': [
+        'open Helper',
+        'open Helper',
+        'open Helper.Nested',
+        'open Types',
+        'open Dup',
+        'open Shared',
+        'let answer = 1',
+      ].join('\n') + '\n',
+      'src/Helper.res': 'let greeting = "hello"\n',
+    })
+    const rootB = await writeProject({
+      'src/Types.resi': 'let answer: int\n',
+      'src/a/Dup.res': 'let one = 1\n',
+      'src/b/Dup.resi': 'let one: int\n',
+      'src/Shared.res': 'let shared = 1\n',
+    })
+    const rootC = await writeProject({
+      'src/Shared.res': 'let shared = 2\n',
+    })
+    const { paths } = await run([rootA, rootB, rootC])
+    const imports = query<{ targetRoot: string; targetId: string }>(paths.database, `
+      SELECT t.root_id AS targetRoot, t.id AS targetId
+      FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind = 'imports' AND s.root_id = '${rootId(rootA)}' AND s.kind = 'file'
+      ORDER BY targetId
+    `)
+    expect(imports).toHaveLength(2)
+    expect(imports).toEqual(expect.arrayContaining([
+      { targetRoot: rootId(rootA), targetId: `${rootId(rootA)}:file:src/Helper.res` },
+      { targetRoot: rootId(rootB), targetId: `${rootId(rootB)}:file:src/Types.resi` },
+    ]))
+  })
   it('keeps one global table/column node with null root_id while XML statements stay owned by their root', async () => {
     const rootA = await writeProject({
       'src/main/resources/mapper/UserMapper.xml': [

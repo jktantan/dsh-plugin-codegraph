@@ -13,8 +13,9 @@
  * The tools own every default the seam refuses to guess — result limits, traversal depth, source
  * caps — so the seam's requests stay fully specified and a deployment can retune the model's answer
  * size without touching a store. They runtime-inject only `tools`, `codegraph`, `fs`, and
- * `systemPrompt`, and import no store. The Settings panel's HTTP routes (`./panel.ts`) and the human
- * `/codegraph` command (`./command.ts`) attach through conditional injection instead, so a host
+ * `systemPrompt`, and import no store. The panel's HTTP routes (`./panel.ts`, serving the status
+ * pill and the session dashboard) and the human `/codegraph` command (`./command.ts`) attach through
+ * conditional injection instead, so a host
  * without a web server or a command registry still gets the whole tool family.
  *
  * Namespace plugin (named exports, no default export).
@@ -39,14 +40,14 @@ import type { FileGroup } from "./compose.js";
 import { renderCodegraph } from "./render.js";
 import { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from "./explain-brief.js";
 import { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from "./review-brief.js";
-import { applyOutputBudget, OUTPUT_BUDGET_JSON_CHARS, OUTPUT_BUDGET_RENDER_CHARS } from "./output-budget.js";
+import { applyOutputBudget, fullOutputBudgetLimits, OUTPUT_BUDGET_JSON_CHARS, OUTPUT_BUDGET_RENDER_CHARS } from "./output-budget.js";
 import { CODEGRAPH_INDEX_OUTPUT_SCHEMA, CODEGRAPH_INDEX_PARAMETERS, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from "./schema.js";
 import type { CodegraphIndexToolArgs, CodegraphIndexValue, CodegraphQueryValue, CodegraphToolArgs, CodegraphValueFor } from "./schema.js";
 import { readSlice } from "./source.js";
 import type { SourceLimits } from "./source.js";
 import { agentIdOf, indexStatusHint, indexStatusHintForTarget, readIndexFailureFileAt, readIndexStatusAt, readSidecarPaths, readWatchStateAt, sessionIdOf, workspaceOf } from "./status-hint.js";
 import { createStructureHintState, noteStructureIndexJobSettled, noteStructureIndexJobStarted, registerStructureHint } from "./structure-hint.js";
-import type { StructureHintState } from "./structure-hint.js";
+import type { StructureHintLanguage, StructureHintState } from "./structure-hint.js";
 import { commandRunHint } from "./command-log.js";
 import { createToolActivityTracker } from "./activity.js";
 import { startActivityCleanup } from "./activity-cleanup.js";
@@ -99,7 +100,7 @@ export const DEFAULT_EXPLAIN_LIMIT = 5;
 /** Paths named per list in a `review` answer; totals and truncation flags always carry the rest. */
 export const REVIEW_LIST_CAP = 10;
 /** The stable system-prompt guidance positioning the code graph against search and read. */
-export const CODEGRAPH_PROMPT_TEXT = 'Use codegraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when codegraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true to return the complete pre-brief detail, or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. List-heavy queries (search, callers, callees, impact, changed, tests, files, outline, unresolved, explore, context, overview) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists say how many exist. Pass full: true to skip this trim, raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. Use config for Spring configuration keys: key definitions in application*/bootstrap* YAML, Java @Value/@ConfigurationProperties bindings, unmatched references and extraction gaps. It does not expose configuration values or generic YAML/XML code symbols. When status reports no index, call codegraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run codegraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.';
+export const CODEGRAPH_PROMPT_TEXT = 'Use codegraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when codegraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true for the pre-brief detail within a finite full cap (4x the configured budget), or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. Budgeted queries (search, node, overview, callers, callees, impact, changed, tests, trace, files, status, outline, symbol_at, unresolved, mapping, review, config, explore, context) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists or source say so (including code_truncated/code_omitted, paths_total, candidates_total, mapping totals and site_code_omitted). Pass full: true for a larger finite full-detail cap (4x the configured caps), raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. Use config for Spring configuration keys: key definitions in application*/bootstrap* YAML, Java @Value/@ConfigurationProperties bindings, unmatched references and extraction gaps. It does not expose configuration values or generic YAML/XML code symbols. When status reports no index, call codegraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run codegraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.';
 export interface Config {
   /** Results returned when the model names no `limit` (default 20). */
   defaultLimit?: number
@@ -134,9 +135,9 @@ export interface Config {
   explainBriefRenderChars?: number
   /** JSON character target above which an `explain` answer is reduced to a brief (default 6000). */
   explainBriefJsonChars?: number
-  /** Rendered-character hard cap for list-heavy query answers; `full: true` skips it (default 12000). */
+  /** Rendered-character hard cap for budgeted query answers; `full: true` raises it to 4x rather than removing the cap (default 12000). */
   outputBudgetRenderChars?: number
-  /** JSON-character hard cap for list-heavy query answers; `full: true` skips it (default 24000). */
+  /** JSON-character hard cap for budgeted query answers; `full: true` raises it to 4x rather than removing the cap (default 24000). */
   outputBudgetJsonChars?: number
   /** Characters of documentation carried per symbol (default 400). */
   maxDocstringChars?: number
@@ -163,7 +164,8 @@ export interface Config {
   /** Files the last index must have covered before `'auto'` uses a job (default 1000). */
   backgroundIndexThreshold?: number
   /**
-   * Whether to register the Settings panel's HTTP routes and the `/codegraph` command (default true).
+   * Whether to register the panel's HTTP routes (the `/dsh-plugin-codegraph/api/*` status and reindex
+   * API used by the status pill and session dashboard) and the `/codegraph` command (default true).
    * Both are optional host surfaces: a composition without a web server or a command registry skips
    * them whatever this says, and turning this off is for deployments that want the model-facing tools
    * only.
@@ -193,6 +195,12 @@ export interface Config {
    * a step without a successful code or graph tool action.
    */
   structureHint?: boolean
+  /**
+   * Language of the staged structure reminders (default 'en'). English matches the model-facing
+   * prompt contract; 'zh' keeps the reminders in Chinese. Any other value is rejected by the config
+   * schema.
+   */
+  structureHintLanguage?: StructureHintLanguage
   /**
    * Persist per-session tool-call activity under `$DSH_HOME/codegraph/activity` and remove files
    * whose session no longer exists (default true). Turn this off for a purely process-local tracker
@@ -233,6 +241,7 @@ export const Config: z<Config> = z.object({
     updateCheck: z.boolean().default(true),
     updateCheckIntervalMs: z.number().default(DEFAULT_UPDATE_CHECK_INTERVAL_MS),
     structureHint: z.boolean().default(true),
+    structureHintLanguage: z.union([z.const('en'), z.const('zh')]).default('en'),
     activityPersistence: z.boolean().default(true),
 });
 /**
@@ -480,12 +489,17 @@ function scopedToolContext(ctx: Context, target: ToolTarget, holder: ScopeHolder
     const wrapped = {
         query: async (request: CodegraphRequest, signal?: AbortSignal) => {
             const answer = await service.query(rewriteWorkspaceRequest(request, target), signal);
-            const workspaceScope = 'workspaceScope' in answer ? answer.workspaceScope : undefined;
-            if (workspaceScope !== undefined) {
-                holder.scope = outputScope(workspaceScope);
-            }
-            else if (answer.scope !== undefined && typeof answer.scope !== 'string') {
+            // Prefer the unified graph scope on every answer. workspaceScope is only a deprecated
+            // fallback for an older service; reading it first masked partial/legacy coverage.
+            if (answer.scope !== undefined && typeof answer.scope !== 'string') {
                 holder.scope = outputScope(answer.scope);
+            }
+            else {
+                // Structural read keeps compatibility with older service answers without coupling
+                // this fallback to the deprecated property declaration.
+                const legacy = answer as unknown as { workspaceScope?: CodegraphScopeInfo };
+                if (legacy.workspaceScope !== undefined)
+                    holder.scope = outputScope(legacy.workspaceScope);
             }
             return answer;
         },
@@ -598,7 +612,9 @@ export function apply(ctx: Context, config: Config): void {
         : undefined;
     // Shared between the tools and the observer hooks when the hint is enabled. With the hint off no
     // observer is installed to retire tracked background calls, so the state must not be allocated.
-    const structureHintState = resolved.structureHint ? createStructureHintState() : undefined;
+    const structureHintState = resolved.structureHint
+        ? createStructureHintState(resolved.structureHintLanguage)
+        : undefined;
     // Proof of what this session actually invoked. The wrappers record at execute entry, so prompt
     // text, cached status, or panel refreshes can never be mistaken for a tool call. When persistence
     // is enabled the tracker lazily loads history from and saves settlements to the activity store;
@@ -996,10 +1012,14 @@ async function run(ctx: Context, config: ResolvedConfig, args: CodegraphToolArgs
     const withScope = <T extends CodegraphQueryValue>(result: T): T => {
         const scope = holder.scope ?? unindexedScope(target);
         if (result.operation === 'overview') {
-            const legacy = result.symbol_scope ?? (typeof result.scope === 'string' ? result.scope : undefined);
-            if (holder.scope === undefined && typeof result.scope === 'string')
-                return result;
-            return { ...result, ...legacy === undefined ? {} : { symbol_scope: legacy }, scope: scope as unknown as CodegraphValueFor<'overview'>['scope'] } as T;
+            const answerScope = result.scope as unknown;
+            const legacy = result.symbol_scope ?? (typeof answerScope === 'string' ? answerScope : undefined);
+            // The overview answer's own graph scope is authoritative; the holder is only a fallback for an
+            // older answer that carried the former string symbol filter in this field.
+            const resolved = typeof answerScope === 'object' && answerScope !== null
+                ? answerScope
+                : scope;
+            return { ...result, ...legacy === undefined ? {} : { symbol_scope: legacy }, scope: resolved as CodegraphValueFor<'overview'>['scope'] } as T;
         }
         if ('scope' in result)
             return result;
@@ -1008,20 +1028,23 @@ async function run(ctx: Context, config: ResolvedConfig, args: CodegraphToolArgs
     // `status` already IS the freshness report; every other answer
     // carries the freshness of the graph that produced it, attached here so each operation cannot
     // forget it and the store's result vocabulary stays about the graph rather than about disk drift.
-    if (value.operation === 'status')
-        return withScope(value);
-    const answer = await withFreshness(callCtx, root, value, exec.signal, target);
+    const budgetLimits = {
+        renderChars: config.outputBudgetRenderChars,
+        jsonChars: config.outputBudgetJsonChars,
+    };
+    // `status` already IS the freshness report; every other answer carries the freshness of the graph
+    // that produced it. Attachment happens before any presentation budget, so a cut can never erase it.
+    const answer = value.operation === 'status'
+        ? value
+        : await withFreshness(callCtx, root, value, exec.signal, target);
     if (answer.operation === 'explain') {
         return applyExplainBrief(withScope(answer), {
             renderChars: config.explainBriefRenderChars,
             jsonChars: config.explainBriefJsonChars,
         });
     }
-    if (answer.operation === 'review') {
-        const scoped = withScope(answer);
-        if (args.full === true)
-            return scoped;
-        return applyReviewBrief(scoped, {
+    if (answer.operation === 'review' && args.full !== true) {
+        const brief = applyReviewBrief(withScope(answer), {
             renderChars: config.reviewBriefRenderChars,
             jsonChars: config.reviewBriefJsonChars,
         }, {
@@ -1029,13 +1052,11 @@ async function run(ctx: Context, config: ResolvedConfig, args: CodegraphToolArgs
                 ? 0
                 : args.include_symbols === 'full' ? Number.MAX_SAFE_INTEGER : REVIEW_BRIEF_SYMBOLS_PER_FILE,
         });
+        return applyOutputBudget(brief, budgetLimits);
     }
-    if (args.full === true)
-        return withScope(answer);
-    return applyOutputBudget(withScope(answer), {
-        renderChars: config.outputBudgetRenderChars,
-        jsonChars: config.outputBudgetJsonChars,
-    });
+    // `full` still means "complete pre-brief detail", but it is a larger finite allowance rather
+    // than an unbounded dump: every operation is kept inside the configured caps times the multiplier.
+    return applyOutputBudget(withScope(answer), args.full === true ? fullOutputBudgetLimits(budgetLimits) : budgetLimits);
 }
 /**
  * Answer one query operation without attaching freshness.
@@ -1090,9 +1111,10 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 limit,
             }, signal);
             const symbol = result.node === null ? null : toSymbol(result.node, projection);
-            const code = args.include_code === true && result.node !== null
-                ? (await readSlice(ctx, sourceRootPath(target, result.node.rootId), result.node.filePath, result.node.startLine, result.node.endLine, source, signal)).code
-                : null;
+            const slice = args.include_code === true && result.node !== null
+                ? await readSlice(ctx, sourceRootPath(target, result.node.rootId), result.node.filePath, result.node.startLine, result.node.endLine, source, signal)
+                : undefined;
+            const code = slice?.code ?? null;
             return {
                 operation: 'node',
                 project_path: root,
@@ -1103,6 +1125,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 ambiguous: result.ambiguous ?? false,
                 candidates: (result.candidates ?? []).map(node => toSymbol(node, projection)),
                 code,
+                ...slice?.truncated === true && code !== null ? { code_truncated: true } : {},
             };
         }
         case 'callers':
@@ -1123,7 +1146,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 const file = args.operation === 'callers' ? relation.node.filePath : result.subject?.filePath;
                 const sourceRoot = args.operation === 'callers' ? relation.node.rootId : result.subject?.rootId;
                 const snippet = await readSite(ctx, sourceRootPath(target, sourceRoot), file, relation.edge.line, budget, signal);
-                relations.push(toRelation(relation, projection, snippet));
+                relations.push(withSiteOmission(toRelation(relation, projection, snippet), snippet));
             }
             return {
                 operation: args.operation,
@@ -1149,7 +1172,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             const affected = [];
             for (const entry of result.entries) {
                 const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-                affected.push(toAffected(entry, projection, snippet));
+                affected.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
             }
             const productionCount = result.productionCount ?? affected.filter(entry => entry.is_test !== true).length;
             const testCount = result.testCount ?? affected.filter(entry => entry.is_test === true).length;
@@ -1187,7 +1210,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             const affected = [];
             for (const entry of result.entries) {
                 const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-                affected.push(toAffected(entry, projection, snippet));
+                affected.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
             }
             const files = result.files.map(file => {
                 const symbolsTotal = file.symbols.length;
@@ -1232,7 +1255,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             const tests = [];
             for (const entry of result.tests) {
                 const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-                tests.push(toAffected(entry, projection, snippet));
+                tests.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
             }
             return {
                 operation: 'tests',
@@ -1314,7 +1337,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                     const file = previous?.node.filePath;
                     const sourceRoot = previous?.node.rootId;
                     const snippet = await readSite(ctx, sourceRootPath(target, sourceRoot), file, hop.edge?.line, budget, signal);
-                    hops.push(toHop(hop, projection, snippet));
+                    hops.push(withSiteOmission(toHop(hop, projection, snippet), snippet));
                 }
                 paths.push(hops);
             }
@@ -1324,6 +1347,8 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 from: result.from === null ? null : toSymbol(result.from, projection),
                 to: result.to === null ? null : toSymbol(result.to, projection),
                 paths,
+                paths_total: result.paths.length,
+                paths_truncated: false,
                 ambiguous: result.ambiguous ?? false,
                 from_candidates: (result.fromCandidates ?? []).map(node => toSymbol(node, projection)),
                 to_candidates: (result.toCandidates ?? []).map(node => toSymbol(node, projection)),
@@ -1435,6 +1460,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 line,
                 ...column === undefined ? {} : { column },
             }, signal);
+            const candidates = (result.candidates ?? []).map(node => toSymbol(node, projection));
             return {
                 operation: 'symbol_at',
                 project_path: root,
@@ -1442,7 +1468,9 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 line,
                 symbol: result.symbol === null ? null : toSymbol(result.symbol, projection),
                 ambiguous: result.ambiguous ?? false,
-                candidates: (result.candidates ?? []).map(node => toSymbol(node, projection)),
+                candidates,
+                candidates_total: candidates.length,
+                candidates_truncated: false,
             };
         }
         case 'unresolved': {
@@ -1480,7 +1508,8 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 operation: 'overview',
                 project_path: root,
                 test_metadata: result.testMetadata,
-                scope: (result.workspaceScope === undefined ? result.scope : outputScope(result.workspaceScope)) as unknown as CodegraphValueFor<'overview'>['scope'],
+                scope: outputScope(result.scope),
+                symbol_scope: result.symbolScope,
                 graph_files: result.graphFiles,
                 graph_nodes: result.graphNodes,
                 graph_edges: result.graphEdges,
@@ -1716,7 +1745,12 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 }, target, workspaceReview);
             }
             const keptHunks = scopedHunks.slice(0, limit);
-            const budget = { remaining: config.maxTotalSourceChars };
+            // Hunks and call-site snippets draw from one total source allowance, but neither may starve
+            // the other: reserve up to half (bounded by one site's cap) for call sites, let hunks spend
+            // only the rest, then return the reserve so call sites get whatever hunks left plus the reserve.
+            const totalSourceChars = Math.max(0, config.maxTotalSourceChars);
+            const callSiteReserve = Math.min(Math.floor(totalSourceChars / 2), config.maxSourceChars);
+            const budget = { remaining: totalSourceChars - callSiteReserve };
             const hunks: CodegraphValueFor<'review'>['hunks'][number][] = [];
             for (const entry of keptHunks) {
                 const hunk = entry.hunk;
@@ -1754,6 +1788,7 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                     ...slice.truncated ? { code_truncated: true } : {},
                 });
             }
+            budget.remaining += callSiteReserve;
             const requestFiles = workspaceReview.flatMap(entry => entry.available && entry.review !== undefined
                 ? entry.review.files
                     .filter(file => inReviewPath(file.path, args.path))
@@ -1787,12 +1822,12 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             const affected = [];
             for (const entry of result.entries) {
                 const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-                affected.push(toAffected(entry, projection, snippet));
+                affected.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
             }
             const tests = [];
             for (const entry of result.tests) {
                 const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-                tests.push(toAffected(entry, projection, snippet));
+                tests.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
             }
             const skipped = scopedSkipped.slice(0, REVIEW_LIST_CAP).map(skip => ({
                 path: skip.path,
@@ -1919,16 +1954,29 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
  * @param line - the one-based call-site line, when the index recorded one.
  * @param budget - the mutable character budget shared across this answer's sites.
  * @param signal - aborts the reads.
- * @returns the site snippet, or undefined when the edge carried no location.
+ * @returns the site snippet, or undefined when the edge carried no location. A missing snippet is
+ * explicitly marked `site_code_omitted: 'output_budget'` when the allowance is spent and
+ * `'unreadable'` when the file or line could not be read.
  */
-async function readSite(ctx: Context, root: string, filePath: string | undefined, line: number | undefined, budget: { remaining: number }, signal?: AbortSignal): Promise<SiteSnippet | undefined> {
+type SiteCodeOmission = 'output_budget' | 'unreadable';
+type SiteSnippetWithOmission = SiteSnippet & { readonly site_code_omitted?: SiteCodeOmission };
+/**
+ * Carry the local omission marker onto a projected relation/affected/hop view. Projection takes only
+ * the read snippet, so the explicit budget/unreadable reason is attached here at the tool boundary.
+ */
+function withSiteOmission<T extends object>(view: T, snippet: SiteSnippetWithOmission | undefined): T & { readonly site_code_omitted?: SiteCodeOmission } {
+    if (snippet?.site_code_omitted === undefined)
+        return view;
+    return { ...view, site_code_omitted: snippet.site_code_omitted };
+}
+async function readSite(ctx: Context, root: string, filePath: string | undefined, line: number | undefined, budget: { remaining: number }, signal?: AbortSignal): Promise<SiteSnippetWithOmission | undefined> {
     if (line === undefined || filePath === undefined)
         return undefined;
     if (budget.remaining <= 0)
-        return { site_path: filePath };
+        return { site_path: filePath, site_code_omitted: 'output_budget' };
     const slice = await readSlice(ctx, root, filePath, line, line, { maxLines: 1, maxChars: budget.remaining }, signal);
     if (slice.code === null)
-        return { site_path: filePath };
+        return { site_path: filePath, site_code_omitted: 'unreadable' };
     budget.remaining -= slice.code.length;
     return {
         site_path: filePath,
@@ -2062,7 +2110,7 @@ async function reviewFallback(ctx: Context, config: ResolvedConfig, args: Codegr
     const affected = [];
     for (const entry of result.entries) {
         const snippet = await readSite(ctx, sourceRootPath(target, entry.site?.rootId), entry.site?.file, entry.site?.line, budget, signal);
-        affected.push(toAffected(entry, projection, snippet));
+        affected.push(withSiteOmission(toAffected(entry, projection, snippet), snippet));
     }
     const files = result.files.filter(file => inReviewPath(file.path, args.path)).map(file => {
         const symbolsTotal = file.symbols.length;

@@ -23,6 +23,7 @@
     "test:coverage": "vitest run --coverage",
     "clean": "tsc -b --clean",
     "check:versions": "node scripts/check-release-versions.mjs",
+    "check:pack": "node scripts/check-pack-smoke.mjs",
     "release:prepare": "node scripts/release-prepare.mjs",
     "release:finish": "node scripts/release-finish.mjs"
   },

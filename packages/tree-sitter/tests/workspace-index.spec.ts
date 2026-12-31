@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { rootId, rootLabels, workspaceGraphId, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
+import { readParseCacheAt } from '../src/cache.ts'
 import type { ParseCacheFileSystem } from '../src/cache.ts'
 import type { WalkConfig } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
@@ -170,6 +171,48 @@ describe('indexWorkspace (schema v5)', () => {
     const third = await indexWorkspace(input)
     expect(third.filesReused).toBe(1)
     expect(third.filesIndexed).toBe(2)
+  })
+
+  it('retains cached extractions of an unavailable root while replacing available roots wholesale', async () => {
+    const rootA = await writeProject({
+      'src/a.ts': 'export function a() { return 1 }\n',
+      'src/old.ts': 'export function old() { return 2 }\n',
+    })
+    const rootB = await writeProject({ 'src/b.ts': 'export function b() { return 3 }\n' })
+    const store = await storeDir()
+    const roots = workspaceRoots([rootA, rootB])
+    const graphId = workspaceGraphId(roots.map(root => root.rootId))
+    const paths = workspaceGraphPaths(store, graphId)
+    const input = { graphId, storeDir: store, roots, config: WALK, fs }
+    await indexWorkspace(input)
+
+    const keyA = `${rootId(rootA)}\u0000src/a.ts`
+    const oldKey = `${rootId(rootA)}\u0000src/old.ts`
+    const keyB = `${rootId(rootB)}\u0000src/b.ts`
+    const initial = await readParseCacheAt(fs, paths.cache)
+    expect(new Set(initial.keys())).toEqual(new Set([keyA, oldKey, keyB]))
+    const cachedB = initial.get(keyB)
+    expect(cachedB).toBeDefined()
+
+    const { rm, writeFile } = await import('node:fs/promises')
+    await writeFile(join(rootA, 'src/a.ts'), 'export function a() { return 111111 }\n')
+    await rm(join(rootA, 'src/old.ts'))
+    const probe: RootProbe = async path => path === rootB ? 'unreadable' : 'available'
+    const second = await indexWorkspace({ ...input, probeRoot: probe })
+    expect(second.partial).toBe(true)
+    expect(second.filesIndexed).toBe(1)
+    expect(second.roots?.map(root => root.coverage)).toEqual(['indexed', 'unavailable'])
+
+    const retained = await readParseCacheAt(fs, paths.cache)
+    expect(new Set(retained.keys())).toEqual(new Set([keyA, keyB]))
+    expect(retained.get(keyB)).toEqual(cachedB)
+    expect(retained.get(keyA)?.contentHash).not.toBe(initial.get(keyA)?.contentHash)
+
+    // Once the root is readable again, its preserved entry is a cache hit without re-parsing.
+    const third = await indexWorkspace(input)
+    expect(third.partial).toBe(false)
+    expect(third.filesIndexed).toBe(2)
+    expect(third.filesReused).toBe(2)
   })
 
   it('rewrites the parse cache only when cached extractions or metadata changed', async () => {

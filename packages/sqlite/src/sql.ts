@@ -94,7 +94,7 @@ END`
  * exported over internal, then file and line so equally ranked results never reorder between runs.
  * Binds the symbol three times, ahead of any other parameter in the statement.
  */
-export const SYMBOL_ORDER = `${SYMBOL_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.file_path, n.start_line`
+export const SYMBOL_ORDER = `${SYMBOL_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.file_path, n.start_line, n.id`
 
 /**
  * Order symbol candidates by the score components the resolver reads back as columns. Unlike
@@ -103,10 +103,10 @@ export const SYMBOL_ORDER = `${SYMBOL_TIER_CASE}, ${KIND_RANK_CASE}, n.is_export
  * `is_exported` are deterministic presentation order only — callers must compare the first three
  * components to detect ambiguity rather than trusting the first row.
  */
-export const SYMBOL_SCORE_ORDER = 'symbol_tier, kind_rank, n.is_exported DESC, n.file_path, n.start_line'
+export const SYMBOL_SCORE_ORDER = 'symbol_tier, kind_rank, n.is_exported DESC, n.file_path, n.start_line, n.id'
 
 /** Order candidates for a free-text search. Binds the query four times. */
-export const SEARCH_ORDER = `${SEARCH_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.file_path, n.start_line`
+export const SEARCH_ORDER = `${SEARCH_TIER_CASE}, ${KIND_RANK_CASE}, n.is_exported DESC, n.file_path, n.start_line, n.id`
 
 /**
  * Turn a model-supplied string into an FTS5 prefix query that cannot be misread as FTS syntax.

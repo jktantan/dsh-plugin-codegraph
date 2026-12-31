@@ -8,7 +8,14 @@
 import type { CodegraphNode, CodegraphRelation } from '@jktantan/dsh-plugin-codegraph-service'
 import { expandTerms } from './zh-synonyms.ts'
 
-/** Words a task description contributes no search signal through. */
+/**
+ * Words a literal task description contributes no search signal through.
+ *
+ * This filter applies only to literal words split from the task text, before `expandTerms`. The
+ * candidates coming out of the Chinese table are identifiers a graph may actually contain, so they
+ * are never filtered again: `文件` must keep yielding `file` and `修复` must keep yielding `fix`
+ * even though both English words are stopwords when a user writes them literally.
+ */
 const STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'can', 'do', 'does', 'for', 'from',
   'how', 'in', 'into', 'is', 'it', 'its', 'not', 'of', 'on', 'or', 'that', 'the', 'their', 'then',
@@ -34,7 +41,9 @@ const HAN = /\p{Script=Han}/u
  * @param maxTerms - largest number of terms to return.
  * @param contextSynonyms - deployment vocabulary merged over the built-in Chinese table.
  * @returns the search terms, longest first so the most specific one is searched before the budget
- * runs out, followed by the English candidates the task's Chinese words were read as.
+ * runs out, followed by the English candidates the task's Chinese words were read as. Literal
+ * stopwords are dropped before expansion; candidates produced by expansion are never stopword-
+ * filtered, so every built-in Chinese word can still contribute its identifiers.
  */
 export function taskTerms(
   task: string,
@@ -47,6 +56,8 @@ export function taskTerms(
     // Two Han characters are already a whole word — `报表` is "report" — while a two-letter Latin word
     // is a fragment, and searching for one returns more noise than signal.
     if (word.length < 3 && !HAN.test(word)) continue
+    // Stopwords are judged on literal task words only; synonym candidates are appended afterwards
+    // by expandTerms and intentionally bypass this filter (see STOPWORDS).
     if (STOPWORDS.has(word.toLowerCase())) continue
     const key = word.toLowerCase()
     if (!kept.has(key)) kept.set(key, word)

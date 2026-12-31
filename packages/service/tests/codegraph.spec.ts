@@ -306,4 +306,50 @@ describe('codegraph availability', () => {
     await ctx.codegraph.available('/repo', signal)
     expect(indexes).toHaveBeenCalledWith(expect.objectContaining({ roots: [normalizeRootPath('/repo')] }), signal)
   })
+
+  it('keeps real partial workspace coverage from an older v5 overview answer', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Codegraph, { workspaceStoreDir: '/store' })
+    const roots = [normalizeRootPath('/repo/a'), normalizeRootPath('/repo/b')].sort()
+    const workspaceScope = {
+      kind: 'graph' as const,
+      graphId: 'g-partial',
+      legacy: false,
+      roots: [
+        { rootId: 'r-a', label: 'a', path: roots[0]!, coverage: 'indexed' as const, filesIndexed: 2 },
+        { rootId: 'r-b', label: 'b', path: roots[1]!, coverage: 'unavailable' as const, unavailableReason: 'unreadable' as const },
+      ],
+      partial: true,
+    }
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('old-v5'),
+      indexes: () => Promise.resolve(true),
+      query: (async () => ({ kind: 'overview', testMetadata: true, scope: 'production', workspaceScope })) as unknown as CodegraphStoreProvider['query'],
+    })
+    const result = await ctx.codegraph.query({ operation: 'overview', roots: ['/repo/b', '/repo/a'], limit: 20 }) as { scope?: unknown; symbolScope?: unknown }
+    expect(result.scope).toBe(workspaceScope)
+    expect(result.scope).toMatchObject({ graphId: 'g-partial', legacy: false, partial: true, roots: [
+      { coverage: 'indexed', filesIndexed: 2 },
+      { coverage: 'unavailable', unavailableReason: 'unreadable' },
+    ] })
+    expect(result.symbolScope).toBe('production')
+  })
+
+  it('normalises an older legacy overview answer to a legacy graph scope plus symbolScope', async () => {
+    const ctx = await seam()
+    ctx.codegraph.registerStore({
+      id: CodegraphStoreId('old-legacy'),
+      indexes: () => Promise.resolve(true),
+      query: (async () => ({ kind: 'overview', testMetadata: false, scope: 'all' })) as unknown as CodegraphStoreProvider['query'],
+    })
+    const result = await ctx.codegraph.query({ operation: 'overview', projectRoot: '/repo' } as CodegraphRequest) as { scope?: unknown; symbolScope?: unknown }
+    expect(result.symbolScope).toBe('all')
+    expect(result.scope).toMatchObject({
+      kind: 'graph',
+      graphId: expect.any(String),
+      legacy: true,
+      partial: false,
+      roots: [{ path: normalizeRootPath('/repo'), coverage: 'indexed' }],
+    })
+  })
 })

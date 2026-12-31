@@ -1131,8 +1131,9 @@ export interface CodegraphOverviewTests {
 }
 
 /**
- * Read-only architecture overview. `scope: 'production'` excludes test metadata when the graph
- * records it; a graph without test metadata honestly reports `scope: 'all'` and `tests: null`.
+ * Read-only architecture overview. `symbolScope: 'production'` excludes test metadata when the graph
+ * records it; a graph without test metadata honestly reports `symbolScope: 'all'` and `tests: null`.
+ * `scope` is always the standard graph scope, never the symbol filter.
  * Every dependency figure counts resolved edges only: missing edges, dynamic calls and unparsed files
  * are not evidence of absent dependencies, dead code, or absent tests.
  */
@@ -1140,9 +1141,11 @@ export interface CodegraphOverviewResult {
   readonly kind: 'overview'
   /** Whether the graph carries both test_files and test_nodes metadata. */
   readonly testMetadata: boolean
-  /** `production` when test code was excluded; `all` when it was included or cannot be distinguished. */
-  readonly scope: 'production' | 'all'
-  /** Graph scope; named separately because `scope` is the production/test filter. */
+  /** Standard graph scope carrying graphId, roots, partial and legacy coverage. */
+  readonly scope: CodegraphScopeInfo
+  /** `production` when test code was excluded from modules/hubs; `all` when included or indistinguishable. */
+  readonly symbolScope: 'production' | 'all'
+  /** @deprecated Compatibility alias of {@link scope}; new consumers read `scope`. */
   readonly workspaceScope?: CodegraphScopeInfo
   /** The single root a workspace overview was restricted to; omitted when all roots are included. */
   readonly root?: { readonly rootId: string; readonly rootLabel: string }
@@ -1160,7 +1163,7 @@ export interface CodegraphOverviewResult {
   readonly symbols: number
   /** Declarations in scope marked exported by the indexer. */
   readonly exported: number
-  /** Modules in scope, ordered by symbol count descending then module ascending, capped at {@link limit}. */
+  /** Modules grouped by root (label ascending, id fallback, global last), then symbol count descending, then module ascending, capped at {@link limit}. */
   readonly modules: readonly CodegraphOverviewModule[]
   /** Number of modules in scope before applying {@link limit}. */
   readonly moduleTotal: number

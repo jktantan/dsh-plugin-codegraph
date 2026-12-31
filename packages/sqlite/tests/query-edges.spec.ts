@@ -108,6 +108,45 @@ describe('unresolved call sites', () => {
     db.close()
   })
 
+  it('pages a legacy table without likely_external consistently for global, root and prefix reads', async () => {
+    const root = await project({})
+    addUnresolved(root, [
+      { source: 'fn:b', file: 'src/a.ts', name: 'later-column', line: 3, col: 5 },
+      { source: 'fn:a', file: 'src/a.ts', name: 'earlier-column', line: 3, col: 1 },
+      { source: 'fn:c', file: 'src/b.ts', name: 'second-file', line: 1, col: 0 },
+      { source: 'fn:d', file: 'src/b.ts', name: 'missing-site' },
+      { source: 'fn:e', file: 'lib/c.ts', name: 'outside', line: 1, col: 0 },
+    ], true)
+    const rootId = legacyRootStamp(root).rootId
+    const db = openGraph(root)
+    const names = (request: Parameters<typeof unresolved>[1]) =>
+      unresolved(db, request).sites.map(site => site.name)
+
+    const global = unresolved(db, { operation: 'unresolved', ...AT(root), limit: 2 })
+    expect(global.total).toBe(5)
+    expect(global.likelyInternalTotal).toBe(5)
+    expect(global.truncated).toBe(true)
+    expect(global.sites.map(site => site.name)).toEqual(['outside', 'earlier-column'])
+    expect(global.sites.every(site => site.likelyExternal === false)).toBe(true)
+
+    expect(names({ operation: 'unresolved', ...AT(root), root: rootId, limit: 2 }))
+      .toEqual(['outside', 'earlier-column'])
+    expect(names({ operation: 'unresolved', ...AT(root), root: rootId, path: 'src', limit: 2 }))
+      .toEqual(['earlier-column', 'later-column'])
+
+    const rooted = unresolved(db, { operation: 'unresolved', ...AT(root), root: rootId, limit: 2 })
+    expect(rooted.total).toBe(5)
+    expect(rooted.likelyInternalTotal).toBe(5)
+    expect(rooted.truncated).toBe(true)
+    const scoped = unresolved(db, { operation: 'unresolved', ...AT(root), root: rootId, path: 'src', limit: 2 })
+    expect(scoped.total).toBe(4)
+    expect(scoped.likelyInternalTotal).toBe(4)
+    expect(scoped.truncated).toBe(true)
+    expect(names({ operation: 'unresolved', ...AT(root), path: 'src', limit: 10 }))
+      .toEqual(['earlier-column', 'later-column', 'missing-site', 'second-file'])
+    db.close()
+  })
+
   it('orders likely-internal gaps first and filters by file or directory prefix', async () => {
     const root = await project({})
     addUnresolved(root, [

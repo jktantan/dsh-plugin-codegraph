@@ -275,10 +275,12 @@ describe('schema-v5 workspace relations, overview and mapping', () => {
       const db = pool.acquireWorkspace(fixture.scope)
       const all = overview(db, { operation: 'overview', scope: fixture.scope, limit: 20 })
       expect(all).toMatchObject({
-        scope: 'production', testMetadata: true, graphFiles: 6, graphNodes: 17, graphEdges: 14,
+        symbolScope: 'production', testMetadata: true, graphFiles: 6, graphNodes: 17, graphEdges: 14,
         files: 5, symbols: 16, exported: 13,
       })
-      expect(all.workspaceScope?.graphId).toBe(fixture.scope.graphId)
+      expect(all.scope).toMatchObject({ kind: 'graph', graphId: fixture.scope.graphId, partial: false })
+      const legacyAlias = all as unknown as { workspaceScope?: { graphId?: string } }
+      expect(legacyAlias.workspaceScope?.graphId).toBe(fixture.scope.graphId)
       expect(all.root).toBeUndefined()
       expect(all.crossRootEdgesExcluded).toBeUndefined()
       expect(all.modules.map(entry => [entry.rootLabel ?? null, entry.module, entry.files, entry.symbols])).toEqual([
@@ -374,6 +376,73 @@ describe('schema-v5 workspace relations, overview and mapping', () => {
         .toThrow(expect.objectContaining({ code: 'CODEGRAPH_ROOT_REQUIRED' }))
       const scoped = unresolved(db, { operation: 'unresolved', scope: fixture.scope, root: 'frontend', path: 'src/app.ts', limit: 10 })
       expect(scoped.total).toBe(1)
+    } finally { pool.close() }
+  })
+  it('groups overview modules by root label, then symbols desc and module asc, with full totals under a limit', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'cg-v5-overview-order-'))
+    dirs.push(base)
+    const rootOnAlphaPath = join(base, 'alpha-root')
+    const rootOnZetaPath = join(base, 'zeta-root')
+    await mkdir(rootOnAlphaPath, { recursive: true })
+    await mkdir(rootOnZetaPath, { recursive: true })
+    const normalizedA = normalizeRootPath(rootOnAlphaPath)
+    const normalizedZ = normalizeRootPath(rootOnZetaPath)
+    const zetaId = workspaceRootId(normalizedA)
+    const alphaId = workspaceRootId(normalizedZ)
+    const storeDir = join(base, 'store')
+    const graphId = workspaceGraphId([alphaId, zetaId])
+    const scope: CodegraphScope = { roots: [normalizedA, normalizedZ], graphId, storeDir }
+    // Position/input order deliberately puts zeta first; label order must put alpha first.
+    const roots = [
+      { rootId: zetaId, path: normalizedA, label: 'zeta', position: 0, available: true },
+      { rootId: alphaId, path: normalizedZ, label: 'alpha', position: 1, available: true },
+    ]
+    const files = [
+      ...['zzz/a.ts', 'mmm/a.ts', 'aaa/a.ts', 'root.ts'].map(path => ({ rootId: zetaId, path, contentHash: 'z' + path, language: 'typescript', size: 1, modifiedAt: 1 })),
+      ...['two/a.ts', 'one/a.ts'].map(path => ({ rootId: alphaId, path, contentHash: 'a' + path, language: 'typescript', size: 1, modifiedAt: 1 })),
+    ]
+    const nodes: WorkspaceNodeRow[] = [
+      ...['zzz/a.ts', 'mmm/a.ts', 'aaa/a.ts', 'root.ts'].flatMap(path => {
+        const count = path === 'zzz/a.ts' ? 3 : path.startsWith('aaa/') || path.startsWith('mmm/') ? 2 : 1
+        return Array.from({ length: count }, (_, index) => makeNode(zetaId, path + ':' + (index + 1) + ':0', path + 'Fn' + index, path, index + 1))
+      }),
+      ...['two/a.ts', 'one/a.ts'].flatMap(path => {
+        const count = path.startsWith('two/') ? 2 : 1
+        return Array.from({ length: count }, (_, index) => makeNode(alphaId, path + ':' + (index + 1) + ':0', path + 'Fn' + index, path, index + 1))
+      }),
+      makeNode(null, 'table:default:gl_table', 'gl_table', '', 0, 'table'),
+      makeNode(null, 'column:default:gl_table.id', 'id', '', 0, 'column'),
+    ]
+    const database = workspaceGraphPaths(storeDir, graphId).database
+    await writeWorkspaceGraph(database, {
+      graphId, roots, files, nodes, edges: [], unresolved: [], dataGaps: [], issues: [], filesMinified: [], indexedAt: 10,
+    } as WorkspaceWriteInput)
+    const pool = new GraphPool(4)
+    try {
+      const db = pool.acquireWorkspace(scope)
+      const all = overview(db, { operation: 'overview', scope, limit: 20 })
+      expect(all.scope).toMatchObject({ kind: 'graph', graphId, legacy: false, partial: false })
+      expect(all.modules.map(entry => [entry.rootLabel ?? null, entry.module, entry.symbols])).toEqual([
+        ['alpha', 'two', 2],
+        ['alpha', 'one', 1],
+        ['zeta', 'zzz', 3],
+        ['zeta', 'aaa', 2],
+        ['zeta', 'mmm', 2],
+        ['zeta', '.', 1],
+        [null, '.', 2],
+      ])
+      expect(all.modules.map(entry => entry.rootLabel ?? null)).toEqual(['alpha', 'alpha', 'zeta', 'zeta', 'zeta', 'zeta', null])
+      const limited = overview(db, { operation: 'overview', scope, limit: 3 })
+      expect(limited.modules).toEqual(all.modules.slice(0, 3))
+      expect(limited.modulesTruncated).toBe(true)
+      expect(limited.moduleTotal).toBe(all.modules.length)
+      const onlyZeta = overview(db, { operation: 'overview', scope, root: 'zeta', limit: 20 })
+      expect(onlyZeta.modules.map(entry => [entry.rootLabel, entry.module, entry.symbols])).toEqual([
+        ['zeta', 'zzz', 3],
+        ['zeta', 'aaa', 2],
+        ['zeta', 'mmm', 2],
+        ['zeta', '.', 1],
+      ])
     } finally { pool.close() }
   })
 })

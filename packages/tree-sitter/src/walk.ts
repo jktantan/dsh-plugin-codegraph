@@ -14,6 +14,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { readParseCache } from './cache.ts'
 import type { CachedFile, ParseCacheFileSystem } from './cache.ts'
+import type { Parser } from 'web-tree-sitter'
 import { createParser } from './grammar.ts'
 import { extractFile } from './extract.ts'
 import type { FileExtraction } from './extract.ts'
@@ -173,23 +174,47 @@ interface Candidate {
 }
 
 /**
- * Recursively list every candidate file under `projectRoot`, honoring `exclude` and `maxFiles`.
+ * Recursively list every candidate file under `projectRoot`, honoring `exclude` and `maxFiles`, and
+ * collect the auxiliary Java/MyBatis/SQL sources in the same pass. Reaching `maxFiles` (this root's
+ * own cap or the shared budget) aborts the whole traversal immediately and reports one `max_files`
+ * issue for the path that crossed the limit, so the caller fails loudly instead of indexing a prefix.
  * @param projectRoot - absolute path of the root to scan.
  * @param config - the walk's bounds.
  * @param signal - aborts the scan.
- * @returns the candidates found, and how many further candidates `maxFiles` cut off.
+ * @returns candidates, overflow count, per-file issues, and raw auxiliary sources sorted by path.
  */
 async function discover(
   projectRoot: string,
   config: WalkConfig,
   signal?: AbortSignal,
   options?: WalkOptions,
-): Promise<{ candidates: Candidate[]; overflow: number; issues: CodegraphFileIssue[] }> {
+): Promise<{ candidates: Candidate[]; overflow: number; issues: CodegraphFileIssue[]; auxiliarySources: MyBatisSource[] }> {
   const excluded = new Set(config.exclude)
   const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
   const candidates: Candidate[] = []
+  const auxiliarySources: MyBatisSource[] = []
   let overflow = 0
+  let limitReported = false
   const issues: CodegraphFileIssue[] = []
+
+  async function collectAuxiliary(relativePath: string, absolutePath: string): Promise<void> {
+    const ext = posix.extname(relativePath).toLowerCase()
+    if (ext !== '.java' && ext !== '.xml' && ext !== '.sql') return
+    const language = ext === '.java' ? 'java' : ext === '.xml' ? 'xml' : 'sql'
+    // SQL and MyBatis XML mappers are data-layer inputs, not grammar-selected code files: XML is
+    // not part of LANGUAGE_TABLE, so gating it on config.languages would drop every mapper under
+    // the default configuration. Java entities remain governed by the language selection.
+    if (language === 'java' && config.languages !== undefined && !config.languages.includes(language)) return
+    if (config.skipMinified && isMinifiedName(relativePath)) return
+    try {
+      const stats = await stat(absolutePath)
+      if (stats.size > config.maxFileBytes) return
+      const text = await readFile(absolutePath, 'utf8')
+      if (language === 'xml' && !/<mapper\b/.test(text)) return
+      if (config.skipMinified && looksMinified(relativePath, measureText(text))) return
+      auxiliarySources.push({ path: relativePath, language, text })
+    } catch { /* unreadable auxiliary file is simply absent */ }
+  }
 
   async function scan(relativeDir: string): Promise<void> {
     signal?.throwIfAborted()
@@ -208,85 +233,47 @@ async function discover(
       }
       if (entry.isDirectory()) {
         await scan(relativePath)
+        if (limitReported) return
         continue
       }
       if (!entry.isFile()) continue
       const extension = posix.extname(entry.name)
       const spec = languageFor(extension)
-      if (spec === undefined) continue
-      if (config.languages !== undefined && !config.languages.includes(spec.language)) {
+      if (spec !== undefined && config.languages !== undefined && !config.languages.includes(spec.language)) {
         issues.push({
           path: relativePath,
           reason: 'unsupported_language',
           detail: `language '${spec.language}' is not enabled`,
           indexed: false,
         })
-        continue
+        // A disabled Java candidate is still not auxiliary input (collectAuxiliary gates it too), but
+        // non-code auxiliary files such as XML mappers must still be collected below.
+      } else if (spec !== undefined) {
+        const atLimit = options?.budget !== undefined
+          ? options.budget.used >= options.budget.limit
+          : candidates.length >= config.maxFiles
+        if (atLimit) {
+          limitReported = true
+          issues.push({
+            path: relativePath,
+            reason: 'max_files',
+            detail: `maxFiles limit (${options?.budget?.limit ?? config.maxFiles}) reached`,
+            indexed: false,
+          })
+          if (options?.budget !== undefined) options.budget.overflow++
+          else overflow++
+          return
+        }
+        if (options?.budget !== undefined) options.budget.used++
+        candidates.push({ path: relativePath, absolute: posix.join(projectRoot, relativePath), language: spec.language })
       }
-      const atLimit = options?.budget !== undefined
-        ? options.budget.used >= options.budget.limit
-        : candidates.length >= config.maxFiles
-      if (atLimit) {
-        issues.push({
-          path: relativePath,
-          reason: 'max_files',
-          detail: `maxFiles limit (${options?.budget?.limit ?? config.maxFiles}) reached`,
-          indexed: false,
-        })
-        if (options?.budget !== undefined) options.budget.overflow++
-        else overflow++
-        continue
-      }
-      if (options?.budget !== undefined) options.budget.used++
-      candidates.push({ path: relativePath, absolute: posix.join(projectRoot, relativePath), language: spec.language })
+      await collectAuxiliary(relativePath, posix.join(projectRoot, relativePath))
     }
   }
 
   await scan('')
-  return { candidates, overflow, issues }
-}
-
-/** Read raw Java, MyBatis-XML and SQL sources; .sql is not a parser language, so it never enters candidates. */
-async function scanAuxiliarySources(
-  projectRoot: string,
-  config: WalkConfig,
-  signal?: AbortSignal,
-  options?: WalkOptions,
-): Promise<MyBatisSource[]> {
-  const excluded = new Set(config.exclude)
-  const gitignoreRules = config.respectGitignore ? await loadGitignore(projectRoot) : []
-  const out: MyBatisSource[] = []
-  async function scan(relativeDir: string): Promise<void> {
-    signal?.throwIfAborted()
-    let entries
-    try { entries = await readdir(posix.join(projectRoot, relativeDir), { withFileTypes: true }) } catch { return }
-    for (const entry of entries) {
-      const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
-      if (options?.skipPath?.(relativePath, entry.isDirectory()) === true) continue
-      if (isExcluded(entry.name, relativePath, entry.isDirectory(), excluded, gitignoreRules)) continue
-      if (entry.isDirectory()) { await scan(relativePath); continue }
-      if (!entry.isFile()) continue
-      const ext = posix.extname(entry.name).toLowerCase()
-      if (ext !== '.java' && ext !== '.xml' && ext !== '.sql') continue
-      const language = ext === '.java' ? 'java' : ext === '.xml' ? 'xml' : 'sql'
-      // SQL and MyBatis XML mappers are data-layer inputs, not grammar-selected code files: XML is
-      // not part of LANGUAGE_TABLE, so gating it on config.languages would drop every mapper under
-      // the default configuration. Java entities remain governed by the language selection.
-      if (language === 'java' && config.languages !== undefined && !config.languages.includes(language)) continue
-      if (config.skipMinified && isMinifiedName(relativePath)) continue
-      const absolute = posix.join(projectRoot, relativePath)
-      try {
-        const stats = await stat(absolute)
-        if (stats.size > config.maxFileBytes) continue
-        const text = await readFile(absolute, 'utf8')
-        if (language === 'xml' && !/<mapper\b/.test(text)) continue
-        if (config.skipMinified && looksMinified(relativePath, measureText(text))) continue
-        out.push({ path: relativePath, language, text })
-      } catch { /* unreadable auxiliary file is simply absent */ }
-    }
-  }
-  await scan('')
-  return out.sort((a, b) => a.path.localeCompare(b.path))
+  auxiliarySources.sort((a, b) => a.path.localeCompare(b.path))
+  return { candidates, overflow, issues, auxiliarySources }
 }
 
 /**
@@ -431,13 +418,58 @@ async function prepareCandidate(
  * @param signal - aborts the parse.
  * @returns what the parser found.
  */
-async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<{ extraction: FileExtraction; parseError: boolean }> {
+/**
+ * Per-run JavaScript parser pool. A Parser has mutable parse state, so one instance is leased to a
+ * single extraction at a time; idle instances are reused per language, and every instance the run
+ * created is deleted when the run ends, including on abort or extraction failure.
+ */
+class JsParserPool {
+  private readonly idle = new Map<string, Parser[]>()
+  private readonly all = new Set<Parser>()
+  private disposed = false
+
+  async acquire(spec: LanguageSpec): Promise<Parser> {
+    const available = this.idle.get(spec.language)?.pop()
+    if (available !== undefined) return available
+    const parser = await createParser(spec)
+    if (this.disposed) {
+      parser.delete()
+      throw new Error('codegraph-tree-sitter: parser pool disposed')
+    }
+    this.all.add(parser)
+    return parser
+  }
+
+  release(spec: LanguageSpec, parser: Parser): void {
+    if (this.disposed) return
+    let idle = this.idle.get(spec.language)
+    if (idle === undefined) {
+      idle = []
+      this.idle.set(spec.language, idle)
+    }
+    idle.push(parser)
+  }
+
+  dispose(): void {
+    // Safe to repeat without a guard: the first call deletes `all` and empties both collections.
+    this.disposed = true
+    for (const parser of this.all) parser.delete()
+    this.all.clear()
+    this.idle.clear()
+  }
+}
+
+async function extractWithJs(
+  file: PendingFile,
+  signal: AbortSignal | undefined,
+  parsers: JsParserPool,
+): Promise<{ extraction: FileExtraction; parseError: boolean }> {
   // Vue SFCs have no grammar of their own: scan their script blocks and parse each embedded script
   // with its own language grammar, remapping every position to the original .vue coordinates.
   if (file.spec.scriptLanguages !== undefined) {
     return extractVueFile(file.text, file.spec.scriptLanguages)
   }
-  const parser = await createParser(file.spec)
+  const parser = await parsers.acquire(file.spec)
   // Declared outside the `try` so the `finally` can free it: a `const` inside the `try` is not
   // in scope there, and the tree is where a parse keeps its memory.
   let tree: ReturnType<typeof parser.parse> = null
@@ -456,13 +488,12 @@ async function extractWithJs(file: PendingFile, signal?: AbortSignal): Promise<{
     return { extraction: extractFile(tree, file.spec), parseError: tree.rootNode?.hasError === true }
   } finally {
     // The memory a parse holds lives in the tree, not the parser: a 362 KB source keeps tens of
-    // megabytes of AST. Deleting only the parser leaked it for the life of the process -- measured
-    // on a 477-file workspace: RSS +103 MB per index run, +1.1 GB across 11 runs before the host ran
-    // out of memory. With this line the same loop is flat at 95 MB.
+    // megabytes of AST. Delete the tree per file, then return the parser to the pool; the pool's
+    // dispose() deletes every parser the run created, even when extraction throws.
     /* v8 ignore next -- the same impossible null as the check above: parse() returns null only
      * when the parser has no language, which createParser() never returns. */
     tree?.delete()
-    parser.delete()
+    parsers.release(file.spec, parser)
   }
 }
 
@@ -545,6 +576,20 @@ async function extractPending(
   config: WalkConfig,
   signal?: AbortSignal,
 ): Promise<{ readonly files: ExtractedFile[]; readonly engine: IndexEngineUsage }> {
+  const parsers = new JsParserPool()
+  try {
+    return await extractPendingWithPool(pending, config, signal, parsers)
+  } finally {
+    parsers.dispose()
+  }
+}
+
+async function extractPendingWithPool(
+  pending: readonly PendingFile[],
+  config: WalkConfig,
+  signal: AbortSignal | undefined,
+  parsers: JsParserPool,
+): Promise<{ readonly files: ExtractedFile[]; readonly engine: IndexEngineUsage }> {
   const requested = config.engine ?? 'auto'
   const fallback = {
     disabled: 0,
@@ -562,7 +607,7 @@ async function extractPending(
   if (config.engine === 'js') {
     fallback.disabled = pending.length
     const entries = pending.map((file, index) => ({ index, file }))
-    const files = await extractWithJsFallback(entries, config, signal)
+    const files = await extractWithJsFallback(entries, config, signal, parsers)
     return { files, engine: { requested, actual: 'js', nativeFiles: 0, fallback } }
   }
   // Every pending file is offered to the engine, including the languages it does not handle: it drops
@@ -622,7 +667,7 @@ async function extractPending(
   const parsed = await mapWithConcurrency(fallbackEntries, config.concurrency, async entry => ({
     index: entry.index,
     file: await (async () => {
-      const parsed = await extractWithJs(entry.file, signal)
+      const parsed = await extractWithJs(entry.file, signal, parsers)
       return extractedFile(entry.file, parsed.extraction, parsed.parseError)
     })(),
   }))
@@ -641,13 +686,14 @@ async function extractPending(
 async function extractWithJsFallback(
   entries: readonly { readonly index: number; readonly file: PendingFile }[],
   config: WalkConfig,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  parsers: JsParserPool,
 ): Promise<ExtractedFile[]> {
   const extracted = new Array<ExtractedFile>(entries.length)
   const parsed = await mapWithConcurrency(entries, config.concurrency, async entry => ({
     index: entry.index,
     file: await (async () => {
-      const parsed = await extractWithJs(entry.file, signal)
+      const parsed = await extractWithJs(entry.file, signal, parsers)
       return extractedFile(entry.file, parsed.extraction, parsed.parseError)
     })(),
   }))
@@ -717,8 +763,7 @@ export async function walkAndExtract(
   signal?: AbortSignal,
   options?: WalkOptions,
 ): Promise<WalkResult> {
-  const { candidates, overflow, issues } = await discover(projectRoot, config, signal, options)
-  const auxiliarySources = await scanAuxiliarySources(projectRoot, config, signal, options)
+  const { candidates, overflow, issues, auxiliarySources } = await discover(projectRoot, config, signal, options)
   const cache = config.reuseParsedCache
     ? options?.cache ?? await readParseCache(fs, projectRoot)
     : new Map<string, CachedFile>()

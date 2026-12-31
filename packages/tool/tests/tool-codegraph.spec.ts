@@ -47,8 +47,8 @@ vi.mock('../src/structure-hint.ts', async importOriginal => {
   const actual = (await importOriginal()) as typeof import('../src/structure-hint.ts')
   return {
     ...actual,
-    createStructureHintState: () => {
-      const state = actual.createStructureHintState()
+    createStructureHintState: (...args: Parameters<typeof actual.createStructureHintState>) => {
+      const state = actual.createStructureHintState(...args)
       if (hintStateProbe.active) hintStateProbe.states.push(state)
       return state
     },
@@ -266,6 +266,56 @@ describe('task decomposition and merging', () => {
   it('expands without truncating, leaving the budget to the caller', () => {
     expect(expandTerms(['分页'], { 分页: ['current'] }))
       .toEqual(['分页', 'page', 'pageSize', 'pagination', 'current'])
+  })
+
+  it('keeps synonym candidates that are stopwords when written literally in English', () => {
+    expect(taskTerms('file fix use the', 6)).toEqual([])
+    expect(taskTerms('修改文件', 6)).toEqual(['修改文件', 'file'])
+    expect(taskTerms('修复文件', 6)).toEqual(['修复文件', 'fix', 'file', 'repair'])
+  })
+
+  it('expands common development actions and code concepts to their likely identifiers', () => {
+    expect(taskTerms('调用', 6)).toEqual(['调用', 'call', 'invoke'])
+    expect(taskTerms('影响', 6)).toEqual(['影响', 'impact', 'affected'])
+    expect(taskTerms('重构', 6)).toEqual(['重构', 'refactor', 'restructure'])
+    for (const [word, expected] of [
+      ['调用方', ['caller', 'call', 'callers', 'invoke']],
+      ['引用', ['reference', 'references', 'ref']],
+      ['审查', ['review', 'audit']],
+      ['评审', ['review', 'audit']],
+      ['依赖', ['dependency', 'dependencies', 'depend']],
+      ['函数', ['function', 'func']],
+      ['方法', ['method', 'function']],
+      ['类型', ['type', 'kind']],
+      ['模块', ['module', 'package']],
+      ['仓库', ['repository', 'repo']],
+      ['变更', ['change', 'changed', 'changes']],
+      ['修复', ['fix', 'repair']],
+      ['声明', ['declaration', 'declare', 'declarations']],
+      ['字段', ['field', 'column']],
+      ['实现', ['implementation', 'implements', 'impl']],
+      ['索引', ['index', 'indexer', 'indexed']],
+      ['图谱', ['graph', 'codegraph']],
+      ['符号', ['symbol', 'symbols']],
+    ] as const) {
+      expect(taskTerms(word, 6), word).toEqual([word, ...expected])
+    }
+  })
+
+  it('gives every built-in word candidates that survive literal stopword filtering', () => {
+    for (const [word, candidates] of ZH_SYNONYMS) {
+      const terms = taskTerms(word, 16)
+      expect(terms.length, word).toBeGreaterThan(1)
+      expect(terms[0], word).toBe(word)
+      for (const candidate of candidates) expect(terms, word + ' -> ' + candidate).toContain(candidate)
+    }
+  })
+
+  it('appends deployment synonyms after every built-in reading', () => {
+    expect(taskTerms('调用', 10, { 调用: ['invokeMember'] }))
+      .toEqual(['调用', 'call', 'invoke', 'invokeMember'])
+    expect(expandTerms(['影响'], { 影响: ['impacted'] }))
+      .toEqual(['影响', 'impact', 'affected', 'impacted'])
   })
 
   it('covers the high-frequency development words', () => {
@@ -1087,7 +1137,8 @@ describe('the tool plugin', () => {
       sites: [{ file: 'caller.ts', line: 4, column: 2, name: 'helper', source: 'fn:main', likelyExternal: false }],
     },
     overview: {
-      kind: 'overview', testMetadata: true, scope: 'production',
+      kind: 'overview', testMetadata: true, symbolScope: 'production',
+      scope: { kind: 'graph', graphId: 'g-overview-basic', legacy: false, partial: false, roots: [] },
       graphFiles: 1, graphNodes: 1, graphEdges: 0, files: 1, symbols: 1, exported: 1,
       modules: [{
         module: '.', files: 1, symbols: 1, exported: 1,
@@ -1269,6 +1320,27 @@ describe('the tool plugin', () => {
     }
   })
 
+  it('defaults the reminder language to English and accepts only en or zh', () => {
+    expect(ToolCodegraph.Config({})).toMatchObject({ structureHintLanguage: 'en' })
+    expect(ToolCodegraph.Config({ structureHintLanguage: 'zh' })).toMatchObject({ structureHintLanguage: 'zh' })
+    expect(() => ToolCodegraph.Config({ structureHintLanguage: 'fr' } as never)).toThrow()
+  })
+
+  it('delivers reminders in the configured Chinese language', async () => {
+    const root = await workspace()
+    const ctx = await mount(root, { structureHintLanguage: 'zh', updateCheck: false })
+    const owner = await agent(ctx, root, SessionId('codegraph-wiring-zh'))
+    const recorded = recordingScope()
+    emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
+    recorded.runResult(owner.id, 'read')
+    const reminded = await recorded.preMessages(owner.id)
+    expect(reminded).toHaveLength(2)
+    expect(reminderText(reminded)).toContain('[代码图谱提醒]')
+    expect(reminderText(reminded)).toContain('overview')
+    expect(reminderText(reminded)).toContain('review')
+    expect(reminderText(reminded)).not.toContain('[codegraph reminder]')
+  })
+
   it('separates real codegraph queries from codegraph_index calls in the reminder state', async () => {
     const root = await workspace()
     const ctx = await mount(root, { updateCheck: false })
@@ -1281,7 +1353,7 @@ describe('the tool plugin', () => {
     await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-index')
     const afterIndex = await recorded.preMessages(owner.id)
     expect(afterIndex).toHaveLength(2)
-    expect(reminderText(afterIndex)).toContain('开始查代码前')
+    expect(reminderText(afterIndex)).toContain('Before searching code')
     recorded.runResult(owner.id, 'read')
     expect(await recorded.preMessages(owner.id)).toHaveLength(1)
 
@@ -1291,8 +1363,8 @@ describe('the tool plugin', () => {
     recorded.runResult(owner.id, 'edit')
     const afterEdit = await recorded.preMessages(owner.id)
     expect(afterEdit).toHaveLength(2)
-    expect(reminderText(afterEdit)).toContain('文件已改动')
-    expect(reminderText(afterEdit)).not.toContain('修改代码前')
+    expect(reminderText(afterEdit)).toContain('Files changed.')
+    expect(reminderText(afterEdit)).not.toContain('Before changing code')
   })
 
   it('waits for a real post-edit query after refreshing the index before silencing the refresh reminder', async () => {
@@ -1303,17 +1375,17 @@ describe('the tool plugin', () => {
     const only = recordingScope()
     emitAgentCreated(ctx, { agent: { id: indexOnly.id, ctx: only.scope } })
     only.runResult(indexOnly.id, 'edit')
-    expect(reminderText(await only.preMessages(indexOnly.id))).toContain('修改代码前')
+    expect(reminderText(await only.preMessages(indexOnly.id))).toContain('Before changing code')
     await callIndex(ctx, indexOnly, { project_path: normalizeRootPath(root) }, 'wiring-only-index')
     const stillDue = await only.preMessages(indexOnly.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
 
     const rechecked = await agent(ctx, root, SessionId('codegraph-wiring-rechecked'))
     const full = recordingScope()
     emitAgentCreated(ctx, { agent: { id: rechecked.id, ctx: full.scope } })
     full.runResult(rechecked.id, 'edit')
-    expect(reminderText(await full.preMessages(rechecked.id))).toContain('修改代码前')
+    expect(reminderText(await full.preMessages(rechecked.id))).toContain('Before changing code')
     await callIndex(ctx, rechecked, { project_path: normalizeRootPath(root) }, 'wiring-full-index')
     await call(ctx, rechecked, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-full-query')
     expect(await full.preMessages(rechecked.id)).toHaveLength(1)
@@ -1333,7 +1405,7 @@ describe('the tool plugin', () => {
     recorded.runResult(owner.id, 'read')
     const reminded = await recorded.preMessages(owner.id)
     expect(reminded).toHaveLength(2)
-    expect(reminderText(reminded)).toContain('开始查代码前')
+    expect(reminderText(reminded)).toContain('Before searching code')
   })
 
   it('does not count a failed index call as a refresh after an edit', async () => {
@@ -1346,13 +1418,13 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const failed = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-failed-index')
     expect(failed.isError).toBe(true)
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-failed-index')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
   })
 
   it('does not count a graph query whose successful body is blocked by final policy', async () => {
@@ -1373,7 +1445,7 @@ describe('the tool plugin', () => {
     recorded.runResult(owner.id, 'read')
     const reminded = await recorded.preMessages(owner.id)
     expect(reminded).toHaveLength(2)
-    expect(reminderText(reminded)).toContain('开始查代码前')
+    expect(reminderText(reminded)).toContain('Before searching code')
   })
 
   it('does not count a synchronous index whose successful body is blocked by final policy', async () => {
@@ -1389,14 +1461,14 @@ describe('the tool plugin', () => {
     })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const blocked = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-blocked-index')
     expect(blocked.isError).toBe(true)
     expect(indexed).toEqual([normalizeRootPath(root)])
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-blocked-index')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
   })
 
   it('counts a background refresh once its completed job and query both succeed', async () => {
@@ -1408,7 +1480,7 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-completed-job')
     expect(started.isError).toBe(false)
     expect((started as unknown as { value?: { job_id?: unknown } }).value?.job_id).toBe('job-1')
@@ -1418,7 +1490,7 @@ describe('the tool plugin', () => {
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-job-completed')
     const settled = await recorded.preMessages(owner.id)
     expect(settled).toHaveLength(1)
-    expect(reminderText(settled)).not.toContain('文件已改动')
+    expect(reminderText(settled)).not.toContain('Files changed.')
   })
 
   it('does not count a failed background job as a refresh after a successful start', async () => {
@@ -1433,7 +1505,7 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-failed-job')
     expect(started.isError).toBe(false)
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
@@ -1441,7 +1513,7 @@ describe('the tool plugin', () => {
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-job-failed')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
   })
 
   it('does not count a completed background job when the starting call was blocked', async () => {
@@ -1458,7 +1530,7 @@ describe('the tool plugin', () => {
     })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const blocked = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-blocked-job')
     expect(blocked.isError).toBe(true)
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
@@ -1466,7 +1538,7 @@ describe('the tool plugin', () => {
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-blocked-job')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
   })
 
   it('does not treat a background start rewritten as a completed report as a finished refresh', async () => {
@@ -1491,7 +1563,7 @@ describe('the tool plugin', () => {
     })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-rewritten-background')
     expect(started.isError).toBe(false)
     expect(valueOf(started)).toMatchObject({ operation: 'index', project_path: normalizeRootPath(root), files_indexed: 2 })
@@ -1502,7 +1574,7 @@ describe('the tool plugin', () => {
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-after-rewritten-background')
     const beforeDone = await recorded.preMessages(owner.id)
     expect(beforeDone).toHaveLength(2)
-    expect(reminderText(beforeDone)).toContain('文件已改动')
+    expect(reminderText(beforeDone)).toContain('Files changed.')
 
     const { hooks } = driveJob(registry.started[0] as RecordedJob)
     expect((await hooks.done).status).toBe('completed')
@@ -1525,7 +1597,7 @@ describe('the tool plugin', () => {
     })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const completed = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-rewritten-sync')
     expect(completed.isError).toBe(false)
     expect(valueOf(completed)).toMatchObject({ status: 'started', job_id: 'rewritten-job' })
@@ -1546,7 +1618,7 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-immediate-job')
     expect(started.isError).toBe(false)
     expect(valueOf(started)).toMatchObject({ status: 'started', job_id: 'job-1' })
@@ -1567,7 +1639,7 @@ describe('the tool plugin', () => {
     emitAgentCreated(ctx, { agent: { id: owner.id, ctx: recorded.scope } })
 
     recorded.runResult(owner.id, 'edit')
-    expect(reminderText(await recorded.preMessages(owner.id))).toContain('修改代码前')
+    expect(reminderText(await recorded.preMessages(owner.id))).toContain('Before changing code')
     const started = await callIndex(ctx, owner, { project_path: normalizeRootPath(root) }, 'wiring-started-index')
     expect(started.isError).toBe(false)
     expect(registry.started).toHaveLength(1)
@@ -1577,7 +1649,7 @@ describe('the tool plugin', () => {
     await call(ctx, owner, { operation: 'status', project_path: normalizeRootPath(root) }, 'wiring-query-while-indexing')
     const stillDue = await recorded.preMessages(owner.id)
     expect(stillDue).toHaveLength(2)
-    expect(reminderText(stillDue)).toContain('文件已改动')
+    expect(reminderText(stillDue)).toContain('Files changed.')
   })
 
   async function agent(ctx: Context, cwd: string, agentId: SessionId = SessionId('codegraph-unit')): Promise<Agent> {
@@ -1814,16 +1886,40 @@ describe('the tool plugin', () => {
     expect(result.isError).toBe(false)
     const text = resultText(result)
     expect(text).toContain('call site alpha.ts:1: alpha()')
-    expect(text).toContain('call site beta.ts:1: (source not included — the call-site source budget is spent or the file could not be read)')
+    expect(text).toContain('call site beta.ts:1: (source omitted by the output budget; pass full: true for call-site source)')
     expect(text).not.toContain('beta()')
     expect(result.isError ? undefined : result.value).toMatchObject({
       operation: 'callers',
       relations: [
         { name: 'alpha', site_path: 'alpha.ts', site_code: 'alpha()' },
-        { name: 'beta', site_path: 'beta.ts' },
+        { name: 'beta', site_path: 'beta.ts', site_code_omitted: 'output_budget' },
       ],
     })
     expect(result.isError ? undefined : result.value).not.toMatchObject({ relations: [{}, { site_code: expect.anything() }] })
+  })
+
+  it('labels an unreadable call-site file distinctly from a spent source budget', async () => {
+    const root = await workspace({ 'alpha.ts': 'alpha()\n' })
+    const missing = {
+      ...relation,
+      node: graphNode({ name: 'missing', qualifiedName: 'missing', filePath: 'gone.ts' }),
+      edge: { ...relation.edge, line: 1 },
+    }
+    const ctx = await mount(root, { updateCheck: false, maxSourceChars: 7 }, {
+      answers: {
+        callers: { kind: 'callers', subject: graphNode(), relations: [missing], total: 1, truncated: false },
+      },
+    })
+    const result = await call(ctx, await agent(ctx, root), { operation: 'callers', symbol: 'main' })
+    expect(result.isError).toBe(false)
+    expect(resultText(result)).toContain('call site gone.ts:1: (source unavailable: the file could not be read)')
+    expect(result.isError ? undefined : result.value).toMatchObject({
+      operation: 'callers',
+      relations: [{ name: 'missing', site_path: 'gone.ts', site_code_omitted: 'unreadable' }],
+    })
+    expect(result.isError ? undefined : result.value).not.toMatchObject({
+      relations: [{ site_code_omitted: 'output_budget' }],
+    })
   })
 
   it('attaches call-site source and routes to impact, and call-site source to traced hops', async () => {
@@ -2779,7 +2875,9 @@ describe('the tool plugin', () => {
         'diff --git a/img.png b/img.png', 'Binary files a/img.png and b/img.png differ',
       ].join('\n') + '\n'
       const git = gitPort([{ text: diff }, { text: 'notes.txt\0' }])
-      const ctx = await mount(root, { updateCheck: false, maxTotalSourceChars: 10 }, {
+      // The review call-site reserve is half of this total (11 characters), leaving 11 for hunk
+      // source. The hunk loop spends 11 (5 + 1 + 5), then the same call sites share the reserve.
+      const ctx = await mount(root, { updateCheck: false, maxTotalSourceChars: 22 }, {
         subprocess: git.port, answers: { review: reviewAnswer },
       })
       const result = await call(ctx, await agent(ctx, root), { operation: 'review', depth: 2, limit: 10 })
@@ -2799,12 +2897,11 @@ describe('the tool plugin', () => {
         { path: 'src/missing.ts', source_omitted: 'unreadable' },
         { path: 'src/new.ts', code_start_line: 1, code_truncated: true },
       ])
-      expect(value?.hunks[4].code).toHaveLength(4)
+      expect(value?.hunks[4].code).toBe('expor')
       expect(value?.hunks[4]).not.toHaveProperty('source_omitted')
       expect(value?.files[1]).toMatchObject({ path: 'src/new.ts', indexed: false, symbols: [], symbols_total: 0, symbols_truncated: false })
-      expect(value?.affected[0]).toMatchObject({ name: 'prodCaller', distance: 1 })
-      expect(value?.affected[0].site_code).toBeUndefined()
-      expect(value?.tests[0]).toMatchObject({ name: 'testCaller', is_test: true, distance: 1 })
+      expect(value?.affected[0]).toMatchObject({ name: 'prodCaller', distance: 1, site_code: 'prodCaller(', site_code_truncated: true })
+      expect(value?.tests[0]).toMatchObject({ name: 'testCaller', is_test: true, distance: 1, site_code_omitted: 'output_budget' })
       expect(value?.tests[0].site_code).toBeUndefined()
       expect(value?.risk).toMatchObject({
         test_metadata: true, changed_symbols: 2, changed_exported: 1, changed_production_symbols: 2,
@@ -2830,8 +2927,8 @@ describe('the tool plugin', () => {
       expect(text).toContain('Intersecting declarations: 1 across 2 files.')
       expect(text).toContain('Direct production callers (1):')
       expect(text).toContain('Reachable indexed tests (1):')
-      expect(text).toContain('call site src/caller.ts:1:0: (source not included — the call-site source budget is spent or the file could not be read)')
-      expect(text).toContain('call site tests/a.spec.ts:1:0: (source not included — the call-site source budget is spent or the file could not be read)')
+      expect(text).toContain('call site src/caller.ts:1:0: prodCaller( …')
+      expect(text).toContain('call site tests/a.spec.ts:1:0: (source omitted by the output budget; pass full: true for call-site source)')
       expect(text).not.toContain('prodCaller()')
       expect(text).not.toContain('testCaller()')
       expect(text).toContain('no indexed test reaches 1 of 1 checked direct production dependents (1 total; at most 20 checked)')
@@ -2839,6 +2936,96 @@ describe('the tool plugin', () => {
       expect(text).toContain('Hunk matching uses indexed line ranges:')
       expect(text).toContain('Skipped tracked changes:')
       expect(text).toContain('Untracked files — no diff hunks, so not matched here:')
+    })
+
+    it('reserves call-site source under a shared budget so many hunks cannot starve affected snippets', async () => {
+      const hunkCount = 25
+      const files = Object.fromEntries(Array.from({ length: hunkCount }, (_, index) => [`src/h${index}.ts`, 'abcd\n']))
+      files['src/callers.ts'] = Array.from({ length: 10 }, (_, index) => `c${index}()`).join('\n') + '\n'
+      const root = await workspace(files)
+      const edited = graphNode({
+        id: CodegraphNodeId('fn:edited'), name: 'edited', qualifiedName: 'edited', filePath: 'src/h0.ts',
+      })
+      const edgeTo = (target: string, line = 1) => ({
+        source: CodegraphNodeId('fn:edited'), target: CodegraphNodeId(target), kind: 'calls', line,
+      })
+      const entries = Array.from({ length: 10 }, (_, index) => {
+        const name = `c${index}`
+        const caller = graphNode({
+          id: CodegraphNodeId(`fn:${name}`), name, qualifiedName: name, filePath: 'src/callers.ts',
+        })
+        return {
+          node: caller, distance: 1, via: 'calls', edge: edgeTo(`fn:${name}`, index + 1),
+          site: { file: 'src/callers.ts', line: index + 1, column: 0 },
+          path: [{ node: edited }, { node: caller, edge: edgeTo(`fn:${name}`, index + 1) }],
+        }
+      })
+      const reviewAnswer = {
+        kind: 'review', files: [], entries, total: entries.length, truncated: false,
+        tests: [], testsTotal: 0, testsTruncated: false, productionCount: entries.length, testCount: 0,
+        risk: graphRisk({
+          directProduction: entries.length, transitiveProduction: entries.length,
+          indexedTests: 0, directTests: 0, transitiveTests: 0,
+          directCallersWithoutIndexedTest: entries.length, directCallersChecked: entries.length,
+          changedSymbols: 1, changedExported: 1, changedProductionSymbols: 1, symbolsWithoutIndexedTest: 1,
+        }),
+      }
+      const diff = Array.from({ length: hunkCount }, (_, index) => [
+        `diff --git a/src/h${index}.ts b/src/h${index}.ts`,
+        `--- a/src/h${index}.ts`, `+++ b/src/h${index}.ts`,
+        '@@ -1 +1 @@', '-old', '+abcd',
+      ].join('\n')).join('\n') + '\n'
+      // Total 120, maxSourceChars 20: reserve 20 for call sites, leave 100 for hunks.
+      // 25 hunks x 4 characters spend that hunk allowance exactly; the returned reserve then
+      // still shows five call-site snippets instead of starving every caller.
+      const git = gitPort([{ text: diff }, { text: '' }])
+      const ctx = await mount(root, { updateCheck: false, maxTotalSourceChars: 120, maxSourceChars: 20 }, {
+        subprocess: git.port, answers: { review: reviewAnswer },
+      })
+      const result = await call(ctx, await agent(ctx, root), { operation: 'review', full: true, limit: 30 })
+      expect(result.isError, JSON.stringify(result)).toBe(false)
+      const value = result.value as Record<string, any>
+      expect(value.hunks).toHaveLength(hunkCount)
+      expect(value.hunks.every((hunk: any) => hunk.code === 'abcd')).toBe(true)
+      expect(value.hunks_total).toBe(hunkCount)
+      expect(value.hunks_truncated).toBe(false)
+      expect(value.affected).toHaveLength(10)
+      expect(value.production_count).toBe(10)
+      expect(value.test_count).toBe(0)
+      expect(value.total).toBe(10)
+      expect(value.affected.slice(0, 5).map((entry: any) => entry.site_code)).toEqual(['c0()', 'c1()', 'c2()', 'c3()', 'c4()'])
+      expect(value.affected[5]).toMatchObject({ site_code_omitted: 'output_budget' })
+      expect(value.affected[5].site_code).toBeUndefined()
+      expect(value.affected[5].site).toMatchObject({ path: 'src/callers.ts', line: 6 })
+      expect(value).not.toHaveProperty('truncated_by')
+      const text = resultText(result)
+      expect(text).toContain('call site src/callers.ts:1:0: c0()')
+      expect(text).toContain('call site src/callers.ts:5:0: c4()')
+      expect(text).toContain('call site src/callers.ts:6:0: (source omitted by the output budget; pass full: true for call-site source)')
+      expect(value.affected.slice(0, 5).reduce((total: number, entry: any) => total + entry.site_code.length, 0)).toBe(20)
+
+      // full: true skips the review brief but not the generic output budget: with normal caps 50/100
+      // its finite full-detail allowance is 200/400, so the oversized full review is still trimmed.
+      const tightGit = gitPort([{ text: diff }, { text: '' }])
+      const tight = await mount(root, {
+        updateCheck: false, maxTotalSourceChars: 120, maxSourceChars: 20,
+        outputBudgetRenderChars: 50, outputBudgetJsonChars: 100,
+      }, { subprocess: tightGit.port, answers: { review: reviewAnswer } })
+      const tightResult = await call(tight, await agent(tight, root), { operation: 'review', full: true, limit: 30 })
+      expect(tightResult.isError, JSON.stringify(tightResult)).toBe(false)
+      const tightValue = tightResult.value as Record<string, any>
+      expect(tightValue).toMatchObject({
+        operation: 'review', truncated_by: 'budget', budget_exceeded: true,
+        hunks_total: hunkCount, production_count: 10, test_count: 0, total: 10,
+      })
+      expect(tightValue.budget_reason).toBe('both')
+      expect(tightValue.budget_omitted.length).toBeGreaterThan(0)
+      expect(tightValue.budget_omitted).toContain('hunk source')
+      expect(tightValue.hunks.length).toBeLessThan(hunkCount)
+      expect(tightValue.affected.length).toBeLessThan(10)
+      const tightText = resultText(tightResult)
+      expect(tightText).toContain('Output budget (both):')
+      expect(tightText).toContain('Budget exceeded:')
     })
 
     it('caps review hunks and intersecting declarations while keeping totals and full opt-in', async () => {
@@ -3809,7 +3996,9 @@ describe('the tool plugin', () => {
   it('maps overview to snake_case and renders bounded modules, hubs and test clues', async () => {
     const root = await workspace({ 'src/a.ts': 'export function alpha() {}\n' })
     const production = {
-      kind: 'overview', testMetadata: true, scope: 'production',
+      kind: 'overview', testMetadata: true, symbolScope: 'production',
+      scope: { kind: 'graph', graphId: 'g-overview-mapped', legacy: false, partial: true, roots: [] },
+      workspaceScope: { kind: 'graph', graphId: 'g-stale-workspace', legacy: false, partial: false, roots: [] },
       graphFiles: 7, graphNodes: 9, graphEdges: 12,
       files: 6, symbols: 6, exported: 2,
       modules: [
@@ -3832,6 +4021,7 @@ describe('the tool plugin', () => {
     const value = valueOf(result)
     expect(value).toMatchObject({
       operation: 'overview', project_path: normalizeRootPath(root), test_metadata: true, symbol_scope: 'production',
+      scope: { kind: 'graph', graphId: 'g-overview-mapped', legacy: false, partial: true, roots: [] },
       graph_files: 7, graph_nodes: 9, graph_edges: 12, files: 6, symbols: 6, exported: 2,
       module_total: 5, modules_truncated: true, hub_total: 6, hubs_truncated: true, limit: 2,
       unresolved_total: 3, unresolved_likely_internal: 1,
@@ -3864,7 +4054,8 @@ describe('the tool plugin', () => {
   it('renders overview without test metadata, clues or unresolved data as explicit gaps', async () => {
     const root = await workspace()
     const empty = {
-      kind: 'overview', testMetadata: false, scope: 'all',
+      kind: 'overview', testMetadata: false, symbolScope: 'all',
+      scope: { kind: 'graph', graphId: 'g-overview-empty', legacy: false, partial: false, roots: [] },
       graphFiles: 2, graphNodes: 3, graphEdges: 1, files: 2, symbols: 3, exported: 1,
       modules: [], moduleTotal: 0, modulesTruncated: false,
       hubs: [], hubTotal: 0, hubsTruncated: false, limit: 20,
@@ -3888,7 +4079,8 @@ describe('the tool plugin', () => {
   it('includes test code in overview modules and hubs only when requested', async () => {
     const root = await workspace()
     const all = {
-      kind: 'overview', testMetadata: true, scope: 'all',
+      kind: 'overview', testMetadata: true, symbolScope: 'all',
+      scope: { kind: 'graph', graphId: 'g-overview-all', legacy: false, partial: false, roots: [] },
       graphFiles: 3, graphNodes: 5, graphEdges: 4, files: 3, symbols: 5, exported: 1,
       modules: [{ module: 'packages/tool', files: 3, symbols: 5, exported: 1, outCalls: 1, outImports: 0, outReferences: 0, outTypeOf: 0, outOther: 0, inCalls: 0, inImports: 0, inReferences: 0, inTypeOf: 0, inOther: 0 }],
       moduleTotal: 1, modulesTruncated: false,
@@ -4267,7 +4459,7 @@ describe('the tool plugin', () => {
         node: graphNode({ id: CodegraphNodeId(`fn:dep${index}`), name: `dep${index}`, qualifiedName: `dep${index}` }), distance: 1, via: 'calls',
       })),
     }
-    const ctx = await mount(root, { updateCheck: false, outputBudgetRenderChars: 300, outputBudgetJsonChars: 600 }, {
+    const ctx = await mount(root, { updateCheck: false, outputBudgetRenderChars: 2500, outputBudgetJsonChars: 5000 }, {
       answers: { status: healthyStatus(root), changed: bigChanged, search: bigSearch },
     })
     const owner = await agent(ctx, root)
@@ -4282,7 +4474,6 @@ describe('the tool plugin', () => {
     expect((changedValue.files as unknown[]).length).toBeLessThanOrEqual(4)
     const changedText = resultText(changed)
     expect(changedText).toContain('Output budget (both):')
-    expect(changedText).toContain('Budget exceeded:')
     const changedFull = await call(ctx, owner, { operation: 'changed', full: true }, 'changed-full')
     const changedFullValue = valueOf(changedFull)
     expect(changedFullValue.truncated_by).toBeUndefined()
@@ -4313,6 +4504,18 @@ describe('the tool plugin', () => {
     expect(contextFullValue.truncated_by).toBeUndefined()
     expect(contextFullValue.entry_points).toHaveLength(8)
     expect(contextFullValue.files).toHaveLength(3)
+
+    const tight = await mount(root, { updateCheck: false, outputBudgetRenderChars: 50, outputBudgetJsonChars: 100 }, {
+      answers: { status: healthyStatus(root), changed: bigChanged, search: bigSearch },
+    })
+    const tightOwner = await agent(tight, root)
+    const tightChanged = await call(tight, tightOwner, { operation: 'changed', full: true }, 'changed-full-tight')
+    const tightChangedValue = valueOf(tightChanged)
+    expect(tightChangedValue.truncated_by).toBe('budget')
+    expect(tightChangedValue.budget_exceeded).toBe(true)
+    expect((tightChangedValue.budget_omitted as unknown[]).length).toBeGreaterThan(0)
+    expect(resultText(tightChanged)).toContain('Output budget (')
+    expect(resultText(tightChanged)).toContain('Budget exceeded:')
   })
 
   it('projects and renders a MyBatis mapping report with issues and extraction gaps', async () => {

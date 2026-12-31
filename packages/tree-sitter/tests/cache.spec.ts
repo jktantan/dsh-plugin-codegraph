@@ -1,6 +1,6 @@
 import { mkdir, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import {
@@ -137,7 +137,33 @@ describe('readParseCache / writeParseCache', () => {
     ).resolves.toEqual(new Map())
   })
 
-  it('discards the whole cache when any entry is malformed', async () => {
+  it('drops only malformed entries and keeps well-formed siblings reusable', async () => {
+    const definition = {
+      key: '0:0',
+      parentKey: null,
+      kind: 'function',
+      name: 'a',
+      container: [],
+      startLine: 1,
+      endLine: 1,
+      startColumn: 0,
+      endColumn: 1,
+      isExported: true,
+      isAsync: false,
+      isStatic: false,
+      isAbstract: false,
+      visibility: null,
+      signature: null,
+      docstring: null,
+      typeParameters: [],
+      decorators: [],
+    }
+    const call = { callerKey: '0:0', calleeName: 'b', line: 2, column: 3, isMemberCall: false }
+    const importRef = { localName: 'b', importedName: 'b', specifier: './b' }
+    const heritage = { sourceKey: '0:0', targetName: 'Base', relation: 'extends' }
+    const instantiation = { sourceKey: '0:0', calleeName: 'Base', line: 2, column: 3 }
+    const typeReference = { sourceKey: '0:0', targetName: 'Thing', line: 2, column: 3, relation: 'references' }
+    const extraction = (patch: Record<string, unknown>) => ({ ...EXTRACTION, ...patch })
     const malformed: unknown[] = [
       null,
       [],
@@ -148,23 +174,52 @@ describe('readParseCache / writeParseCache', () => {
       { ...ENTRY, language: 4 },
       { ...ENTRY, extraction: undefined },
       { ...ENTRY, extraction: [] },
+      { ...ENTRY, parseError: 'yes' },
       { ...ENTRY, extraction: { calls: [], imports: [], heritage: [] } },
       { ...ENTRY, extraction: { definitions: [], imports: [], heritage: [] } },
       { ...ENTRY, extraction: { definitions: [], calls: [], heritage: [] } },
       { ...ENTRY, extraction: { definitions: [], calls: [], imports: [] } },
+      { ...ENTRY, extraction: extraction({ definitions: [{ ...definition, parentKey: 3 }] }) },
+      { ...ENTRY, extraction: extraction({ definitions: [{ ...definition, startLine: null }] }) },
+      { ...ENTRY, extraction: extraction({ definitions: [{ ...definition, isExported: 'yes' }] }) },
+      { ...ENTRY, extraction: extraction({ definitions: [{ ...definition, container: [1] }] }) },
+      { ...ENTRY, extraction: extraction({ calls: [{ ...call, isMemberCall: 'yes' }] }) },
+      { ...ENTRY, extraction: extraction({ imports: [{ ...importRef, specifier: 1 }] }) },
+      { ...ENTRY, extraction: extraction({ heritage: [{ ...heritage, relation: 'other' }] }) },
+      { ...ENTRY, extraction: extraction({ instantiations: [{ ...instantiation, line: null }] }) },
+      { ...ENTRY, extraction: extraction({ typeReferences: [{ ...typeReference, relation: 'other' }] }) },
+      { ...ENTRY, extraction: extraction({ typeReferences: [{ ...typeReference, template: 'yes' }] }) },
     ]
     for (const entry of malformed) {
-      const root = await writeRawCache({ cacheVersion: EXTRACTION_CACHE_VERSION, files: { 'a.ts': entry } })
-      await expect(readParseCache(fs, root), `entry ${JSON.stringify(entry)}`).resolves.toEqual(new Map())
+      const root = await writeRawCache({
+        cacheVersion: EXTRACTION_CACHE_VERSION,
+        files: { 'good.ts': ENTRY, 'bad.ts': entry },
+      })
+      const cache = await readParseCache(fs, root)
+      expect([...cache.keys()], `entry ${JSON.stringify(entry)}`).toEqual(['good.ts'])
+      expect(cache.get('good.ts'), `entry ${JSON.stringify(entry)}`).toEqual(ENTRY)
     }
 
-    // A well-formed entry beside a broken one does not survive either: partial reuse is not worth
-    // reasoning about when a damaged document is the only way to get one.
+    // A complete entry carrying the optional record fields is valid; only the malformed sibling is dropped.
+    const valid = {
+      ...ENTRY,
+      parseError: true,
+      extraction: {
+        definitions: [{ ...definition, parentKey: '0:0', parameterCount: 1, decorators: ['trace'] }],
+        calls: [{ ...call, receiverName: 'this', argumentCount: 2 }],
+        imports: [importRef],
+        heritage: [heritage, { ...heritage, relation: 'implements' }],
+        instantiations: [instantiation],
+        typeReferences: [{ ...typeReference, template: true }],
+      },
+    }
     const mixed = await writeRawCache({
       cacheVersion: EXTRACTION_CACHE_VERSION,
-      files: { 'a.ts': ENTRY, 'b.ts': { ...ENTRY, size: '2' } },
+      files: { 'a.ts': valid, 'b.ts': { ...ENTRY, size: '2' } },
     })
-    await expect(readParseCache(fs, mixed)).resolves.toEqual(new Map())
+    const read = await readParseCache(fs, mixed)
+    expect([...read.keys()]).toEqual(['a.ts'])
+    expect(read.get('a.ts')).toEqual(valid)
   })
 
   it('treats a directory at the cache path as no cache, for reading and for writing', async () => {
@@ -176,12 +231,39 @@ describe('readParseCache / writeParseCache', () => {
     await expect(writeParseCache(fs, root, [EXTRACTED_FILE])).resolves.toBeUndefined()
   })
 
-  it('swallows a write failure so a workspace it may not write to still indexes', async () => {
+  it('swallows a write failure, reports one diagnostic, and still lets the workspace index', async () => {
     // `.codegraph` is a regular file here, so the cache's own path can never be resolved: the seam
     // rejects it, which is the same answer to this module as a permission failure would be.
     const root = await writeProject({ '.codegraph': 'not a directory', 'a.ts': 'export function a() {}\n' })
-    await expect(writeParseCache(fs, root, [EXTRACTED_FILE])).resolves.toBeUndefined()
-    await expect(readParseCache(fs, root)).resolves.toEqual(new Map())
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await expect(writeParseCache(fs, root, [EXTRACTED_FILE])).resolves.toBeUndefined()
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('[codegraph] parse cache write failed for')
+      expect(warn.mock.calls[0]?.[0]).toContain('.codegraph')
+      await expect(writeParseCacheAt(fs, join(root, '.codegraph', 'cache', 'extractions.json'), new Map())).resolves.toBe(false)
+      expect(warn).toHaveBeenCalledTimes(2)
+      await expect(readParseCache(fs, root)).resolves.toEqual(new Map())
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('diagnoses a non-Error write rejection without losing its message or escaping the failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const rejectingFs = {
+      async resolve(): Promise<string> {
+        throw 'cache volume went offline'
+      },
+    } as unknown as ParseCacheFileSystem
+    try {
+      await expect(writeParseCacheAt(rejectingFs, '/virtual/cache/extractions.json', new Map())).resolves.toBe(false)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('parse cache write failed for /virtual/cache/extractions.json')
+      expect(warn.mock.calls[0]?.[0]).toContain('cache volume went offline')
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('round-trips root-namespaced entries through an explicit workspace cache path', async () => {

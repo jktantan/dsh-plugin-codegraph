@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import type { StructureHintMessage } from '../src/structure-hint.ts'
+import type { StructureHintLanguage, StructureHintMessage } from '../src/structure-hint.ts'
 import {
   buildStructureHint,
   classifyCodeTool,
@@ -149,12 +149,12 @@ function injectedMessage(text: string): unknown {
   return { role: 'user', source: { kind: 'recall' }, content: [{ type: 'text', text }] }
 }
 
-function mountOneAgent(): {
+function mountOneAgent(language?: StructureHintLanguage): {
   scope: FakeAgentScope
   state: ReturnType<typeof createStructureHintState>
 } {
   const { ctx, created } = fakeContext()
-  const state = createStructureHintState()
+  const state = createStructureHintState(language)
   registerStructureHint(ctx, state)
   const scope = fakeAgentScope()
   for (const listener of created) listener({ agent: { id: 'agent-1', ctx: scope } })
@@ -221,7 +221,7 @@ function messageText(message: unknown): string {
 
 describe('classifyCodeTool', () => {
   it('recognizes read, search and edit tools across common naming styles', () => {
-    for (const name of ['read', 'grep', 'glob', 'diff', 'ops_inspect_local_file', 'ops_grep', 'read_file', 'mcp__fs__read_file']) {
+    for (const name of ['read', 'grep', 'glob', 'diff', 'ops_inspect_local_file', 'ops_grep', 'ops_read_files', 'read_file', 'mcp__fs__read_file', 'mcp__ops__ops_read_files', 'OPS_READ_FILES']) {
       expect(classifyCodeTool(name), name).toBe('explore')
     }
     for (const name of ['edit', 'write', 'multi_edit', 'apply_patch', 'ops_edit_file', 'copy', 'move', 'ops_copy', 'mcp__fs__move']) {
@@ -287,7 +287,8 @@ describe('stage reminders', () => {
     expect(hint.source.kind).toBe(STRUCTURE_HINT_SOURCE_KIND)
     expect(hint.source.form).toBe('notice')
     expect(messageText(hint)).toBe(STRUCTURE_HINT_TEXT)
-    for (const expected of ['search/node', 'outline/symbol_at', 'explain', 'from_path/to_path', '建索引不等于查询', 'unresolved', '回退到文本搜索']) {
+    expect(STRUCTURE_HINT_TEXT).not.toMatch(/\p{Script=Han}/u)
+    for (const expected of ['search/node', 'outline/symbol_at', 'explain', 'trace', 'from_path/to_path', 'indexing is not querying', 'unresolved', 'fall back to text search', 'grep/read', 'overview', 'context', 'changed', 'config', 'impact', 'review']) {
       expect(STRUCTURE_HINT_TEXT).toContain(expected)
     }
   })
@@ -297,7 +298,8 @@ describe('stage reminders', () => {
     expect(hint.source.kind).toBe(STRUCTURE_HINT_SOURCE_KIND)
     expect(hint.source.form).toBe('notice')
     expect(messageText(hint)).toBe(STRUCTURE_EDIT_HINT_TEXT)
-    for (const expected of ['impact', 'callers/callees', 'tests', 'path', '补查影响面', '刷新索引并重新查询', 'unresolved']) {
+    expect(STRUCTURE_EDIT_HINT_TEXT).not.toMatch(/\p{Script=Han}/u)
+    for (const expected of ['impact', 'callers/callees', 'tests', 'path', 'from_path/to_path', 'already edited', 'refresh the index and re-query', 'unresolved', 'fall back to text search', 'overview', 'context', 'changed', 'config', 'review']) {
       expect(STRUCTURE_EDIT_HINT_TEXT).toContain(expected)
     }
   })
@@ -307,9 +309,45 @@ describe('stage reminders', () => {
     expect(hint.source.kind).toBe(STRUCTURE_HINT_SOURCE_KIND)
     expect(hint.source.form).toBe('notice')
     expect(messageText(hint)).toBe(STRUCTURE_REFRESH_HINT_TEXT)
-    for (const expected of ['codegraph_index', '建索引不等于查询', '重新查询', '[graph freshness]', '刷新后重跑', 'unresolved', '回退到文本搜索']) {
+    expect(STRUCTURE_REFRESH_HINT_TEXT).not.toMatch(/\p{Script=Han}/u)
+    for (const expected of ['codegraph_index', 'indexing is not querying', 're-query', '[graph freshness]', 'stale/rebuilding', 'refresh and re-run', 'unresolved', 'fall back to text search', 'overview', 'context', 'changed', 'config', 'impact', 'review']) {
       expect(STRUCTURE_REFRESH_HINT_TEXT).toContain(expected)
     }
+  })
+
+  it('keeps the Chinese reminders, including the routing guidance, selectable by language', () => {
+    const explore = buildStructureHint('explore', 'zh')
+    expect(messageText(explore)).toContain('[代码图谱提醒]')
+    for (const expected of ['search/node', 'outline/symbol_at', 'explain', 'trace', 'from_path/to_path', '建索引不等于查询', 'unresolved', '回退到文本搜索', 'overview', 'context', 'changed', 'config', 'impact', 'review']) {
+      expect(messageText(explore)).toContain(expected)
+    }
+    expect(explore.source.summary).toBe('codegraph: 查代码前先查询代码图谱')
+    const edit = buildStructureHint('edit', 'zh')
+    expect(messageText(edit)).not.toBe(messageText(buildStructureHint('edit')))
+    for (const expected of ['impact', 'callers/callees', 'tests', 'from_path/to_path', '补查影响面', '刷新索引并重新查询', 'unresolved', 'overview', 'context', 'changed', 'config', 'review']) {
+      expect(messageText(edit)).toContain(expected)
+    }
+    const refresh = buildStructureHint('refresh', 'zh')
+    expect(messageText(refresh)).not.toBe(messageText(buildStructureHint('refresh')))
+    for (const expected of ['codegraph_index', '建索引不等于查询', '重新查询', '[graph freshness]', '刷新后重跑', 'unresolved', '回退到文本搜索', 'overview', 'context', 'changed', 'config', 'impact', 'review']) {
+      expect(messageText(refresh)).toContain(expected)
+    }
+  })
+
+  it('delivers reminders in the language captured by the state', async () => {
+    const en = mountOneAgent()
+    await execute(en.scope, 'read')
+    const enStep = await enter(en.scope)
+    expect(messageText(enStep.messages[1])).toBe(STRUCTURE_HINT_TEXT)
+    expect(en.state.language).toBe('en')
+
+    const zh = mountOneAgent('zh')
+    await execute(zh.scope, 'read')
+    const zhStep = await enter(zh.scope)
+    expect(zh.state.language).toBe('zh')
+    expect(messageText(zhStep.messages[1])).toContain('[代码图谱提醒]')
+    expect(messageText(zhStep.messages[1])).toContain('overview')
+    expect(messageText(zhStep.messages[1])).toBe(messageText(buildStructureHint('explore', 'zh')))
   })
 
   it('gives each stage its own summary and message identity', () => {

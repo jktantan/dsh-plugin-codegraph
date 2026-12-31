@@ -430,6 +430,50 @@ describe('resolveWorkspace', () => {
     expect(imports).toEqual(['file:src/main/java/com/app/Other.java', 'file:src/main/java/com/app/Widget.java'])
   })
 
+  it('keeps repeated Java class, member, and wildcard imports bound consistently across callers', () => {
+    const helper = 'src/main/java/com/acme/util/Helper.java'
+    const extra = 'src/main/java/com/acme/util/Extra.java'
+    const callers: ExtractedFile[] = Array.from({ length: 12 }, (_, index) => javaFile(
+      `src/main/java/com/acme/caller${index}/Use${index}.java`,
+      [],
+      [{ callerKey: null, calleeName: 'make', line: 4, column: 4, isMemberCall: false }],
+      [
+        { localName: 'Helper', importedName: '*', specifier: 'com.acme.util.Helper' },
+        { localName: 'Helper', importedName: '*', specifier: 'com.acme.util.Helper' },
+        { localName: 'make', importedName: '*', specifier: 'com.acme.util.Helper.make' },
+      ],
+    ))
+    const files: ExtractedFile[] = [
+      ...callers,
+      javaFile('src/main/java/com/acme/app/Use.java', [], [], [
+        { localName: 'Helper', importedName: '*', specifier: 'com.acme.util.Helper' },
+        { localName: '', importedName: '*', specifier: 'com.acme.util' },
+        { localName: '', importedName: '*', specifier: 'com.acme.util' },
+      ]),
+      javaFile(helper, [
+        def({ key: '0:0', name: 'Helper', kind: 'class' }),
+        def({ key: '2:2', name: 'make', kind: 'method', parentKey: '0:0', container: ['Helper'], startLine: 2, startColumn: 2 }),
+      ]),
+      javaFile(extra, [def({ key: '0:0', name: 'Extra', kind: 'class' })]),
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const imports = graph.edges.filter(edge => edge.kind === 'imports')
+    for (const caller of callers) {
+      const source = `file:${caller.path}`
+      expect(imports.filter(edge => edge.source === source).map(edge => edge.target).sort()).toEqual([
+        `file:${helper}`,
+      ])
+      expect(graph.edges.filter(edge => edge.source === source && edge.kind === 'calls').map(edge => edge.target)).toEqual([
+        `${helper}:2:2`,
+      ])
+    }
+    expect(imports.filter(edge => edge.source === 'file:src/main/java/com/acme/app/Use.java').map(edge => edge.target).sort()).toEqual([
+      `file:${extra}`,
+      `file:${helper}`,
+    ])
+    // Each dependency edge is emitted once per importing file, even when the import is repeated.
+    expect(imports.filter(edge => edge.source === 'file:src/main/java/com/acme/app/Use.java')).toHaveLength(2)
+  })
   it('resolves this, super, and known-type member calls without guessing untyped receivers', () => {
     const files = [
       file('a.ts', [
@@ -579,7 +623,7 @@ describe('resolveWorkspace', () => {
       file('src/config.ts', [def({ key: '1:0', name: 'config' })]),
       file('py/app.py', [], [], [{ localName: 'x', importedName: 'x', specifier: '@/lib/util' }]),
     ]
-    files[3]!.language = 'python'
+    files[3] = { ...files[3]!, language: 'python' }
     const aliases = [
       { pattern: '@/*', targets: ['src/*'] },
       { pattern: '@/*.json', targets: ['src/*.json'] },
@@ -961,6 +1005,36 @@ describe('ReScript module import resolution', () => {
     ])
   })
 
+  it('keeps repeated ReScript module opens deduplicated and resolves later imports of the same modules', () => {
+    const appImports: RawImport[] = [
+      { localName: '', importedName: '*', specifier: 'Helper' },
+      { localName: '', importedName: '*', specifier: 'Helper.Nested' },
+      { localName: '', importedName: '*', specifier: 'Helper' },
+      { localName: '', importedName: '*', specifier: 'Types' },
+      { localName: '', importedName: '*', specifier: 'Dup' },
+      { localName: '', importedName: '*', specifier: 'Types' },
+    ]
+    const files: ExtractedFile[] = [
+      { ...file('src/App.res', [], [], appImports), language: 'rescript' },
+      { ...file('src/Other.res', [], [], [
+        { localName: '', importedName: '*', specifier: 'Types' },
+        { localName: '', importedName: '*', specifier: 'Helper' },
+      ]), language: 'rescript' },
+      { ...file('src/Helper.res', [def({ key: '1:0', name: 'greet' })]), language: 'rescript' },
+      { ...file('src/Helper.resi', []), language: 'rescript' },
+      { ...file('src/Types.resi', []), language: 'rescript' },
+      { ...file('src/a/Dup.res', []), language: 'rescript' },
+      { ...file('src/b/Dup.resi', []), language: 'rescript' },
+    ]
+    const graph = resolveWorkspace(files, NOW)
+    const imports = graph.edges.filter(edge => edge.kind === 'imports').map(edge => `${edge.source} -> ${edge.target}`)
+    expect(imports).toEqual([
+      'file:src/App.res -> file:src/Helper.res',
+      'file:src/App.res -> file:src/Types.resi',
+      'file:src/Other.res -> file:src/Types.resi',
+      'file:src/Other.res -> file:src/Helper.res',
+    ])
+  })
   it('does not bind bare callees through a wildcard open, so an ambiguous shared name stays unresolved', () => {
     const files: ExtractedFile[] = [
       {

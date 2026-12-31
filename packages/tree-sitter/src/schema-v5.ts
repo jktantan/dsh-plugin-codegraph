@@ -185,6 +185,14 @@ CREATE INDEX idx_unresolved_order ON unresolved_refs(
   (CASE WHEN COALESCE(likely_external, 0) <> 0 THEN 1 ELSE 0 END), file_path, line, col, id);
 CREATE INDEX idx_unresolved_scope_order ON unresolved_refs(file_path,
   (CASE WHEN COALESCE(likely_external, 0) <> 0 THEN 1 ELSE 0 END), line, col, id);
+-- Root-aware unresolved accelerators are additive and optional: older v5 graphs that predate them
+-- stay valid and readable (their queries fall back to the original indexes or a scan).
+CREATE INDEX idx_unresolved_root_order ON unresolved_refs(
+  (CASE WHEN COALESCE(likely_external, 0) <> 0 THEN 1 ELSE 0 END), root_id, file_path, line, col, id);
+CREATE INDEX idx_unresolved_root_scope_order ON unresolved_refs(root_id,
+  (CASE WHEN COALESCE(likely_external, 0) <> 0 THEN 1 ELSE 0 END), file_path, line, col, id);
+CREATE INDEX idx_unresolved_root_path ON unresolved_refs(root_id, file_path,
+  (CASE WHEN COALESCE(likely_external, 0) <> 0 THEN 1 ELSE 0 END), line, col, id);
 CREATE INDEX idx_config_definitions_key ON config_definitions(key);
 CREATE INDEX idx_config_references_target ON config_references(target_node_id);
 CREATE INDEX idx_config_references_source ON config_references(source_node_id);
@@ -653,7 +661,6 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
     }
     const insertFile = db.prepare('INSERT INTO files (root_id, path, content_hash, language, size, modified_at, indexed_at, node_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     const updateFile = db.prepare('UPDATE files SET content_hash = ?, language = ?, size = ?, modified_at = ?, node_count = ?, indexed_at = ?, errors = NULL WHERE root_id = ? AND path = ?')
-    const updateFileIndexedAt = db.prepare('UPDATE files SET indexed_at = ? WHERE root_id = ? AND path = ?')
     for (const file of input.files) {
       const key = file.rootId + '\0' + file.path
       const nodeCount = nodeCountByFile.get(key) ?? 0
@@ -664,8 +671,8 @@ async function tryIncrementalWrite(databasePath: string, input: WorkspaceWriteIn
       }
       const changed = old['content_hash'] !== file.contentHash || old['language'] !== file.language || old['size'] !== file.size
         || old['modified_at'] !== file.modifiedAt || old['node_count'] !== nodeCount || old['errors'] !== null
+      // Unchanged files keep their previous indexed_at: the graph-level timestamp lives in sg_graph_stats.
       if (changed) updateFile.run(file.contentHash, file.language, file.size, file.modifiedAt, nodeCount, input.indexedAt, file.rootId, file.path)
-      else if (old['indexed_at'] !== input.indexedAt) updateFileIndexedAt.run(input.indexedAt, file.rootId, file.path)
     }
 
     // Small metadata tables are cheap to replace in full; they stay deterministic.

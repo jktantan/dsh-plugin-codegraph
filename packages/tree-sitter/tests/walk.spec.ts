@@ -658,7 +658,7 @@ describe('walkAndExtract parse cache', () => {
     expect(byReason('excluded')).toContain('generated/')
   })
 
-  it('records files whose language is filtered out and paths beyond maxFiles', async () => {
+  it('records unsupported languages and stops at one max_files overflow signal', async () => {
     const root = await writeProject({
       'src/a.ts': 'export function a() {}\n',
       'src/b.ts': 'export function b() {}\n',
@@ -671,9 +671,12 @@ describe('walkAndExtract parse cache', () => {
     expect(result.issues).toContainEqual(expect.objectContaining({ path: 'src/b.ts', reason: 'unsupported_language', indexed: false }))
 
     const limited = await walkAndExtract(root, { ...BASE, maxFiles: 1 }, fs)
-    expect(limited.files).toHaveLength(1)
-    const overflow = limited.issues.filter(issue => issue.reason === 'max_files').map(issue => issue.path).sort()
-    expect(overflow).toEqual(['src/b.ts', 'src/c.ts', 'tool.py'])
+    expect(limited.files.map(file => file.path)).toEqual(['src/a.ts'])
+    // Reaching the budget stops the whole walk: only the first offending path is recorded, and the
+    // remaining files/directories are never visited or counted individually.
+    const overflow = limited.issues.filter(issue => issue.reason === 'max_files')
+    expect(overflow).toEqual([expect.objectContaining({ path: 'src/b.ts', indexed: false })])
+    expect(limited.filesSkipped).toBe(1)
   })
 
   it('persists parse_error through the parse cache', async () => {

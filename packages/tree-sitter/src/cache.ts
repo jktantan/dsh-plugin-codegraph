@@ -18,7 +18,7 @@
  */
 
 import { EXTRACTION_CACHE_RELATIVE_PATH, graphPaths } from '@jktantan/dsh-plugin-codegraph-service'
-import type { FileExtraction } from './extract.ts'
+import type { FileExtraction, RawCall, RawDefinition, RawHeritageRef, RawImport, RawInstantiation, RawTypeReference } from './extract.ts'
 import type { ExtractedFile } from './resolve.ts'
 
 /**
@@ -129,19 +129,97 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Whether `value` is a usable extraction. Deliberately shallow past the arrays: those are what
- * `resolveWorkspace` indexes into, and the only expected producer is this package's own writer.
+ * Whether `value` is a usable extraction, validating every element and field downstream readers
+ * consume. A single malformed record rejects only its own cache entry, never the whole document.
  * @param value - the value to test.
- * @returns whether it has every collection an extraction consists of.
+ * @returns whether every collection and element has the shape the resolver expects.
  */
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isRawDefinition(value: unknown): value is RawDefinition {
+  return isRecord(value)
+    && typeof value.key === 'string'
+    && isNullableString(value.parentKey)
+    && typeof value.kind === 'string'
+    && typeof value.name === 'string'
+    && isStringArray(value.container)
+    && isFiniteNumber(value.startLine)
+    && isFiniteNumber(value.endLine)
+    && isFiniteNumber(value.startColumn)
+    && isFiniteNumber(value.endColumn)
+    && typeof value.isExported === 'boolean'
+    && typeof value.isAsync === 'boolean'
+    && typeof value.isStatic === 'boolean'
+    && typeof value.isAbstract === 'boolean'
+    && isNullableString(value.visibility)
+    && isNullableString(value.signature)
+    && isNullableString(value.docstring)
+    && isStringArray(value.typeParameters)
+    && isStringArray(value.decorators)
+    && (value.parameterCount === undefined || isFiniteNumber(value.parameterCount))
+}
+
+function isRawCall(value: unknown): value is RawCall {
+  return isRecord(value)
+    && isNullableString(value.callerKey)
+    && typeof value.calleeName === 'string'
+    && isFiniteNumber(value.line)
+    && isFiniteNumber(value.column)
+    && typeof value.isMemberCall === 'boolean'
+    && (value.receiverName === undefined || typeof value.receiverName === 'string')
+    && (value.argumentCount === undefined || isFiniteNumber(value.argumentCount))
+}
+
+function isRawImport(value: unknown): value is RawImport {
+  return isRecord(value)
+    && typeof value.localName === 'string'
+    && typeof value.importedName === 'string'
+    && typeof value.specifier === 'string'
+}
+
+function isRawHeritageRef(value: unknown): value is RawHeritageRef {
+  return isRecord(value)
+    && typeof value.sourceKey === 'string'
+    && typeof value.targetName === 'string'
+    && (value.relation === 'extends' || value.relation === 'implements')
+}
+
+function isRawInstantiation(value: unknown): value is RawInstantiation {
+  return isRecord(value)
+    && isNullableString(value.sourceKey)
+    && typeof value.calleeName === 'string'
+    && isFiniteNumber(value.line)
+    && isFiniteNumber(value.column)
+}
+
+function isRawTypeReference(value: unknown): value is RawTypeReference {
+  return isRecord(value)
+    && isNullableString(value.sourceKey)
+    && typeof value.targetName === 'string'
+    && isFiniteNumber(value.line)
+    && isFiniteNumber(value.column)
+    && (value.relation === 'type_of' || value.relation === 'references')
+    && (value.template === undefined || typeof value.template === 'boolean')
+}
+
 function isFileExtraction(value: unknown): value is FileExtraction {
   return isRecord(value)
-    && Array.isArray(value.definitions)
-    && Array.isArray(value.calls)
-    && Array.isArray(value.imports)
-    && Array.isArray(value.heritage)
-    && Array.isArray(value.instantiations)
-    && Array.isArray(value.typeReferences)
+    && Array.isArray(value.definitions) && value.definitions.every(isRawDefinition)
+    && Array.isArray(value.calls) && value.calls.every(isRawCall)
+    && Array.isArray(value.imports) && value.imports.every(isRawImport)
+    && Array.isArray(value.heritage) && value.heritage.every(isRawHeritageRef)
+    && Array.isArray(value.instantiations) && value.instantiations.every(isRawInstantiation)
+    && Array.isArray(value.typeReferences) && value.typeReferences.every(isRawTypeReference)
 }
 
 /**
@@ -163,10 +241,10 @@ function isCachedFile(value: unknown): value is CachedFile {
 /**
  * Load the previous run's extractions for `projectRoot`.
  *
- * Never throws: a cache that cannot be resolved, read, parsed, or trusted yields an empty map, which
- * makes the caller parse everything. A single malformed entry discards the whole file — an entry is
- * either a complete record this package wrote or evidence the document was damaged, and reasoning
- * about partial reuse is not worth the risk of a graph built from a half-written entry.
+ * Never throws: a cache that cannot be resolved, read, or parsed, or whose document version is
+ * unsupported, yields an empty map, which makes the caller parse everything. A malformed individual
+ * entry is dropped while the remaining well-formed entries stay reusable; the caller re-parses the
+ * dropped files, so partial corruption never reaches the graph.
  * @param fs - the filesystem seam to resolve, probe, and read through.
  * @param projectRoot - absolute path of the workspace whose cache to load.
  * @returns the cached extractions keyed by project-relative path, empty when none can be trusted.
@@ -205,7 +283,7 @@ export async function readParseCacheAt(fs: ParseCacheFileSystem, cachePath: stri
 
   const cache = new Map<string, CachedFile>()
   for (const [path, entry] of Object.entries(entries)) {
-    if (!isCachedFile(entry)) return new Map()
+    if (!isCachedFile(entry)) continue
     cache.set(path, entry)
   }
   return cache
@@ -263,12 +341,17 @@ export async function writeParseCacheAt(
   fs: ParseCacheFileSystem,
   cachePath: string,
   entries: ReadonlyMap<string, CachedFile>,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const document: ParseCacheDocument = { cacheVersion: EXTRACTION_CACHE_VERSION, files: Object.fromEntries(entries) }
     const target = await fs.resolve(cachePath)
     await fs.writeText(target, JSON.stringify(document))
-  } catch {
-    // See above: an unusable cache location only means the next run parses everything again.
+    return true
+  } catch (cause) {
+    // An unusable cache location only means the next run parses everything again, but it is worth a
+    // diagnostic: silence here hides a permanently cold cache or a misconfigured store path.
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    console.warn(`[codegraph] parse cache write failed for ${cachePath}: ${detail}`)
+    return false
   }
 }

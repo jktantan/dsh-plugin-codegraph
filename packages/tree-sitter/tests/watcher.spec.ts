@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createWatcher } from '../src/watcher.ts'
+import { createWatcher, DEFAULT_WATCH_MAX_WAIT_MS } from '../src/watcher.ts'
 import type { WatchConfig, WatchDirEntry, WatchFileSystem } from '../src/watcher.ts'
 import { writeProject } from './fixture.ts'
 
@@ -930,11 +930,11 @@ describe('createWatcher over the filesystem seam', () => {
     expect(watcher.getPendingFiles()).toEqual([])
   })
 
-  it('cancels a pending debounce on stop()', async () => {
+  it('cancels a pending debounce and max-wait on stop()', async () => {
     const listing = repoListing()
     const fake = makeFakeFs({ listing })
     const sync = vi.fn(() => Promise.resolve({ filesChanged: 0, durationMs: 0 }))
-    const watcher = createWatcher(watchConfig({ sync }), fake.fs)
+    const watcher = createWatcher(watchConfig({ sync, maxWaitMs: 250 }), fake.fs)
     watcher.start()
     await settle()
     listing['/repo'] = { src: directory(), 'a.ts': file('a2') }
@@ -943,6 +943,111 @@ describe('createWatcher over the filesystem seam', () => {
     watcher.stop()
     vi.advanceTimersByTime(1_000)
     expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('forces a sync at the default max-wait while continuous events keep postponing the debounce', async () => {
+    const listing = repoListing()
+    const fake = makeFakeFs({ listing })
+    const sync = vi.fn(async () => ({ filesChanged: 0, durationMs: 0 }))
+    const watcher = createWatcher(watchConfig({ sync }), fake.fs)
+    watcher.start()
+    await settle()
+    const rootWatch = fake.watches.find(watch => watch.targetKey === '/repo')!
+    let version = 2
+    const touch = async () => {
+      listing['/repo'] = { src: directory(), 'a.ts': file(`a${version++}`) }
+      rootWatch.emit()
+      await settle()
+    }
+
+    await touch()
+    let elapsed = 0
+    // Each event arrives 80ms into the 100ms quiet window, so the trailing debounce keeps moving.
+    while (elapsed + 80 < DEFAULT_WATCH_MAX_WAIT_MS) {
+      vi.advanceTimersByTime(80)
+      elapsed += 80
+      await touch()
+    }
+    vi.advanceTimersByTime(DEFAULT_WATCH_MAX_WAIT_MS - elapsed - 1)
+    await settle()
+    expect(sync).not.toHaveBeenCalled()
+
+    vi.advanceTimersByTime(1)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(sync).toHaveBeenCalledWith(['a.ts'])
+    expect(watcher.getPendingFiles()).toEqual([])
+    // The max-wait timer was cleared with the forced run; its old deadline cannot fire a second time.
+    vi.advanceTimersByTime(DEFAULT_WATCH_MAX_WAIT_MS)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+  })
+
+  it('honours maxWaitMs for each burst and arms a fresh max-wait only after the forced sync', async () => {
+    const listing = repoListing()
+    const fake = makeFakeFs({ listing })
+    const sync = vi.fn(async () => ({ filesChanged: 0, durationMs: 0 }))
+    const watcher = createWatcher(watchConfig({ sync, maxWaitMs: 250 }), fake.fs)
+    watcher.start()
+    await settle()
+    const rootWatch = fake.watches.find(watch => watch.targetKey === '/repo')!
+    let version = 2
+    const touch = async () => {
+      listing['/repo'] = { src: directory(), 'a.ts': file(`a${version++}`) }
+      rootWatch.emit()
+      await settle()
+    }
+
+    await touch()
+    vi.advanceTimersByTime(80)
+    await touch()
+    vi.advanceTimersByTime(80)
+    await touch()
+    vi.advanceTimersByTime(89)
+    await settle()
+    expect(sync).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+    expect(sync).toHaveBeenLastCalledWith(['a.ts'])
+
+    // A long quiet period produces no redundant sync from timers left behind by the first burst.
+    vi.advanceTimersByTime(1_000)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+
+    await touch()
+    vi.advanceTimersByTime(80)
+    await touch()
+    vi.advanceTimersByTime(80)
+    await touch()
+    vi.advanceTimersByTime(89)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    await settle()
+    expect(sync).toHaveBeenCalledTimes(2)
+    expect(sync).toHaveBeenLastCalledWith(['a.ts'])
+    expect(watcher.isDegraded()).toBe(false)
+  })
+
+  it('does not schedule or count a sync for an empty diff, even past maxWaitMs', async () => {
+    const listing = repoListing()
+    const fake = makeFakeFs({ listing })
+    const sync = vi.fn(async () => ({ filesChanged: 0, durationMs: 0 }))
+    const onDegraded = vi.fn()
+    const watcher = createWatcher(watchConfig({ sync, maxWaitMs: 250, onDegraded }), fake.fs)
+    watcher.start()
+    await settle()
+    const rootWatch = fake.watches.find(watch => watch.targetKey === '/repo')!
+    rootWatch.emit()
+    await settle()
+    expect(watcher.getPendingFiles()).toEqual([])
+    vi.advanceTimersByTime(10_000)
+    await settle()
+    expect(sync).not.toHaveBeenCalled()
+    expect(onDegraded).not.toHaveBeenCalled()
+    expect(watcher.isDegraded()).toBe(false)
   })
 
   it('degrades after three consecutive sync failures, and a success in between resets the count', async () => {

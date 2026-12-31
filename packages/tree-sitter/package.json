@@ -30,8 +30,8 @@
   "bugs": "https://github.com/jktantan/dsh-plugin-codegraph/issues",
   "type": "module",
   "scripts": {
-    "vendor:grammars": "node ../../scripts/vendor-grammars.mjs",
-    "check:grammars": "node ../../scripts/vendor-grammars.mjs --check"
+    "vendor:grammars": "node ../../scripts/vendor-grammars.mjs --source node_modules/tree-sitter-wasm",
+    "check:grammars": "node ../../scripts/vendor-grammars.mjs --check --source node_modules/tree-sitter-wasm"
   },
   "engines": {
     "dsh": "^0.4.0-rc.1"

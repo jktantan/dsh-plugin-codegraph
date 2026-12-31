@@ -224,21 +224,48 @@ export function walkImpact(
 ): { hits: ImpactHit[]; exhausted: boolean } {
   const seen = new Set<string>([origin])
   const hits: ImpactHit[] = []
-  /** The route that first reached each visited node; the origin's is empty. */
-  const routes = new Map<string, Step[]>([[origin, []]])
+  /**
+   * The first-arrival parent link for each visited node. Routes are reconstructed only when a
+   * caller reads `hit.path`, so a large walk with a small request limit never copies one path per
+   * visited node while all hits still contribute to totals and risk counts.
+   */
+  interface RouteLink {
+    readonly parent?: string
+    readonly step?: Step
+    cached?: readonly Step[]
+  }
+  const routes = new Map<string, RouteLink>([[origin, {}]])
+  const pathOf = (node: string): readonly Step[] => {
+    const route = routes.get(node)
+    if (route === undefined) return []
+    if (route.cached !== undefined) return route.cached
+    const reversed: Step[] = []
+    let current: RouteLink | undefined = route
+    while (current?.step !== undefined) {
+      reversed.push(current.step)
+      current = current.parent === undefined ? undefined : routes.get(current.parent)
+    }
+    reversed.reverse()
+    route.cached = reversed
+    return route.cached
+  }
   let frontier: CodegraphNodeId[] = [origin]
   for (let distance = 1; distance <= depth && frontier.length > 0; distance += 1) {
     const next: CodegraphNodeId[] = []
     for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true)) {
       if (seen.has(step.node)) continue
       seen.add(step.node)
-      // Following an edge backwards: the edge's target is the already-visited hop this step leaves,
-      // so prefixing its recorded route yields the full route from the origin to this dependent.
-      const prefix = routes.get(step.edge.target)
-      if (prefix === undefined) continue
-      const path = [...prefix, step]
-      routes.set(step.node, path)
-      hits.push({ node: step.node, distance, via: step.edge.kind, edge: step.edge, path })
+      // Following an edge backwards: the edge's target is the already-visited hop this step leaves.
+      // Its parent link is enough to reconstruct the route from the origin on demand.
+      if (!routes.has(step.edge.target)) continue
+      routes.set(step.node, { parent: step.edge.target, step })
+      hits.push({
+        node: step.node,
+        distance,
+        via: step.edge.kind,
+        edge: step.edge,
+        get path(): readonly Step[] { return pathOf(step.node) },
+      })
       next.push(step.node)
       if (seen.size > budget) return { hits, exhausted: true }
     }

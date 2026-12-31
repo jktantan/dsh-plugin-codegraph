@@ -18,7 +18,7 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 
 ## 界面语言
 
-插件的管理页标题、描述与详情页，五个组件行的标题和描述，以及会话输入区的状态胶囊和它的详情对话框，都通过 DSH 官方 locale 元数据与客户端 locale 服务同时支持中文和英文。面板把客户端 locale 服务声明为依赖，跟随当前界面语言并随语言切换重新渲染；如果词典注册失败，面板会继续工作并回退到英文。模型侧契约不受界面语言影响：`codegraph` 与 `codegraph_index` 的工具名、参数、结果和提示始终是英文。`/codegraph` 命令的反馈目前只有中文。
+插件的管理页标题、描述与详情页，五个组件行的标题和描述，以及会话输入区的状态胶囊、详情对话框和「图谱上下文」看板，都通过 DSH 官方 locale 元数据与客户端 locale 服务同时支持中文和英文。面板把客户端 locale 服务声明为依赖，跟随当前界面语言并随语言切换重新渲染；如果词典注册失败，面板会继续工作并回退到英文。模型侧契约不受界面语言影响：`codegraph` 与 `codegraph_index` 的工具名、参数、结果和提示始终是英文。结构提醒是唯一可单独切换语言的模型侧文本：`structureHint` 默认开启，`structureHintLanguage` 默认 `'en'`；设为 `'zh'` 时，探索、编辑与刷新三阶段的建议提醒保持中文，不影响界面 locale 或工具契约。`/codegraph` 命令的反馈目前只有中文。
 
 ## 为什么需要它
 
@@ -109,19 +109,30 @@ DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根
 
 `explain` 是一次调用版的 `node` → `callers` → `callees` → `tests`：给定符号（有歧义时用 `path` 限定），返回主体位置、签名与 docstring（主体 docstring 默认开启，邻居 docstring 需显式传 `include_docstrings: true`）、分为生产和测试两组的直接调用者与被调用者、可达索引测试，以及与 `impact` 同口径的紧凑 `risk`。每个列表都带总数和截断标志，默认最多 5 条（`limit` 可提高）。名字有歧义时只列候选并提示传 `path`，绝不猜符号。缺少 `test_nodes`/`test_files` 的图返回 `test_metadata: false`、测试分组为 `null`、由测试派生的风险计数也为 `null`，不会写成 0。简报附带“仅限图”的提醒：调用者/被调用者只统计已解析的直接 `calls` 边（不含 references、imports 或 instantiates），动态调用、未解析调用和外部调用者可能缺失；没有索引测试到达某个符号，并不能证明它没有测试。它不读源码，也不生成 LLM 摘要。
 
-`explain` 有硬输出预算：`explainBriefRenderChars`（默认 2,500，渲染文本字符数）和 `explainBriefJsonChars`（默认 6,000，PTC 程序收到的 JSON 值字符数）。本来就装得下的答案原样返回；更大的答案收敛成简报，保留主体、风险、每个列表的总数与截断标志，并标记 `brief: true`；`brief_trimmed` 列出为了装下而缩短的列表，每个被缩短的列表仍保留原始总数。如果连主体、风险和总数都超出预算，`brief_budget_exceeded: true` 会明说，且不会隐藏任何列表或事实。可用 `path` 或 `limit` 收窄，或直接调用 `callers`/`callees`/`tests` 拿单个完整列表；`explain` 没有 `full` 开关。渲染文本里，邻居行刻意紧凑——位置、kind、local/test 标记、调用点与计数，不带邻居签名或源码片段；每个可达测试占一行，含跳数、via 和调用点；结构化值仍带有邻居签名和测试路径。简报按调用者、被调用者、可达测试、测试侧邻居的顺序填充，所以紧预算下优先保留符号的直接影响与索引测试，再放次要列表。
+`explain` 有硬输出预算：`explainBriefRenderChars`（默认 2,500，渲染文本字符数）和 `explainBriefJsonChars`（默认 6,000，PTC 程序收到的 JSON 值字符数）。本来就装得下的答案原样返回；更大的答案收敛成简报，保留主体、风险、每个列表的总数与截断标志，并标记 `brief: true`；`brief_trimmed` 列出为了装下而缩短的列表，每个被缩短的列表仍保留原始总数。如果连主体、风险和总数都超出预算，`brief_budget_exceeded: true` 会明说，且不会隐藏任何列表或事实。可用 `path` 或 `limit` 收窄，或直接调用 `callers`/`callees`/`tests` 拿单个完整列表；`explain` 没有 `full` 开关。渲染文本里，邻居行刻意紧凑——位置、kind、local/test 标记、调用点与计数，不带邻居签名或源码片段；每个可达测试占一行，含跳数、via 和调用点；结构化值仍带有邻居签名和测试路径。详细答案装不下时，简报保持每个列表的原顺序，在预算内逐条尝试恢复；某条装不下就跳过它并继续尝试后面更短的条目，所以紧预算往往能留下较小条目，同时直接调用者和测试仍会被纳入尝试。总数与截断标志始终描述裁剪前的完整结果。
 
 工具也会把自己的状态写进系统提示词。每次组装提示词都只有一句稳定的话：当前工作区有可用图，或还没有图、必须先运行 `codegraph_index`。计数、构建时间、新鲜度和提取引擎细节故意留给 `status` 操作：它们变得太频繁，每轮重复会把可缓存的提示词前缀不断改写。宿主仍然每个请求都调用该段的文本函数重新求值，所以粗粒度状态变化（索引出现或消失）无需先调用 `status` 就能反映出来。
 
 `impact`、`changed` 和 `tests` 还会附带一份由同一张图计算的紧凑 `risk`：符号是导出还是局部、直接与传递的生产依赖者数、按距离统计的索引测试数、被检查的直接生产依赖者中有多少没有任何索引测试可达，以及全图范围内未解析但可能位于内部的调用点。`changed` 额外给出变更/生产声明计数，以及有多少个变更的生产符号没有任何索引测试可达。这些都是在搜索深度内基于已解析图的计数，不是覆盖率，也不是安全结论：输出会说明动态/未解析调用和外部调用者可能缺失、遍历预算耗尽时只是下界，缺少 `test_nodes`/`test_files` 的图会把测试派生字段报为未知（`test_metadata: false`），绝不写成零。每次查询最多对 20 个直接生产依赖者再做测试可达性遍历，并受预算约束；`direct_callers_checked` 记录完整检查了多少个。`review` 对它命中的声明携带同样的风险摘要。
 
-`review` 是面向当前工作树、能感知 diff 的改动上下文。它读取 `git diff -U0 HEAD`，把每个 hunk 的新侧行区间映射到与之相交的已索引声明，只返回这些声明、紧凑的直接调用者、可达的索引测试，以及仅限图的风险摘要。Hunk 源码与调用点/测试点源码共用一份严格的总预算；被省略的 hunk 标记为 `deletion_only`、`budget` 或 `unreadable`，截断列表带总数。二进制、重命名、删除、无 hunk 和解析失败的块都会列入 skipped，未跟踪文件会具名列出而不是悄悄忽略。当 git 不可用、diff 为空或没有可用 hunk 时，操作会回退到现有整文件 `changed` 语义，并明确给出 `mode: "changed"` 和 `fallback_reason`，绝不假装自己做过 hunk 匹配。Hunk 匹配基于索引时的行区间：图过期或行号移动后可能匹配到错误声明，纯删除 hunk 锚定在删除点；需要时检查新鲜度并重建索引。
+`review` 是面向当前工作树、能感知 diff 的改动上下文。它读取 `git diff -U0 HEAD`，把每个 hunk 的新侧行区间映射到与之相交的已索引声明，只返回这些声明、紧凑的直接调用者、可达的索引测试，以及仅限图的风险摘要。Hunk 源码与调用点/测试点源码共用一份严格的总预算 `T`（`maxTotalSourceChars`，默认 8,000）。其中为受影响/测试调用点源码预留 `R = min(floor(T / 2), maxSourceChars)`：hunk 源码最多使用 `T - R`，随后受影响/测试调用点共享这份预留加上 hunk 未用完的余量。被省略的 hunk 标记为 `deletion_only`、`budget` 或 `unreadable`，截断列表带总数。通用输出预算裁掉原始 review 的 hunk 源码时标记 `source_omitted: "output_budget"`；调用点片段被裁掉时标记 `site_code_omitted: "output_budget"`，与文件不可读时的 `site_code_omitted: "unreadable"` 区分。二进制、重命名、删除、无 hunk 和解析失败的块都会列入 skipped，未跟踪文件会具名列出而不是悄悄忽略。当 git 不可用、diff 为空或没有可用 hunk 时，操作会回退到现有整文件 `changed` 语义，并明确给出 `mode: "changed"` 和 `fallback_reason`，绝不假装自己做过 hunk 匹配。Hunk 匹配基于索引时的行区间：图过期或行号移动后可能匹配到错误声明，纯删除 hunk 锚定在删除点；需要时检查新鲜度并重建索引。
 
-大的 `review` 答案默认会收敛为 review 简报，避免庞大的未提交 diff 淹没模型上下文。返回的值受两个硬字符预算约束：`reviewBriefRenderChars`（默认 12,000，渲染文本）和 `reviewBriefJsonChars`（默认 24,000，PTC 程序收到的 JSON）。本来就装得下的小答案原样返回；否则每个变更文件都保留摘要行、`symbols_total`/`spans_total` 以及索引/测试标志；只在两个预算仍装得下时恢复高信号细节——每文件大约两个相交声明、最多三个 hunk 并共享 2,500 字符源码预算、最多五个直接调用者、三个可达测试、五条 skipped/untracked 路径。被裁剪的列表保留原始总数，并设置 `truncated`/`symbols_truncated`/`spans_truncated`；被简报裁掉的 hunk 源码标记 `source_omitted: "brief"`，答案标记 `brief: true`。`brief_trimmed` 列出被缩短的部分（`symbols`、`spans`、`hunks`、`hunk_source`、`affected`、`tests`、`skipped`、`untracked`），`affected_total` 是简报前的完整 affected 数量。`production_count`（距离 1 的直接生产调用者）和 `test_count`（可达的索引测试）始终描述请求 `limit` 之前、任何简报裁剪之前的整个过滤结果；它们绝不会根据裁剪后的列表重新计算。如果连全部文件的摘要骨架都超出预算，不会隐藏任何变更文件：`brief_budget_exceeded: true` 表明无法满足预算目标。传 `full: true` 可取回简报前的完整细节（仍受 `limit`、`include_symbols` 和 `path` 约束），或用 `path`、`limit`、`include_symbols` 收窄；`changed` 不受影响。
+大的 `review` 答案默认会收敛为 review 简报，避免庞大的未提交 diff 淹没模型上下文。返回的值受两个硬字符预算约束：`reviewBriefRenderChars`（默认 12,000，渲染文本）和 `reviewBriefJsonChars`（默认 24,000，PTC 程序收到的 JSON）。本来就装得下的小答案原样返回；否则每个变更文件都保留摘要行、`symbols_total`/`spans_total` 以及索引/测试标志；只在两个预算仍装得下时恢复高信号细节——每文件最多两个相交声明，按该文件的原始声明顺序恢复（不按导出状态或文件大小排序）、最多三个 hunk 并共享 2,500 字符源码预算、最多五个直接调用者、三个可达测试、五条 skipped/untracked 路径。被裁剪的列表保留原始总数，并设置 `truncated`/`symbols_truncated`/`spans_truncated`；被简报裁掉的 hunk 源码标记 `source_omitted: "brief"`，答案标记 `brief: true`。`brief_trimmed` 列出被缩短的部分（`symbols`、`spans`、`hunks`、`hunk_source`、`affected`、`tests`、`skipped`、`untracked`），`affected_total` 是简报前的完整 affected 数量。`production_count`（距离 1 的直接生产调用者）和 `test_count`（可达的索引测试）始终描述请求 `limit` 之前、任何简报裁剪之前的整个过滤结果；它们绝不会根据裁剪后的列表重新计算。如果连全部文件的摘要骨架都超出预算，不会隐藏任何变更文件：`brief_budget_exceeded: true` 表明无法满足预算目标。传 `full: true` 可取回简报前的完整细节（仍受 `limit`、`include_symbols` 和 `path` 约束），或用 `path`、`limit`、`include_symbols` 收窄；`changed` 不受影响。
 
-列表型查询也受两个硬输出预算约束：`outputBudgetRenderChars`（默认 12,000，渲染文本）和 `outputBudgetJsonChars`（默认 24,000，PTC 程序收到的 JSON）。覆盖 `search`、`callers`、`callees`、`impact`、`changed`、`tests`、`files`、`outline`、`unresolved`、`explore`、`context`、`overview` 和 `config`（`config` 的 `keys`、`unmatched_references`、`sources`、`gaps` 四个列表各自独立裁剪，并保留总数和截断标志）。本来就装得下的答案原样返回；更大的答案按固定顺序裁剪——docstring 与签名、调用点源码和路径、每文件符号列表、多余文件，最后是源码尾部——同时保留所有总数与截断标志。分类计数在裁剪 `affected` 这一步之前就已计算：对 `impact` 和 `changed`，`production_count` 和 `test_count` 覆盖请求 `limit` 之前的全部已过滤影响项，并在返回条目因输出预算裁剪而受限时保持不变。答案带 `truncated_by: "budget"`、`budget_reason`（`render`、`json` 或 `both`）和列出被缩短内容的 `budget_omitted`；如果剩下的骨架仍超出预算，`budget_exceeded: true` 会明说，且不会隐藏总数。被省略的列表和源码会说明原本有多少条、如何取回：传 `full: true` 跳过通用裁剪（仍受 `limit`、`include_symbols`、`path` 与源码上限约束），在配置里提高 `outputBudgetRenderChars`/`outputBudgetJsonChars`，或用 `limit`、`path`、`max_source_files`、`max_source_chars` 收窄。`status`、`node`、`trace`、`symbol_at`、`review` 和 `explain` 不在通用预算内（`review` 与 `explain` 有自己的简报预算）。
+列表型查询也受两个硬输出预算约束：`outputBudgetRenderChars`（默认 12,000，渲染文本）和 `outputBudgetJsonChars`（默认 24,000，PTC 程序收到的 JSON）。通用预算覆盖十九个操作：`search`、`node`、`callers`、`callees`、`impact`、`changed`、`tests`、`trace`、`files`、`status`、`outline`、`symbol_at`、`unresolved`、`mapping`、`explore`、`context`、`overview`、`config` 和 `review`（`explain` 只有自己的简报预算，从不使用这份通用预算）。`config` 的 `keys`、`unmatched_references`、`sources`、`gaps` 四个列表各自独立裁剪，并保留总数和截断标志。本来就装得下的答案原样返回；更大的答案按固定顺序裁剪——docstring 与签名、调用点源码和路径、每文件符号列表、多余文件，最后是源码尾部——同时保留所有总数与截断标志。分类计数在裁剪 `affected` 这一步之前就已计算：对 `impact` 和 `changed`，`production_count` 和 `test_count` 覆盖请求 `limit` 之前的全部已过滤影响项，并在返回条目因输出预算裁剪而受限时保持不变。答案带 `truncated_by: "budget"`、`budget_reason`（`render`、`json` 或 `both`）和列出被缩短内容的 `budget_omitted`；如果剩下的骨架仍超出预算，`budget_exceeded: true` 会明说，且不会隐藏总数。各操作的裁剪是显式的：
 
-**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果按 `(rootId, 根相对路径)` 写入统一图目录下的 `cache/extractions.json`（`$DSH_HOME/codegraph/workspaces/<graphId>/`）；下一次运行——再次调用 `codegraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；数据库本身由统一写入器整体替换（在临时数据库中单事务构建、校验后原子重命名覆盖 `codegraph.db`，见下文）。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此写入器重建的是完整重解后的行，绝不累积“每文件增量边补丁”。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
+- `node`：`code` 先缩短为前缀并标 `code_truncated: true`，仍装不下则改为 `code: null` 并标 `code_omitted: "output_budget"`。
+- `trace`：路径带 `paths_total`/`paths_truncated`；hop 的调用点源码可被省略并标 `site_code_omitted: "output_budget"`。
+- `symbol_at`：裁剪 docstring/签名后，候选带 `candidates_total`/`candidates_truncated`。
+- `mapping`：顶层 `tables`、`columns`、`entities`、`issues`、`gaps` 各带 `*_total`/`*_truncated`；嵌套的表带 `entities_total`/`columns_total`，每列的映射字段带 `fields_total` 及对应截断标志。
+- `status`：语言列表带 `languages_total`/`languages_truncated`。
+- `files`：每文件的问题列表带 `issue_total`/`issues_truncated`。
+- `explore`/`context`：被省略的文件源码可标 `source_omitted: "output_budget"`。
+- `review`：默认先套用 review 简报，再套通用预算；`full: true` 只跳过简报，仍使用完整通用预算，其中被预算省略的 hunk 源码标 `source_omitted: "output_budget"`，受影响/测试调用点源码被省略标 `site_code_omitted: "output_budget"`。
+
+`full: true` 并不取消上限：它把通用预算的两项上限都乘以固定的 4 倍（`OUTPUT_FULL_BUDGET_MULTIPLIER`），默认配置下完整预算为 48,000 渲染字符和 96,000 JSON 字符，仍由 `outputBudgetRenderChars`/`outputBudgetJsonChars` 推导。在上限内的答案完整返回；仍超限的答案按同一顺序裁剪，并带同样的元数据报告 `budget_exceeded: true`。可用 `limit`、`path`、`max_source_files` 或 `max_source_chars` 收窄，或提高配置的上限来取回细节。
+
+**重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果按 `(rootId, 根相对路径)` 写入统一图目录下的 `cache/extractions.json`（`$DSH_HOME/codegraph/workspaces/<graphId>/`）；下一次运行——再次调用 `codegraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；图的落盘由统一写入器完成：已存在且兼容的 schema-v5 图先在单事务中就地增量更新，跳过未变化的节点和文件，只重写有序表中发生变化的后缀；首次构建、损坏/外来/不兼容的图，以及无法就地更新的图（包括数据库繁忙），则回退到临时数据库中单事务构建完整图、校验后原子重命名覆盖 `codegraph.db`（见下文）。事务或重命名失败时，旧图及其 `status.json` 保持不变。在早前于开发机上的基准测试中（Apple silicon；本次未重新测量），337 文件工作区的重复运行开销是 45 ms，首次是 991 ms。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此写入器每次都重新物化完整重解后的行，绝不累积“每文件增量边补丁”；就地路径在全图重解后，也只替换有序边、未解析与缺口表中变化的后缀，未变化的前缀保持不动。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
 
 **大工作区在后台建索引。** `codegraph_index` 根据上一次运行的摘要估算任务：文件数达到或超过 `backgroundIndexThreshold` 时，它把运行交给宿主的任务注册表并立刻返回 job id，而不是把一次工具调用挂起几分钟。用 `job_output <id>` 读报告，用 `job_kill <id>` 停止。小工作区继续走同步路径，常见情况不付任务往返开销。可用 `backgroundIndex: true` 或 `false` 覆盖估算。
 
@@ -143,7 +154,7 @@ DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根
 
 本插件对所有新图（1..N 个根）使用**唯一的统一 schema-v5 格式**，并拥有自己的磁盘布局。图存放在 `$DSH_HOME/codegraph/workspaces/<graphId>/`（未设置时回退 `~/.dsh/codegraph/workspaces`，可用 `workspaceStoreDir` 覆盖），源码根内不写入任何文件，只读根也可以索引。`graphId` 由规范化、去重、排序后的根集合计算，因此单个目录只是 1 个根的情形，与多根图共用同一格式、写入器、节点 id 命名空间（`<rootId>:<baseId>`）和查询路径。
 
-每个图目录包含 `codegraph.db`、`status.json`、`last-error.json`、`watch-state.json`、`cache/extractions.json`、`manifest.json` 和 `.graph.lock`。`codegraph.db` 是 schema v5（`workspace_meta.schema_version = 5`、`format = 'codegraph-workspace-v1'`、`PRAGMA user_version = 5`）；每张图都会创建全部表与加速结构、两个外部内容 FTS 表（`nodes_fts`、`nodes_trigram`）及各自的 INSERT/UPDATE/DELETE 触发器、`sg_graph_stats`/`sg_root_stats`、`graph_roots` 以及四张 `config_*` 表。`writeGraph` 在临时数据库中单事务构建整图、校验后原子重命名覆盖 `codegraph.db`，不原地刷新。所有查询结果顶层都带 `scope`（`kind: "graph"`、`graphId`、`legacy`，可选 `legacyAvailable`、各根 coverage 与 `partial`），每项带 `rootId`/`rootLabel`（工具的机器 JSON 使用 `root_id`/`root_label`）；单根的人类可读渲染省略根前缀。
+每个图目录包含 `codegraph.db`、`status.json`、`last-error.json`、`watch-state.json`、`cache/extractions.json`、`manifest.json` 和 `.graph.lock`。`codegraph.db` 是 schema v5（`workspace_meta.schema_version = 5`、`format = 'codegraph-workspace-v1'`、`PRAGMA user_version = 5`）；每张图都会创建全部表与加速结构、两个外部内容 FTS 表（`nodes_fts`、`nodes_trigram`）及各自的 INSERT/UPDATE/DELETE 触发器、`sg_graph_stats`/`sg_root_stats`、`graph_roots` 以及四张 `config_*` 表。已存在且兼容的 schema-v5 图会先在图的锁保护下于单事务中就地更新：未变化的节点和文件保持不动，只重写有序表中变化的后缀，并有条理地刷新元数据/统计表。首次建图、损坏/外来/不兼容的图，以及就地尝试失败或遇到数据库繁忙的图，回退到在临时数据库中单事务构建完整图、校验后原子重命名覆盖 `codegraph.db`。事务或重命名失败时，旧图及其 `status.json` 保持不变。三个根感知的未解析索引（`idx_unresolved_root_order`、`idx_unresolved_root_scope_order`、`idx_unresolved_root_path`）是可选的新增索引：它们之前构建的 schema-v5 图仍可正确读取（通过回退排序或扫描，可能更慢），不会原地迁移，下一次重建会创建这些索引。所有查询结果顶层都带 `scope`（`kind: "graph"`、`graphId`、`legacy`，可选 `legacyAvailable`、各根 coverage 与 `partial`），每项带 `rootId`/`rootLabel`（工具的机器 JSON 使用 `root_id`/`root_label`）；单根的人类可读渲染省略根前缀。
 
 **旧 schema-v4 图只读兼容。** 已有的 `.codegraph/codegraph.db` 或更名前 `.structgraph/structgraph.db`（两者并存时 `.codegraph/` 优先）保持原样，仅当目标只有 1 个根且统一图缺失时，才经隔离的适配层读取。结果带 `scope.legacy: true` 和合成根；旧文件绝不迁移、重写、加锁或删除。任何重建——显式 `codegraph_index`、会话 auto-index、watcher 触发重建或面板重建——都会在 store 中写入新的统一图，之后统一图优先；auto-index 把统一图缺失视为需要构建，因此下一次会话会自动升级旧根。缺少四张配置表的旧 v4 图仍返回 `available: false`（`config-not-indexed`），重建后即可用。多根目标从不读取或联邦旧图；`status` 在任一根存在旧图时报告 `legacyAvailable: true` 以便重建升级。
 
@@ -157,7 +168,7 @@ DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根
 
 - **不用再装第二样东西。** 调用 CLI 意味着宿主 `PATH` 上要有那个二进制，还得是插件真正测过的版本——多一个安装步骤，多一条两边版本漂移的途径。在这里 `npm install` 就是全部，索引器和存储在进程内运行。
 - **工具更少，不是更多。** 每个工具的 schema 每一轮都在系统提示词里，不管那一轮用不用。给每个 CLI 子命令配一个专用工具，每一轮的开销都会比这里暴露的两个工具更大——`codegraph` 的 `operation` 字段是分发，不是妥协。
-- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边仍在每次运行时全图解析；随后统一写入器在一个事务中把完整图写入临时 SQLite 数据库并原子重命名到位，绝不会只补进变化文件自己的边。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
+- **解析可增量，边不可增量。** “只同步改动的文件”听起来显然更快，但本图画调用边用的规则——一个工作区唯一的名称获胜——是全局的：在文件 A 新增一个与文件 B 已有符号同名的声明，应使指向 B 的边失效，即使 B 从未改动。只重解析改动文件、*再把它们自己的新边补进去*的解析器，没办法察觉这一点。所以插件把两件事拆开：每个文件的提取结果缓存复用（早前 337 文件基准中 **991 ms → 45 ms**），边仍在每次运行时全图解析；因此统一写入器每次都对全图重新解析边，绝不会只补进变化文件自己的边。落盘时它先在兼容的已有 schema-v5 图上尝试单事务就地更新，只替换有序边、未解析与缺口表中变化的后缀，未变化行保持不动；首次构建、损坏或不兼容的图以及其他无法增量的情况，则回退到在一个事务中把完整图写入临时 SQLite 数据库、校验后原子重命名到位。该省的不是重复解析，而是重复解析之外的部分——重新解析边的开销本来就不大。
 
 ## 语言覆盖
 
@@ -201,8 +212,8 @@ Bash（`.sh`、`.bash`）使用随仓库自带的上游 v0.25.1 语法包构建�
 三件事让图无需吩咐也能保持最新：
 
 - **新会话启动时就有较新的索引。** 在从未索引、或索引已超过十分钟的工作区打开会话，插件会启动一次后台构建。这次刷新也会在宿主重启后重启文件监视器，因为监视要等一次成功索引建立基线后才开始；没有它，重启后的宿主会一直停留在上一进程的旧图上。
-- **默认开启监视。** 每个范围内的目录都通过宿主的文件系统 seam 被监视，去抖后的改动触发重建。空改动集不会调度任何工作，所以插件自己写图存储目录（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）永远不会造成循环重建。
-- **重建只解析有变化的文件。** 每次运行保存每文件提取结果；下次按 mtime+size（`cacheVerify: 'hash'` 时按 SHA-256）确认并复用。在早前 337 文件工作区基准中（本次未重测），首次运行 **991 ms**，重复运行 **45 ms**——一次编辑后的 watcher 重建，除了改的那个文件，其余复用成本与此差不多。
+- **默认开启监视。** 每个范围内的目录都通过宿主的文件系统 seam 被监视，去抖后的改动触发重建；去抖以一次事件突发的首个事件为起点，并以 `maxWaitMs` 为上限（默认 5,000 ms），所以持续不断的编辑也一定会触发重建，而不会被无限延后。空改动集不会调度任何工作，所以插件自己写图存储目录（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）永远不会造成循环重建。
+- **重建只解析有变化的文件。** 每次运行保存每文件提取结果；下次按 mtime+size（`cacheVerify: 'hash'` 时按 SHA-256）确认并复用。在早前 337 文件工作区基准中（本次未重测），首次运行 **991 ms**，重复运行 **45 ms**——一次编辑后的 watcher 重建，除了改的那个文件，其余复用成本与此差不多。解析缓存对局部损坏有容错：不可读、损坏、版本不符或形状不符的条目会被丢弃并重新解析，其余有效条目仍可复用；缓存写入失败只影响下一次的复用机会，不会让本次索引失败。
 
 另有两件事让它保持*正确*而不仅仅是保持较新：提交进仓库的构建产物（例如签入的 `dist/` 目录）按形态跳过，其混淆名称不会污染解析；大工作区在显式运行 `codegraph_index` 时转入后台任务，而不是占着一次工具调用。会话启动时的自动索引有边界：候选文件超过 `autoIndexMaxFiles`（默认 8,000）会跳过，超过 `autoIndexTimeoutMs`（默认 15 分钟）会中止，并把失败记录给 `status`。
 
@@ -213,7 +224,7 @@ Bash（`.sh`、`.bash`）使用随仓库自带的上游 v0.25.1 语法包构建�
 1. **没有第二个运行时。** `dsh plugin add @jktantan/dsh-plugin-codegraph` 就是全部安装——不需要在 `PATH` 放二进制、不用接 MCP 服务器、不用维护版本同步。
 2. **会自己开始工作的索引。** 在未索引工作区打开会话就会后台建图，之后的每次改动由 watcher 接住。
 3. **模型知道自己有没有图可查。** 每次请求的提示词只带一句稳定的可用性说明：当前有图，或还没有图；计数和更新时间变化不会改写可缓存的提示词前缀。最新计数、建图时间、陈旧情况、提取引擎和构建失败一次 `status` 就能查到，状态胶囊则无需花模型轮次即可展示。
-4. **给人用的入口。** `/codegraph status|index|files`，以及会话输入区统计行里可点击的图谱状态胶囊，都不消耗模型轮次。
+4. **给人用的入口。** `/codegraph status|index|files`、会话输入区统计行里可点击的图谱状态胶囊，以及会话里的「图谱上下文」看板（展示图状态和当前会话真实工具调用记录），都不消耗模型轮次。
 5. **重建足够便宜。** 解析缓存在早前 337 文件基准中把重复运行从 991 ms 降到 45 ms，“回答前顺手重建一下”不再是昂贵的习惯。
 
 ## 与 `codegraph` CLI 对比
@@ -222,10 +233,10 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 
 | | 本插件 | [`@colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) |
 |---|---|---|
-| **形态** | DSH 插件：两个工具、`/codegraph` 命令、会话状态胶囊和一段提示词 | MCP 服务器加 CLI，需要逐个 agent 安装和接入 |
+| **形态** | DSH 插件：两个工具、`/codegraph` 命令、会话状态胶囊、「图谱上下文」看板和一段提示词 | MCP 服务器加 CLI，需要逐个 agent 安装和接入 |
 | **安装** | `dsh plugin add @jktantan/dsh-plugin-codegraph`——没有第二运行时，不用配 MCP | 安装 CLI，按 agent 跑 setup 接入 MCP，再逐项目 `codegraph init` |
 | **首次建图** | 自动：在未索引工作区打开会话就开始 | 每个项目显式 `codegraph init` |
-| **索引状态** | 每次请求的提示词里一句稳定的可用性说明，计数、新鲜度和引擎细节走 `status`；另有会话状态胶囊 | 向它的 MCP 工具查询 |
+| **索引状态** | 每次请求的提示词里一句稳定的可用性说明，计数、新鲜度和引擎细节走 `status`；另有会话状态胶囊和展示会话调用记录的看板 | 向它的 MCP 工具查询 |
 | **重建成本** | 解析缓存——早前 337 文件基准中 991 ms → 45 ms | 这里未测 |
 | **大工作区后台建图** | 显式运行超过约 1000 个文件时转为 `ctx.jobs` 任务 | 这里未测 |
 | **提交的构建产物** | 按形态跳过（`.min.`，或平均行长 > 500 字符） | 这里未测 |
@@ -236,7 +247,7 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 
 ## Rust 引擎
 
-解析曾经是这里肉眼可见的慢点，原因是结构性的：`parse` 加 `extractFile` 在宿主主线程上通过 `web-tree-sitter` 逐文件运行。现在由原生插件接手——`tree-sitter` 编译进 Rust，rayon 每核一个工作线程——已覆盖 **TypeScript、TSX、JavaScript 和 JSX**。
+解析曾经是这里肉眼可见的慢点，原因是结构性的：`parse` 加 `extractFile` 在宿主主线程上通过 `web-tree-sitter` 逐文件运行。现在由原生插件接手——`tree-sitter` 编译进 Rust，rayon 每核一个工作线程——已覆盖 **TypeScript、TSX、JavaScript、JSX 和 Java**。
 
 下表是开发机（Apple silicon）上的历史测量，本修订没有重新测量。原生产物是可选的，不在源码检出中提交：安装时由可选平台包提供匹配的二进制，没有它就回退到 JS 路径。
 
@@ -251,7 +262,7 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 
 - **可选，安静降级。** 插件以 `.node` 平台产物发布；缺失、未构建或抛错时，每个文件都会回退到 JS 提取器。`engine: 'js'` 强制走 JS，`'auto'`（默认）在可用时使用原生插件。
 - **规则表不复制。** 原生插件以 JSON 接收 `LANGUAGE_TABLE`，从它构建匹配器，所以两个引擎不会在规则内容上漂移——只可能在实现程度上不同，这正是 parity 测试度量的东西。
-- **解析树有错误的文件留给 JS 引擎。** 两套语法（WASM 0.20 对比 crate 0.23/0.25）对畸形输入的恢复方式不同——在真实工作区里表现为多出一个幽灵定义、行号差一——所以原生插件拒绝这类文件，由 `walk` 用旧方式提取。正确优先于快。
+- **解析树有错误的文件留给 JS 引擎。** WASM 与原生运行时使用版本匹配的语法，但仍是两套实现，对畸形输入的恢复方式可能不同——在真实工作区里表现为多出一个幽灵定义、行号差一——所以原生插件拒绝任何带解析错误的文件或 script 块，由 `walk` 用 JS/WASM 引擎按旧方式提取。正确优先于快。
 
 **它不再冻结宿主。** 0.6.0 之前 `extractWorkspace` 是同步导出：napi 调用在 JS 线程上等整批结束，rayon 只能缩短等待，无法让它不阻塞。自动索引在渲染进程里运行，那段等待就是整个界面——打开一个历史会话可能把桌面卡垮，主线程采样显示 2415 帧全部卡在 `uv_fs_stat`，CPU 47%。现在调用是 `AsyncTask`：工作交给 libuv 线程池，调用方等待 Promise。早前在开发机上的测量中，一次 1480 文件、644 ms 的调用期间事件循环走了 53 次 tick，最差延迟 12 ms。
 
@@ -259,7 +270,7 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 
 `packages/tree-sitter/tests/rust-parity.spec.ts` 断言两个引擎在全部夹具上产生**逐字节一致**的提取结果；设置 `CODEGRAPH_PARITY_WORKSPACE` 时还会在真实工作区上对比。
 
-**覆盖与后续。** 目前四种语言。Python、Go、Java、C/C++、Rust、C# 等仍走 JS 提取器并保持不变；新增语言需要各自的 Rust 侧特殊处理并通过一次 parity 运行。五个平台二进制由 `.github/workflows/publish.yml` 的 `build-native` 矩阵构建；构建细节——尤其是 `npx -p @napi-rs/cli napi` 调用和工具链陷阱——写在 [`crates/indexer-rust/README.md`](crates/indexer-rust/README.md)。
+**覆盖与后续。** 目前五种语言：TypeScript、TSX、JavaScript、JSX 和 Java 在有可用原生产物时使用 Rust 插件。Python、Go、C/C++、Rust、C#、Lua、Solidity、Bash、ReScript 等其余受支持语言仍走 JS/WASM 提取器并保持不变；新增语言需要各自的 Rust 侧特殊处理并通过一次 parity 运行。Java 夹具固定对照随包 Java 语法做 parity 校验。Vue 单文件组件仍在 JS 中扫描并映射坐标，原生插件可用时把每个受支持 script 块作为虚拟输入交给 ECMAScript 提取器；插件不可用、抛错或拒绝任一 script 块（例如解析错误）时，受影响文件或整个 SFC 回退到 JS。五个平台二进制由 `.github/workflows/publish.yml` 的 `build-native` 矩阵构建；构建细节——尤其是 `npx -p @napi-rs/cli napi` 调用和工具链陷阱——写在 [`crates/indexer-rust/README.md`](crates/indexer-rust/README.md)。
 
 ## 调用解析绝不乱猜
 
@@ -269,10 +280,13 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 
 ## 命令与状态胶囊
 
-同一个索引上的两个人用界面，不想问模型时用：
+同一个索引上的三个人用界面，不想问模型时用：
 
 - **`/codegraph [status|index|files <pattern>]`** —— 汇报当前工作区索引、重建它，或列出已索引文件。`status` 是默认子命令。
-- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **刷新索引**，首次建图前还有 **建立图谱**。数据来自插件自己的 `/dsh-plugin-codegraph/api/state?sessionId=<id>` 与 `/api/reindex` 接口；`/state?root=<abs path>` 作为显式单根目标保留，遵循同一状态规则（统一图优先，缺失时可只读旧 v4）。它们只读统一 store 中该图的 `status.json` 和 `last-error.json`（旧 v4 只读时读旧位置），不暴露任意文件，也不向源码根写入。它取代了旧的 **设置 → 代码图谱** 标签页及手动路径输入。
+- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **刷新索引**，首次建图前还有 **建立图谱**；构建期间按钮禁用，完成后重新读取状态。
+- **会话里的「图谱上下文」（英文 `Codegraph context`）看板标签页** —— 注册在 `conversation.view`，id 为 `codegraph`，标签键 `tab.context`，始终跟随当前会话的工作区。它展示图状态、文件/符号/边数、各根覆盖情况、watcher 状态、最近失败和提取引擎，并展示**当前会话的真实工具调用记录**：总调用数、查询数、索引数、失败数、进行中调用数、最近调用时间及最近已结束的调用。只统计真正执行过的 `codegraph` / `codegraph_index` 调用，不包含面板读取与刷新；进行中的调用只存在于内存中。默认 `activityPersistence: true` 时，已结束调用按会话持久化到 `$DSH_HOME/codegraph/activity/`（每会话最多 30 条最近已结束调用、64 KiB），宿主重启后恢复历史与计数、进行中调用数归零；只有权威会话列表证明会话已不存在且没有存活见证时才会清理。**刷新状态**（`Refresh status`）只重读 `/state`、不重建；**刷新索引** / **建立图谱** 触发 `/reindex`，构建期间禁用并在完成后重读状态。看板、胶囊与对话框共用中英文客户端词典。
+
+面板路由实现在 tool 包中。`GET /dsh-plugin-codegraph/api/state?sessionId=<id>` 优先解析会话已固定的作用域，尚未固定时解析 live 会话的作用域；不会把会话 cwd 猜成单根目标。成功返回 `ok`、`root`、`scope`、`indexed`、`status`、`staleFileCount`、`staleFileCountTruncated`、`failure`、`watch` 以及该会话的 `activity`（显式 `root` 请求省略 `activity`）。未知、不可访问或无法解析的会话返回 404 `panel.sessionUnavailable`，不泄露路径；会话根数超过 `maxWorkspaceRoots` 返回 400 `panel.sessionTooLarge`。`GET /state?root=<abs path>` 要求一个已存在的绝对目录——否则返回 400 `panel.invalidRoot`——遵循同一状态规则（统一图优先，缺失时可只读旧 v4），存储无法回答时新鲜度为 `null`，不会伪造零。`POST /dsh-plugin-codegraph/api/reindex` 接受 `{ "sessionId": "<id>" }` 或 `{ "root": "<abs path>" }`，始终构建统一图；同时给出两者返回 400 `panel.rootSessionConflict`，未知会话返回 404，同一图已有重建在进行返回 409 `panel.reindexBusy`（按 graphId 去重），重建失败返回 500 `panel.reindexFailed`。请求体过大或非法 JSON 返回 400 `panel.bodyTooLarge`/`panel.bodyInvalidJson`，未知端点返回 404 `panel.unknownEndpoint`，意外失败返回 500 `panel.requestFailed`。这些路由只读目标图的 sidecar 与会话活动记录，不暴露任意文件，也不向源码根写入。这些会话级界面取代了旧的 **设置 → 代码图谱** 标签页及手动路径输入。
 
 ## 安装
 
@@ -313,18 +327,18 @@ dsh plugin --profile <name> add @jktantan/dsh-plugin-codegraph
 | [`@jktantan/dsh-plugin-codegraph-sqlite`](packages/sqlite) | Service Provider：只读 SQLite 存储，读磁盘图 |
 | [`@jktantan/dsh-plugin-codegraph-tree-sitter`](packages/tree-sitter) | Service Provider：写这张图的 tree-sitter 索引器 |
 | [`@jktantan/dsh-plugin-codegraph-tool`](packages/tool) | 消费方：面向模型的工具、输出边界与渲染 |
-| [`@jktantan/dsh-plugin-codegraph-panel`](packages/panel) | 客户端 bundle：会话输入区状态胶囊与详情对话框，读 tool 包的面板路由 |
+| [`@jktantan/dsh-plugin-codegraph-panel`](packages/panel) | 客户端 bundle：会话输入区状态胶囊与详情对话框，以及「图谱上下文」看板和会话工具调用记录，读 tool 包的面板路由 |
 
 这样拆分不是形式主义。seam 不携带源码、也不直接做文件系统访问，存储甚至不需要文件系统能力；获取声明源码则是消费方把图查询与 `ctx.fs` 读取组合起来，只有这个角色能触及远端工作区的文件。
 
 ## 已知限制
 
-- **默认开启监视，并且走宿主文件系统 seam。** 一次成功的 `codegraph_index` 会自动开始监视目标的各个根：每个范围内目录一个 watch，通过 `ctx.fs.watch` 打开而非直接 `node:fs`，所以后端在另一执行世界提供的工作区会在它真正所在的地方被监视。seam 的变更回调不带文件名，因此重建靠重新列举被监视目录并与上次快照做差集；空差集不调度任何工作，避免索引器自己写图存储（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）引发无限重建。后端不能监视时会降级为显式索引并记录原因，而不是让插件失败；`watch: false` 可完全改为显式索引。WSL2 内核监视从 Windows 宿主挂载进来的路径（`/mnt/<drive>/...`）时默认关闭，因为 inotify 不能可靠投递这种挂载上的事件；`CODEGRAPH_FORCE_WATCH=1` 和 `CODEGRAPH_NO_WATCH=1` 可双向覆盖默认。无论是否开启监视，`status` 都会直接 stat 文件系统，报告有多少已索引文件已经陈旧（已修改或已删除），让调用方分清可信索引和漂移索引。
+- **默认开启监视，并且走宿主文件系统 seam。** 一次成功的 `codegraph_index` 会自动开始监视目标的各个根：每个范围内目录一个 watch，通过 `ctx.fs.watch` 打开而非直接 `node:fs`，所以后端在另一执行世界提供的工作区会在它真正所在的地方被监视。seam 的变更回调不带文件名，因此重建靠重新列举被监视目录并与上次快照做差集。改动会去抖，但以一次事件突发的首个事件为起点设有 `maxWaitMs` 上限（默认 5,000 ms），持续事件也一定会触发一次重建而不会被无限延后；同步时仍基于缓存提取结果重建整图。空差集不调度任何工作，避免索引器自己写图存储（`$DSH_HOME/codegraph/workspaces/<graphId>/`，位于所有被索引源码根之外）引发无限重建。后端不能监视时会降级为显式索引并记录原因，而不是让插件失败；`watch: false` 可完全改为显式索引。WSL2 内核监视从 Windows 宿主挂载进来的路径（`/mnt/<drive>/...`）时默认关闭，因为 inotify 不能可靠投递这种挂载上的事件；`CODEGRAPH_FORCE_WATCH=1` 和 `CODEGRAPH_NO_WATCH=1` 可双向覆盖默认。无论是否开启监视，`status` 都会直接 stat 文件系统，报告有多少已索引文件已经陈旧（已修改或已删除），让调用方分清可信索引和漂移索引。
 - **Git hooks 与 worktree 检测只以库函数形式提供** —— `installGitHooks`/`uninstallGitHooks`（安装 `post-checkout`/`post-merge`/`post-commit`/`post-rewrite` 钩子来执行你选择的命令，适用于不能实时监视的环境），以及 `detectWorktree`（判断根目录是否为链接的 git worktree，并找到主仓库位置）。它们都没有接入插件加载流程，也没有暴露为模型可见的工具：`.git/hooks/*` 是共享的环境状态，不属于本包，安装钩子留给调用方自己的初始化脚本，绝不自动安装。
 - **排除规则会合并内置目录与项目自己的 `.gitignore`。** 落在 `node_modules`/`dist`/`build`/`coverage` 之外的构建产物（比如 TypeScript 项目编译出的 `lib`）通常也会被 gitignore，若与源码一起索引，调用解析就会面对两个同名声明并任意选择。只理解 gitignore 语法的实用子集——不支持 `**`、字符类或子目录 `.gitignore` 文件。可用 `respectGitignore: false` 关闭。
 - **已提交的构建产物按形态排除，不靠 `.gitignore`。** 有些部署提交 `dist/` 让服务器直接从仓库提供服务，于是它既不被 gitignore，也不在 `exclude` 里。这些文件仍是打包器产物：早前在本机采样的一个工作区里，25 个这类文件贡献了图中 90% 的声明、86% 的边和 92% 的未解析调用点（图中另有 335 个源码文件），它们的混淆单字母名与真实符号冲突，使唯一名称规则拒绝本可解析的调用。`skipMinified`（默认开启）跳过路径中含 `.min.` 段、或平均行长超过 500 字符的文件——约是手写源码所见最宽平均值的 7 倍——并以 `files_minified` 报告数量。这是启发式，不是构建系统集成：把产物目录写进 `exclude` 才精确；`skipMinified: false` 可以强行索引它们。
 - **未解析尾部可能很大**，其中大部分不是缺口。`unresolved_count` 包含任何成员调用及已导入名称——无类型解析器本来就不可能解决；`unresolved_likely_internal_count` 才是更窄的、反映重导出和动态分发等实际漏边的数字。
-- **`context` 按标识符词重叠排序**，任务里不写任何符号就排得差。中文同义词表只覆盖常见开发词汇，不覆盖任意自然语言，也没有语义匹配——主题不在表里的任务仍排不好。
+- **`context` 按标识符词重叠排序**，任务里不写任何符号就排得差。扩充后的中文同义词表覆盖常见开发词汇，并可用 `contextSynonyms` 按部署扩展，但它仍是一张表而不是语义匹配：英文标识符与查询词仍是最可靠的输入，主题既不在源码也不在词表里的任务仍排不好。
 - `dsh` 本身处于开发者预览期、迭代很快，可能会有破坏兼容性的变化。
 
 ## 致谢
@@ -356,7 +370,7 @@ git tag v0.7.0 && git push origin main && git push origin v0.7.0   # 只推 tag 
 # 然后为该 tag 创建并发布稳定的 GitHub Release，才会触发 publish.yml
 ```
 
-`pnpm run check:versions` 就是那道门禁。它核对六个包版本、五个平台插件清单、它们的 `optionalDependencies` pin、lockfile 记录的说明符、`minimumReleaseAgeExclude` 列表、每个发布包在 npm 页面所需的非空 `keywords` 与 `README.md`，以及 `CHANGELOG.md` 是否有当前版本的小节——在发布之前就失败，而不是发布到一半才发现。`ci.yml` 与 `publish.yml` 都会先跑它。
+CI 与发布工作流还会运行 `pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars`（校验随仓库提交、复制自 `tree-sitter-wasm` devDependency 的语法文件，不写回文件）和 `pnpm run check:pack`（清理并重建，把六个 workspace 包真实打包到临时目录，检查每个 tarball 的内容与清单元数据，并导入每个可在 Node 中加载的导出）；这两项检查都不会访问 npm 注册表，也不会发布任何东西。`pnpm run check:versions` 是发布门禁。它核对六个包版本、五个平台插件清单、它们的 `optionalDependencies` pin、lockfile 记录的说明符、`minimumReleaseAgeExclude` 列表、每个发布包在 npm 页面所需的非空 `keywords` 与 `README.md`，以及 `CHANGELOG.md` 是否有当前版本的小节——在发布之前就失败，而不是发布到一半才发现。`ci.yml` 与 `publish.yml` 都会先跑它。
 
 ## 许可
 

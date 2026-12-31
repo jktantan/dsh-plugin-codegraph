@@ -119,6 +119,19 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   const probe = input.probeRoot ?? probeWorkspaceRoot
   const budget: WalkBudget = { limit: input.config.maxFiles, used: 0, overflow: 0 }
   const cached = input.config.reuseParsedCache ? await readParseCacheAt(input.fs, paths.cache) : new Map<string, CachedFile>()
+  // The cache document is graph-wide; bucket it by root once instead of rescanning every entry per root.
+  const cachedByRoot = new Map<string, Map<string, CachedFile>>()
+  for (const [key, entry] of cached) {
+    const separator = key.indexOf('\u0000')
+    if (separator < 0) continue
+    const rootId = key.slice(0, separator)
+    let bucket = cachedByRoot.get(rootId)
+    if (bucket === undefined) {
+      bucket = new Map<string, CachedFile>()
+      cachedByRoot.set(rootId, bucket)
+    }
+    bucket.set(key.slice(separator + 1), entry)
+  }
   const walks: RootWalk[] = []
   const availability = new Map<string, { available: boolean; unavailableReason?: 'missing' | 'unreadable' }>()
   for (const root of input.roots) {
@@ -129,15 +142,12 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     }
     const prefixes = nestedRootPrefixes(root.path, input.roots)
     const skipPath = (relativePath: string): boolean => prefixes.some(prefix => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
-    const prefix = `${root.rootId}\u0000`
-    const rootCache = new Map<string, CachedFile>()
-    for (const [key, entry] of cached) {
-      if (key.startsWith(prefix)) rootCache.set(key.slice(prefix.length), entry)
-    }
+    const rootCache = cachedByRoot.get(root.rootId) ?? new Map<string, CachedFile>()
     try {
       const walked = await walkAndExtract(root.path, input.config, input.fs, input.signal, { skipPath, budget, cache: rootCache })
       walks.push({ root, walked })
       availability.set(root.rootId, { available: true })
+      if (budget.overflow > 0) break
     } catch (error) {
       if (input.signal?.aborted === true) throw error
       const reason = errorCode(error) === 'ENOENT' || errorCode(error) === 'ENOTDIR' ? 'missing' : 'unreadable'
@@ -253,6 +263,18 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     return { rootId: root.rootId, path: root.path, label: root.label, position: root.position, available: state.available, ...state.unavailableReason === undefined ? {} : { unavailableReason: state.unavailableReason } }
   })
   const springConfig: { sources: WorkspaceSpringConfigFacts['sources'][number][]; definitions: WorkspaceSpringConfigFacts['definitions'][number][]; references: WorkspaceSpringConfigFacts['references'][number][]; gaps: WorkspaceSpringConfigFacts['gaps'][number][] } = { sources: [], definitions: [], references: [], gaps: [] }
+  // Bucket resolved nodes once; each root's Spring pass only needs the nodes belonging to it.
+  const graphNodesByRoot = new Map<string, GraphNode[]>()
+  for (const node of graph.nodes) {
+    const rootId = rootIdOfNodeId(node.id)
+    if (rootId === undefined) continue
+    let bucket = graphNodesByRoot.get(rootId)
+    if (bucket === undefined) {
+      bucket = []
+      graphNodesByRoot.set(rootId, bucket)
+    }
+    bucket.push(node)
+  }
   for (const { root, walked } of walks) {
     const prefixes = nestedRootPrefixes(root.path, input.roots)
     const skipPath = (relativePath: string): boolean => prefixes.some(prefix => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
@@ -264,7 +286,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
       signal: input.signal,
       skipPath,
     })
-    const rootNodes = graph.nodes.filter(node => rootIdOfNodeId(node.id) === root.rootId)
+    const rootNodes = graphNodesByRoot.get(root.rootId) ?? []
     const extraction = extractSpringConfig(discovery, walked.auxiliarySources, rootNodes, indexedAt, root.rootId)
     for (const node of extraction.nodes) {
       if (nodeIds.has(node.id)) continue
@@ -318,7 +340,17 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     const cacheUnchanged = cached.size === totalFiles
       && walks.every(({ walked }) => walked.parseCacheUnchanged)
     if (!cacheUnchanged) {
+      // Keep the previous entries of roots that could not be read this run: a transiently missing or
+      // unreadable root must not lose its cache because another root rebuilt. Available roots are
+      // replaced wholesale, so their deleted files do not linger.
+      const unavailableRootIds = new Set(input.roots
+        .filter(root => availability.get(root.rootId)?.available !== true)
+        .map(root => root.rootId))
       const entries = new Map<string, CachedFile>()
+      for (const [key, entry] of cached) {
+        const separator = key.indexOf('\u0000')
+        if (separator > 0 && unavailableRootIds.has(key.slice(0, separator))) entries.set(key, entry)
+      }
       for (const { root, walked } of walks) {
         for (const file of walked.files) {
           entries.set(`${root.rootId}\u0000${file.path}`, {

@@ -81,7 +81,8 @@ function finalize(original: ExplainValue, state: ExplainState): ExplainValue {
 /**
  * Fit one explain value into both character budgets. A value that already fits is returned
  * unchanged. Otherwise lists are filled round-robin in a fixed order, keeping each addition only
- * when the whole answer still fits. `brief_trimmed` names lists the budget shortened; an answer
+ * when the whole answer still fits. An item that does not fit is skipped while later, shorter items
+ * in that list are still tried; order within every list is preserved. `brief_trimmed` names lists the budget shortened; an answer
  * whose unshrinkable skeleton already exceeds a budget keeps every fact and sets
  * `brief_budget_exceeded` instead of hiding a list or pretending the answer is complete.
  * @param original - the canonical explain value from the tool's dispatch.
@@ -108,22 +109,20 @@ export function applyExplainBrief(original: ExplainValue, limits: ExplainBriefLi
     { key: 'test_callees', originalLength: original.test_callees?.length ?? 0, items: original.test_callees ?? [], get: s => s.testCallees!, set: (s, items) => ({ ...s, testCallees: items as ExplainValue['test_callees'] }) },
     { key: 'candidates', originalLength: original.candidates.length, items: original.candidates, get: s => s.candidates, set: (s, items) => ({ ...s, candidates: items as ExplainValue['candidates'] }) },
   ]
-  const blocked = new Set<ExplainList>()
-  let progressed = true
-  while (progressed) {
-    progressed = false
+  // Each list has its own cursor. A large item that does not fit is skipped, not a reason to stop
+  // trying the rest of that list: a later shorter item may still fit. Cursors advance exactly once
+  // per item, so the loop always terminates after one full round-robin pass over the originals.
+  const cursors = new Map<ExplainList, number>()
+  let remaining = lists.reduce((total, list) => total + list.items.length, 0)
+  while (remaining > 0) {
     for (const list of lists) {
-      if (blocked.has(list.key) || list.originalLength === 0) continue
-      const current = list.get(state)
-      if (current.length >= list.items.length) continue
-      const next = list.set(state, [...current, list.items[current.length]])
+      const index = cursors.get(list.key) ?? 0
+      if (index >= list.items.length) continue
+      cursors.set(list.key, index + 1)
+      remaining -= 1
+      const next = list.set(state, [...list.get(state), list.items[index]])
       const candidate = finalize(original, next)
-      if (fits(candidate, limits)) {
-        state = next
-        progressed = true
-      } else {
-        blocked.add(list.key)
-      }
+      if (fits(candidate, limits)) state = next
     }
   }
   return finalize(original, state)

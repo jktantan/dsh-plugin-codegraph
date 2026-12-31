@@ -21,6 +21,8 @@ export interface WorkspaceRuntimeOptions {
   readonly exclude: readonly string[]
   readonly respectGitignore: boolean
   readonly watchDebounceMs: number
+  /** Upper bound on how long continuous events can postpone one watcher sync (default 5s). */
+  readonly watchMaxWaitMs?: number
   readonly maxWatchedDirectories: number
   readonly maxWatchedEntries: number
   readonly watchAllowed: (roots: readonly string[]) => boolean
@@ -342,6 +344,7 @@ export class WorkspaceRuntimeManager {
       exclude: this.options.exclude,
       respectGitignore: this.options.respectGitignore,
       debounceMs: this.options.watchDebounceMs,
+      ...this.options.watchMaxWaitMs === undefined ? {} : { maxWaitMs: this.options.watchMaxWaitMs },
       maxWatchedDirectories: this.options.maxWatchedDirectories,
       maxWatchedEntries: this.options.maxWatchedEntries,
       sync: () => this.rebuildFromWatch(scope),

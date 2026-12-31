@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyOutputBudget,
+  fullOutputBudgetLimits,
   OUTPUT_BUDGET_JSON_CHARS,
   OUTPUT_BUDGET_RENDER_CHARS,
+  OUTPUT_FULL_BUDGET_JSON_CHARS,
+  OUTPUT_FULL_BUDGET_MULTIPLIER,
+  OUTPUT_FULL_BUDGET_RENDER_CHARS,
   type OutputBudgetLimits,
 } from '../src/output-budget.ts'
 import { renderCodegraph } from '../src/render.ts'
@@ -244,7 +248,8 @@ function overviewValue(count = 4) {
     operation: 'overview',
     project_path: '/repo',
     test_metadata: true,
-    scope: 'production',
+    symbol_scope: 'production',
+    scope: { kind: 'graph', graphId: 'g-overview-budget', legacy: false, partial: false, roots: [] },
     graph_files: 1,
     graph_nodes: 4,
     graph_edges: 2,
@@ -308,13 +313,23 @@ function configValue(count = 2) {
 }
 
 describe('output budget', () => {
+  it('derives the finite full-detail limits as four times the configured normal limits', () => {
+    expect(OUTPUT_FULL_BUDGET_MULTIPLIER).toBe(4)
+    expect(OUTPUT_FULL_BUDGET_RENDER_CHARS).toBe(OUTPUT_BUDGET_RENDER_CHARS * 4)
+    expect(OUTPUT_FULL_BUDGET_JSON_CHARS).toBe(OUTPUT_BUDGET_JSON_CHARS * 4)
+    expect(fullOutputBudgetLimits({ renderChars: 300, jsonChars: 600 })).toEqual({ renderChars: 1200, jsonChars: 2400 })
+  })
+
   it('returns a fitting answer unchanged and leaves non-budgeted operations alone', () => {
     const small = { ...searchValue(1), symbols: [sym('only')] }
-    expect(apply(small, { renderChars: OUTPUT_BUDGET_RENDER_CHARS, jsonChars: OUTPUT_BUDGET_JSON_CHARS })).toBe(small)
+    const roomy: OutputBudgetLimits = { renderChars: OUTPUT_BUDGET_RENDER_CHARS, jsonChars: OUTPUT_BUDGET_JSON_CHARS }
+    expect(apply(small, roomy)).toBe(small)
     const status = { operation: 'status', project_path: '/repo', indexed: false }
-    expect(apply(status)).toBe(status)
+    expect(apply(status, roomy)).toBe(status)
     const node = { operation: 'node', project_path: '/repo', symbol: null }
-    expect(apply(node)).toBe(node)
+    expect(apply(node, roomy)).toBe(node)
+    const explain = { operation: 'explain', project_path: '/repo', symbol: null }
+    expect(apply(explain)).toBe(explain)
   })
 
   it('budgets every list-heavy operation and names what it shortened', () => {
@@ -573,5 +588,191 @@ describe('output budget', () => {
     expect(overviewText).toContain('Hubs by incoming edges (1 of 4 shown):')
     expect(overviewText).toContain('3 more modules not shown; raise limit for more, up to 200.')
     expect(overviewText).toContain('3 more symbols not shown; raise limit for more, up to 200.')
+    expect(overview).toMatchObject({
+      symbol_scope: 'production',
+      scope: { kind: 'graph', graphId: 'g-overview-budget', partial: false },
+      modules_truncated: true,
+      hubs_truncated: true,
+    })
+  })
+
+  it('budgets node source by prefix then explicit omission, leaving fitting nodes untouched', () => {
+    const NODE_CODE = 'x'.repeat(2000)
+    const original: Any = {
+      operation: 'node', project_path: '/repo',
+      symbol: sym('big', { docstring: LONG, signature: LONG }),
+      code: NODE_CODE, code_truncated: false, alternatives: [], incoming: [], outgoing: [],
+      ambiguous: false, candidates: [],
+    }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const partial = apply(original, { renderChars: renderCodegraph(original as unknown as CodegraphQueryValue).length - 5, jsonChars: JSON.stringify(original).length - 5 })
+    expect(partial.code.length).toBeGreaterThan(0)
+    expect(partial.code.length).toBeLessThan(NODE_CODE.length)
+    expect(partial.code_truncated).toBe(true)
+    expect(partial.code_omitted).toBeUndefined()
+    expect(partial.budget_omitted).toEqual(['code'])
+    expect(partial.budget_exceeded).toBeUndefined()
+    expect(renderCodegraph(partial as unknown as CodegraphQueryValue)).toContain('source truncated by the output budget; pass full: true for more source')
+
+    const tight = apply(original)
+    expect(tight.code).toBeNull()
+    expect(tight.code_omitted).toBe('output_budget')
+    expect(tight).not.toHaveProperty('code_truncated')
+    expect(tight.budget_omitted).toEqual(['code', 'docstrings', 'signatures'])
+    expect(tight.budget_exceeded).toBe(true)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('source omitted by the output budget; pass full: true or raise the output budget to include it')
+    expect(text).toContain('Trimmed: code, docstrings, signatures.')
+  })
+
+  it('budgets trace paths and hop call-site source with explicit totals and omission', () => {
+    const original: Any = {
+      operation: 'trace', project_path: '/repo', from: sym('caller'), to: sym('callee'),
+      paths: Array.from({ length: 3 }, () => [sym('caller'), hop('mid'), hop('callee')]),
+      paths_total: 3, paths_truncated: false, ambiguous: false, from_candidates: [], to_candidates: [],
+    }
+    for (const path of original.paths) { path[1].docstring = LONG; path[1].signature = LONG }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const tight = apply(original)
+    expect(tight.paths).toHaveLength(1)
+    expect(tight.paths_total).toBe(3)
+    expect(tight.paths_truncated).toBe(true)
+    for (const path of tight.paths) for (const [index, step] of path.entries()) {
+      if (index === 0) continue
+      expect(step.site_code).toBeUndefined()
+      expect(step.site_code_omitted).toBe('output_budget')
+    }
+    expect(tight.budget_omitted).toEqual(['call-site source', 'paths', 'docstrings', 'signatures'])
+    expect(tight.budget_exceeded).toBe(true)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('paths from caller to callee (trimmed by the output budget):')
+    expect(text).toContain('source omitted by the output budget; pass full: true for call-site source')
+  })
+
+  it('budgets symbol_at candidates with totals and renders an explicit trim note', () => {
+    const original: Any = {
+      operation: 'symbol_at', project_path: '/repo', file: 'src/a.ts', line: 1,
+      symbol: null, ambiguous: true, candidates_truncated: false,
+      candidates: [sym('c0', { docstring: LONG, signature: LONG }), sym('c1', { signature: LONG }), sym('c2', { signature: LONG })],
+      candidates_total: 3,
+    }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const tight = apply(original)
+    expect(tight.candidates).toHaveLength(1)
+    expect(tight.candidates_total).toBe(3)
+    expect(tight.candidates_truncated).toBe(true)
+    expect(tight.budget_omitted).toEqual(['docstrings', 'candidates', 'signatures'])
+    expect(tight.budget_exceeded).toBe(true)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('Ambiguous position (1 of 3 candidates shown; trimmed by the output budget):')
+    expect(text).toContain('pass full: true or raise the output budget for all candidates')
+  })
+
+  it('budgets status languages under the shared metadata contract', () => {
+    const original: Any = {
+      operation: 'status', project_path: '/repo', indexed: true,
+      languages: [{ language: 'typescript', file_count: 4 }, { language: 'python', file_count: 2 }],
+    }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const tight = apply(original)
+    expect(tight.languages).toEqual([{ language: 'typescript', file_count: 4 }])
+    expect(tight.languages_total).toBe(2)
+    expect(tight.languages_truncated).toBe(true)
+    expect(tight.budget_omitted).toEqual(['languages'])
+    expect(tight.budget_exceeded).toBe(true)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('trimmed by the output budget; pass full: true or raise the output budget for all.')
+  })
+
+  it('budgets mapping groups and nested fields while preserving full totals and group isolation', () => {
+    const field = (name: string) => ({ name, qualified_name: name, path: 'src/E.java', line: 1, source: 'annotation' })
+    const column = (name: string) => ({ column: name, has_ddl: true, fields: [field(name + '_a'), field(name + '_b')] })
+    const entity = (name: string) => ({ name, qualified_name: name, path: 'src/E.java', line: 1, source: 'annotation' })
+    const table = (name: string) => ({ table: name, entities: [entity(name + 'E1'), entity(name + 'E2')], columns: [column(name + 'Col1'), column(name + 'Col2')] })
+    const original: Any = {
+      operation: 'mapping', project_path: '/repo', total_tables: 2, truncated: false,
+      tables: [table('t0'), table('t1')],
+      issues: [{ kind: 'issue', detail: 'one' }, { kind: 'issue', detail: 'two' }],
+      gaps: [{ kind: 'gap', detail: 'one' }, { kind: 'gap', detail: 'two' }],
+    }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const tight = apply(original)
+    expect(tight.tables).toHaveLength(1)
+    expect(tight.tables[0].table).toBe('t0')
+    expect(tight).toMatchObject({
+      tables_total: 2, tables_truncated: true, columns_total: 4, columns_truncated: true,
+      entities_total: 4, entities_truncated: true, issues_total: 2, issues_truncated: true,
+      gaps_total: 2, gaps_truncated: true,
+    })
+    expect(tight.tables[0].entities).toHaveLength(1)
+    expect(tight.tables[0]).toMatchObject({ entities_total: 2, entities_truncated: true })
+    expect(tight.tables[0].columns).toHaveLength(1)
+    expect(tight.tables[0]).toMatchObject({ columns_total: 2, columns_truncated: true })
+    expect(tight.tables[0].columns[0].fields).toHaveLength(1)
+    expect(tight.tables[0].columns[0]).toMatchObject({ fields_total: 2, fields_truncated: true })
+    expect(tight.issues).toHaveLength(1)
+    expect(tight.gaps).toHaveLength(1)
+    expect(tight.budget_omitted).toEqual(['mapping fields', 'mapping entities', 'mapping columns', 'mapping tables', 'issues', 'gaps'])
+    expect(tight.budget_exceeded).toBe(true)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('entities (1 of 2 shown; trimmed by the output budget):')
+    expect(text).toContain('columns (1 of 2 shown; trimmed by the output budget):')
+    expect(text).toContain('showing 1 of 2 tables; pass full: true or raise the output budget for all, or pass symbol to narrow.')
+  })
+
+  it('budgets raw review detail with hunk, route, call-site and list omissions while keeping full counts', () => {
+    const original: Any = {
+      operation: 'review', project_path: '/repo', mode: 'hunks', source: 'git',
+      files: [
+        { path: 'src/a.ts', indexed: true, symbols: [sym('s0', { docstring: LONG, signature: LONG }), sym('s1'), sym('s2')], symbols_total: 3, symbols_truncated: false, spans: [{ start: 1, end: 1 }, { start: 2, end: 2 }] },
+        { path: 'src/b.ts', indexed: true, symbols: [sym('s3')], symbols_total: 1, symbols_truncated: false, spans: [{ start: 1, end: 1 }] },
+      ],
+      hunks: [
+        { path: 'src/a.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: LONG, code_start_line: 1 },
+        { path: 'src/b.ts', old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, code: 'ok', code_start_line: 1 },
+      ],
+      hunks_total: 2, hunks_truncated: false,
+      affected: [affected('a0', { docstring: LONG, signature: LONG }), affected('a1')], total: 2, truncated: false,
+      tests: [affected('t0', { is_test: true }), affected('t1', { is_test: true })], tests_total: 2, tests_truncated: false,
+      skipped: [{ path: 'img.png', reason: 'binary' }, { path: 'old.ts', reason: 'rename' }], skipped_total: 2, skipped_truncated: false,
+      untracked: ['notes.txt', 'new.ts'], untracked_total: 2, untracked_truncated: false,
+      symbols_total: 4, symbols_truncated: false, production_count: 2, test_count: 2,
+      risk: {
+        test_metadata: true, exported: true, direct_production: 1, transitive_production: 1,
+        indexed_tests: 1, direct_tests: 1, transitive_tests: 0, direct_callers_without_indexed_test: 0,
+        direct_callers_checked: 1, walk_exhausted: false, unresolved_likely_internal: 0,
+        changed_symbols: 1, changed_exported: 1, changed_production_symbols: 1, symbols_without_indexed_test: 0,
+      },
+    }
+    expect(apply(original, { renderChars: 1_000_000, jsonChars: 1_000_000 })).toBe(original)
+    const tight = apply(original)
+    expect(tight.budget_omitted).toEqual(['hunk source', 'hunks', 'call-site source', 'routes', 'affected', 'tests', 'files[].symbols', 'files[].spans', 'skipped', 'untracked', 'docstrings', 'signatures'])
+    expect(tight.budget_exceeded).toBe(true)
+    expect(tight).toMatchObject({
+      hunks_total: 2, hunks_truncated: true, total: 2, truncated: true,
+      production_count: 2, test_count: 2, symbols_total: 4, symbols_truncated: true,
+      skipped_total: 2, skipped_truncated: true, untracked_total: 2, untracked_truncated: true,
+      tests_total: 2, tests_truncated: true,
+    })
+    expect(tight.hunks).toHaveLength(1)
+    expect(tight.hunks[0]).toMatchObject({ path: 'src/a.ts', source_omitted: 'output_budget' })
+    expect(tight.hunks[0]).not.toHaveProperty('code')
+    expect(tight.affected).toHaveLength(1)
+    expect(tight.affected[0]).toMatchObject({ name: 'a0', route: [], site_code_omitted: 'output_budget' })
+    expect(tight.affected[0].site_code).toBeUndefined()
+    expect(tight.tests).toHaveLength(1)
+    expect(tight.tests[0]).toMatchObject({ name: 't0', site_code_omitted: 'output_budget' })
+    expect(tight.files[0].symbols).toHaveLength(1)
+    expect(tight.files[0].symbols[0].name).toBe('s0')
+    expect(tight.files[0]).toMatchObject({ symbols_total: 3, symbols_truncated: true, spans_total: 2, spans_truncated: true })
+    expect(tight.files[0].spans).toHaveLength(1)
+    expect(tight.skipped).toHaveLength(1)
+    expect(tight.untracked).toHaveLength(1)
+    const text = renderCodegraph(tight as unknown as CodegraphQueryValue)
+    expect(text).toContain('Review for /repo')
+    expect(text).toContain('hunk source omitted by the output budget')
+    expect(text).toContain('source omitted by the output budget; pass full: true for call-site source')
+    expect(text).toContain('Output budget (both):')
+    expect(text).toContain('Budget exceeded:')
   })
 })

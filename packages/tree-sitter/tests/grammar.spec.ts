@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LANGUAGE_TABLE, languageFor } from '../src/languages.ts'
 import { createParser, loadGrammar } from '../src/grammar.ts'
 
@@ -221,4 +221,179 @@ describe('grammar loading', () => {
     }
   })
 
+})
+
+describe('grammar load recovery', () => {
+  it('retries a rejected runtime boot without pinning the failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const state = { initAttempts: 0, bootFailed: true, loadedPath: '' }
+    vi.resetModules()
+    vi.doMock('web-tree-sitter', () => ({
+      Parser: class {
+        static async init() {
+          state.initAttempts++
+          if (state.bootFailed) throw new Error('runtime boot failed')
+        }
+        setLanguage() {}
+      },
+      Language: { load: async (path: string) => { state.loadedPath = path; return { path } } },
+    }))
+    try {
+      const fresh = await import('../src/grammar.ts')
+      const py = languageFor('.py')
+      if (py === undefined) throw new Error('python spec missing')
+      const spec = { ...py, language: 'boot-retry-test' }
+      await expect(fresh.loadGrammar(spec)).rejects.toThrow('runtime boot failed')
+      expect(state.initAttempts).toBe(1)
+      await expect(fresh.loadGrammar(spec)).rejects.toThrow('runtime boot failed')
+      expect(state.initAttempts).toBe(2)
+      expect(warn).toHaveBeenCalledTimes(2)
+
+      state.bootFailed = false
+      const grammar = await fresh.loadGrammar(spec)
+      expect(state.initAttempts).toBe(3)
+      expect(state.loadedPath).toContain('tree-sitter-python.wasm')
+      expect(await fresh.loadGrammar(spec)).toBe(grammar)
+      expect(state.initAttempts).toBe(3)
+      expect(warn).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.doUnmock('web-tree-sitter')
+      vi.resetModules()
+      warn.mockRestore()
+    }
+  })
+
+  it('shares one warned load attempt, then retries after a rejected grammar decode', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const state = { loadAttempts: 0, decodeFailed: true }
+    vi.resetModules()
+    vi.doMock('web-tree-sitter', () => ({
+      Parser: class {
+        static async init() {}
+        setLanguage() {}
+      },
+      Language: {
+        async load(path: string) {
+          state.loadAttempts++
+          if (state.decodeFailed) throw new Error('grammar decode failed')
+          return { path }
+        },
+      },
+    }))
+    try {
+      const fresh = await import('../src/grammar.ts')
+      const py = languageFor('.py')
+      if (py === undefined) throw new Error('python spec missing')
+      const spec = { ...py, language: 'decode-retry-test' }
+      const results = await Promise.allSettled([fresh.loadGrammar(spec), fresh.loadGrammar(spec)])
+      for (const result of results) {
+        expect(result.status).toBe('rejected')
+        if (result.status === 'rejected') expect(String(result.reason)).toContain('grammar decode failed')
+      }
+      expect(state.loadAttempts).toBe(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('failed to load grammar for decode-retry-test')
+      expect(warn.mock.calls[0]?.[0]).toContain('grammar decode failed')
+
+      state.decodeFailed = false
+      const [first, second] = await Promise.all([fresh.loadGrammar(spec), fresh.loadGrammar(spec)])
+      expect(second).toBe(first)
+      expect(state.loadAttempts).toBe(2)
+      expect(await fresh.loadGrammar(spec)).toBe(first)
+      expect(state.loadAttempts).toBe(2)
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.doUnmock('web-tree-sitter')
+      vi.resetModules()
+      warn.mockRestore()
+    }
+  })
+
+  it('warns with a non-Error boot rejection and still retries the runtime', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const state = { initAttempts: 0, bootFailed: true, loadedPath: '' }
+    vi.resetModules()
+    vi.doMock('web-tree-sitter', () => ({
+      Parser: class {
+        static async init() {
+          state.initAttempts++
+          if (state.bootFailed) throw 'runtime boot offline'
+        }
+        setLanguage() {}
+      },
+      Language: { load: async (path: string) => { state.loadedPath = path; return { path } } },
+    }))
+    try {
+      const fresh = await import('../src/grammar.ts')
+      const py = languageFor('.py')
+      if (py === undefined) throw new Error('python spec missing')
+      const spec = { ...py, language: 'boot-string-failure-test' }
+      await expect(fresh.loadGrammar(spec)).rejects.toBe('runtime boot offline')
+      expect(state.initAttempts).toBe(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('runtime boot offline')
+      expect(warn.mock.calls[0]?.[0]).not.toContain('undefined')
+
+      state.bootFailed = false
+      const grammar = await fresh.loadGrammar(spec)
+      expect(state.initAttempts).toBe(2)
+      expect(state.loadedPath).toContain('tree-sitter-python.wasm')
+      expect(await fresh.loadGrammar(spec)).toBe(grammar)
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.doUnmock('web-tree-sitter')
+      vi.resetModules()
+      warn.mockRestore()
+    }
+  })
+
+  it('does not let an overlapping boot attempt clear or delete the newer attempt', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const state = { initAttempts: 0, bootFailed: true, loadedPath: '' }
+    let fresh: typeof import('../src/grammar.ts')
+    let spec: ReturnType<typeof languageFor> & {}
+    let inner: Promise<unknown> | undefined
+    vi.resetModules()
+    vi.doMock('web-tree-sitter', () => ({
+      Parser: class {
+        static init() {
+          state.initAttempts++
+          if (state.initAttempts === 1) {
+            inner = fresh.loadGrammar(spec)
+            return Promise.reject(new Error('overlapping runtime boot failed'))
+          }
+          if (state.bootFailed) return Promise.reject(new Error('overlapping runtime boot failed'))
+          return Promise.resolve()
+        }
+        setLanguage() {}
+      },
+      Language: { load: async (path: string) => { state.loadedPath = path; return { path } } },
+    }))
+    try {
+      fresh = await import('../src/grammar.ts')
+      const py = languageFor('.py')
+      if (py === undefined) throw new Error('python spec missing')
+      spec = { ...py, language: 'overlapping-boot-test' }
+      const outer = fresh.loadGrammar(spec)
+      expect(inner).toBeDefined()
+      const results = await Promise.allSettled([outer, inner])
+      for (const result of results) {
+        expect(result.status).toBe('rejected')
+        if (result.status === 'rejected') expect(String(result.reason)).toContain('overlapping runtime boot failed')
+      }
+      expect(state.initAttempts).toBe(2)
+      expect(warn).toHaveBeenCalledTimes(2)
+
+      state.bootFailed = false
+      const grammar = await fresh.loadGrammar(spec)
+      expect(state.initAttempts).toBe(3)
+      expect(state.loadedPath).toContain('tree-sitter-python.wasm')
+      expect(await fresh.loadGrammar(spec)).toBe(grammar)
+      expect(warn).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.doUnmock('web-tree-sitter')
+      vi.resetModules()
+      warn.mockRestore()
+    }
+  })
 })

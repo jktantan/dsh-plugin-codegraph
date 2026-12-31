@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Codegraph from '@jktantan/dsh-plugin-codegraph-service'
 import * as CodegraphSqlite from '../src/index.ts'
 import { openGraph } from '../src/database.ts'
-import { impact, node, outline, relations, search, symbolAt, trace } from '../src/queries.ts'
+import { explain, files, impact, node, outline, relations, search, symbolAt, trace } from '../src/queries.ts'
 import { walkImpact, walkTrace } from '../src/traverse.ts'
 import type { ImpactWalk, TraceWalk } from '../src/traverse.ts'
 import { legacyRootStamp, legacyScope, seedProject } from './fixture.ts'
@@ -605,6 +605,234 @@ describe('the store serves the two new operations through the seam', () => {
       expect(located.candidates).toEqual([])
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('kind-specific relations and partitioned explain', () => {
+  it('uses the concrete edge kind, the true earliest site row, and one read per explain direction', async () => {
+    const seed: Seed = {
+      nodes: [
+        { id: 'origin', kind: 'function', name: 'origin', filePath: 'src/origin.ts', startLine: 1, isExported: true },
+        { id: 'prodCaller', kind: 'function', name: 'prodCaller', filePath: 'src/a_prod.ts', startLine: 1 },
+        { id: 'prodCaller2', kind: 'function', name: 'prodCaller2', filePath: 'src/b_prod.ts', startLine: 1 },
+        { id: 'refCaller', kind: 'function', name: 'refCaller', filePath: 'src/c_ref.ts', startLine: 1 },
+        { id: 'testCaller', kind: 'function', name: 'testCaller', filePath: 'src/d_test.ts', startLine: 1, isTest: true },
+        { id: 'testCaller2', kind: 'function', name: 'testCaller2', filePath: 'src/e_test.ts', startLine: 1, isTest: true },
+        { id: 'prodCallee', kind: 'function', name: 'prodCallee', filePath: 'src/x_prod.ts', startLine: 1 },
+        { id: 'prodCallee2', kind: 'function', name: 'prodCallee2', filePath: 'src/y_prod.ts', startLine: 1 },
+        { id: 'refCallee', kind: 'function', name: 'refCallee', filePath: 'src/z_ref.ts', startLine: 1 },
+        { id: 'testCallee', kind: 'function', name: 'testCallee', filePath: 'src/t_test.ts', startLine: 1, isTest: true },
+      ],
+      edges: [
+        // The earliest line also has two columns; MIN(col) across the whole group would wrongly pick 1.
+        { source: 'prodCaller', target: 'origin', kind: 'calls', line: 8, column: 1 },
+        { source: 'prodCaller', target: 'origin', kind: 'calls', line: 4, column: 9 },
+        { source: 'prodCaller', target: 'origin', kind: 'calls', line: 4, column: 3 },
+        { source: 'prodCaller2', target: 'origin', kind: 'calls', line: 7, column: 4 },
+        { source: 'refCaller', target: 'origin', kind: 'references', line: 2, column: 1 },
+        { source: 'testCaller', target: 'origin', kind: 'calls', line: 5, column: 1 },
+        { source: 'testCaller2', target: 'origin', kind: 'calls', line: 6, column: 1 },
+        { source: 'origin', target: 'prodCallee', kind: 'calls', line: 10, column: 2 },
+        { source: 'origin', target: 'prodCallee2', kind: 'calls', line: 11, column: 2 },
+        { source: 'origin', target: 'refCallee', kind: 'references', line: 12, column: 2 },
+        { source: 'origin', target: 'testCallee', kind: 'calls', line: 13, column: 2 },
+      ],
+    }
+    const localRoot = await seedProject(seed)
+    const localDb = openGraph(localRoot)
+    try {
+      const localWalk: ImpactWalk = (origin, depth) => walkImpact(localDb, origin, depth, 100)
+      // node() reads the mixed neighbourhood without a kind clause.
+      const neighbourhood = node(localDb, { operation: 'node', projectRoot: localRoot, symbol: 'origin', limit: 10 })
+      expect(neighbourhood.incoming.map(entry => [entry.node.id, entry.edge.kind])).toEqual([
+        ['prodCaller', 'calls'], ['prodCaller2', 'calls'], ['refCaller', 'references'],
+        ['testCaller', 'calls'], ['testCaller2', 'calls'],
+      ])
+      const multiSite = neighbourhood.incoming.find(entry => entry.node.id === 'prodCaller')
+      expect(multiSite?.edge).toMatchObject({ source: 'prodCaller', target: 'origin', kind: 'calls', line: 4, column: 3 })
+      expect(multiSite?.siteCount).toBe(3)
+      // callers/callees filter to calls in SQL: references neither appear nor consume the limit/total.
+      const callers = relations(localDb, { operation: 'callers', projectRoot: localRoot, symbol: 'origin', limit: 1 })
+      expect(callers.relations.map(entry => entry.node.id)).toEqual(['prodCaller'])
+      expect(callers.relations[0]?.siteCount).toBe(3)
+      // callers keeps its existing mixed view (tests included); explain splits that same kind-filtered set.
+      expect(callers.total).toBe(4)
+      expect(callers.truncated).toBe(true)
+      const callees = relations(localDb, { operation: 'callees', projectRoot: localRoot, symbol: 'origin', limit: 10 })
+      expect(callees.relations.map(entry => entry.node.id)).toEqual(['testCallee', 'prodCallee', 'prodCallee2'])
+      expect(callees.total).toBe(3)
+
+      const prepared: string[] = []
+      const countingDb = new Proxy(localDb, {
+        get(target, property) {
+          if (property === 'prepare') {
+            return (sql: string) => {
+              prepared.push(sql)
+              return target.prepare(sql)
+            }
+          }
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      }) as DatabaseSync
+      const briefing = explain(countingDb, { operation: 'explain', projectRoot: localRoot, symbol: 'origin', depth: 2, limit: 1 }, localWalk)
+      expect(briefing.callers.map(entry => [entry.node.id, entry.edge.line, entry.edge.column])).toEqual([['prodCaller', 4, 3]])
+      expect(briefing.callersTotal).toBe(2)
+      expect(briefing.testCallers?.map(entry => entry.node.id)).toEqual(['testCaller'])
+      expect(briefing.testCallersTotal).toBe(2)
+      expect(briefing.callees.map(entry => entry.node.id)).toEqual(['prodCallee'])
+      expect(briefing.calleesTotal).toBe(2)
+      expect(briefing.testCallees?.map(entry => entry.node.id)).toEqual(['testCallee'])
+      expect(briefing.testCalleesTotal).toBe(1)
+      expect(briefing.tests?.map(entry => entry.node.id)).toEqual(['testCaller'])
+      expect(briefing.testsTotal).toBe(2)
+      expect(briefing.testsTruncated).toBe(true)
+      // The risk walk keeps its existing mixed-edge view: production callers include the reference caller.
+      expect(briefing.risk).toMatchObject({ directProduction: 3, directTests: 2 })
+      expect(briefing.testMetadata).toBe(true)
+      expect(prepared.filter(sql => sql.includes('ROW_NUMBER() OVER') && sql.includes('e.kind = ?'))).toHaveLength(2)
+      expect(prepared.filter(sql => sql.includes('PARTITION BY e.target, e.kind'))).toHaveLength(1)
+      expect(prepared.filter(sql => sql.includes('PARTITION BY e.source, e.kind'))).toHaveLength(1)
+      // No separate test-only re-read of the incoming/outgoing relation lists.
+      expect(prepared.filter(sql => sql.includes('FROM edges e') && (sql.includes('e.target = ?') || sql.includes('e.source = ?')))).toHaveLength(2)
+    } finally {
+      localDb.close()
+      await rm(localRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('literal path prefix ranges for files and file issues', () => {
+  it('treats _ and % as ordinary characters, excludes sibling prefixes, and shares counts with limits', async () => {
+    const paths = [
+      'src/a.ts', 'src/a%b.ts', 'src/aXb.ts', 'src/a_b.ts',
+      'src/a%b/inner.ts', 'src/aXb/inner.ts', 'src/aXb/other.ts', 'src/a_b/inner.ts',
+      'src/deep/nested/z.ts', 'src/_private/a.ts', 'src/_pct%/b.ts', 'src-old/old.ts', 'srcx/x.ts', 'other/a.ts',
+    ].sort()
+    const issues = [
+      { path: 'src/a.ts', reason: 'parse_error', detail: 'bad', indexed: true },
+      { path: 'src/_private/a.ts', reason: 'excluded', detail: 'private', indexed: false },
+      { path: 'src/_private/a.ts', reason: 'parse_error', detail: 'private bad', indexed: true },
+      { path: 'src/a%b/inner.ts', reason: 'max_files', detail: 'budget', indexed: false },
+      { path: 'srcx/x.ts', reason: 'excluded', detail: 'sibling', indexed: false },
+    ]
+    const localRoot = await seedProject({
+      files: paths.map((path, index) => ({ path, size: index + 1 })),
+      issues,
+    })
+    const localDb = openGraph(localRoot)
+    try {
+      const all = files(localDb, { operation: 'files', projectRoot: localRoot, limit: 100 })
+      expect(all.files.map(entry => entry.path)).toEqual(paths)
+      expect(all.total).toBe(paths.length)
+      expect(all.issues?.map(issue => [issue.path, issue.reason])).toEqual([
+        ['src/_private/a.ts', 'excluded'], ['src/_private/a.ts', 'parse_error'], ['src/a%b/inner.ts', 'max_files'], ['src/a.ts', 'parse_error'], ['srcx/x.ts', 'excluded'],
+      ])
+      for (const empty of ['', '.', './']) {
+        const unfiltered = files(localDb, { operation: 'files', projectRoot: localRoot, path: empty, limit: 100 })
+        expect(unfiltered.files).toEqual(all.files)
+        expect(unfiltered.issues).toEqual(all.issues)
+      }
+      const expected = paths.filter(path => path.startsWith('src/'))
+      const expectedIssues = all.issues!.filter(issue => issue.path.startsWith('src/'))
+      for (const prefix of ['src', 'src/', './src/', 'src\\']) {
+        const answer = files(localDb, { operation: 'files', projectRoot: localRoot, path: prefix, limit: 100 })
+        expect(answer.files.map(entry => entry.path)).toEqual(expected)
+        expect(answer.total).toBe(expected.length)
+        expect(answer.truncated).toBe(false)
+        expect(answer.issues).toEqual(expectedIssues)
+        expect(answer.issueTotal).toBe(expectedIssues.length)
+        expect(answer.issuesTruncated).toBe(false)
+      }
+      const privateOnly = files(localDb, { operation: 'files', projectRoot: localRoot, path: 'src/_private', limit: 100 })
+      expect(privateOnly.files.map(entry => entry.path)).toEqual(['src/_private/a.ts'])
+      expect(privateOnly.total).toBe(1)
+      expect(privateOnly.issues?.map(issue => [issue.path, issue.reason])).toEqual([
+        ['src/_private/a.ts', 'excluded'], ['src/_private/a.ts', 'parse_error'],
+      ])
+      expect(privateOnly.issueTotal).toBe(2)
+      const percentOnly = files(localDb, { operation: 'files', projectRoot: localRoot, path: 'src/a%b', limit: 100 })
+      expect(percentOnly.files.map(entry => entry.path)).toEqual(['src/a%b/inner.ts'])
+      expect(percentOnly.total).toBe(1)
+      expect(percentOnly.issues?.map(issue => [issue.path, issue.reason])).toEqual([['src/a%b/inner.ts', 'max_files']])
+      expect(percentOnly.issueTotal).toBe(1)
+      const underUnderscore = files(localDb, { operation: 'files', projectRoot: localRoot, path: 'src/a_b', limit: 100 })
+      expect(underUnderscore.files.map(entry => entry.path)).toEqual(['src/a_b/inner.ts'])
+      expect(underUnderscore.total).toBe(1)
+      const siblingPrefix = files(localDb, { operation: 'files', projectRoot: localRoot, path: 'src-old', limit: 100 })
+      expect(siblingPrefix.files.map(entry => entry.path)).toEqual(['src-old/old.ts'])
+      const capped = files(localDb, { operation: 'files', projectRoot: localRoot, path: 'src', limit: 2 })
+      expect(capped.files.map(entry => entry.path)).toEqual(expected.slice(0, 2))
+      expect(capped.total).toBe(expected.length)
+      expect(capped.truncated).toBe(true)
+      expect(capped.issues).toEqual(expectedIssues.slice(0, 2))
+      expect(capped.issueTotal).toBe(expectedIssues.length)
+      expect(capped.issuesTruncated).toBe(true)
+      const statements: string[] = []
+      const countingDb = new Proxy(localDb, {
+        get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver)
+          if (property === 'prepare' && typeof value === 'function') {
+            return (sql: string) => { statements.push(sql); return value.call(target, sql) }
+          }
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      files(countingDb, { operation: 'files', projectRoot: localRoot, path: 'src', limit: 100 })
+      const rangeQueries = statements.filter(sql => sql.includes('path >= ? AND path < ?'))
+      expect(rangeQueries).toHaveLength(4)
+      expect(rangeQueries.some(sql => sql.includes('LIKE'))).toBe(false)
+      expect(rangeQueries.filter(sql => sql.includes('FROM file_issues'))).toHaveLength(2)
+    } finally {
+      localDb.close()
+      await rm(localRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('deterministic id tie-breakers', () => {
+  it('orders symbol candidates, search hits and relations by id after every ranking column ties', async () => {
+    const localRoot = await seedProject({
+      nodes: [
+        { id: 'tie:z', kind: 'function', name: 'sameTie', filePath: 'src/tie.ts', startLine: 4, startColumn: 0, isExported: true },
+        { id: 'tie:a', kind: 'function', name: 'sameTie', filePath: 'src/tie.ts', startLine: 4, startColumn: 0, isExported: true },
+        { id: 'rel:origin', kind: 'function', name: 'originRel', filePath: 'src/rel.ts', startLine: 1, isExported: true },
+        { id: 'rel:z', kind: 'function', name: 'calleeZ', filePath: 'src/rel.ts', startLine: 9, isExported: true },
+        { id: 'rel:a', kind: 'function', name: 'calleeA', filePath: 'src/rel.ts', startLine: 9, isExported: true },
+      ],
+      edges: [
+        { source: 'rel:origin', target: 'rel:z', kind: 'calls', line: 12, column: 5 },
+        { source: 'rel:origin', target: 'rel:a', kind: 'calls', line: 12, column: 5 },
+      ],
+    })
+    const localDb = openGraph(localRoot)
+    try {
+      // Insertion order deliberately puts z before a; only the id tie-break yields a before z.
+      const ambiguous = node(localDb, { operation: 'node', projectRoot: localRoot, symbol: 'sameTie', limit: 10 })
+      expect(ambiguous.ambiguous).toBe(true)
+      expect(ambiguous.candidates.map(candidate => candidate.id)).toEqual(['tie:a', 'tie:z'])
+      const allHits = search(localDb, { operation: 'search', projectRoot: localRoot, query: 'sameTie', limit: 10 })
+      expect(allHits.nodes.map(entry => entry.id)).toEqual(['tie:a', 'tie:z'])
+      expect(allHits.total).toBe(2)
+      expect(allHits.truncated).toBe(false)
+      const firstHit = search(localDb, { operation: 'search', projectRoot: localRoot, query: 'sameTie', limit: 1 })
+      expect(firstHit.nodes.map(entry => entry.id)).toEqual(['tie:a'])
+      expect(firstHit.total).toBe(2)
+      expect(firstHit.truncated).toBe(true)
+      const callees = relations(localDb, { operation: 'callees', projectRoot: localRoot, symbol: 'originRel', limit: 10 })
+      expect(callees.relations.map(entry => entry.node.id)).toEqual(['rel:a', 'rel:z'])
+      expect(callees.relations.map(entry => [entry.edge.line, entry.edge.column, entry.siteCount])).toEqual([[12, 5, 1], [12, 5, 1]])
+      expect(callees.total).toBe(2)
+      const firstCallee = relations(localDb, { operation: 'callees', projectRoot: localRoot, symbol: 'originRel', limit: 1 })
+      expect(firstCallee.relations.map(entry => entry.node.id)).toEqual(['rel:a'])
+      expect(firstCallee.total).toBe(2)
+      expect(firstCallee.truncated).toBe(true)
+      const neighbourhood = node(localDb, { operation: 'node', projectRoot: localRoot, symbol: 'originRel', limit: 10 })
+      expect(neighbourhood.outgoing.map(entry => entry.node.id)).toEqual(['rel:a', 'rel:z'])
+    } finally {
+      localDb.close()
+      await rm(localRoot, { recursive: true, force: true })
     }
   })
 })
