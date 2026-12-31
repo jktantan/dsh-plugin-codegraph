@@ -330,6 +330,66 @@ describe('large-graph query accelerators', () => {
     expect(accelerated.unresolved.exact).toMatchObject({ total: 1, likelyInternalTotal: 1 })
     expect(accelerated.unresolved.exact.sites.map(site => site.name)).toEqual(['missingOne'])
 
+    // Search fetches one row past the requested page. A short or exactly full page resolves its total
+    // from that probe; only evidence of extra rows pays for the full COUNT. The wrapper records
+    // every prepared statement and row returned without changing query results.
+    const telemetry = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const calls: Array<{ sql: string; rows: number }> = []
+      const measured = {
+        prepare(sql: string) {
+          const statement = telemetry.prepare(sql)
+          return {
+            all(...params: unknown[]) {
+              const got = statement.all(...params as never[]) as unknown[]
+              calls.push({ sql, rows: got.length })
+              return got
+            },
+            get(...params: unknown[]) {
+              const got = statement.get(...params as never[])
+              calls.push({ sql, rows: got === undefined ? 0 : 1 })
+              return got
+            },
+          }
+        },
+      } as unknown as DatabaseSync
+      const measure = (request: { query: string; limit: number; kind?: string; language?: string }) => {
+        calls.length = 0
+        const result = search(measured, { operation: 'search', scope, ...request })
+        return { result, sql: calls.map(call => call.sql) }
+      }
+      const countSql = (sql: readonly string[]) => sql.filter(text => text.includes('SELECT count(*) AS total')).length
+      const single = measure({ query: 'underscore', limit: 1 })
+      expect(single.result).toMatchObject({ total: 1, truncated: false })
+      expect(single.result.nodes).toHaveLength(1)
+      expect(countSql(single.sql)).toBe(0)
+      const short = measure({ query: 'underscore', limit: 5 })
+      expect(short.result).toMatchObject({ total: 1, truncated: false })
+      expect(countSql(short.sql)).toBe(0)
+      const selective = measure({ query: 'handlewidget', limit: 20 })
+      expect(selective.result).toMatchObject({ total: 4, truncated: false })
+      expect(selective.sql.some(sql => sql.includes('nodes_trigram') && sql.includes('JOIN ('))).toBe(true)
+      expect(countSql(selective.sql)).toBe(0)
+      const selectivePage = measure({ query: 'handlewidget', limit: 1 })
+      expect(selectivePage.result).toMatchObject({ total: 4, truncated: true })
+      expect(selectivePage.result.nodes).toHaveLength(1)
+      expect(countSql(selectivePage.sql)).toBe(1)
+      // Broad inputs exceed the bounded trigram probe and stay on the sequential LIKE scan.
+      const broadExact = measure({ query: 'symbol', kind: 'function', language: 'python', limit: 1000 })
+      expect(broadExact.result).toMatchObject({ total: 1000, truncated: false })
+      expect(broadExact.result.nodes).toHaveLength(1000)
+      // The bounded probe still runs, but the page/count candidate scan must stay on the LIKE fallback.
+      expect(broadExact.sql.some(sql => sql.includes('SELECT rowid AS rid FROM nodes_trigram'))).toBe(true)
+      const broadPages = broadExact.sql.filter(sql => sql.includes('JOIN ('))
+      expect(broadPages).toHaveLength(1)
+      expect(broadPages.every(sql => !sql.includes('nodes_trigram'))).toBe(true)
+      expect(countSql(broadExact.sql)).toBe(0)
+      const broadPage = measure({ query: 'symbol', kind: 'function', language: 'python', limit: 999 })
+      expect(broadPage.result).toMatchObject({ total: 1000, truncated: true })
+      expect(broadPage.result.nodes).toHaveLength(999)
+      expect(countSql(broadPage.sql)).toBe(1)
+    } finally { telemetry.close() }
+
     // A malformed or inconsistent summary must never leak into an answer: every affected read falls
     // back to the original aggregate SQL while the trigram table is still present.
     const writer = new DatabaseSync(databasePath)
@@ -361,6 +421,34 @@ describe('large-graph query accelerators', () => {
       ]) legacy.exec('DROP INDEX ' + index)
       legacy.exec('DROP TRIGGER nodes_au; DROP TRIGGER nodes_ad')
     } finally { legacy.close() }
+    const legacyTelemetry = new DatabaseSync(databasePath, { readOnly: true })
+    try {
+      const calls: string[] = []
+      const measured = {
+        prepare(sql: string) {
+          const statement = legacyTelemetry.prepare(sql)
+          return {
+            all(...params: unknown[]) {
+              calls.push(sql)
+              return statement.all(...params as never[])
+            },
+            get(...params: unknown[]) {
+              calls.push(sql)
+              return statement.get(...params as never[])
+            },
+          }
+        },
+      } as unknown as DatabaseSync
+      const hit = search(measured, { operation: 'search', scope, query: 'underscore', limit: 1 })
+      expect(hit).toMatchObject({ total: 1, truncated: false })
+      expect(calls.filter(sql => sql.includes('SELECT count(*) AS total'))).toHaveLength(0)
+      calls.length = 0
+      const full = search(measured, { operation: 'search', scope, query: 'symbol', kind: 'function', language: 'python', limit: 1000 })
+      expect(full).toMatchObject({ total: 1000, truncated: false })
+      expect(full.nodes).toHaveLength(1000)
+      expect(calls.some(sql => sql.includes('nodes_trigram'))).toBe(false)
+      expect(calls.filter(sql => sql.includes('SELECT count(*) AS total'))).toHaveLength(0)
+    } finally { legacyTelemetry.close() }
     const scansOnly = readSnapshot(root, scope)
     expect(scansOnly).toEqual(accelerated)
   })

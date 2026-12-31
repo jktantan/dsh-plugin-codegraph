@@ -1,4 +1,5 @@
 import { chmod, utimes, writeFile } from 'node:fs/promises'
+import { performance } from 'node:perf_hooks'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -723,5 +724,25 @@ describe('walkAndExtract parse cache', () => {
     } finally {
       compare.mockRestore()
     }
+  })
+
+  it('reports finite, nonnegative measured discovery, preparation, and extraction phases', async () => {
+    const project: Record<string, string> = {}
+    for (let i = 0; i < 24; i += 1) project['src/f' + String(i) + '.ts'] = 'export function fn' + String(i) + '(a: number) { return a + ' + String(i) + ' }\n'
+    const root = await writeProject(project)
+    const started = performance.now()
+    const result = await walkAndExtract(root, { ...BASE, engine: 'js' }, fs)
+    const elapsed = performance.now() - started
+    expect(result.files).toHaveLength(24)
+    expect(Object.keys(result.timings).sort()).toEqual(['discoverMs', 'extractMs', 'prepareMs'])
+    for (const value of Object.values(result.timings)) {
+      expect(Number.isFinite(value)).toBe(true)
+      expect(value).toBeGreaterThanOrEqual(0)
+    }
+    // These phases really read, prepare and parse the project; this is measured work, not constants.
+    expect(result.timings.discoverMs).toBeGreaterThan(0)
+    expect(result.timings.prepareMs).toBeGreaterThan(0)
+    expect(result.timings.extractMs).toBeGreaterThan(0)
+    expect(result.timings.discoverMs + result.timings.prepareMs + result.timings.extractMs).toBeLessThanOrEqual(elapsed + 5)
   })
 })

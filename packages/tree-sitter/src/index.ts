@@ -60,6 +60,7 @@ import type { WatchFileSystem } from './watcher.ts'
 import { decideWatch, readProcVersion } from './watch-policy.ts'
 import { indexWorkspace } from './workspace-index.ts'
 import { WorkspaceRuntimeManager } from './workspace-manager.ts'
+import type { WorkspaceRuntimeLogEvent } from './workspace-manager.ts'
 import {
   DEFAULT_CONCURRENCY,
   DEFAULT_EXCLUDE,
@@ -460,6 +461,20 @@ export function apply(ctx: Context, config: Config): void {
     })
   }
 
+  // Prefer the host's public scoped logger facade when present. The manager still keeps its string
+  // log/console fallback for headless harnesses and older hosts without a logger service.
+  let hostLogEvent: ((event: WorkspaceRuntimeLogEvent) => void) | undefined
+  const loggerFactory = (ctx as unknown as { readonly logger?: unknown }).logger
+  if (typeof loggerFactory === 'function') {
+    try {
+      type LoggerFacade = Record<'info' | 'warn' | 'error', (message: unknown) => void>
+      const logger = (loggerFactory as (name?: string) => unknown).call(ctx, 'codegraph-tree-sitter') as LoggerFacade
+      if (logger !== null && typeof logger === 'object' && typeof logger.info === 'function' && typeof logger.warn === 'function' && typeof logger.error === 'function') {
+        hostLogEvent = (event) => { logger[event.level](event) }
+      }
+    } catch { /* an unavailable logger falls back to the existing string/console path */ }
+  }
+
   const workspaceRuntime = new WorkspaceRuntimeManager(
     {
       autoRefreshAfterMs: runConfig.autoRefreshAfterMs,
@@ -490,6 +505,7 @@ export function apply(ctx: Context, config: Config): void {
           : service.gcWorkspaceGraphs(protectedGraphIds)
       },
       recordWatchState: recordWorkspaceWatchState,
+      ...hostLogEvent === undefined ? {} : { logEvent: hostLogEvent },
     },
   )
 

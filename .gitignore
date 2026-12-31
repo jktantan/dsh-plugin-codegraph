@@ -21,3 +21,5 @@ packages/bundle/README.md
 # 本地工作笔记(含本机绝对路径,不公开)
 NOTES.local.md
 
+.agent-teams/
+.idea/

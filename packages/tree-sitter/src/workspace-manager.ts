@@ -28,6 +28,25 @@ export interface WorkspaceRuntimeOptions {
   readonly watchAllowed: (roots: readonly string[]) => boolean
 }
 
+export type WorkspaceRuntimeLogEventName = 'auto-index-skipped' | 'build-completed' | 'build-failed' | 'build-timed-out' | 'watch-degraded' | 'stale-data-cleaned' | 'gc-failed'
+
+/** Bounded structured record for a host logger; graph identity and counts only, never source text. */
+export interface WorkspaceRuntimeLogEvent {
+  readonly event: WorkspaceRuntimeLogEventName
+  readonly level: 'info' | 'warn' | 'error'
+  readonly graphId: string
+  readonly message: string
+  readonly source?: 'auto' | 'tool' | 'watch'
+  readonly code?: string
+  readonly error?: string
+  readonly durationMs?: number
+  readonly filesIndexed?: number
+  readonly filesReused?: number
+  readonly nodeCount?: number
+  readonly edgeCount?: number
+  readonly engine?: NonNullable<CodegraphIndexReport['engine']>['actual'] | undefined
+}
+
 export interface WorkspaceRuntimePorts {
   readonly fs: WatchFileSystem
   readonly build: (scope: CodegraphScope, signal: AbortSignal) => Promise<CodegraphIndexReport>
@@ -35,6 +54,8 @@ export interface WorkspaceRuntimePorts {
   readonly gc?: (protectedGraphIds: readonly string[]) => Promise<unknown>
   readonly recordWatchState?: (scope: CodegraphScope, state: IndexWatchStateFile) => void
   readonly log?: (message: string) => void
+  /** Optional structured sink (the host logger facade); `log` and console remain string fallbacks. */
+  readonly logEvent?: (event: WorkspaceRuntimeLogEvent) => void
   readonly now?: () => number
   readonly countCandidates?: (scope: CodegraphScope, signal: AbortSignal) => Promise<number | undefined>
   /** Optional stale-data probe override; defaults to the node:fs/sqlite detector. */
@@ -121,8 +142,17 @@ export class WorkspaceRuntimeManager {
     return (this.ports.now ?? Date.now)()
   }
 
-  private log(message: string): void {
+  private log(message: string, event?: Omit<WorkspaceRuntimeLogEvent, 'message'>): void {
+    let delivered = false
+    if (event !== undefined && this.ports.logEvent !== undefined) {
+      try {
+        this.ports.logEvent({ ...event, message })
+        delivered = true
+      } catch { /* a broken sink falls back below and never turns a build outcome into a failure */ }
+    }
     if (this.ports.log !== undefined) this.ports.log(message)
+    else if (delivered) return
+    else if (event?.level === 'info') console.info(message)
     else console.error(message)
   }
 
@@ -216,6 +246,7 @@ export class WorkspaceRuntimeManager {
       if (external.aborted) controller.abort()
       else external.addEventListener('abort', onAbort, { once: true })
     }
+    const startedAt = this.now()
     const entry: InFlightBuild = {
       scope,
       source,
@@ -235,7 +266,7 @@ export class WorkspaceRuntimeManager {
         timedOut = true
         const message = `automatic index timed out after ${String(timeoutMs)}ms`
         void writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
-        this.log(`codegraph-tree-sitter: ${message}`)
+        this.log(`codegraph-tree-sitter: ${message}`, { event: 'build-timed-out', level: 'error', graphId: scope.graphId, source: 'auto', error: message })
         // Keep the in-flight entry until the build really settles. Releasing it here would let a
         // later request start a second build for the same graph while this one is still parsing,
         // and a late success could publish over the newer graph. The signal asks the build to stop;
@@ -259,7 +290,7 @@ export class WorkspaceRuntimeManager {
             : await countWorkspaceCandidates(scope.roots, this.options.exclude, this.options.autoIndexMaxFiles, controller.signal)
           if (oversized !== undefined) {
             const message = `skipped automatic indexing: at least ${String(oversized)} candidate source files exceed the ${String(this.options.autoIndexMaxFiles)}-file session-start limit`
-            this.log(`codegraph-tree-sitter: ${message}`)
+            this.log(`codegraph-tree-sitter: ${message}`, { event: 'auto-index-skipped', level: 'warn', graphId: scope.graphId, source: 'auto', error: message })
             await writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
             throw new AutoIndexSkipError(message)
           }
@@ -273,16 +304,21 @@ export class WorkspaceRuntimeManager {
           if (hasStaleWorkspaceData(staleData)) {
             await (this.ports.cleanStaleData ?? cleanStaleWorkspaceData)(scope, staleData)
             if (staleData.legacyDirectories.length > 0) {
-              this.log(`codegraph-tree-sitter: removed ${String(staleData.legacyDirectories.length)} legacy graph director${staleData.legacyDirectories.length === 1 ? 'y' : 'ies'} for ${scope.graphId}`)
+              this.log(`codegraph-tree-sitter: removed ${String(staleData.legacyDirectories.length)} legacy graph director${staleData.legacyDirectories.length === 1 ? 'y' : 'ies'} for ${scope.graphId}`, { event: 'stale-data-cleaned', level: 'info', graphId: scope.graphId, source })
             }
             if (staleData.invalidUnifiedGraph || staleData.orphanSidecar) {
-              this.log(`codegraph-tree-sitter: removed stale unified graph data for ${scope.graphId}; rebuilding`)
+              this.log(`codegraph-tree-sitter: removed stale unified graph data for ${scope.graphId}; rebuilding`, { event: 'stale-data-cleaned', level: 'info', graphId: scope.graphId, source })
             }
           }
         }, { signal: controller.signal })
         const report = await this.ports.build(scope, controller.signal)
         if (controller.signal.aborted) throw new Error('the workspace index was aborted')
         cleanup()
+        this.log(`codegraph-tree-sitter: workspace index for ${scope.graphId} completed (${String(report.filesIndexed)} files, ${String(report.nodeCount)} nodes, ${String(report.edgeCount)} edges)`, {
+          event: 'build-completed', level: 'info', graphId: scope.graphId, source,
+          durationMs: Math.max(0, this.now() - startedAt), filesIndexed: report.filesIndexed,
+          filesReused: report.filesReused, nodeCount: report.nodeCount, edgeCount: report.edgeCount, engine: report.engine?.actual,
+        })
         this.onBuildSuccess(scope)
         return report
       } catch (error) {
@@ -292,7 +328,7 @@ export class WorkspaceRuntimeManager {
         if (this.stopped && !timedOut) throw error
         if (!timedOut) {
           const message = describeError(error)
-          this.log(`codegraph-tree-sitter: workspace index for ${scope.graphId} failed: ${message}`)
+          this.log(`codegraph-tree-sitter: workspace index for ${scope.graphId} failed: ${message}`, { event: 'build-failed', level: 'error', graphId: scope.graphId, source, error: message })
           await writeWorkspaceFailure(scope.storeDir, scope.graphId, source, error)
         }
         throw error
@@ -331,7 +367,7 @@ export class WorkspaceRuntimeManager {
       try {
         await gc([...protectedIds])
       } catch (error) {
-        this.log(`codegraph-tree-sitter: workspace graph GC failed: ${describeError(error)}`)
+        this.log(`codegraph-tree-sitter: workspace graph GC failed: ${describeError(error)}`, { event: 'gc-failed', level: 'error', graphId: scope.graphId, error: describeError(error) })
       }
     })
   }
@@ -357,7 +393,7 @@ export class WorkspaceRuntimeManager {
       maxWatchedEntries: this.options.maxWatchedEntries,
       sync: () => this.rebuildFromWatch(scope),
       onDegraded: (reason) => {
-        this.log(`codegraph-tree-sitter: file watching for workspace graph "${scope.graphId}" stopped permanently (${reason.code})`)
+        this.log(`codegraph-tree-sitter: file watching for workspace graph "${scope.graphId}" stopped permanently (${reason.code})`, { event: 'watch-degraded', level: 'error', graphId: scope.graphId, code: reason.code })
         this.ports.recordWatchState?.(scope, { watching: false, code: reason.code, at: this.now() })
       },
       onWatching: () => {

@@ -56,9 +56,15 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pin the toolchain and CLI to versions validated against Cargo.lock; neither floats on stable/latest.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2.8.2
+        with:
+          workspaces: 'crates/indexer-rust -> target'
+          key: ${{ matrix.target }}
 
       # Use a Node runtime for the artifact's architecture, not the runner's. In particular the
       # x64 macOS target is cross-compiled on Apple Silicon and its smoke check runs x64 Node
@@ -68,11 +74,11 @@ jobs:
           node-version: 22
           architecture: ${{ matrix.node_arch }}
 
-      # `-p @napi-rs/cli` is load-bearing: the package's binary is named `napi`, and npm cannot infer
-      # it from the bare package name (`could not determine executable to run`).
+      # `-p @napi-rs/cli@3.13.0` is load-bearing: the package's binary is named `napi`, and npm cannot
+      # infer it from the bare package name (`could not determine executable to run`).
       - name: Build addon
         working-directory: crates/indexer-rust
-        run: npx --yes -p @napi-rs/cli napi build --release --platform --target ${{ matrix.target }} --output-dir artifacts
+        run: npx --yes -p @napi-rs/cli@3.13.0 napi build --release --platform --target ${{ matrix.target }} --output-dir artifacts
 
       - name: Stage the binary into its platform package
         shell: bash

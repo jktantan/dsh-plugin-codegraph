@@ -35,8 +35,12 @@ fn collect_errors<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
 
 fn main() {
     let mut arguments = env::args().skip(1);
-    let language = arguments.next().expect("usage: first-error <language> <path>");
-    let path = arguments.next().expect("usage: first-error <language> <path>");
+    let language = arguments
+        .next()
+        .expect("usage: first-error <language> <path>");
+    let path = arguments
+        .next()
+        .expect("usage: first-error <language> <path>");
     let source = fs::read_to_string(&path).expect("read source");
     let mut parser = Parser::new();
     parser
@@ -50,7 +54,9 @@ fn main() {
     println!("rust errors: {}", found.len());
     for node in found.iter().take(5) {
         let start = node.start_position();
-        let end = (node.start_byte() + 80).min(node.end_byte()).min(source.len());
+        let end = (node.start_byte() + 80)
+            .min(node.end_byte())
+            .min(source.len());
         println!(
             "  {:?} missing={} {}:{}-{}:{} {:?}",
             node.kind(),

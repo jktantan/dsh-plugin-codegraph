@@ -122,8 +122,7 @@ function graphScope(root: string) {
 function missingStatusText(root: string): string {
   const target = graphScope(root)
   return [
-    `Workspace graph ${target.scope.graphId} (1 roots, 0 indexed):`,
-    `  - ${target.label} (${target.id}) [unindexed] ${target.normalized}`,
+    `Workspace graph ${target.scope.graphId}: ${target.label} (${target.id}) [unindexed] ${target.normalized}`,
     '',
     `No index for \`${target.normalized}\`. Run codegraph_index to build one.`,
   ].join('\n')

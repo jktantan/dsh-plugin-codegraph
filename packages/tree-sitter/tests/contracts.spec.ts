@@ -198,6 +198,30 @@ describe('ECMAScript extraction edge branches', () => {
     expect(build('   ').definitions[0]).toMatchObject({ name: 'ambient', signature: null })
   })
 
+  it('skips a missing named child while walking a declaration tree', () => {
+    const spec = languageFor('.ts')
+    if (spec === undefined) throw new Error('missing TypeScript grammar')
+    const nameNode = {
+      type: 'identifier', text: 'resilient', parent: null, namedChildren: [], childCount: 0,
+      child: () => null, isNamed: true, startIndex: 9, endIndex: 18,
+      startPosition: { row: 0, column: 9 }, endPosition: { row: 0, column: 18 },
+      previousNamedSibling: null, childrenForFieldName: () => [], childForFieldName: () => null,
+    } as unknown as SyntaxNode
+    const text = 'function resilient(): void'
+    const declaration = {
+      type: 'function_declaration', text, parent: null, namedChildren: [null, nameNode], childCount: 2,
+      child: () => null, isNamed: true, startIndex: 0, endIndex: text.length,
+      startPosition: { row: 0, column: 0 }, endPosition: { row: 0, column: text.length },
+      previousNamedSibling: null, childrenForFieldName: () => [nameNode],
+      childForFieldName: (field: string) => field === 'name' ? nameNode : null,
+    } as unknown as SyntaxNode
+    const extraction = extractFile({ rootNode: declaration } as unknown as Tree, spec)
+    expect(extraction.definitions).toHaveLength(1)
+    expect(extraction.definitions[0]).toMatchObject({
+      name: 'resilient', kind: 'function', signature: 'function resilient(): void',
+    })
+  })
+
   it('handles a function value with no body and a type parameter with no name', () => {
     const spec = languageFor('.ts')
     if (spec === undefined) throw new Error('missing TypeScript grammar')

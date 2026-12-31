@@ -145,8 +145,37 @@ describe('render coverage edges', () => {
         roots: [{ label: 'Only', rootId: 'r9', path: '/only', coverage: 'indexed' }],
       },
     })
-    expect(named).toContain('Workspace graph g-abc (1 roots, 1 indexed, partial coverage):')
-    expect(named).toContain('  - Only (r9) [indexed] /only')
+    expect(named).toContain('Workspace graph g-abc: Only (r9) [indexed, partial coverage] /only')
+    expect(named).toContain('[graph scope] Partial coverage: roots above that are not indexed or unavailable are missing from this answer')
+    expect(named).not.toContain('1 roots')
+  })
+
+  it('keeps single-root coverage signals compact and labels root-level legacy metadata', () => {
+    const single = render({
+      ...statusBase,
+      scope: {
+        kind: 'graph', graphId: 'g-one', partial: true, legacy: true, legacyAvailable: true,
+        roots: [{ label: 'Only', rootId: 'r1', path: '/only', coverage: 'indexed', filesIndexed: 1 }],
+      },
+    })
+    expect(single).toContain('Workspace graph g-one: Only (r1) [indexed, 1 file, partial coverage, legacy graph, legacy graph available] /only')
+    expect(single).toContain('[graph scope] Partial coverage:')
+    expect(single).not.toContain('roots,')
+
+    const multi = render({
+      ...statusBase,
+      scope: {
+        kind: 'graph', graphId: 'g-two', legacy: true, legacyAvailable: true,
+        roots: [
+          { label: 'A', path: '/a', coverage: 'indexed', filesIndexed: 1 },
+          { label: 'B', path: '/b', coverage: 'unavailable', unavailableReason: 'unreadable' },
+        ],
+      },
+    })
+    expect(multi).toContain('Workspace graph g-two (2 roots, 1 indexed, legacy graph, legacy graph available):')
+    expect(multi).toContain('  - A [indexed, 1 file] /a')
+    expect(multi).toContain('  - B [unavailable] /b — unreadable')
+    expect(multi).not.toContain('partial coverage')
   })
 
   it('renders review brief trim markers and full-result counts separately from omitted lists', () => {

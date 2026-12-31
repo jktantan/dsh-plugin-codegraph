@@ -1,5 +1,5 @@
 /** Workspace runtime manager: shared in-flight builds, bounded auto-index, watcher reference counts, timeout/abort and GC hand-off (SPEC-2 §10). */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +13,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import Codegraph, { normalizeRootPath, rootId, scopeForRoots, workspaceGraphId, workspaceGraphPaths, type CodegraphIndexReport, type CodegraphScope } from '@jktantan/dsh-plugin-codegraph-service'
 import { writeWorkspaceGraph } from '../src/schema-v5.ts'
-import { WorkspaceRuntimeManager } from '../src/workspace-manager.ts'
+import { WorkspaceRuntimeManager, type WorkspaceRuntimeLogEvent } from '../src/workspace-manager.ts'
 import * as CodegraphSqlite from '../../sqlite/src/index.ts'
 import * as CodegraphTreeSitter from '../src/index.ts'
 import { createWatcher } from '../src/watcher.ts'
@@ -54,7 +54,7 @@ async function until(check: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 interface FakeWatcherRecord { readonly config: WatchConfig; started: number; stopped: number; }
-function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; watchAllowed?: boolean; realWatcher?: boolean; fs?: WatchFileSystem } = {}) {
+function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; watchAllowed?: boolean; realWatcher?: boolean; useEventSink?: boolean; silentLog?: boolean; logEvent?: (event: WorkspaceRuntimeLogEvent) => void; fs?: WatchFileSystem } = {}) {
   const storeDir = tempDir()
   const builds: { scope: CodegraphScope; signal: AbortSignal }[] = []
   const watchers: FakeWatcherRecord[] = []
@@ -63,6 +63,7 @@ function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?:
   const watched: FakeWatcherRecord[] = []
   const failures: string[] = []
   const logs: string[] = []
+  const events: WorkspaceRuntimeLogEvent[] = []
   const gcCalls: string[][] = []
   const watchStates: unknown[] = []
   let now = 1_000_000
@@ -100,10 +101,11 @@ function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?:
     },
     gc: async (protectedIds) => { gcCalls.push([...protectedIds]); return { deleted: [], retained: [], failed: [] } },
     recordWatchState: (_scope, state) => { watchStates.push(state) },
-    log: message => logs.push(message),
+    ...(overrides.silentLog === true ? {} : { log: (message: string) => { logs.push(message) } }),
+    ...(overrides.useEventSink === true ? { logEvent: (event: WorkspaceRuntimeLogEvent) => { events.push(event); overrides.logEvent?.(event) } } : {}),
     now: () => now,
   })
-  return { manager, storeDir, builds, watchers, watched, failures, logs, gcCalls, watchStates, realWatchers, degradedReasons, setNow: (value: number) => { now = value }, setBuild: (fn: typeof buildImpl) => { buildImpl = fn } }
+  return { manager, storeDir, builds, watchers, watched, failures, logs, events, gcCalls, watchStates, realWatchers, degradedReasons, setNow: (value: number) => { now = value }, setBuild: (fn: typeof buildImpl) => { buildImpl = fn } }
 }
 
 interface WatchFsEntry {
@@ -256,7 +258,7 @@ describe('workspace runtime manager', () => {
   })
 
   it('times out a hung automatic build, keeps its slot until it settles and ignores a late success', async () => {
-    const h = harness({ autoIndexTimeoutMs: 20 })
+    const h = harness({ autoIndexTimeoutMs: 20, useEventSink: true })
     const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
     let aborted = false
     let settle!: (value: CodegraphIndexReport) => void
@@ -268,6 +270,7 @@ describe('workspace runtime manager', () => {
     const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
     await until(() => existsSync(paths.failure) && aborted)
     expect(JSON.parse(readFileSync(paths.failure, 'utf8')).message).toContain('timed out')
+    expect(h.events).toContainEqual(expect.objectContaining({ event: 'build-timed-out', level: 'error', graphId: scope.graphId, source: 'auto', error: expect.stringContaining('timed out') }))
     // Asking to stop is not settlement: the slot, watcher and publication stay gated on the build.
     expect(h.manager.isBuilding(scope.graphId)).toBe(true)
     expect(h.watchers).toHaveLength(0)
@@ -282,6 +285,57 @@ describe('workspace runtime manager', () => {
     await h.manager.indexExplicit(scope)
     expect(h.builds).toHaveLength(2)
     expect(h.watchers).toHaveLength(1)
+    expect(h.events.filter(event => event.event === 'build-completed')).toHaveLength(1)
+  })
+
+  it('emits structured build outcomes through the optional sink and keeps the text log', async () => {
+    const h = harness({ useEventSink: true })
+    const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
+    const rich = {
+      ...report(scope.graphId), nodeCount: 3, edgeCount: 1, filesReused: 2,
+      engine: { requested: 'auto', actual: 'rust', nativeFiles: 2, fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 } },
+    } as unknown as CodegraphIndexReport
+    h.setBuild(async () => rich)
+    await h.manager.indexExplicit(scope)
+    const completed = h.events.find(event => event.event === 'build-completed')
+    expect(completed).toEqual({
+      event: 'build-completed', level: 'info', graphId: scope.graphId, source: 'tool', durationMs: 0,
+      filesIndexed: 2, filesReused: 2, nodeCount: 3, edgeCount: 1, engine: 'rust',
+      message: `codegraph-tree-sitter: workspace index for ${scope.graphId} completed (2 files, 3 nodes, 1 edges)`,
+    })
+    expect(h.logs).toEqual([completed!.message])
+    h.setBuild(async () => { throw new Error('boom') })
+    await expect(h.manager.indexExplicit(scope)).rejects.toThrow('boom')
+    const failed = h.events.find(event => event.event === 'build-failed')
+    expect(failed).toMatchObject({ event: 'build-failed', level: 'error', graphId: scope.graphId, source: 'tool', error: 'boom' })
+    expect(failed?.message).toContain('failed: boom')
+    expect(h.logs).toContain(failed?.message)
+  })
+
+  it('uses the console only when no structured sink delivered the event', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const silent = harness({ silentLog: true })
+      const scope = scopeFor(silent.storeDir, ['alpha', 'beta'])
+      await silent.manager.indexExplicit(scope)
+      expect(info).toHaveBeenCalledWith(expect.stringContaining('completed (2 files'))
+      info.mockClear()
+      error.mockClear()
+      const delivered = harness({ silentLog: true, useEventSink: true })
+      await delivered.manager.indexExplicit(scopeFor(delivered.storeDir, ['alpha', 'beta']))
+      expect(delivered.events.some(event => event.event === 'build-completed')).toBe(true)
+      expect(info).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalled()
+      const broken = harness({ silentLog: true, useEventSink: true, logEvent: () => { throw new Error('sink broken') } })
+      const brokenScope = scopeFor(broken.storeDir, ['alpha', 'beta'])
+      broken.setBuild(async () => { throw new Error('build broke') })
+      await expect(broken.manager.indexExplicit(brokenScope)).rejects.toThrow('build broke')
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('failed: build broke'))
+    } finally {
+      info.mockRestore()
+      error.mockRestore()
+    }
   })
 
   it('releases an explicit build on external abort without recording a failure', async () => {
@@ -578,6 +632,8 @@ describe('workspace runtime manager', () => {
       await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: 8 })
       await ctx.plugin(CodegraphSqlite)
       await ctx.plugin(CodegraphTreeSitter, { watch: false, autoIndexOnSession: true, autoRefreshAfterMs: 60_000, autoIndexMaxFiles: 100 })
+      const messages: { readonly name: string; readonly args: unknown[] }[] = []
+      ctx.logger.exporter({ export(message) { messages.push({ name: message.name, args: message.args }) } })
       const session = { id: sessionId, header: { version: 4, id: sessionId, createdAt: 0, cwd: a }, inheritedEventCount: 0, seq: 0, snapshotEvents: () => [], eventAt: () => undefined } as unknown as Session
       const agentScope = ctx.plugin(() => {})
       const agent = {
@@ -598,6 +654,10 @@ describe('workspace runtime manager', () => {
       const manifest = JSON.parse(readFileSync(paths.manifest, 'utf8')) as { graphId: string; format: number }
       expect(manifest.graphId).toBe(graphId)
       expect(manifest.format).toBe(5)
+      const isBuildCompleted = (message: { readonly name: string; readonly args: unknown[] }): boolean => message.name === 'codegraph-tree-sitter' && typeof message.args[0] === 'object' && message.args[0] !== null && (message.args[0] as { event?: unknown }).event === 'build-completed'
+      await until(() => messages.some(isBuildCompleted))
+      const nodeLogs = messages.filter(message => message.name === 'codegraph-tree-sitter' && typeof message.args[0] === 'object' && message.args[0] !== null)
+      expect(nodeLogs).toContainEqual(expect.objectContaining({ args: [expect.objectContaining({ event: 'build-completed', graphId })] }))
     } finally {
       await ctx.fiber.dispose()
     }

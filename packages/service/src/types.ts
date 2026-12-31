@@ -931,6 +931,18 @@ export interface CodegraphTraceResult extends CodegraphScopedResult {
   readonly to: CodegraphNode | null
   /** Each path from origin to destination, shortest first. */
   readonly paths: readonly (readonly CodegraphTraceHop[])[]
+  /**
+   * Number of paths produced by the traversal. This is the complete count when
+   * `pathsTruncated` is false and a lower bound when a traversal budget stopped the sweep early.
+   * Output-budget trimming may subsequently reduce `paths` without changing this count.
+   */
+  readonly pathsTotal?: number
+  /**
+   * True when a graph traversal budget (node discoveries or inspected edge rows) stopped the sweep
+   * before it settled every shortest route below the requested `maxPaths`. It is not the
+   * output-budget flag; that is `truncated` alongside `truncated_by`/`budget_omitted`.
+   */
+  readonly pathsTruncated?: boolean
   /** Whether either end's name is ambiguous; no paths are returned when either is. */
   readonly ambiguous: boolean
   /** The tied highest-ranked declarations for the origin when its name is ambiguous; empty otherwise. */

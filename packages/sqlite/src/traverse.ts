@@ -207,17 +207,29 @@ function cachedStatement(db: DatabaseSync, sql: string): PreparedStatement {
  * @param reverse - true to follow edges backwards (find dependents), false to follow them forwards.
  * @returns each neighbour reached, with the edge that reached it.
  */
+interface NeighbourPage {
+  readonly steps: Step[]
+  readonly truncated: boolean
+}
+
 function neighbours(
   db: DatabaseSync,
   ids: readonly CodegraphNodeId[],
   kinds: readonly string[],
   reverse: boolean,
   control?: QueryControl,
-): Step[] {
-  if (ids.length === 0) return []
+  maxRows?: number,
+): NeighbourPage {
+  if (ids.length === 0) return { steps: [], truncated: false }
   const from = reverse ? 'target' : 'source'
-  const chunkSize = Math.max(1, MAX_BIND_PARAMETERS - kinds.length)
+  const bounded = maxRows !== undefined
+  // Ask each chunk for one row past its allowance: an extra row proves that the global edge
+  // budget was exceeded without materialising the rest of a dense frontier.
+  const rowLimit = bounded ? Math.max(0, maxRows) + 1 : 0
+  const chunkSize = Math.max(1, MAX_BIND_PARAMETERS - kinds.length - (bounded ? 1 : 0))
   const chunkCount = Math.ceil(ids.length / chunkSize)
+  const compareRows = (left: Record<string, unknown>, right: Record<string, unknown>): number =>
+    Number(left.edge_row_id) - Number(right.edge_row_id)
   const rows: Record<string, unknown>[] = []
   for (let offset = 0; offset < ids.length; offset += chunkSize) {
     throwIfQueryCancelled(control)
@@ -229,25 +241,38 @@ function neighbours(
         AND e.kind IN (${placeholders(kinds.length)})
       -- Edge id is the stable discovery order: optional lookup indexes must not change
       -- which first arrival wins an impact route or how tied shortest paths are ordered.
-      ORDER BY e.id`
+      ORDER BY e.id${bounded ? ' LIMIT ?' : ''}`
     const statement = cachedStatement(db, sql)
-    rows.push(...statement.all(...chunk, ...kinds) as Record<string, unknown>[])
+    const part = (bounded
+      ? statement.all(...chunk, ...kinds, rowLimit)
+      : statement.all(...chunk, ...kinds)) as Record<string, unknown>[]
+    rows.push(...part)
+    if (bounded && rows.length > rowLimit * 2) {
+      // Keep only the globally earliest rows seen so far. Every chunk yielded its own earliest
+      // rowLimit rows, so no discarded row can belong to the global prefix.
+      rows.sort(compareRows)
+      rows.length = rowLimit
+    }
     // A worker cancellation flag can be set while SQLite is still running, even when the query
     // returns no rows and the step loop below never runs.
     throwIfQueryCancelled(control)
   }
-  if (chunkCount > 1) {
-    // Each chunk is already ordered, but concatenating them is not globally ordered: the frontier
-    // was split by node, not by edge id. Restore the single-scan edge order before discovery.
-    rows.sort((left, right) => Number(left.edge_row_id) - Number(right.edge_row_id))
+  if (chunkCount > 1 || bounded) rows.sort(compareRows)
+  let truncated = false
+  if (maxRows !== undefined && rows.length > maxRows) {
+    truncated = true
+    rows.length = maxRows
   }
-  return rows.map((row) => {
-    const edge = toEdge(row)
-    return {
-      node: reverse ? edge.source : edge.target,
-      edge,
-    }
-  })
+  return {
+    steps: rows.map((row) => {
+      const edge = toEdge(row)
+      return {
+        node: reverse ? edge.source : edge.target,
+        edge,
+      }
+    }),
+    truncated,
+  }
 }
 
 /**
@@ -298,7 +323,7 @@ export function walkImpact(
   for (let distance = 1; distance <= depth && frontier.length > 0; distance += 1) {
     throwIfQueryCancelled(control)
     const next: CodegraphNodeId[] = []
-    for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true, control)) {
+    for (const step of neighbours(db, frontier, IMPACT_EDGE_KINDS, true, control).steps) {
       throwIfQueryCancelled(control)
       if (seen.has(step.node)) continue
       seen.add(step.node)
@@ -321,20 +346,44 @@ export function walkImpact(
   return { hits, exhausted: false }
 }
 
+const TRACE_TRUNCATED = Symbol('codegraph.trace.truncated')
+
+/** Record a traversal-budget outcome without changing the enumerable path list callers compare. */
+function finishTrace(paths: Step[][], truncated: boolean): Step[][] {
+  Object.defineProperty(paths, TRACE_TRUNCATED, { value: truncated })
+  return paths
+}
+
+/**
+ * Whether the last walk stopped at its node or edge-candidate budget before settling every shortest
+ * route. Injected walks that return plain arrays are treated as complete.
+ * @param paths - the array returned by {@link walkTrace}.
+ * @returns true only when a walk budget cut the sweep short.
+ */
+export function traceWalkTruncated(paths: readonly Step[][]): boolean {
+  return (paths as unknown as { [TRACE_TRUNCATED]?: boolean })[TRACE_TRUNCATED] === true
+}
+
 /**
  * Shortest directed paths between two nodes.
  *
  * Only shortest paths are returned: the breadth-first sweep records, for each node, the edges that
  * first reached it, so backtracking from the destination enumerates every route of that minimum
  * length and no longer detour. A longer path that avoids a shared intermediate hop is not reported.
+ *
+ * `budget` bounds both newly discovered nodes and edge candidate rows inspected. Candidate rows
+ * include edges to already-visited nodes and parallel edges, so a dense frontier cannot force the
+ * walk to materialise an unbounded layer. A budget stop still returns routes already settled for
+ * the destination, but marks the result as truncated.
  * @param db - the open graph connection.
  * @param from - the origin node.
  * @param to - the destination node.
  * @param maxDepth - largest number of hops a returned path may contain.
  * @param maxPaths - largest number of paths to enumerate.
- * @param budget - largest number of distinct nodes to visit before stopping the sweep.
+ * @param budget - largest number of distinct nodes to discover and edge rows to inspect.
+ * @param control - optional cooperative cancellation and deadline.
  * @returns each path as its ordered steps, shortest first; empty when no path exists within the
- * depth and budget.
+ * depth and budget. Use {@link traceWalkTruncated} to tell a budget-limited sweep from a complete one.
  */
 export function walkTrace(
   db: DatabaseSync,
@@ -346,30 +395,45 @@ export function walkTrace(
   control?: QueryControl,
 ): Step[][] {
   throwIfQueryCancelled(control)
-  if (from === to) return [[]]
+  if (from === to) return finishTrace([[]], false)
   /** For every discovered node, the steps that reached it at its own shortest depth. */
   const arrivals = new Map<string, Step[]>()
+  /** First edge id wins between the same pair; another call site never describes a new route. */
+  const arrivalKeys = new Set<string>()
   const depthOf = new Map<string, number>([[from, 0]])
   let frontier: CodegraphNodeId[] = [from]
   let found = false
-  for (let distance = 1; distance <= maxDepth && frontier.length > 0 && !found; distance += 1) {
+  let candidates = 0
+  let truncated = false
+  sweep: for (let distance = 1; distance <= maxDepth && frontier.length > 0 && !found; distance += 1) {
     throwIfQueryCancelled(control)
+    const page = neighbours(db, frontier, TRACE_EDGE_KINDS, false, control, Math.max(0, budget - candidates))
+    if (page.truncated) truncated = true
     const next: CodegraphNodeId[] = []
-    for (const step of neighbours(db, frontier, TRACE_EDGE_KINDS, false, control)) {
+    for (const step of page.steps) {
       throwIfQueryCancelled(control)
+      candidates += 1
       const known = depthOf.get(step.node)
       if (known !== undefined && known < distance) continue
       if (known === undefined) {
         depthOf.set(step.node, distance)
         next.push(step.node)
       }
-      arrivalsAt(arrivals, step.node).push(step)
+      const arrivalKey = step.edge.source + '\u0000' + step.node
+      if (!arrivalKeys.has(arrivalKey)) {
+        arrivalKeys.add(arrivalKey)
+        arrivalsAt(arrivals, step.node).push(step)
+      }
       if (step.node === to) found = true
-      if (depthOf.size > budget) return found ? enumeratePaths(arrivals, from, to, maxPaths, control) : []
+      if (depthOf.size > budget) {
+        truncated = true
+        break sweep
+      }
     }
+    if (page.truncated) break
     frontier = next
   }
-  return found ? enumeratePaths(arrivals, from, to, maxPaths, control) : []
+  return finishTrace(found ? enumeratePaths(arrivals, from, to, maxPaths, control) : [], truncated)
 }
 
 /**
@@ -388,28 +452,30 @@ function enumeratePaths(
   control?: QueryControl,
 ): Step[][] {
   throwIfQueryCancelled(control)
-  const paths: Step[][] = []
-  // Two declarations can be joined by several edges of the same kind — one per call site — which
-  // would otherwise enumerate as several paths that render identically. A path is identified by the
-  // nodes it visits, so the first edge found for each route is the one reported.
-  const routes = new Set<string>()
-  const expand = (node: CodegraphNodeId, tail: Step[]): void => {
+  if (maxPaths <= 0) return []
+  // Arrivals are already deduplicated by (source, target), so each node's routes are distinct node
+  // sequences in arrival order. Memoising the capped prefix list for each node avoids re-walking
+  // shared subpaths on a wide shortest-path DAG while preserving the original depth-first order.
+  const base: readonly Step[][] = [[]]
+  const memo = new Map<string, readonly Step[][]>()
+  const routesTo = (node: CodegraphNodeId): readonly Step[][] => {
     throwIfQueryCancelled(control)
-    if (paths.length >= maxPaths) return
-    if (node === from) {
-      const route = tail.map(step => step.node).join('\u0000')
-      if (routes.has(route)) return
-      routes.add(route)
-      paths.push([...tail])
-      return
-    }
+    if (node === from) return base
+    const cached = memo.get(node)
+    if (cached !== undefined) return cached
+    const routes: Step[][] = []
     for (const step of arrivalsAt(arrivals, node)) {
       throwIfQueryCancelled(control)
+      if (routes.length >= maxPaths) break
       // A step's source is the node one hop closer to the origin.
-      expand(step.edge.source, [step, ...tail])
-      if (paths.length >= maxPaths) return
+      for (const prefix of routesTo(step.edge.source)) {
+        throwIfQueryCancelled(control)
+        if (routes.length >= maxPaths) break
+        routes.push([...prefix, step])
+      }
     }
+    memo.set(node, routes)
+    return routes
   }
-  expand(to, [])
-  return paths
+  return routesTo(to).map(path => [...path])
 }

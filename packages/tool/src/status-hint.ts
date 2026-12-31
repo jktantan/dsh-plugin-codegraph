@@ -15,6 +15,18 @@ import { existsSync, readFileSync } from 'node:fs'
 import { graphPaths, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphScope, GraphPaths, IndexEngineUsage, IndexFailureFile, IndexStatusFile, IndexStatusWorkspaceScope, IndexWatchStateFile } from '@jktantan/dsh-plugin-codegraph-service'
 
+// Optional blocks derive from the public status contract; validation bounds mirror its writer limits.
+type IndexEngineDiagnostics = NonNullable<IndexStatusFile['engineDiagnostics']>
+type IndexEngineFallbackReason = IndexEngineDiagnostics['fallbackReasons'][number]['reason']
+type IndexStatusFileIssue = NonNullable<IndexStatusFile['fileIssues']>['items'][number]
+type IndexStatusFileIssues = NonNullable<IndexStatusFile['fileIssues']>
+type IndexBuildStages = NonNullable<IndexStatusFile['lastBuild']>['stages']
+type IndexLastBuild = NonNullable<IndexStatusFile['lastBuild']>
+const INDEX_ENGINE_FALLBACK_REASONS = ['disabled', 'unavailable', 'callFailed', 'invalidResponse', 'declined', 'unsupportedLanguage'] as const
+const INDEX_STATUS_FILE_ISSUES_LIMIT = 20
+const INDEX_STATUS_FILE_ISSUE_PATH_CHARS = 200
+const INDEX_STATUS_FILE_ISSUE_REASON_CHARS = 64
+
 type SidecarPaths = Pick<GraphPaths, 'directory' | 'database' | 'status' | 'failure' | 'watchState'>
 
 /**
@@ -67,10 +79,16 @@ export function readIndexStatusAt(paths: SidecarPaths): IndexStatusFile | undefi
   ) return undefined
   const engine = readEngineUsage(record['engine'])
   const scope = readStatusScope(record['scope'])
+  const engineDiagnostics = readEngineDiagnostics(record['engineDiagnostics'])
+  const fileIssues = readStatusFileIssues(record['fileIssues'])
+  const lastBuild = readLastBuild(record['lastBuild'])
   return {
     indexedAt, filesIndexed, filesMinified, nodeCount, edgeCount, unresolvedCount, unresolvedLikelyInternalCount,
     ...engine === undefined ? {} : { engine },
     ...scope === undefined ? {} : { scope },
+    ...engineDiagnostics === undefined ? {} : { engineDiagnostics },
+    ...fileIssues === undefined ? {} : { fileIssues },
+    ...lastBuild === undefined ? {} : { lastBuild },
   }
 }
 
@@ -203,6 +221,85 @@ function numberField(record: Record<string, unknown>, field: string): number | u
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+/** Non-negative integer field; counts and totals in optional observability blocks must be exact. */
+function countField(record: Record<string, unknown>, field: string): number | undefined {
+  const value = numberField(record, field)
+  return value !== undefined && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function nonNegativeField(record: Record<string, unknown>, field: string): number | undefined {
+  const value = numberField(record, field)
+  return value !== undefined && value >= 0 ? value : undefined
+}
+
+/** Validate the optional per-run diagnostics; malformed or oversized blocks are omitted, not fabricated. */
+function readEngineDiagnostics(value: unknown): IndexEngineDiagnostics | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const nativeFiles = countField(record, 'nativeFiles')
+  const declinedFiles = countField(record, 'declinedFiles')
+  const fallbackFiles = countField(record, 'fallbackFiles')
+  const rawReasons = record['fallbackReasons']
+  if (nativeFiles === undefined || declinedFiles === undefined || fallbackFiles === undefined
+    || !Array.isArray(rawReasons) || rawReasons.length > INDEX_ENGINE_FALLBACK_REASONS.length) return undefined
+  const fallbackReasons: { reason: IndexEngineFallbackReason; count: number }[] = []
+  const seen = new Set<string>()
+  for (const raw of rawReasons) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+    const entry = raw as Record<string, unknown>
+    const reason = entry['reason']
+    const count = countField(entry, 'count')
+    if (typeof reason !== 'string' || !(INDEX_ENGINE_FALLBACK_REASONS as readonly string[]).includes(reason)
+      || seen.has(reason) || count === undefined || count < 1) return undefined
+    seen.add(reason)
+    fallbackReasons.push({ reason: reason as IndexEngineFallbackReason, count })
+  }
+  if (fallbackReasons.reduce((total, entry) => total + entry.count, 0) !== fallbackFiles) return undefined
+  if ((fallbackReasons.find(entry => entry.reason === 'declined')?.count ?? 0) !== declinedFiles) return undefined
+  return { nativeFiles, declinedFiles, fallbackFiles, fallbackReasons }
+}
+
+/** Validate the bounded issue sample; paths/reasons are clipped by the writer and checked again here. */
+function readStatusFileIssues(value: unknown): IndexStatusFileIssues | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const rawItems = record['items']
+  const total = countField(record, 'total')
+  const truncated = record['truncated']
+  if (!Array.isArray(rawItems) || rawItems.length > INDEX_STATUS_FILE_ISSUES_LIMIT || total === undefined
+    || typeof truncated !== 'boolean' || total < rawItems.length || truncated !== (total > rawItems.length)) return undefined
+  const items: IndexStatusFileIssue[] = []
+  for (const raw of rawItems) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+    const entry = raw as Record<string, unknown>
+    const rootId = entry['rootId']; const issuePath = entry['path']; const reason = entry['reason']; const skipped = entry['skipped']
+    if (typeof rootId !== 'string' || rootId.length > 64 || typeof issuePath !== 'string' || issuePath.length > INDEX_STATUS_FILE_ISSUE_PATH_CHARS
+      || typeof reason !== 'string' || reason.length > INDEX_STATUS_FILE_ISSUE_REASON_CHARS || typeof skipped !== 'boolean') return undefined
+    items.push({ rootId, path: issuePath, reason, skipped })
+  }
+  return { items, total, truncated }
+}
+
+/** Validate measured build timings and counts; old status files simply omit this optional block. */
+function readLastBuild(value: unknown): IndexLastBuild | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const finishedAt = countField(record, 'finishedAt')
+  const durationMs = nonNegativeField(record, 'durationMs')
+  const files = countField(record, 'files'); const nodes = countField(record, 'nodes')
+  const reusedFiles = countField(record, 'reusedFiles'); const nativeFiles = countField(record, 'nativeFiles')
+  const declinedFiles = countField(record, 'declinedFiles')
+  const rawStages = record['stages']
+  if (finishedAt === undefined || durationMs === undefined || files === undefined || nodes === undefined
+    || reusedFiles === undefined || nativeFiles === undefined || declinedFiles === undefined
+    || typeof rawStages !== 'object' || rawStages === null || Array.isArray(rawStages)) return undefined
+  const stagesRecord = rawStages as Record<string, unknown>
+  const walkMs = nonNegativeField(stagesRecord, 'walkMs'); const extractMs = nonNegativeField(stagesRecord, 'extractMs')
+  const resolveMs = nonNegativeField(stagesRecord, 'resolveMs'); const writeMs = nonNegativeField(stagesRecord, 'writeMs')
+  if (walkMs === undefined || extractMs === undefined || resolveMs === undefined || writeMs === undefined) return undefined
+  const stages: IndexBuildStages = { walkMs, extractMs, resolveMs, writeMs }
+  return { finishedAt, durationMs, stages, files, nodes, reusedFiles, nativeFiles, declinedFiles }
+}
 /** Render an epoch-millisecond timestamp the way a model reads it: UTC, minute precision. */
 export function formatIndexedAt(indexedAt: number): string {
   return `${new Date(indexedAt).toISOString().slice(0, 16)}Z`
@@ -267,7 +364,7 @@ function watchStateHintAt(projectRoot: string, paths: SidecarPaths): string {
   // The two caps report different codes, so the reason is quoted rather than paraphrased — a caller
   // raising one budget does not want to learn it raised the wrong one from a sentence this file made
   // up. A record without a code still says the half that matters.
-  const reason = state.code === undefined ? '' : ` Reasons code: ${state.code}.`
+  const reason = state.code === undefined ? '' : ` Reason code: ${state.code}.`
   return `Live rebuilding is NOT running for ${projectRoot}: watching stopped, so edits will not refresh the `
     + `graph on their own — run codegraph_index after changes.${reason}`
 }
@@ -278,8 +375,9 @@ function watchStateHintAt(projectRoot: string, paths: SidecarPaths): string {
  * Two coarse outcomes: a graph is available (with or without a current summary) or none exists. The
  * wording deliberately leaves out timestamps, counts and engine details, because those change on
  * every rebuild and would invalidate the prompt prefix each time; `status` reports them on demand.
- * A recorded watcher degradation is appended to either outcome: "the graph exists but nothing
- * refreshes it" is a fact about this workspace, not a replacement for what the graph contains.
+ * A recorded indexing failure or watcher degradation is appended to either outcome: "the graph
+ * exists but the last refresh failed" and "nothing refreshes it" are facts about this workspace,
+ * not replacements for what the graph contains.
  * @param projectRoot - the session's workspace root, when it has one.
  * @returns one sentence naming the state, or the reason no state can be named.
  */
@@ -317,8 +415,23 @@ export function indexStatusHintForTarget(target: PromptStatusTarget | undefined)
   }
   const paths = workspaceGraphPaths(target.storeDir, target.graphId)
   const warning = watchStateHintAt(target.roots.length === 1 ? target.roots[0]!.path : 'the workspace graph', paths)
+  const failure = failureHintAt(paths)
   const summary = indexStatusSummaryAt(paths, target)
-  return warning === '' ? summary : `${summary}\n\n${warning}`
+  return [summary, failure, warning].filter(part => part !== '').join('\n\n')
+}
+
+/**
+ * One bounded line for the latest failed indexing attempt, plus where its full record lives.
+ * The failure can exist while the previous graph is still available; it must not replace or
+ * silently embellish the availability sentence, and an absent or unreadable record adds nothing.
+ */
+function failureHintAt(paths: SidecarPaths): string {
+  const failure = readIndexFailureFileAt(paths)
+  if (failure === undefined) return ''
+  const condensed = failure.message.replace(/\s+/gu, ' ').trim()
+  const clipped = condensed.length > 200 ? `${condensed.slice(0, 199)}…` : condensed
+  const message = clipped === '' ? '(no message recorded)' : clipped
+  return `The last indexing attempt (${failure.source}) failed: ${message}. Run codegraph_index to retry. Failure record: ${paths.failure}.`
 }
 
 /** The index sentence for explicit paths and a unified graph target description. */

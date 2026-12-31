@@ -12,6 +12,7 @@
 import { createHash } from 'node:crypto'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { readParseCache } from './cache.ts'
 import type { CachedFile, ParseCacheFileSystem } from './cache.ts'
 import type { Parser } from 'web-tree-sitter'
@@ -114,6 +115,13 @@ export interface WalkConfig {
   readonly cacheVerify: 'stat' | 'hash'
 }
 
+/** Wall-clock milliseconds for discovery, cache/preparation, and extraction; diagnostic only. */
+export interface WalkTimings {
+  readonly discoverMs: number
+  readonly prepareMs: number
+  readonly extractMs: number
+}
+
 /** What the walk produced. */
 export interface WalkResult {
   readonly files: ExtractedFile[]
@@ -147,6 +155,8 @@ export interface WalkResult {
   readonly issues: CodegraphFileIssue[]
   /** Raw Java, MyBatis XML and SQL sources fed to the data-layer extractor. */
   readonly auxiliarySources: MyBatisSource[]
+  /** Real elapsed timings for this walk's phases, rounded to 0.001 ms for a bounded status record. */
+  readonly timings: WalkTimings
 }
 
 /** Shared candidate budget across the roots of one workspace build. */
@@ -279,7 +289,8 @@ async function discover(
 /**
  * One candidate that survived every per-file decision (size, minified shape, cache) and whose text is
  * therefore in memory, waiting for an extractor. Holding the text here is what lets the walk hand a
- * whole batch of files to the native engine in one call instead of parsing each one in turn.
+ * whole batch of files to the native engine in one call instead of parsing each one in turn. A Java
+ * candidate's text is also shared with its auxiliary source record rather than retained twice.
  */
 interface PendingFile {
   readonly path: string
@@ -678,14 +689,13 @@ async function extractPendingWithPool(
     else if (failedKind === 'invalid-response') fallback.invalidResponse++
     else fallback.declined++
   }
-  const parsed = await mapWithConcurrency(fallbackEntries, config.concurrency, async entry => ({
-    index: entry.index,
-    file: await (async () => {
-      const parsed = await extractWithJs(entry.file, signal, parsers)
-      return extractedFile(entry.file, parsed.extraction, parsed.parseError)
-    })(),
-  }), signal)
-  for (const result of parsed) extracted[result.index] = result.file
+  const parsed = await mapWithConcurrency(fallbackEntries, config.concurrency, async (entry) => {
+    const result = await extractWithJs(entry.file, signal, parsers)
+    return extractedFile(entry.file, result.extraction, result.parseError)
+  }, signal)
+  for (let offset = 0; offset < parsed.length; offset++) {
+    extracted[fallbackEntries[offset]!.index] = parsed[offset]!
+  }
   const fallbackTotal = fallbackEntries.length
   // Pending is non-empty here, so every file is either native or a fallback: zero native files
   // means all JavaScript, and any native hit with no misses means all Rust. `none` was handled above.
@@ -703,15 +713,14 @@ async function extractWithJsFallback(
   signal: AbortSignal | undefined,
   parsers: JsParserPool,
 ): Promise<ExtractedFile[]> {
+  const parsed = await mapWithConcurrency(entries, config.concurrency, async (entry) => {
+    const result = await extractWithJs(entry.file, signal, parsers)
+    return extractedFile(entry.file, result.extraction, result.parseError)
+  }, signal)
   const extracted = new Array<ExtractedFile>(entries.length)
-  const parsed = await mapWithConcurrency(entries, config.concurrency, async entry => ({
-    index: entry.index,
-    file: await (async () => {
-      const parsed = await extractWithJs(entry.file, signal, parsers)
-      return extractedFile(entry.file, parsed.extraction, parsed.parseError)
-    })(),
-  }), signal)
-  for (const result of parsed) extracted[result.index] = result.file
+  for (let offset = 0; offset < parsed.length; offset++) {
+    extracted[entries[offset]!.index] = parsed[offset]!
+  }
   return extracted
 }
 
@@ -772,6 +781,10 @@ async function mapWithConcurrency<T, R>(
  * @returns the parsed files, how many candidates were skipped (over size, or past `maxFiles`), and
  *   how many files reused a cached extraction.
  */
+function roundMs(value: number): number {
+  return Math.max(0, Math.round(value * 1000) / 1000)
+}
+
 export async function walkAndExtract(
   projectRoot: string,
   config: WalkConfig,
@@ -779,7 +792,9 @@ export async function walkAndExtract(
   signal?: AbortSignal,
   options?: WalkOptions,
 ): Promise<WalkResult> {
+  const startedAt = performance.now()
   const { candidates, overflow, issues, auxiliarySources } = await discover(projectRoot, config, signal, options)
+  const discoveredAt = performance.now()
   const cache = config.reuseParsedCache
     ? options?.cache ?? await readParseCache(fs, projectRoot)
     : new Map<string, CachedFile>()
@@ -798,6 +813,13 @@ export async function walkAndExtract(
   }, signal)
   signal?.throwIfAborted()
   const pending: PendingFile[] = []
+  // Java sources are both grammar candidates and MyBatis/Spring auxiliary inputs. discover() read the
+  // auxiliary copy before extraction; once a fresh candidate is prepared, keep only its PendingFile
+  // text in both lists so the same source is not retained as two strings through the native batch.
+  const javaAuxiliary = new Map<string, number>()
+  for (const [index, source] of auxiliarySources.entries()) {
+    if (source.language === 'java') javaAuxiliary.set(source.path, index)
+  }
   let filesSkipped = overflow
   let filesMinified = 0
   for (const [index, result] of prepared.entries()) {
@@ -811,9 +833,15 @@ export async function walkAndExtract(
       issues.push({ path, reason: 'minified', detail: result.detail, indexed: false })
     } else if (result.outcome === 'pending') {
       pending.push(result.file)
+      const auxiliaryIndex = javaAuxiliary.get(path)
+      if (auxiliaryIndex !== undefined) {
+        auxiliarySources[auxiliaryIndex] = { path: result.file.path, language: 'java', text: result.file.text }
+      }
     }
   }
+  const preparedAt = performance.now()
   const { files: extracted, engine } = await extractPending(pending, config, signal)
+  const extractedAt = performance.now()
   // One pass in discovery order: a cache hit is already a record, a pending file takes the next record
   // `extractPending` produced. Which engine extracted a file therefore never shows in the ordering.
   const files: ExtractedFile[] = []
@@ -848,5 +876,12 @@ export async function walkAndExtract(
     && filesReused === files.length
     && cache.size === files.length
     && !cacheMetadataChanged
-  return { files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues, auxiliarySources }
+  return {
+    files, filesSkipped, filesMinified, filesReused, parseCacheUnchanged, engine, issues, auxiliarySources,
+    timings: {
+      discoverMs: roundMs(discoveredAt - startedAt),
+      prepareMs: roundMs(preparedAt - discoveredAt),
+      extractMs: roundMs(extractedAt - preparedAt),
+    },
+  }
 }

@@ -32,12 +32,17 @@ fn grammar(language: &str) -> Language {
 
 fn main() {
     let mut arguments = env::args().skip(1);
-    let inputs_path = arguments.next().expect("usage: bench <inputs.json> <rules.json>");
-    let rules_path = arguments.next().expect("usage: bench <inputs.json> <rules.json>");
+    let inputs_path = arguments
+        .next()
+        .expect("usage: bench <inputs.json> <rules.json>");
+    let rules_path = arguments
+        .next()
+        .expect("usage: bench <inputs.json> <rules.json>");
     let specs: Vec<LanguageSpec> =
         parse_rules(&fs::read_to_string(&rules_path).expect("read rules")).expect("parse rules");
-    let inputs: Vec<Input> = serde_json::from_str(&fs::read_to_string(&inputs_path).expect("read inputs"))
-        .expect("parse inputs");
+    let inputs: Vec<Input> =
+        serde_json::from_str(&fs::read_to_string(&inputs_path).expect("read inputs"))
+            .expect("parse inputs");
     let bytes: usize = inputs.iter().map(|input| input.text.len()).sum();
     let longest = inputs.iter().max_by_key(|input| input.text.len());
 
@@ -53,7 +58,9 @@ fn main() {
             .set_language(&grammar(&input.language))
             .expect("grammar loads");
         let started = Instant::now();
-        let tree = parser.parse(&input.text, None).expect("parse produces a tree");
+        let tree = parser
+            .parse(&input.text, None)
+            .expect("parse produces a tree");
         parse_time += started.elapsed();
         let started = Instant::now();
         let extraction = extract_file(&tree, &input.text, spec);
@@ -69,7 +76,9 @@ fn main() {
             .iter()
             .find(|spec| spec.language == input.language)
             .expect("spec for language");
-        parser.set_language(&grammar(&input.language)).expect("grammar loads");
+        parser
+            .set_language(&grammar(&input.language))
+            .expect("grammar loads");
         let tree = parser.parse(&input.text, None).expect("tree");
         extractions.push(extract_file(&tree, &input.text, spec));
     }
@@ -86,9 +95,15 @@ fn main() {
         extract_time.as_secs_f64() * 1000.0,
         serialize.as_secs_f64() * 1000.0,
         (parse_time + extract_time + serialize).as_secs_f64() * 1000.0,
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0),
     );
     if let Some(longest) = longest {
-        println!("longest file: {} ({} bytes)", longest.path, longest.text.len());
+        println!(
+            "longest file: {} ({} bytes)",
+            longest.path,
+            longest.text.len()
+        );
     }
 }

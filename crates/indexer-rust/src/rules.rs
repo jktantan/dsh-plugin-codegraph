@@ -205,10 +205,7 @@ pub fn first_child_name<'t>(node: &Node<'t>) -> Option<Node<'t>> {
 }
 
 /// `matchDefinition`: the first rule matching `node`, in table order.
-pub fn match_definition<'t>(
-    node: &Node<'t>,
-    definitions: &[DefinitionRule],
-) -> Option<usize> {
+pub fn match_definition<'t>(node: &Node<'t>, definitions: &[DefinitionRule]) -> Option<usize> {
     for (index, rule) in definitions.iter().enumerate() {
         if node.kind() != rule.node_type {
             continue;
@@ -389,7 +386,9 @@ pub fn ecmascript_imports(source: &SourceText, node: &Node) -> Vec<RawImport> {
         Some(fragment) => source.node_text(&fragment).to_string(),
         None => {
             let text = source.node_text(&import_source);
-            text.get(1..text.len().saturating_sub(1)).unwrap_or("").to_string()
+            text.get(1..text.len().saturating_sub(1))
+                .unwrap_or("")
+                .to_string()
         }
     };
     let Some(clause) = named_children(node)
@@ -457,7 +456,9 @@ pub fn common_js_require_import(source: &SourceText, node: &Node) -> Option<RawI
         Some(fragment) => source.node_text(&fragment).to_string(),
         None => {
             let text = source.node_text(&specifier_node);
-            text.get(1..text.len().saturating_sub(1)).unwrap_or("").to_string()
+            text.get(1..text.len().saturating_sub(1))
+                .unwrap_or("")
+                .to_string()
         }
     };
     match node.parent().map(|parent| parent.kind()) {
@@ -493,7 +494,10 @@ fn is_module_exports_expression(source: &SourceText, node: &Node) -> bool {
         .as_ref()
         .map(|object| object.kind() == "identifier" && source.node_text(object) == "module")
         .unwrap_or(false);
-    object_is_module && property.map(|property| source.node_text(&property) == "exports").unwrap_or(false)
+    object_is_module
+        && property
+            .map(|property| source.node_text(&property) == "exports")
+            .unwrap_or(false)
 }
 
 /// `commonJsExportedNames`: every name a top-level CommonJS export assignment marks exported.
@@ -518,9 +522,7 @@ pub fn common_js_exported_names(source: &SourceText, root: &Node) -> HashSet<Str
         let object = left.child_by_field_name("object");
         let property = left.child_by_field_name("property");
         let object_is_exports = object
-            .map(|object| {
-                object.kind() == "identifier" && source.node_text(&object) == "exports"
-            })
+            .map(|object| object.kind() == "identifier" && source.node_text(&object) == "exports")
             .unwrap_or(false);
         let object_is_module_exports = object
             .map(|object| is_module_exports_expression(source, &object))

@@ -159,7 +159,11 @@ fn ecmascript_type_parameters(source: &SourceText, node: &Node, language: &str) 
 }
 
 /// Names bound by a node's own `type_parameters` child, for skipping in-scope type references.
-fn ecmascript_type_parameter_names(source: &SourceText, node: &Node, language: &str) -> Vec<String> {
+fn ecmascript_type_parameter_names(
+    source: &SourceText,
+    node: &Node,
+    language: &str,
+) -> Vec<String> {
     if !is_ecmascript(language) {
         return Vec::new();
     }
@@ -189,7 +193,9 @@ fn ecmascript_signature(source: &SourceText, node: &Node, language: &str) -> Opt
                     .filter(|child| child.kind() == "variable_declarator")
                     .count();
                 if declarators == 1 {
-                    anchor = if parent.parent().map(|grandparent| grandparent.kind()) == Some("export_statement") {
+                    anchor = if parent.parent().map(|grandparent| grandparent.kind())
+                        == Some("export_statement")
+                    {
                         parent.parent().unwrap_or(parent)
                     } else {
                         parent
@@ -202,9 +208,15 @@ fn ecmascript_signature(source: &SourceText, node: &Node, language: &str) -> Opt
     }
     let mut end = anchor.end_byte();
     let mut strip: Option<&str> = None;
-    if matches!(node.kind(), "variable_declarator" | "public_field_definition" | "field_definition") {
+    if matches!(
+        node.kind(),
+        "variable_declarator" | "public_field_definition" | "field_definition"
+    ) {
         if let Some(value) = node.child_by_field_name("value") {
-            if matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+            if matches!(
+                value.kind(),
+                "arrow_function" | "function_expression" | "generator_function"
+            ) {
                 if let Some(body) = value.child_by_field_name("body") {
                     end = body.start_byte();
                     if value.kind() == "arrow_function" {
@@ -295,7 +307,9 @@ fn ecmascript_docstring(source: &SourceText, node: &Node, language: &str) -> Opt
                     .filter(|child| child.kind() == "variable_declarator")
                     .count();
                 if declarators == 1 {
-                    anchor = if parent.parent().map(|grandparent| grandparent.kind()) == Some("export_statement") {
+                    anchor = if parent.parent().map(|grandparent| grandparent.kind())
+                        == Some("export_statement")
+                    {
                         parent.parent().unwrap_or(parent)
                     } else {
                         parent
@@ -308,9 +322,7 @@ fn ecmascript_docstring(source: &SourceText, node: &Node, language: &str) -> Opt
     } else if node.parent().map(|parent| parent.kind()) == Some("export_statement") {
         anchor = node.parent().unwrap_or(*node);
     }
-    let Some(comment) = anchor.prev_named_sibling() else {
-        return None;
-    };
+    let comment = anchor.prev_named_sibling()?;
     if comment.kind() != "comment" {
         return None;
     }
@@ -393,7 +405,10 @@ fn declaration_parameter_count(node: &Node, language: &str) -> Option<usize> {
     }
     if node.kind() == "variable_declarator" {
         if let Some(value) = node.child_by_field_name("value") {
-            if matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+            if matches!(
+                value.kind(),
+                "arrow_function" | "function_expression" | "generator_function"
+            ) {
                 let params = value.child_by_field_name("parameters")?;
                 return Some(rules::named_children(&params).len());
             }
@@ -418,9 +433,15 @@ fn java_signature(source: &SourceText, node: &Node) -> Option<String> {
         return None;
     }
     let body = node.child_by_field_name("body");
-    let end = body.map(|body| body.start_byte()).unwrap_or_else(|| node.end_byte());
+    let end = body
+        .map(|body| body.start_byte())
+        .unwrap_or_else(|| node.end_byte());
     let raw = source.text_between(node.start_byte(), end).trim();
-    let text = if body.is_none() { raw.trim_end_matches(';').trim_end() } else { raw };
+    let text = if body.is_none() {
+        raw.trim_end_matches(';').trim_end()
+    } else {
+        raw
+    };
     if text.is_empty() {
         None
     } else {
@@ -499,8 +520,7 @@ fn java_type_name_node<'t>(node: &Node<'t>) -> Option<Node<'t>> {
             .and_then(|base| java_type_name_node(&base)),
         "scoped_type_identifier" => rules::named_children(node)
             .into_iter()
-            .filter(|child| child.kind() == "type_identifier")
-            .last(),
+            .rfind(|child| child.kind() == "type_identifier"),
         _ => None,
     }
 }
@@ -648,7 +668,12 @@ impl<'a> Walker<'a> {
                         line: start.row + 1,
                         column: self.source.utf16_column(start.row, start.column),
                         is_member_call,
-                        receiver_name: call_receiver_name(self.source, node, &callee, &spec.language),
+                        receiver_name: call_receiver_name(
+                            self.source,
+                            node,
+                            &callee,
+                            &spec.language,
+                        ),
                         argument_count: call_argument_count(node, &spec.language),
                     });
                 }
@@ -673,8 +698,10 @@ impl<'a> Walker<'a> {
         // A callback or IIFE's function value is never itself captured as a definition,
         // but a `const`/`var` in its body is still function-local, so its scope must flip
         // to `Other` here regardless.
-        let enters_bare_function_scope =
-            spec.bare_function_scope_types.iter().any(|kind| kind == node.kind());
+        let enters_bare_function_scope = spec
+            .bare_function_scope_types
+            .iter()
+            .any(|kind| kind == node.kind());
         if enters_bare_function_scope {
             self.scope_kinds.push(ScopeKind::Other);
         }
@@ -726,7 +753,8 @@ impl<'a> Walker<'a> {
             ecmascript_docstring(self.source, node, &spec.language)
         };
         let type_parameters = ecmascript_type_parameters(self.source, node, &spec.language);
-        let captured_type_params = ecmascript_type_parameter_names(self.source, node, &spec.language);
+        let captured_type_params =
+            ecmascript_type_parameter_names(self.source, node, &spec.language);
 
         self.definitions.push(RawDefinition {
             key: key.clone(),
@@ -763,8 +791,12 @@ impl<'a> Walker<'a> {
         // Java routes class/record/interface heritage through its own helpers; the
         // ECMAScript-family grammars keep their existing class/interface extraction.
         let heritage = match kind.as_str() {
-            "class" if spec.language == "java" => rules::java_class_heritage(self.source, node, &key),
-            "interface" if spec.language == "java" => rules::java_interface_heritage(self.source, node, &key),
+            "class" if spec.language == "java" => {
+                rules::java_class_heritage(self.source, node, &key)
+            }
+            "interface" if spec.language == "java" => {
+                rules::java_interface_heritage(self.source, node, &key)
+            }
             "class" => rules::ecmascript_class_heritage(self.source, node, &key),
             "interface" => rules::ts_interface_heritage(self.source, node, &key),
             _ => Vec::new(),
@@ -806,7 +838,8 @@ impl<'a> Walker<'a> {
             }
         }
         let mut outermost = *node;
-        while outermost.parent().map(|candidate| candidate.kind()) == Some("scoped_type_identifier") {
+        while outermost.parent().map(|candidate| candidate.kind()) == Some("scoped_type_identifier")
+        {
             outermost = outermost.parent().unwrap_or(outermost);
         }
         if !same_span(Some(&outermost), node) {
@@ -819,7 +852,10 @@ impl<'a> Walker<'a> {
         }
         let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
-            if matches!(current.kind(), "superclass" | "super_interfaces" | "extends_interfaces") {
+            if matches!(
+                current.kind(),
+                "superclass" | "super_interfaces" | "extends_interfaces"
+            ) {
                 return;
             }
             ancestor = current.parent();

@@ -60,13 +60,18 @@ interface RenderExploredFile {
   readonly code: string | null
   readonly code_start_line?: number | undefined
   readonly source_omitted?: 'test' | 'generated' | 'budget' | 'output_budget' | undefined
+  readonly truncated?: boolean | undefined
 }
 
 /**
  * Render one explored file's source, or the reason it was left out and the parameter that includes it.
- * Omission is stated explicitly so a missing body is never read as an empty file.
+ * Omission and truncation are stated explicitly so a missing or shortened body is never read as
+ * the whole file. A missing/unreadable source, the per-file source budget, and output-budget
+ * trimming are distinct causes with different ways to recover more: `full: true` only restores
+ * source removed by the output budget; reading more of one file needs `max_source_chars`, and
+ * reading more files needs `max_source_files` (or narrower query/path filters).
  * @param file - one file in an explore/context answer.
- * @returns the fenced source block or a one-line omission marker.
+ * @returns the fenced source block plus its explicit truncation note, or a one-line omission marker.
  */
 function exploredBlock(file: RenderExploredFile): string[] {
   const tagged = `${rootTag(file.root_label)}${file.path}`
@@ -74,7 +79,11 @@ function exploredBlock(file: RenderExploredFile): string[] {
   if (file.source_omitted === 'generated') return [`  ${tagged}: source omitted (generated or vendored path; pass include_generated: true to include it)`]
   if (file.source_omitted === 'budget') return [`  ${tagged}: source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)`]
   if (file.source_omitted === 'output_budget') return [`  ${tagged}: source omitted by the output budget; pass full: true, raise the output budget, or narrow the query`]
-  return codeBlock(file.path, file.code, file.code_start_line, file.root_label)
+  const block = codeBlock(file.path, file.code, file.code_start_line, file.root_label)
+  if (file.truncated === true && file.code !== null) {
+    block.push(`  ${tagged}: source truncated (per-file source length limit reached, not an output-budget trim; raise max_source_chars or narrow the query)`)
+  }
+  return block
 }
 
 /**
@@ -871,12 +880,28 @@ function renderBody(value: CodegraphToolValue): string {
       if (value.paths.length === 0) {
         return `No call path from ${value.from.name} to ${value.to.name} within the searched depth. The flow may cross a dynamic dispatch the index cannot follow. Try a greater depth, check the "unresolved" operation for a missing link, or fall back to a text search (grep/read) for the callee's name.`
       }
-      const pathsTotal = value.paths_total ?? value.paths.length
-      const pathsTrimmed = value.paths_truncated === true
-      const lines = [pathsTrimmed
-        ? `${value.paths.length} of ${pathsTotal} paths from ${value.from.name} to ${value.to.name} (trimmed by the output budget):`
-        : `${value.paths.length} path${value.paths.length === 1 ? '' : 's'} from ${value.from.name} to ${value.to.name}:`]
-      if (pathsTrimmed) lines.push('  (more paths exist; pass full: true or raise the output budget for them. Route and call-site source may also be trimmed.)')
+      const shown = value.paths.length
+      // `paths_total` counts the routes the traversal produced. Output-budget trimming can only
+      // reduce `paths`, leaving that total intact, so shown < total identifies an output trim.
+      // `paths_truncated` alone is the traversal-budget flag; without a total it is an older
+      // result whose cause is unknown, and it is never guessed in either direction.
+      const reportedTotal = typeof value.paths_total === 'number' && value.paths_total > shown ? value.paths_total : shown
+      const outputTrimmed = reportedTotal > shown
+      const traversalTruncated = !outputTrimmed && value.paths_truncated === true && value.paths_total !== undefined
+      const unknownTruncation = !outputTrimmed && value.paths_truncated === true && value.paths_total === undefined
+      const lines: string[] = []
+      if (outputTrimmed) {
+        lines.push(`${shown} of ${reportedTotal} paths from ${value.from.name} to ${value.to.name} (trimmed by the output budget):`)
+        lines.push('  (more paths exist; pass full: true or raise the output budget for them. Route and call-site source may also be trimmed.)')
+      } else if (traversalTruncated) {
+        lines.push(`${shown} path${shown === 1 ? '' : 's'} from ${value.from.name} to ${value.to.name} (traversal budget reached; this is a lower bound):`)
+        lines.push('  (the shortest-path sweep stopped at its traversal budget, so more paths may exist; this is not an output-budget trim, and full: true cannot recover them. Narrow the query or raise maxPaths if configured.)')
+      } else if (unknownTruncation) {
+        lines.push(`${shown} path${shown === 1 ? '' : 's'} from ${value.from.name} to ${value.to.name} (truncation reported; the cause is unknown):`)
+        lines.push('  (the list may be incomplete: pass full: true or raise the output budget if it was an output trim, or check whether the traversal budget stopped the sweep.)')
+      } else {
+        lines.push(`${shown} path${shown === 1 ? '' : 's'} from ${value.from.name} to ${value.to.name}:`)
+      }
       value.paths.forEach((path, index) => {
         lines.push(`Path ${index + 1}:`)
         for (const hop of path) {
@@ -1154,6 +1179,26 @@ function renderBody(value: CodegraphToolValue): string {
         `Last indexed: ${indexed}.`,
       ]
       if (value.engine !== undefined) lines.push(engineUsageText(value.engine))
+      if (value.engine_diagnostics !== undefined) {
+        const diagnostics = value.engine_diagnostics
+        const reasons = diagnostics.fallback_reasons.map(entry => `${entry.reason} ${entry.count}`).join(', ')
+        lines.push(`Engine diagnostics: ${diagnostics.native_files} native, ${diagnostics.declined_files} declined, ${diagnostics.fallback_files} fallback${reasons === '' ? '' : ` (${reasons})`}.`)
+      }
+      if (value.last_build !== undefined) {
+        const build = value.last_build
+        const finished = new Date(build.finished_at)
+        const finishedText = Number.isNaN(finished.getTime()) ? 'unknown time' : finished.toISOString()
+        lines.push(`Last build: ${build.duration_ms} ms (walk ${build.stages.walk_ms} ms, extract ${build.stages.extract_ms} ms, resolve ${build.stages.resolve_ms} ms, write ${build.stages.write_ms} ms); ${build.files} files, ${build.nodes} nodes, ${build.reused_files} reused, ${build.native_files} native, ${build.declined_files} declined; finished ${finishedText}.`)
+      }
+      if (value.file_issues !== undefined) {
+        const issues = value.file_issues
+        lines.push(`Build file issues: ${issues.total} total${issues.truncated ? `; status.json stores only ${issues.items.length} (paths and reasons, no source snippets)` : ''}.`)
+        const shown = issues.items.slice(0, 8)
+        for (const issue of shown) {
+          lines.push(`  [${issue.root_id}] ${issue.path}: ${issue.reason}${issue.skipped ? ' (skipped)' : ' (indexed with parse errors)'}`)
+        }
+        if (issues.items.length > shown.length) lines.push(`  ... ${issues.items.length - shown.length} more recorded in status.json.`)
+      }
       if (failure !== undefined) lines.push(failure)
       // Appended, not substituted: "the graph is here and nothing refreshes it" is one more fact
       // about this workspace, and dropping the size/freshness lines for it would hide what the
@@ -1194,7 +1239,6 @@ function renderBody(value: CodegraphToolValue): string {
       for (const file of value.files) {
         lines.push(...file.symbols.map(symbol => symbolLine(symbol)))
         lines.push(...exploredBlock(file))
-        if (file.truncated) lines.push('  (source truncated)')
       }
       return lines.join('\n')
     }
@@ -1229,7 +1273,6 @@ function renderBody(value: CodegraphToolValue): string {
       }
       for (const file of value.files) {
         lines.push(...exploredBlock(file))
-        if (file.truncated) lines.push('  (source truncated)')
       }
       return lines.join('\n')
     }
@@ -1292,28 +1335,64 @@ interface RenderWorkspaceRoot {
   readonly filesIndexed?: number
 }
 
+/** Plural-aware root metadata rendered inside one scope summary flag list. */
+function rootStatus(root: RenderWorkspaceRoot): string {
+  const flags = [root.coverage ?? 'unknown']
+  if (root.filesIndexed !== undefined) flags.push(`${root.filesIndexed} file${root.filesIndexed === 1 ? '' : 's'}`)
+  return flags.join(', ')
+}
+
 /**
- * One compact scope block for any graph-scoped answer (single- or multi-root): graph identity, every
- * root, and whether coverage is partial. Any answer whose `scope.kind` is `'graph'` renders this
- * block; only answers without a graph scope render unchanged.
+ * Render the scope header for any graph-scoped answer: graph identity, roots and their coverage,
+ * plus graph-level partial and legacy signals. A single-root graph stays on one compact line,
+ * because its path already identifies the root and a hash plus a second root row adds no useful
+ * context; multi-root graphs keep the explicit per-root rows and partial-coverage warning. Any
+ * answer whose `scope.kind` is `'graph'` renders this block; answers without a graph scope render
+ * unchanged.
  */
 function scopeLines(value: { readonly scope?: unknown }): string[] {
   const scope = value.scope
   if (scope === null || typeof scope !== 'object') return []
-  const candidate = scope as { readonly kind?: unknown; readonly graphId?: unknown; readonly roots?: unknown; readonly partial?: unknown }
+  const candidate = scope as {
+    readonly kind?: unknown
+    readonly graphId?: unknown
+    readonly roots?: unknown
+    readonly partial?: unknown
+    readonly legacy?: unknown
+    readonly legacyAvailable?: unknown
+  }
   if (candidate.kind !== 'graph' || !Array.isArray(candidate.roots)) return []
   const roots = candidate.roots as readonly RenderWorkspaceRoot[]
   const indexed = roots.filter(root => root.coverage === 'indexed').length
   const partial = candidate.partial === true
+  const legacy = candidate.legacy === true
+  const legacyAvailable = candidate.legacyAvailable === true
   const graphId = typeof candidate.graphId === 'string' ? candidate.graphId : 'unknown'
-  const lines = [`Workspace graph ${graphId} (${roots.length} roots, ${indexed} indexed${partial ? ', partial coverage' : ''}):`]
+  if (roots.length === 1) {
+    const root = roots[0]!
+    const label = root.label ?? root.rootId ?? 'root'
+    const id = root.rootId === undefined ? '' : ` (${root.rootId})`
+    const flags = [rootStatus(root)]
+    if (partial) flags.push('partial coverage')
+    if (legacy) flags.push('legacy graph')
+    if (legacyAvailable) flags.push('legacy graph available')
+    const reason = root.unavailableReason === undefined ? '' : ` — ${root.unavailableReason}`
+    const lines = [`Workspace graph ${graphId}: ${label}${id} [${flags.join(', ')}] ${root.path ?? ''}${reason}`]
+    if (partial) {
+      lines.push('[graph scope] Partial coverage: roots above that are not indexed or unavailable are missing from this answer; totals and affected sets are lower bounds for those roots.')
+    }
+    return lines
+  }
+  const summary = [`${roots.length} root${roots.length === 1 ? '' : 's'}`, `${indexed} indexed`]
+  if (partial) summary.push('partial coverage')
+  if (legacy) summary.push('legacy graph')
+  if (legacyAvailable) summary.push('legacy graph available')
+  const lines = [`Workspace graph ${graphId} (${summary.join(', ')}):`]
   for (const root of roots) {
     const label = root.label ?? root.rootId ?? 'root'
-    const coverage = root.coverage ?? 'unknown'
     const id = root.rootId === undefined ? '' : ` (${root.rootId})`
-    const files = root.filesIndexed === undefined ? '' : `, ${root.filesIndexed} files`
     const reason = root.unavailableReason === undefined ? '' : ` — ${root.unavailableReason}`
-    lines.push(`  - ${label}${id} [${coverage}${files}] ${root.path ?? ''}${reason}`)
+    lines.push(`  - ${label}${id} [${rootStatus(root)}] ${root.path ?? ''}${reason}`)
   }
   if (partial) {
     lines.push('[graph scope] Partial coverage: roots above that are not indexed or unavailable are missing from this answer; totals and affected sets are lower bounds for those roots.')

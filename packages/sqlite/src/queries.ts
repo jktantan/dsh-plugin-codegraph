@@ -57,7 +57,7 @@ import type {
   CodegraphUnresolvedSite,
 } from '@jktantan/dsh-plugin-codegraph-service'
 import { SUPPORTED_FORMAT_VERSION } from './database.ts'
-import { throwIfQueryCancelled } from './traverse.ts'
+import { throwIfQueryCancelled, traceWalkTruncated } from './traverse.ts'
 import type { ImpactHit, ImpactWalk, QueryControl, TraceWalk } from './traverse.ts'
 import { toEdge, toFile, toNode } from './rows.ts'
 import type { NodeRow } from './rows.ts'
@@ -433,21 +433,24 @@ export function search(db: DatabaseSync, request: CodegraphSearchRequest, contro
   const filters = accelerated
     ? [trigramPhrase(request.query), like, like, ftsPhrase(request.query), kind, kind, language, language, ...workspace !== undefined && selectedRoot !== undefined ? [selectedRoot] : [], ...scopeParams]
     : [like, like, ftsPhrase(request.query), kind, kind, language, language, ...workspace !== undefined && selectedRoot !== undefined ? [selectedRoot] : [], ...scopeParams]
-  // Fetch the page first. When it is short, every match fit in the page, so its length is the
-  // total and the second (full-candidate) count statement is unnecessary. Broad queries still
-  // need the count, but a window count over all candidates was measurably slower than this
-  // conditional second pass for them; exact-symbol searches now pay for one statement only.
+  // Fetch one row past the page. If that probe is absent, every match fitted and the row count is
+  // the total, including when exactly `limit` matches exist: a full page is no longer mistaken for
+  // evidence that more rows need a second COUNT pass. Broad truncated results still need the count,
+  // but a window count over all candidates was measurably slower than this conditional second pass.
+  const pageLimit = request.limit < Number.MAX_SAFE_INTEGER ? request.limit + 1 : request.limit
   const matches = rows(
     db,
     `SELECT ${nodeColumns(db, workspace !== undefined)} ${candidates} ORDER BY ${workspace !== undefined ? WORKSPACE_SEARCH_ORDER : SEARCH_ORDER} LIMIT ?`,
     ...filters,
     request.query, request.query, request.query, request.query,
-    request.limit,
+    pageLimit,
   )
-  const total = matches.length < request.limit
-    ? matches.length
-    : scalar(db, `SELECT count(*) AS total ${candidates}`, ...filters)
-  const nodes = matches.map(row => toNode(row, rowStamp(workspace, row)))
+  const hasMore = matches.length > request.limit
+  const page = hasMore ? matches.slice(0, request.limit) : matches
+  const total = hasMore
+    ? scalar(db, `SELECT count(*) AS total ${candidates}`, ...filters)
+    : matches.length
+  const nodes = page.map(row => toNode(row, rowStamp(workspace, row)))
   const result: CodegraphSearchResult = { kind: 'search', nodes, total, truncated: total > nodes.length }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
@@ -764,11 +767,15 @@ export function trace(
   const fromCandidates = fromResolution.candidates
   const toCandidates = toResolution.candidates
   if (from === null || to === null) {
-    const result: CodegraphTraceResult = { kind: 'trace', from, to, paths: [], ambiguous, fromCandidates, toCandidates }
+    const result: CodegraphTraceResult = {
+      kind: 'trace', from, to, paths: [], ambiguous, fromCandidates, toCandidates,
+      pathsTotal: 0, pathsTruncated: false,
+    }
     return workspace === undefined ? result : withWorkspaceScope(workspace, result)
   }
   const walked = walk(from.id, to.id, request.maxDepth, request.maxPaths)
   throwIfQueryCancelled(control)
+  const traversalTruncated = traceWalkTruncated(walked)
   const reached = [...new Set(walked.flatMap(path => path.map(step => step.node)))] as CodegraphNodeId[]
   const byId = nodesByIds(db, reached, workspace)
   const paths: (readonly CodegraphTraceHop[])[] = []
@@ -788,7 +795,14 @@ export function trace(
     // reported with a hole in it; other paths in the same answer remain valid.
     if (complete) paths.push(hops)
   }
-  const result: CodegraphTraceResult = { kind: 'trace', from, to, paths, ambiguous: false, fromCandidates: [], toCandidates: [] }
+  // pathsTotal counts the routes actually produced; under a traversal budget it is a lower bound.
+  // Reaching the caller's maxPaths satisfies the requested bound even if a budget also stopped the
+  // sweep, so only an incomplete answer below that bound is reported as truncated.
+  const result: CodegraphTraceResult = {
+    kind: 'trace', from, to, paths, ambiguous: false, fromCandidates: [], toCandidates: [],
+    pathsTotal: paths.length,
+    pathsTruncated: traversalTruncated && paths.length < request.maxPaths,
+  }
   return workspace === undefined ? result : withWorkspaceScope(workspace, result)
 }
 

@@ -29,7 +29,9 @@ fn grammar(language: &str) -> Language {
 }
 
 fn main() {
-    let path = env::args().nth(1).expect("usage: parse-errors <inputs.json>");
+    let path = env::args()
+        .nth(1)
+        .expect("usage: parse-errors <inputs.json>");
     let inputs: Vec<Input> = serde_json::from_str(&fs::read_to_string(&path).expect("read inputs"))
         .expect("parse inputs");
     let mut parser = Parser::new();

@@ -3,7 +3,11 @@
  * root's files/nodes, and installs one schema-v5 graph under the workspace store.
  */
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
-import { CodegraphError, readManifest, workspaceGraphPaths, writeManifestAtomic, WORKSPACE_MANIFEST_FORMAT } from '@jktantan/dsh-plugin-codegraph-service'
+import { performance } from 'node:perf_hooks'
+import {
+  CodegraphError,
+  readManifest, workspaceGraphPaths, writeManifestAtomic, WORKSPACE_MANIFEST_FORMAT,
+} from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphFileIssue, CodegraphIndexReport, IndexEngineUsage, IndexFailureFile, IndexStatusFile, WorkspaceRootCoverage } from '@jktantan/dsh-plugin-codegraph-service'
 import { readParseCacheAt, writeParseCacheAt } from './cache.ts'
 import type { CachedFile, ParseCacheFileSystem } from './cache.ts'
@@ -23,6 +27,15 @@ import type { AbsolutePathAlias } from './tsconfig-paths.ts'
 import { walkAndExtract } from './walk.ts'
 import type { WalkBudget, WalkConfig } from './walk.ts'
 import { nestedRootPrefixes, workspaceNodeId } from './workspace-ids.ts'
+
+// Derived from the public status contract so this package only imports symbols the service exports.
+type IndexEngineDiagnostics = NonNullable<IndexStatusFile['engineDiagnostics']>
+type IndexLastBuild = NonNullable<IndexStatusFile['lastBuild']>
+type IndexStatusFileIssues = NonNullable<IndexStatusFile['fileIssues']>
+const INDEX_ENGINE_FALLBACK_REASONS = ['disabled', 'unavailable', 'callFailed', 'invalidResponse', 'declined', 'unsupportedLanguage'] as const
+const INDEX_STATUS_FILE_ISSUES_LIMIT = 20
+const INDEX_STATUS_FILE_ISSUE_PATH_CHARS = 200
+const INDEX_STATUS_FILE_ISSUE_REASON_CHARS = 64
 
 export interface WorkspaceIndexRoot { readonly rootId: string; readonly path: string; readonly label: string; readonly position: number }
 export type RootAvailability = 'available' | 'missing' | 'unreadable'
@@ -81,6 +94,38 @@ function mergeEngine(requested: 'auto' | 'js' | 'rust', engines: readonly IndexE
   return { requested, actual, nativeFiles, fallback }
 }
 
+function roundMs(value: number): number {
+  return Math.max(0, Math.round(value))
+}
+
+function clipIssueText(value: string, maxChars: number): string {
+  return value.length <= maxChars ? value : `${Array.from(value).slice(0, maxChars - 1).join('')}…`
+}
+
+/** Derive the bounded diagnostic block from the real usage counts of this run's walks. */
+function describeEngine(engine: IndexEngineUsage): IndexEngineDiagnostics {
+  const fallbackReasons = INDEX_ENGINE_FALLBACK_REASONS
+    .map(reason => ({ reason, count: engine.fallback[reason] }))
+    .filter(entry => entry.count > 0)
+  return {
+    nativeFiles: engine.nativeFiles,
+    declinedFiles: engine.fallback.declined,
+    fallbackFiles: fallbackReasons.reduce((total, entry) => total + entry.count, 0),
+    fallbackReasons,
+  }
+}
+
+/** Keep a bounded, snippet-free sample ordered like the graph's issue rows; total stays exact. */
+function summarizeFileIssues(issues: readonly WorkspaceFileIssueRow[]): IndexStatusFileIssues {
+  const items = issues.slice(0, INDEX_STATUS_FILE_ISSUES_LIMIT).map(issue => ({
+    rootId: clipIssueText(issue.rootId, 64),
+    path: clipIssueText(issue.path, INDEX_STATUS_FILE_ISSUE_PATH_CHARS),
+    reason: clipIssueText(issue.reason, INDEX_STATUS_FILE_ISSUE_REASON_CHARS),
+    skipped: !issue.indexed,
+  }))
+  return { items, total: issues.length, truncated: issues.length > items.length }
+}
+
 /** Record a workspace graph failure beside the v5 graph, never inside a source root. */
 export async function writeWorkspaceFailure(storeDir: string, graphId: string, source: IndexFailureFile['source'], reason: unknown): Promise<void> {
   const paths = workspaceGraphPaths(storeDir, graphId)
@@ -115,6 +160,7 @@ function rootIdOfNodeId(id: string): string | undefined {
 
 /** Walk and index a workspace root set into its schema-v5 graph. Throws before writing when unavailable roots leave nothing, or when the shared maxFiles bound is exceeded. */
 export async function indexWorkspace(input: WorkspaceIndexInput): Promise<CodegraphIndexReport> {
+  const buildStartedAt = performance.now()
   input.signal?.throwIfAborted()
   const paths = workspaceGraphPaths(input.storeDir, input.graphId)
   const probe = input.probeRoot ?? probeWorkspaceRoot
@@ -191,6 +237,7 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     engines.push(walked.engine)
   }
   input.signal?.throwIfAborted()
+  const resolveStartedAt = performance.now()
   const graph = resolveWorkspaceEdges(resolverFiles, indexedAt, {
     roots: input.roots.map(root => ({ rootId: root.rootId, path: root.path })),
     pathAliases: aliasesByRoot,
@@ -316,7 +363,9 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   const engine = mergeEngine(input.config.engine ?? 'auto', engines)
   const writeInput: WorkspaceWriteInput = { graphId: input.graphId, roots, files, nodes, edges, unresolved, issues, filesMinified, dataGaps, springConfig, indexedAt, engine }
   input.signal?.throwIfAborted()
+  const writeStartedAt = performance.now()
   await writeWorkspaceGraph(paths.database, writeInput, input.signal)
+  const writtenAt = performance.now()
   // The graph commit is the publication point. After it even a late cancellation must not stamp
   // status/manifest or discard the previous failure record for a build the caller abandoned.
   input.signal?.throwIfAborted()
@@ -334,6 +383,22 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     .map(([language, fileCount]) => ({ language, fileCount }))
     .sort((a, b) => b.fileCount - a.fileCount || a.language.localeCompare(b.language))
   const unresolvedLikelyInternalCount = unresolved.filter(ref => !ref.likelyExternal).length
+  const engineDiagnostics = describeEngine(engine)
+  const lastBuild: IndexLastBuild = {
+    finishedAt: Date.now(),
+    durationMs: roundMs(performance.now() - buildStartedAt),
+    stages: {
+      walkMs: roundMs(walks.reduce((total, { walked }) => total + walked.timings.discoverMs + walked.timings.prepareMs, 0)),
+      extractMs: roundMs(walks.reduce((total, { walked }) => total + walked.timings.extractMs, 0)),
+      resolveMs: roundMs(writeStartedAt - resolveStartedAt),
+      writeMs: roundMs(writtenAt - writeStartedAt),
+    },
+    files: files.length,
+    nodes: nodes.length,
+    reusedFiles: filesReused,
+    nativeFiles: engine.nativeFiles,
+    declinedFiles: engine.fallback.declined,
+  }
   const status: IndexStatusFile = {
     indexedAt,
     filesIndexed: files.length,
@@ -345,6 +410,9 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     engine,
     scope: { kind: 'graph', graphId: input.graphId, legacy: false, roots: coverage, partial },
     languages,
+    engineDiagnostics,
+    fileIssues: summarizeFileIssues(issues),
+    lastBuild,
   }
   input.signal?.throwIfAborted()
   await writeJsonAtomically(paths.status, status)

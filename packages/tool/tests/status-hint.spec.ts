@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { formatIndexedAt, indexStatusHint, indexStatusHintForTarget, readIndexFailureFile, readIndexStatus, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from '../src/status-hint.ts'
+import { formatIndexedAt, indexStatusHint, indexStatusHintForTarget, readIndexFailureFile, readIndexStatus, readIndexStatusAt, readWatchState, sessionIdOf, watchStateHint, workspaceOf } from '../src/status-hint.ts'
 import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 
 const roots: string[] = []
@@ -237,6 +237,71 @@ describe('indexStatusHint', () => {
     expect(hint).toContain('WATCH_COST_EXCEEDED')
   })
 
+  it('reports a recorded failure beside the available graph and names its full record', async () => {
+    const root = await workspace()
+    const failure = { failedAt: Date.UTC(2026, 10, 3, 2, 5), message: 'watch rebuild failed', source: 'watch' }
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify(STATUS),
+      'last-error.json': JSON.stringify(failure),
+      'watch-state.json': JSON.stringify(WATCH),
+    })
+    const hint = indexStatusHint(root)
+    const failureRecord = join(graphTarget(root).directory, 'last-error.json')
+    expect(hint).toContain(`A code graph for ${graphTarget(root).label} is available.`)
+    expect(hint).toContain('The last indexing attempt (watch) failed: watch rebuild failed. Run codegraph_index to retry.')
+    expect(hint).toContain(`Failure record: ${failureRecord}.`)
+    expect(hint).toContain('Live rebuilding is NOT running')
+    expect(hint).toContain('Reason code: WATCH_COST_EXCEEDED.')
+  })
+
+  it('reports a failure even when no graph exists yet', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, {
+      'last-error.json': JSON.stringify({ failedAt: 1, message: 'first index failed', source: 'tool' }),
+    })
+    const hint = indexStatusHint(root)
+    expect(hint).toContain(`No code graph exists for ${graphTarget(root).label} yet.`)
+    expect(hint).toContain('The last indexing attempt (tool) failed: first index failed. Run codegraph_index to retry.')
+    expect(hint).toContain(`Failure record: ${join(graphTarget(root).directory, 'last-error.json')}.`)
+  })
+
+  it('flattens and bounds a multi-line failure message in the prompt hint', async () => {
+    const root = await workspace()
+    const message = 'first line\n' + 'x'.repeat(300)
+    await writeGraphFiles(root, {
+      'status.json': JSON.stringify(STATUS),
+      'last-error.json': JSON.stringify({ failedAt: 1, message, source: 'auto' }),
+    })
+    const failureLine = indexStatusHint(root).split('\n\n').find(part => part.startsWith('The last indexing attempt'))
+    expect(failureLine).toBeDefined()
+    expect(failureLine).toContain('The last indexing attempt (auto) failed: first line ')
+    expect(failureLine).toContain('…')
+    expect(failureLine).not.toContain('\n')
+    expect(failureLine).not.toContain('x'.repeat(220))
+    expect(failureLine).toContain('Run codegraph_index to retry.')
+  })
+
+  it('uses a placeholder when a failure record has no usable message text', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(STATUS) })
+    for (const message of ['', ' \n\t ', '\r\n']) {
+      await writeGraphFiles(root, { 'last-error.json': JSON.stringify({ failedAt: 1, message, source: 'watch' }) })
+      const hint = indexStatusHint(root)
+      expect(hint).toContain('The last indexing attempt (watch) failed: (no message recorded). Run codegraph_index to retry.')
+      expect(hint).toContain(`Failure record: ${join(graphTarget(root).directory, 'last-error.json')}.`)
+    }
+  })
+
+  it('adds no failure sentence when the record is absent or malformed', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(STATUS) })
+    const before = indexStatusHint(root)
+    expect(before).not.toContain('last indexing attempt')
+    await writeGraphFiles(root, { 'last-error.json': 'not json' })
+    expect(indexStatusHint(root)).toBe(before)
+    expect(indexStatusHint(root)).not.toContain('Failure record:')
+  })
+
   it('reports partial coverage naming roots that are not fully indexed', async () => {
     const root = await workspace()
     await writeGraphFiles(root, {
@@ -343,7 +408,7 @@ describe('watchStateHint', () => {
     const root = await workspace({ '.codegraph/watch-state.json': JSON.stringify(WATCH) })
     expect(watchStateHint(root)).toBe(
       `Live rebuilding is NOT running for ${root}: watching stopped, so edits will not refresh the `
-      + 'graph on their own — run codegraph_index after changes. Reasons code: WATCH_COST_EXCEEDED.',
+      + 'graph on their own — run codegraph_index after changes. Reason code: WATCH_COST_EXCEEDED.',
     )
   })
 
@@ -397,5 +462,86 @@ describe('sessionIdOf', () => {
 
   it('does not read the private agent field the host also passes', () => {
     expect(sessionIdOf({ agent: { id: 'agent-1' } })).toBeUndefined()
+  })
+})
+
+describe('R39 bounded observability in readIndexStatusAt', () => {
+  const DIAGNOSTICS = {
+    nativeFiles: 4, declinedFiles: 2, fallbackFiles: 3,
+    fallbackReasons: [{ reason: 'unavailable', count: 1 }, { reason: 'declined', count: 2 }],
+  }
+  const ISSUES = {
+    items: [{ rootId: 'r-indexed', path: 'src/large.ts', reason: 'too_large', skipped: true }],
+    total: 25, truncated: true,
+  }
+  const BUILD = {
+    finishedAt: 1767225600000, durationMs: 321,
+    stages: { walkMs: 12, extractMs: 250, resolveMs: 40, writeMs: 19 },
+    files: 337, nodes: 3074, reusedFiles: 0, nativeFiles: 4, declinedFiles: 2,
+  }
+  async function read(root: string) {
+    const target = join(graphTarget(root).directory, 'status.json')
+    return readIndexStatusAt({ status: target } as Parameters<typeof readIndexStatusAt>[0])
+  }
+
+  it('keeps the old summary unchanged and omits absent optional diagnostics', async () => {
+    const root = await workspace()
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(STATUS) })
+    expect(await read(root)).toEqual(STATUS)
+  })
+
+  it('round-trips validated engine, issue and last-build diagnostics with the summary', async () => {
+    const root = await workspace()
+    const full = { ...STATUS, engine: ENGINE, engineDiagnostics: DIAGNOSTICS, fileIssues: ISSUES, lastBuild: BUILD }
+    await writeGraphFiles(root, { 'status.json': JSON.stringify(full) })
+    expect(await read(root)).toEqual(full)
+  })
+
+  it('drops only a malformed optional block and never rejects the core status', async () => {
+    const root = await workspace()
+    const invalidDiagnostics = [
+      { ...DIAGNOSTICS, fallbackFiles: 4 },
+      { ...DIAGNOSTICS, declinedFiles: 1 },
+      { ...DIAGNOSTICS, fallbackReasons: [{ reason: 'declined', count: 2 }, { reason: 'declined', count: 1 }] },
+      { ...DIAGNOSTICS, fallbackReasons: [{ reason: 'mystery', count: 3 }] },
+      { ...DIAGNOSTICS, fallbackReasons: [{ reason: 'declined', count: 0 }, { reason: 'declined', count: 3 }] },
+      { ...DIAGNOSTICS, nativeFiles: -1 },
+      { ...DIAGNOSTICS, fallbackReasons: [null] },
+      { ...DIAGNOSTICS, fallbackReasons: ['unavailable'] },
+      { ...DIAGNOSTICS, fallbackReasons: [[]] },
+    ]
+    const invalidIssues = [
+      { ...ISSUES, truncated: false },
+      { ...ISSUES, total: 0 },
+      { ...ISSUES, items: [{ ...ISSUES.items[0], path: 'p'.repeat(201) }] },
+      { ...ISSUES, items: [{ ...ISSUES.items[0], reason: 'r'.repeat(65) }] },
+      { ...ISSUES, items: [{ ...ISSUES.items[0], rootId: 'r'.repeat(65) }] },
+      { ...ISSUES, items: [{ ...ISSUES.items[0], skipped: 'yes' }] },
+      { ...ISSUES, items: Array.from({ length: 21 }, () => ISSUES.items[0]) },
+      { ...ISSUES, items: [null] },
+      { ...ISSUES, items: ['src/large.ts'] },
+      { ...ISSUES, items: [[]] },
+    ]
+    const invalidBuild = [
+      { ...BUILD, stages: { ...BUILD.stages, walkMs: -1 } },
+      { ...BUILD, durationMs: 'fast' },
+      { ...BUILD, files: 1.5 },
+      { ...BUILD, stages: { walkMs: 1, extractMs: 2, resolveMs: 3 } },
+    ]
+    const variants: [string, unknown][] = [
+      ...invalidDiagnostics.map(block => ['engineDiagnostics', block] as [string, unknown]),
+      ...invalidIssues.map(block => ['fileIssues', block] as [string, unknown]),
+      ...invalidBuild.map(block => ['lastBuild', block] as [string, unknown]),
+    ]
+    for (const [field, invalid] of variants) {
+      const candidate = { ...STATUS, engine: ENGINE, engineDiagnostics: DIAGNOSTICS, fileIssues: ISSUES, lastBuild: BUILD, [field]: invalid }
+      await writeGraphFiles(root, { 'status.json': JSON.stringify(candidate) })
+      const parsed = await read(root)
+      expect(parsed?.filesIndexed, field).toBe(STATUS.filesIndexed)
+      expect(parsed, `${field}: ${JSON.stringify(invalid)}`).not.toHaveProperty(field)
+      for (const other of ['engineDiagnostics', 'fileIssues', 'lastBuild']) {
+        if (other !== field) expect(parsed, `${field} preserves ${other}`).toHaveProperty(other)
+      }
+    }
   })
 })

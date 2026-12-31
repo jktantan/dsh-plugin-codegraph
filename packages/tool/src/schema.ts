@@ -45,6 +45,32 @@ export const CODEGRAPH_OPERATIONS = [...QUERY_OPERATIONS, 'index'] as const
 /** One operation name. */
 export type CodegraphToolOperation = (typeof CODEGRAPH_OPERATIONS)[number]
 
+/** One query operation (every operation except the dedicated indexing tool's `index`). */
+export type CodegraphQueryOperation = Exclude<CodegraphToolOperation, 'index'>
+
+/**
+ * Runtime bounds and defaults for the tool's numeric arguments. The host's tool-parameter DSL
+ * accepts `integer` and `default` annotations but not JSON Schema `minimum`/`maximum`, so these
+ * bounds are stated in each argument description, enforced by `bounded()`/`requireInteger()` and
+ * exported here as the machine-readable contract for tests and callers.
+ */
+export const CODEGRAPH_NUMERIC_ARGUMENTS = {
+  line: { minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default: 1, configurable: false, clamped: false },
+  column: { minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0, configurable: false, clamped: false },
+  limit: { minimum: 1, maximum: 200, default: 20, configurable: true, clamped: true },
+  depth: { minimum: 1, maximum: 6, default: 2, configurable: true, clamped: true },
+  max_source_files: { minimum: 1, maximum: 5, default: 3, configurable: true, clamped: true },
+  max_source_chars: { minimum: 1, maximum: 8000, default: 4000, configurable: true, clamped: true },
+} as const
+
+/** Which clamped bounds each query operation actually consumes and echoes when they differ. */
+export const CODEGRAPH_APPLIED_BOUNDS = {
+  search: ['limit'], node: ['limit'], callers: ['limit'], callees: ['limit'],
+  impact: ['limit', 'depth'], changed: ['limit', 'depth'], tests: ['limit', 'depth'], explain: ['limit', 'depth'],
+  trace: ['depth'], files: ['limit'], status: [], outline: ['limit'], symbol_at: [], unresolved: ['limit'],
+  explore: ['limit'], context: ['limit'], overview: ['limit'], mapping: ['limit'], config: ['limit'], review: ['limit', 'depth'],
+} as const satisfies Record<CodegraphQueryOperation, readonly ('limit' | 'depth')[]>
+
 /** Root provenance attached to an item in a schema-v5 workspace graph. */
 const ROOT_STAMP = {
   root_id: { type: 'string' },
@@ -562,6 +588,44 @@ const ENGINE_USAGE = {
   },
 } as const
 
+/** Bounded engine diagnostics persisted by a recent run; absent for older graphs. */
+const ENGINE_DIAGNOSTICS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    native_files: { type: 'integer', required: true },
+    declined_files: { type: 'integer', required: true },
+    fallback_files: { type: 'integer', required: true },
+    fallback_reasons: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { reason: { type: 'string', required: true }, count: { type: 'integer', required: true } } } },
+  },
+} as const
+
+/** Bounded path/reason sample of skipped or failed files, with the run's real total. */
+const STATUS_FILE_ISSUES = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    items: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { root_id: { type: 'string', required: true }, path: { type: 'string', required: true }, reason: { type: 'string', required: true }, skipped: { type: 'boolean', required: true } } } },
+    total: { type: 'integer', required: true },
+    truncated: { type: 'boolean', required: true },
+  },
+} as const
+
+/** Measured phases and comparable counts for the build that wrote this graph. */
+const LAST_BUILD = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    finished_at: { type: 'integer', required: true },
+    duration_ms: { type: 'integer', required: true },
+    stages: { type: 'object', required: true, additionalProperties: false, properties: { walk_ms: { type: 'integer', required: true }, extract_ms: { type: 'integer', required: true }, resolve_ms: { type: 'integer', required: true }, write_ms: { type: 'integer', required: true } } },
+    files: { type: 'integer', required: true },
+    nodes: { type: 'integer', required: true },
+    reused_files: { type: 'integer', required: true },
+    native_files: { type: 'integer', required: true },
+    declined_files: { type: 'integer', required: true },
+  },
+} as const
 /** Bounds every truncatable member reports, so a capped answer is never read as a complete one. */
 const COUNTS = {
   total: { type: 'integer', required: true },
@@ -703,8 +767,15 @@ const RISK = {
   },
 } as const
 
-/** Optional budget metadata shared by the list-heavy query members. */
+/** Applied numeric bounds echoed only when runtime clamping changed the requested value. */
+const APPLIED = {
+  limit_applied: { type: 'integer' },
+  depth_applied: { type: 'integer' },
+} as const
+
+/** Optional output metadata shared by query members: clamped bounds and budget trimming. */
 const BUDGET = {
+  ...APPLIED,
   truncated_by: { type: 'string', const: 'budget' },
   budget_reason: { type: 'string', enum: ['render', 'json', 'both'] },
   budget_omitted: { type: 'array', items: { type: 'string' } },
@@ -810,6 +881,7 @@ const QUERY_OUTPUT_MEMBERS = [
       tests_total: { required: true, oneOf: [{ type: 'null' }, { type: 'integer' }] },
       tests_truncated: { required: true, oneOf: [{ type: 'null' }, { type: 'boolean' }] },
       risk: RISK,
+      ...APPLIED,
       brief: { type: 'boolean' },
       brief_budget_exceeded: { type: 'boolean' },
       brief_trimmed: { type: 'array', items: { type: 'string', enum: ['candidates', 'callers', 'test_callers', 'callees', 'test_callees', 'tests'] } },
@@ -855,6 +927,9 @@ const QUERY_OUTPUT_MEMBERS = [
       last_failure: INDEX_FAILURE,
       watch: WATCH_STATE,
       engine: ENGINE_USAGE,
+      engine_diagnostics: ENGINE_DIAGNOSTICS,
+      file_issues: STATUS_FILE_ISSUES,
+      last_build: LAST_BUILD,
       ...BUDGET,
     }),
     member('outline', {
@@ -1090,13 +1165,13 @@ export const CODEGRAPH_PARAMETERS = {
   from_path: { type: 'string', description: 'Project-relative trace origin path.' },
   to_path: { type: 'string', description: 'Project-relative trace destination path.' },
   file: { type: 'string', description: 'Project-relative file (outline, symbol_at).' },
-  line: { type: 'number', description: 'One-based line (symbol_at).' },
-  column: { type: 'number', description: 'Zero-based column; disambiguates a tie (symbol_at).' },
+  line: { type: 'integer', default: 1, description: 'One-based line (symbol_at); integer >= 1; required for symbol_at.' },
+  column: { type: 'integer', default: 0, description: 'Zero-based column; disambiguates a tie (symbol_at); integer >= 0.' },
   pattern: { type: 'string', description: 'Path glob filter (files), e.g. src/pages/*.tsx.' },
   kind: { type: 'string', description: 'Declaration kind filter (search/explore).' },
   language: { type: 'string', description: 'Language filter (search/explore).' },
-  limit: { type: 'number', description: 'Max results to return; for context it also caps each related callers/callees query and the merged related list; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain defaults to 5 per list; config caps each of its four top-level lists independently and must be a positive integer.' },
-  depth: { type: 'number', description: 'Traversal hops (impact/changed/review/tests/trace/explain).' },
+  limit: { type: 'integer', default: 20, description: 'Max results to return; integer in [1, maxLimit] (default defaultLimit=20, maxLimit=200; both configurable). Values outside the range are clamped and the effective value is echoed as limit_applied. For context it also caps each related callers/callees query and the merged related list; overview caps modules and hubs independently; mapping caps table groups; review caps callers and tests independently; explain uses DEFAULT_EXPLAIN_LIMIT=5 per list (still capped by maxLimit); config caps each of its four top-level lists independently and must be a positive integer within the range.' },
+  depth: { type: 'integer', default: 2, description: 'Traversal hops (impact/changed/review/tests/trace/explain); integer in [1, maxDepth] (default defaultDepth=2, maxDepth=6; both configurable). Values outside the range are clamped and the effective value is echoed as depth_applied.' },
   include_code: { type: 'boolean', description: 'Include source for node (explore/context read source by default).' },
   include_docstrings: {
     type: 'boolean',
@@ -1111,22 +1186,22 @@ export const CODEGRAPH_PARAMETERS = {
     description: 'Keep full pre-brief detail for budgeted queries, but still within a finite hard cap of 4x the configured output budget (and limit, include_symbols, path and source caps). Over that cap the same budget trimming applies and reports budget_exceeded. For review, true returns the pre-brief detail within that cap; for explain there is no full switch.',
   },
   max_source_files: {
-    type: 'number',
-    description: 'explore/context source files to read (default 3; capped by config maxSourceFiles).',
+    type: 'integer', default: 3,
+    description: 'explore/context source files to read; integer in [1, maxSourceFiles] (default min(3, maxSourceFiles), configurable maxSourceFiles default 5). Clamped to that range; one answer also caps the total source.',
   },
   max_source_chars: {
-    type: 'number',
-    description: 'explore/context source characters per file (default 4000; capped by config); one answer also has a total source cap.',
+    type: 'integer', default: 4000,
+    description: 'explore/context source characters per file; integer in [1, maxSourceChars] (default min(4000, maxSourceChars), configurable maxSourceChars default 8000). Clamped to that range; one answer also has a total source cap.',
   },
   include_tests: { type: 'boolean', description: 'Include tests: source for test files in explore/context, or test code in overview module/hub figures (off by default).' },
   include_generated: { type: 'boolean', description: 'Include source for generated/vendored paths in explore/context (off by default).' },
   project_path: {
     type: 'string',
-    description: 'Absolute path of another indexed project; defaults to the workspace.',
+    description: 'Absolute path selecting an independent explicit single-root graph target. It does not change or replace the session target and can coexist with a multi-root session workspace, which is why explicit project_path plus root are rejected: root selects within a target. No prebuilt index is needed to select the target; query operations report an unindexed/empty state until codegraph_index builds it. Defaults to the session workspace.',
   },
   root: {
     type: 'string',
-    description: 'Workspace root selector (root id or display label) within a multi-root session graph; cannot be combined with project_path. For search/files/overview/config it restricts the query to that root; relation operations use it only to qualify relative paths and still traverse all roots.',
+    description: 'Workspace root selector (root id or display label) within a multi-root session graph; cannot be combined with project_path. Successful results use scope.roots[].rootId, rootLabel fields, and item fields root_id/root_label (snake_case), while root and scope.roots[] use camelCase rootId: this naming mismatch is documented for compatibility, not renamed. For search/files/overview/config it restricts the query to that root; relation operations use it only to qualify relative paths and still traverse all roots. Unknown or ambiguous labels return actionable candidates/root ids in the error.',
   },
 } as const
 

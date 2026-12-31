@@ -17,6 +17,7 @@ import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import Codegraph, { CodegraphNodeId, CodegraphStoreId, normalizeRootPath } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphNode, CodegraphRelation, CodegraphRequest, CodegraphStoreProvider } from '@jktantan/dsh-plugin-codegraph-service'
 import * as ToolCodegraph from '../src/index.ts'
+import { CODEGRAPH_APPLIED_BOUNDS, CODEGRAPH_NUMERIC_ARGUMENTS, CODEGRAPH_OPERATIONS, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from '../src/schema.ts'
 
 type Any = Record<string, any>
 const roots: string[] = []
@@ -254,6 +255,99 @@ describe('tool parameter forwarding', () => {
     expect(badLanguage.isError).toBe(true)
     const badLimit = await call(ctx, owner, { operation: 'explore', query: 'Widget', limit: '2' }, 'bad-limit')
     expect(badLimit.isError).toBe(true)
+    const fractionalLimit = await call(ctx, owner, { operation: 'explore', query: 'Widget', limit: 1.5 }, 'fractional-limit')
+    expect(fractionalLimit.isError).toBe(true)
+    const fractionalDepth = await call(ctx, owner, { operation: 'explore', query: 'Widget', depth: 1.5 }, 'fractional-depth')
+    expect(fractionalDepth.isError).toBe(true)
     expect(seen.filter(request => request.operation === 'search')).toHaveLength(0)
+    const unknownText = unknown.content.map(block => block.type === 'text' ? block.text : '').join('')
+    expect(unknownText).toContain('related_limit')
+    expect(unknownText).toContain('accepted arguments:')
+    for (const accepted of ['operation', 'project_path', 'root', 'symbol', 'query']) expect(unknownText).toContain(accepted)
+    const badConfig = await call(ctx, owner, { operation: 'config', key: 'spring', misspelled: true }, 'bad-config-arg')
+    expect(badConfig.isError).toBe(true)
+    const badConfigText = badConfig.content.map(block => block.type === 'text' ? block.text : '').join('')
+    expect(badConfigText).toContain('the codegraph "config" operation does not accept the argument "misspelled"')
+    expect(badConfigText).toContain('accepted arguments: operation, project_path, root, key, path, limit')
+  })
+
+  it('echoes only the clamped bounds consumed by the operation', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const ctx = await mount(root, contextAnswer(root), { defaultLimit: 3, maxLimit: 5, defaultDepth: 2, maxDepth: 3 })
+    const owner = await agent(ctx, root)
+    const plain = valueOf(await call(ctx, owner, { operation: 'context', task: 'main' }, 'bounds-plain'))
+    expect(plain).not.toHaveProperty('limit_applied')
+    expect(plain).not.toHaveProperty('depth_applied')
+    const under = valueOf(await call(ctx, owner, { operation: 'context', task: 'main', limit: 0 }, 'bounds-under'))
+    expect(under.limit_applied).toBe(1)
+    expect((under.related as Any[]).map(item => item.name)).toEqual(['caller1'])
+    const over = valueOf(await call(ctx, owner, { operation: 'context', task: 'main', limit: 99 }, 'bounds-over'))
+    expect(over.limit_applied).toBe(5)
+    expect(seen.filter(request => request.operation === 'callers' || request.operation === 'callees').slice(-2).map(request => request.limit)).toEqual([5, 5])
+    const search = valueOf(await call(ctx, owner, { operation: 'search', query: 'main', depth: 99 }, 'bounds-unused-depth'))
+    expect(search).not.toHaveProperty('limit_applied')
+    expect(search).not.toHaveProperty('depth_applied')
+  })
+
+  it('passes through service trace path-budget fields and falls back for older results', async () => {
+    const root = await workspace({ 'app.ts': 'export function main() {}\n' })
+    const paths = [[
+      { node: graphNode() },
+      { node: graphNode({ name: 'far' }), edge: { source: CodegraphNodeId('fn:main'), target: CodegraphNodeId('fn:far'), kind: 'calls', line: 2 } },
+    ]]
+    const answer = (request: CodegraphRequest): unknown => {
+      if (request.operation === 'status') return healthyStatus(root)
+      if (request.operation !== 'trace') throw new Error('unexpected operation ' + String(request.operation))
+      return { kind: 'trace', from: graphNode(), to: graphNode({ name: 'far' }), paths, pathsTotal: 5, pathsTruncated: true }
+    }
+    const ctx = await mount(root, answer, { defaultDepth: 2, maxDepth: 3 })
+    const owner = await agent(ctx, root)
+    const budgeted = valueOf(await call(ctx, owner, { operation: 'trace', from: 'main', to: 'far', depth: 99 }, 'trace-budgeted'))
+    expect(budgeted.paths).toHaveLength(1)
+    expect(budgeted.paths_total).toBe(5)
+    expect(budgeted.paths_truncated).toBe(true)
+    expect(budgeted.depth_applied).toBe(3)
+    expect(seen.find(request => request.operation === 'trace')).toMatchObject({ maxDepth: 3, maxPaths: 5 })
+
+    const legacyAnswer = (request: CodegraphRequest): unknown => {
+      if (request.operation === 'status') return healthyStatus(root)
+      return { kind: 'trace', from: graphNode(), to: graphNode({ name: 'far' }), paths }
+    }
+    const legacyCtx = await mount(root, legacyAnswer)
+    const legacyOwner = await agent(legacyCtx, root)
+    const legacy = valueOf(await call(legacyCtx, legacyOwner, { operation: 'trace', from: 'main', to: 'far' }, 'trace-legacy'))
+    expect(legacy.paths).toHaveLength(1)
+    expect(legacy.paths_total).toBe(1)
+    expect(legacy.paths_truncated).toBe(false)
+  })
+
+  it('publishes integer numeric arguments, bounds metadata and applied-bound output fields', () => {
+    const parameters = CODEGRAPH_PARAMETERS as Record<string, Any>
+    expect(Object.keys(CODEGRAPH_NUMERIC_ARGUMENTS)).toEqual(['line', 'column', 'limit', 'depth', 'max_source_files', 'max_source_chars'])
+    for (const [name, bounds] of Object.entries(CODEGRAPH_NUMERIC_ARGUMENTS)) {
+      const parameter = parameters[name]!
+      expect(parameter.type).toBe('integer')
+      expect(parameter.default).toBe(bounds.default)
+      expect(parameter.description).toContain('integer')
+      expect(parameter.description).toContain(String(bounds.maximum === Number.MAX_SAFE_INTEGER ? '' : bounds.minimum))
+    }
+    expect(parameters.limit!.description).toContain('limit_applied')
+    expect(parameters.depth!.description).toContain('depth_applied')
+    expect(parameters.project_path!.description).toContain('does not change or replace the session target')
+    expect(parameters.project_path!.description).toContain('can coexist with a multi-root session workspace')
+    expect(parameters.project_path!.description).toContain('No prebuilt index is needed to select the target')
+    expect(parameters.root!.description).toContain('camelCase rootId')
+    const members = CODEGRAPH_QUERY_OUTPUT_SCHEMA.oneOf as readonly Any[]
+    expect(members).toHaveLength(20)
+    for (const operation of CODEGRAPH_OPERATIONS) {
+      if (operation === 'index') continue
+      const member = members.find(entry => entry.properties?.operation?.const === operation)
+      expect(member, operation).toBeDefined()
+      expect(member!.properties.limit_applied).toEqual({ type: 'integer' })
+      expect(member!.properties.depth_applied).toEqual({ type: 'integer' })
+    }
+    expect(CODEGRAPH_APPLIED_BOUNDS.trace).toEqual(['depth'])
+    expect(CODEGRAPH_APPLIED_BOUNDS.status).toEqual([])
+    expect(CODEGRAPH_APPLIED_BOUNDS.symbol_at).toEqual([])
   })
 })

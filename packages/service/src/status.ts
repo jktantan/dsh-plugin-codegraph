@@ -46,6 +46,61 @@ export interface IndexEngineUsage {
   }
 }
 
+
+/** Bounded number of file-issue rows persisted in the status sidecar. */
+export const INDEX_STATUS_FILE_ISSUES_LIMIT = 20
+/** Max characters retained for one issue path; longer paths are clipped with an ellipsis. */
+export const INDEX_STATUS_FILE_ISSUE_PATH_CHARS = 200
+/** Max characters retained for one issue reason. */
+export const INDEX_STATUS_FILE_ISSUE_REASON_CHARS = 64
+
+/** Fixed fallback-reason vocabulary, ordered for stable diagnostics output. */
+export const INDEX_ENGINE_FALLBACK_REASONS = ['disabled', 'unavailable', 'callFailed', 'invalidResponse', 'declined', 'unsupportedLanguage'] as const
+export type IndexEngineFallbackReason = (typeof INDEX_ENGINE_FALLBACK_REASONS)[number]
+
+/** Bounded engine outcome for one build, kept separate from the optional older `engine` usage block. */
+export interface IndexEngineDiagnostics {
+  readonly nativeFiles: number
+  readonly declinedFiles: number
+  readonly fallbackFiles: number
+  readonly fallbackReasons: readonly { readonly reason: IndexEngineFallbackReason; readonly count: number }[]
+}
+
+/** One skipped, excluded or parse-error file, without source text or error snippets. */
+export interface IndexStatusFileIssue {
+  readonly rootId: string
+  readonly path: string
+  readonly reason: string
+  readonly skipped: boolean
+}
+
+/** Bounded file-issue sample plus totals; `truncated` means items is shorter than total. */
+export interface IndexStatusFileIssues {
+  readonly items: readonly IndexStatusFileIssue[]
+  readonly total: number
+  readonly truncated: boolean
+}
+
+/** Real elapsed whole milliseconds for the four measured index phases; walk combines scan and preparation. */
+export interface IndexBuildStages {
+  readonly walkMs: number
+  readonly extractMs: number
+  readonly resolveMs: number
+  readonly writeMs: number
+}
+
+/** One completed build's measured timings and comparable counts; absent on older status files. */
+export interface IndexLastBuild {
+  readonly finishedAt: number
+  readonly durationMs: number
+  readonly stages: IndexBuildStages
+  readonly files: number
+  readonly nodes: number
+  readonly reusedFiles: number
+  readonly nativeFiles: number
+  readonly declinedFiles: number
+}
+
 /**
  * One indexing run's summary, as persisted for prompt-time readers.
  *
@@ -79,6 +134,12 @@ export interface IndexStatusFile {
    * status files written before this field existed stay valid summaries rather than becoming stale.
    */
   readonly languages?: readonly { readonly language: string; readonly fileCount: number }[]
+  /** Bounded per-run engine outcome; older files omit it rather than claiming zero diagnostics. */
+  readonly engineDiagnostics?: IndexEngineDiagnostics
+  /** Bounded sample of this run's skipped/excluded/failed files, with the real total. */
+  readonly fileIssues?: IndexStatusFileIssues
+  /** Measured phases and counts of the run that wrote this graph; absent from old files. */
+  readonly lastBuild?: IndexLastBuild
 }
 
 /** Root coverage persisted beside a unified graph, structurally the public scope info. */

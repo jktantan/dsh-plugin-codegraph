@@ -19,7 +19,10 @@ let context: Context | undefined
 afterEach(async () => {
   await context?.fiber.dispose()
   context = undefined
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  // SQLite handles can outlive close() briefly on Windows (antivirus, indexers, or a worker
+  // shutting down), so a just-closed database may report EBUSY for a few milliseconds. Retry the
+  // temporary-directory cleanup; a real leak still exhausts the bounded retries and fails loudly.
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })))
 })
 
 async function project(seed: Parameters<typeof seedProject>[0]): Promise<string> {
@@ -424,6 +427,24 @@ const impactWalk = (db: ReturnType<typeof openGraph>) => (origin: CodegraphNodeI
   walkImpact(db, origin, depth, 100)
 
 describe('test awareness and change surface', () => {
+  it('keeps writable seeded projects isolated when they share an in-memory graph template', async () => {
+    const first = await project(TEST_SEED)
+    const second = await project(TEST_SEED)
+    expect(first).not.toBe(second)
+    const writer = new DatabaseSync(databasePath(first))
+    writer.exec("DROP TABLE test_nodes; DROP TABLE test_files; UPDATE nodes SET name = 'changed' WHERE id = 'fn:target'")
+    writer.close()
+    const mutated = openGraph(first)
+    const untouched = openGraph(second)
+    const changedCopy = explain(mutated, { operation: 'explain', ...AT(first), symbol: 'target', depth: 5, limit: 10 }, impactWalk(mutated))
+    expect(changedCopy.testMetadata).toBe(false)
+    const intactCopy = explain(untouched, { operation: 'explain', ...AT(second), symbol: 'target', depth: 5, limit: 10 }, impactWalk(untouched))
+    expect(intactCopy.testMetadata).toBe(true)
+    expect(intactCopy.subject?.name).toBe('target')
+    mutated.close()
+    untouched.close()
+  })
+
   it('exposes test markers on nodes and files', async () => {
     const root = await project(TEST_SEED)
     const db = openGraph(root)

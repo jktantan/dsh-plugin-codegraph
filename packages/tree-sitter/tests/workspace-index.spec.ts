@@ -13,6 +13,7 @@ import type { WalkConfig } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
 import { indexWorkspace, writeWorkspaceFailure } from '../src/workspace-index.ts'
 import type { RootProbe, WorkspaceIndexInput, WorkspaceIndexRoot } from '../src/workspace-index.ts'
+import type { IndexStatusFile } from '../../service/src/status.ts'
 
 async function localFileSystem(): Promise<ParseCacheFileSystem> {
   const ctx = new Context()
@@ -258,5 +259,75 @@ describe('indexWorkspace (schema v5)', () => {
     const failure = JSON.parse(await (await import('node:fs/promises')).readFile(paths.failure, 'utf8')) as { message: string; source: string }
     expect(failure).toMatchObject({ message: 'boom', source: 'tool' })
     expect(existsSync(join(rootA, '.codegraph'))).toBe(false)
+  })
+
+  it('publishes real engine, phase and bounded issue diagnostics for a successful build', async () => {
+    const files: Record<string, string> = { 'src/ok.ts': 'export const a=1\n' }
+    for (let i = 0; i < 25; i += 1) files['oversized/f' + String(i) + '.ts'] = 'export function tooLarge() { return 1 }\n'
+    const root = await writeProject(files)
+    const config: WalkConfig = { ...WALK, maxFileBytes: 24, engine: 'js' }
+    const started = Date.now()
+    const first = await run([root], { config })
+    const finished = Date.now()
+    const readStatus = async (): Promise<IndexStatusFile> => JSON.parse(await (await import('node:fs/promises')).readFile(first.paths.status, 'utf8')) as IndexStatusFile
+    const status = await readStatus()
+    expect(status.engine).toMatchObject({ requested: 'js', actual: 'js', nativeFiles: 0 })
+    expect(status.engineDiagnostics).toEqual({
+      nativeFiles: 0, declinedFiles: 0, fallbackFiles: 1, fallbackReasons: [{ reason: 'disabled', count: 1 }],
+    })
+    expect(status.fileIssues?.total).toBe(25)
+    expect(status.fileIssues?.truncated).toBe(true)
+    expect(status.fileIssues?.items).toHaveLength(20)
+    expect(status.fileIssues?.items).toContainEqual({ rootId: rootId(root), path: 'oversized/f0.ts', reason: 'too_large', skipped: true })
+    for (const issue of status.fileIssues?.items ?? []) {
+      expect(issue).toEqual({ rootId: rootId(root), path: expect.any(String), reason: 'too_large', skipped: true })
+      expect(issue.path.length).toBeLessThanOrEqual(200)
+      expect(issue.reason.length).toBeLessThanOrEqual(64)
+    }
+    // The run's detail strings (with thresholds) are not copied into the bounded status summary.
+    expect(JSON.stringify(status.fileIssues)).not.toContain('maxFileBytes')
+    expect(status.lastBuild).toMatchObject({
+      files: status.filesIndexed, nodes: status.nodeCount, reusedFiles: 0, nativeFiles: 0, declinedFiles: 0,
+    })
+    const build = status.lastBuild!
+    expect(Number.isInteger(build.durationMs)).toBe(true)
+    expect(build.finishedAt).toBeGreaterThanOrEqual(started)
+    expect(build.finishedAt).toBeLessThanOrEqual(finished)
+    for (const value of Object.values(build.stages)) {
+      expect(Number.isInteger(value)).toBe(true)
+      expect(value).toBeGreaterThanOrEqual(0)
+    }
+    expect(build.durationMs).toBeGreaterThanOrEqual(0)
+    expect(build.durationMs).toBeGreaterThanOrEqual(Object.values(build.stages).reduce((sum: number, value: number) => sum + value, 0) - 2)
+    expect(build.files).toBeGreaterThan(0)
+
+    // A reused second build still measures its own finish and reports the real reuse count.
+    const second = await indexWorkspace({ graphId: first.graphId, storeDir: first.store, roots: first.roots, config, fs })
+    expect(second.filesReused).toBe(1)
+    const again = await readStatus()
+    expect(again.lastBuild).toMatchObject({ files: again.filesIndexed, nodes: again.nodeCount, reusedFiles: 1, nativeFiles: 0, declinedFiles: 0 })
+    expect(again.lastBuild?.finishedAt).toBeGreaterThanOrEqual(build.finishedAt)
+  })
+
+  it('derives status diagnostics from the actual engine mix, including auto-mode fallback accounting', async () => {
+    const root = await writeProject({
+      'src/ok.ts': 'export function ok() { return 1 }\n',
+      'src/broken.ts': 'export function broken( {\n',
+    })
+    const { report, paths } = await run([root], { config: { ...WALK, engine: 'auto' } })
+    const status = JSON.parse(await (await import('node:fs/promises')).readFile(paths.status, 'utf8')) as IndexStatusFile
+    const engine = status.engine!
+    const reasons = Object.entries(engine.fallback).filter(([, count]) => count > 0).map(([reason, count]) => ({ reason, count }))
+    expect(status.engineDiagnostics).toEqual({
+      nativeFiles: engine.nativeFiles,
+      declinedFiles: engine.fallback.declined,
+      fallbackFiles: reasons.reduce((sum, entry) => sum + entry.count, 0),
+      fallbackReasons: reasons,
+    })
+    expect(status.fileIssues?.total).toBe(1)
+    expect(status.fileIssues?.truncated).toBe(false)
+    expect(status.fileIssues?.items[0]).toMatchObject({ rootId: rootId(root), path: 'src/broken.ts', reason: 'parse_error', skipped: false })
+    // The auto-mode totals are the walk's real counts, not independently guessed numbers.
+    expect(status.lastBuild).toMatchObject({ files: report.filesIndexed, nodes: status.nodeCount, nativeFiles: engine.nativeFiles, declinedFiles: engine.fallback.declined })
   })
 })

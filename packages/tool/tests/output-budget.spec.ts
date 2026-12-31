@@ -649,6 +649,62 @@ describe('output budget', () => {
     expect(text).toContain('source omitted by the output budget; pass full: true for call-site source')
   })
 
+  it('distinguishes traversal, output-budget, and legacy trace truncation without hiding found paths', () => {
+    const trace = (extras: Any) => ({
+      operation: 'trace', project_path: '/repo', from: sym('caller'), to: sym('callee'),
+      paths: [[sym('caller'), hop('mid'), hop('callee')]],
+      ambiguous: false, from_candidates: [], to_candidates: [],
+      ...extras,
+    })
+    const traversal = trace({ paths_total: 1, paths_truncated: true, truncated: true, truncated_by: 'budget', budget_reason: 'render', budget_omitted: ['paths'] })
+    const traversalText = renderCodegraph(traversal as unknown as CodegraphQueryValue)
+    expect(traversalText).toContain('1 path from caller to callee (traversal budget reached; this is a lower bound):')
+    expect(traversalText).toContain('this is not an output-budget trim, and full: true cannot recover them')
+    expect(traversalText).not.toContain('trimmed by the output budget):')
+    expect(traversalText).toContain('Path 1')
+    expect(traversalText).toContain('mid')
+
+    const trimmed = trace({ paths_total: 5, paths_truncated: true })
+    const trimmedText = renderCodegraph(trimmed as unknown as CodegraphQueryValue)
+    expect(trimmedText).toContain('1 of 5 paths from caller to callee (trimmed by the output budget):')
+    expect(trimmedText).toContain('pass full: true or raise the output budget for them')
+    expect(trimmedText).toContain('mid')
+
+    const unknown = trace({ paths_truncated: true })
+    const unknownText = renderCodegraph(unknown as unknown as CodegraphQueryValue)
+    expect(unknownText).toContain('1 path from caller to callee (truncation reported; the cause is unknown):')
+    expect(unknownText).toContain('the list may be incomplete')
+    expect(unknownText).toContain('mid')
+
+    const completeZero = trace({ paths: [], paths_total: 0, paths_truncated: false })
+    expect(renderCodegraph(completeZero as unknown as CodegraphQueryValue)).not.toContain('traversal budget')
+  })
+
+  it('explains per-file truncation versus output omission and missing source for explore and context', () => {
+    const longSource = exploredFile(0, 'partial source')
+    const missing = exploredFile(1, null)
+    const omitted = { ...exploredFile(2, null), source_omitted: 'output_budget' }
+    const files = [
+      { ...longSource, truncated: true },
+      missing,
+      { ...exploredFile(3, null), source_omitted: 'test' },
+      { ...exploredFile(4, null), source_omitted: 'generated' },
+      omitted,
+    ]
+    for (const value of [
+      { ...exploreValue(), files, files_total: files.length },
+      { ...contextValue(), files, files_total: files.length },
+    ]) {
+      const text = renderCodegraph(value as unknown as CodegraphQueryValue)
+      expect(text).toContain('src/e0.ts: source truncated (per-file source length limit reached, not an output-budget trim; raise max_source_chars or narrow the query)')
+      expect(text).toContain('(source unavailable for src/e1.ts)')
+      expect(text).toContain('src/e2.ts: source omitted by the output budget; pass full: true, raise the output budget, or narrow the query')
+      expect(text).toContain('test file; pass include_tests: true')
+      expect(text).toContain('generated or vendored path; pass include_generated: true')
+      expect(text).not.toContain('(source truncated)')
+    }
+  })
+
   it('budgets symbol_at candidates with totals and renders an explicit trim note', () => {
     const original: Any = {
       operation: 'symbol_at', project_path: '/repo', file: 'src/a.ts', line: 1,

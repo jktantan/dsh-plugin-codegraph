@@ -134,6 +134,10 @@ DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根
 
 **重建索引只重新解析有变化的文件。** 每次成功运行都把每个文件的提取结果按 `(rootId, 根相对路径)` 写入统一图目录下的 `cache/extractions.json`（`$DSH_HOME/codegraph/workspaces/<graphId>/`）；下一次运行——再次调用 `codegraph_index`，或一次编辑后的 watcher 重建——按记录的文件修改时间与大小确认每个文件，并复用提取结果，不再读取和解析。当所有文件都复用了缓存、元数据未变且没有残留旧条目时，运行还会跳过重新序列化缓存文件；图的落盘由统一写入器完成：已存在且兼容的 schema-v5 图先在单事务中就地增量更新，跳过未变化的节点和文件，只重写有序表中发生变化的后缀；首次构建、损坏/外来/不兼容的图，以及无法就地更新的图（包括数据库繁忙），则回退到临时数据库中单事务构建完整图、校验后原子重命名覆盖 `codegraph.db`（见下文）。事务或重命名失败时，旧图及其 `status.json` 保持不变。当前可复现基准的实测数据与限制见[开发与性能检查](#开发与性能检查)。边和调用解析仍故意每次全图重建：按工作区唯一名称解析调用的规则是全局的，在一个文件里新增符号，可能让指向另一个从未改动文件的边失效。因此写入器每次都重新物化完整重解后的行，绝不累积“每文件增量边补丁”；就地路径在全图重解后，也只替换有序边、未解析与缺口表中变化的后缀，未变化的前缀保持不动。`cacheVerify: 'hash'` 在检出操作可能在不改变 mtime 的情况下恢复旧文件时，用一点速度换正确性。
 
+**提取热路径减少了分配。** 规则按节点类型建索引，不再为每个节点逐条扫描；named-child 过滤不再分配中间列表；只有相关的非 ECMAScript 节点类型才扫描类型参数。新的 Java pending 文本与辅助源提取共享，JS/Rust 回退路径中的临时包装分配被移除。JS 与原生提取器在既有严格 fixture 对比和 Rust 一致性检查下仍逐字节等价。这是热路径清理，不是流式提取器或架构重写。
+
+**成功的 `status` 带可选构建诊断。** 成功运行可在 `status.json` 中增加 `engineDiagnostics`（`nativeFiles`、`declinedFiles`、`fallbackFiles`、`fallbackReasons`）、`fileIssues`（最多 20 条，带截断说明的 `rootId`/`path`/`reason`/`skipped`，另含 `total` 与 `truncated`）和 `lastBuild`（`finishedAt`、`durationMs`、`stages: { walkMs, extractMs, resolveMs, writeMs }`、`files`、`nodes`、`reusedFiles`、`nativeFiles`、`declinedFiles`）；工具以 `engine_diagnostics`、`file_issues`、`last_build` 暴露，渲染前 8 条文件问题并标注余量。缺失或坏掉的块会被省略，不会补零；失败或取消的构建不会写入它们。不新增持久化文件。面板没有新增诊断卡片，但 `/state` 会透传这些字段。公开的 `ctx.logger` 在可用时输出结构化事件，否则回退到 console；诊断只含计数和路径，不含源码片段。
+
 **大工作区在后台建索引。** `codegraph_index` 根据上一次运行的摘要估算任务：文件数达到或超过 `backgroundIndexThreshold` 时，它把运行交给宿主的任务注册表并立刻返回 job id，而不是把一次工具调用挂起几分钟。用 `job_output <id>` 读报告，用 `job_kill <id>` 停止。小工作区继续走同步路径，常见情况不付任务往返开销。可用 `backgroundIndex: true` 或 `false` 覆盖估算。
 
 **新会话启动时就有索引。** 当 agent 为某个工作区创建，而该工作区的统一图不存在、不可读或比 `autoRefreshAfterMs`（默认十分钟）更旧时，插件会启动一次普通后台构建——不是宿主任务——让第一个结构问题已经有图可查，同时不阻塞会话创建，也不会多出 agent 唤醒通知；图还新鲜就不重建，并在本进程尚未监听时重新挂上 watcher。统一图缺失会触发构建，因此自动把旧 schema-v4 根升级到统一格式。刷新窗口内重复打开会话以及已在进行的构建都会去重。自动运行会跳过所有根候选源文件合计超过 `autoIndexMaxFiles`（默认 8,000）的工作区，在 `autoIndexTimeoutMs`（默认 15 分钟）时中止，并把失败记录到该图的 `last-error.json` 供 `status` 查看；由插件卸载引起的中止不会记作工作区失败。更大的工作区仍用显式的 `codegraph_index` 建图。
@@ -142,9 +146,17 @@ DSH 0.4 的工作区环境本质上是多目录模型，单目录只是 1 个根
 
 对至少 4 MiB 的数据库，非 `status` 查询会卸载到两个查询工作线程；较小的图、`status` 和回退情形内联执行。每张图有公平队列，请求只有在拿到工作线程槽位时才取得读租约，排队中的工作可以取消。工作线程失败或崩溃时，受影响请求改走内联重试，后续工作换用新线程；启动线程失败会把池标记为降级，并在短冷却（默认 1 秒）后重试，直到销毁才永久关闭。服务层 `Codegraph.query` 接受 `AbortSignal` 或 `{ signal, timeoutMs }`，统一抛出结构化的 `CODEGRAPH_CANCELLED` / `CODEGRAPH_TIMEOUT` 错误，取消与截止时间会跨工作线程传递。这些是行为保证，不是加速承诺——见下文基准的测量限制。
 
+**搜索与 trace 在结果允许时提前停止。** `search` 请求 `limit + 1` 行：没有多余行时直接推导 `total`，不再执行 `COUNT`；只有确实还有更多行才运行原来的计数。过滤、`LIKE`、FTS/trigram 候选上限、排序与作用域都不变。`trace` 每个块使用候选边行预算，不物化稠密 frontier：有限 bind 批按全局最早前缀合并，预算计入新节点与候选边行，包括平行边、重访与同层到达。预算耗尽时仍返回已经确定的最短路，`paths_total`/`paths_truncated` 则区分受遍历预算限制与仅被输出裁剪的路径列表；不含这两个字段的旧 payload 视为完整。这是有界工作量与报告方式的改进，不保证任意大的图。
+
+**人类可读输出会说明缺了什么。** 单根渲染把作用域压成一行，仍保留图、覆盖、`partial`、`legacy` 与 `legacyAvailable` 信号；多根使用复数措辞并逐根列出。`explore`/`context` 区分输出预算省略、单文件长度截断、源不可读与源未展开，并给出真正可能有效的恢复参数。`trace` 用 `paths_total`/`paths_truncated` 区分输出裁剪、遍历下界与旧结果的未知原因；total 为零时不报告截断，已经找到的路径仍保留。
+
 **中文任务描述也能得到英文候选。** `context` 按标识符重叠排序，而中文写的任务没有任何标识符——在一个 React 管理后台工作区实测，「修改报表页的分页与筛选参数」原本什么都不返回。内置词表把常见中文开发词映射到标识符候选（报表 → `report`，分页 → `page`/`pageSize`/`pagination`，筛选 → `filter`/`search`，……）；词表覆盖已扩充，候选会经过停用词过滤，使常见开发请求更稳定地产生有用的英文标识符/查询词，但不声称语义搜索。`taskTerms` 把这些候选按广度优先排在字面词之后，避免一个词吃掉整个词项预算。`contextSynonyms` 可在内置词表之后追加部署自己的映射：只增加条目、不删除条目，默认为空。
 
 **查询参数不会在途中丢失。** `explore` 把 `path`、`kind`、`language` 和 `limit` 转发给每次内部搜索；`context` 把 `path` 和 `limit` 转发给每个词项搜索，也转发给由匹配声明展开的关联 `callers`/`callees` 查询。每条关系查询与合并后的关联列表都遵守调用方给的 `limit`。未知的顶层工具参数会以 `CODEGRAPH_INVALID_REQUEST` 拒绝，而不是被静默忽略。
+
+六个数字参数——`line`、`column`、`limit`、`depth`、`max_source_files` 与 `max_source_chars`——声明为整数，带默认值并记录上下限。宿主工具 DSL 不能表达 `minimum`/`maximum`，因此由运行时强制上下限，对非法输入返回 `CODEGRAPH_NUMERIC_ARGUMENTS`。只有显式传入、被该操作消费并发生夹取的值才回显 `limit_applied`/`depth_applied`；默认值和操作不消费的参数不会如此报告。未知顶层参数被拒绝时会列出接受的参数；`config` 保留专项校验和正整数 `limit`。`project_path` 仍是独立的显式单根目标：它不改变或替换会话目标，可与多根会话并存，可选择尚未建立索引的目标，并与 `root` 互斥。
+
+**系统提示词更短，失败提示有界。** 面向模型的提示词从 4,952 字符精简到约 2,711 字符，预算为 4,500 字符。它仍覆盖工具路由、未解析调用时回退 grep/read、索引与查询分离、新鲜度、含有限 `full` 上限的输出预算，以及 review/explain 契约；逐参数细节留给工具 schema。只完成长度、操作清单完整性与契约确定性的测试，并未验证在线提示词效果。状态提示修正 `Reason code:` 措辞，并且只在存在真实可读的 `last-error.json` 时追加有界失败摘要、重试建议与失败记录路径；缺失或损坏的记录不会增加噪声。工具错误经通用渲染后的失败行仍只保留消息开头 200 字符，不能当作完整错误或保留末尾的视图。
 
 **注册表出现新版本时会提示一次。** 插件无法给自己升级——它住在 profile 的依赖树里，改这棵树是宿主的事。所以它做次优的事：某个工具运行后，后台检查注册表，如果已发布版本比运行中的新，就在对话的下一步追加一次提示，模型和用户都能看到。三个细节防止它变成噪音：只在工具被使用*之后*才检查，不会凭空冒出来；同一个版本只提示一次，并持久化 `notifiedVersion`，桌面重启不会重播；检查最多每六小时一次，而注册表不可达、超时或状态文件写不了都当作“无可报告”，不是错误。注册表解析沿用 npm 自己的顺序——先 `npm_config_registry`，再用户 `~/.npmrc` 里的 `registry=`，再 npm 公共默认源——所以走镜像的机器检查的就是它实际安装所用的镜像。`updateCheck: false` 完全关闭，`updateCheckIntervalMs` 调整间隔。
 
@@ -284,10 +296,16 @@ CLI 是本插件读写的磁盘格式的源头，也覆盖比本索引器更多�
 同一个索引上的三个人用界面，不想问模型时用：
 
 - **`/codegraph [status|index|files <pattern>]`** —— 汇报当前工作区索引、重建它，或列出已索引文件。`status` 是默认子命令。
-- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **刷新索引**，首次建图前还有 **建立图谱**；构建期间按钮禁用，完成后重新读取状态。
-- **会话里的「图谱上下文」（英文 `Codegraph context`）看板标签页** —— 注册在 `conversation.view`，id 为 `codegraph`，标签键 `tab.context`，始终跟随当前会话的工作区。它展示图状态、文件/符号/边数、各根覆盖情况、watcher 状态、最近失败和提取引擎，并展示**当前会话的真实工具调用记录**：总调用数、查询数、索引数、失败数、进行中调用数、最近调用时间及最近已结束的调用。只统计真正执行过的 `codegraph` / `codegraph_index` 调用，不包含面板读取与刷新；进行中的调用只存在于内存中。默认 `activityPersistence: true` 时，已结束调用按会话持久化到 `$DSH_HOME/codegraph/activity/`（每会话最多 30 条最近已结束调用、64 KiB），宿主重启后恢复历史与计数、进行中调用数归零；只有权威会话列表证明会话已不存在且没有存活见证时才会清理。**刷新状态**（`Refresh status`）只重读 `/state`、不重建；**刷新索引** / **建立图谱** 触发 `/reindex`，构建期间禁用并在完成后重读状态。看板、胶囊与对话框共用中英文客户端词典。
+- **会话输入区统计行里的状态胶囊** —— 就在 token 与缓存命中统计旁边，始终使用当前会话的工作区，没有路径输入框。折叠时显示 **图谱 N 符号**（绿色），有文件待更新时追加 **· M 文件待更新**（黄色）；另有 **图谱 未建立**（灰色）、**图谱 构建中…**（灰色）、**图谱 失败**（红色）。点击打开对话框，显示只读的工作区路径、建图时间、文件/符号/边数、待重新索引文件数、提取引擎和最近一次记录的失败，并提供 **重建索引**（`Rebuild index`），首次建图前还有 **建立图谱**（`Build graph`）；构建期间按钮禁用，完成后重新读取状态。
+- **会话里的「图谱上下文」（英文 `Codegraph context`）看板标签页** —— 注册在 `conversation.view`，id 为 `codegraph`，标签键 `tab.context`，始终跟随当前会话的工作区。它展示图状态、文件/符号/边数、各根覆盖情况、watcher 状态、最近失败和提取引擎，并展示**当前会话的真实工具调用记录**：总调用数、查询数、索引数、失败数、进行中调用数、最近调用时间及最近已结束的调用。只统计真正执行过的 `codegraph` / `codegraph_index` 调用，不包含面板读取与刷新；进行中的调用只存在于内存中。默认 `activityPersistence: true` 时，已结束调用按会话持久化到 `$DSH_HOME/codegraph/activity/`（每会话最多 30 条最近已结束调用、64 KiB），宿主重启后恢复历史与计数、进行中调用数归零；只有权威会话列表证明会话已不存在且没有存活见证时才会清理。**刷新状态**（`Refresh status`）只重读 `/state`、不重建；**重建索引** / **建立图谱** 触发 `/reindex`，构建期间禁用并在完成后重读状态。看板、胶囊与对话框共用中英文客户端词典。
+
+胶囊与看板共用 `derivePanelState`：**未建立**（muted，且没有失败）、**失败**（danger，含旧版本地化失败提示）、**不可用**（muted）与**构建中**（muted）。页面可见时，两个入口每 30 秒做一次轻量轮询；`visibilitychange`/`focus` 触发的刷新至少间隔 5 秒，隐藏时清除计时器且不发请求，卸载时清理。只有成功读取后才更新 `asOf` 与显示的**数据截至 HH:mm**（`Data as of HH:mm`）。对话框使用 `aria-modal`：打开时焦点进入首个可用操作或对话框，Tab/Shift+Tab 被圈闭，Escape 或外部 pointerdown 会关闭，关闭后焦点归还触发按钮。实时通知使用 `role=status`、`aria-live=polite`、`aria-atomic`，错误使用 `role=alert`；重建或刷新执行时按钮设为禁用并带 `aria-busy=true`。**刷新状态**（`Refresh status`）仍是只读状态刷新；重建发送同步的 `/reindex` 请求。界面只显示真实的客户端等待耗时，并明确它不是宿主构建进度；没有 jobs、202/jobId/status/cancel 路由，也不伪造进度。无障碍行为由组件测试覆盖，并未做人工读屏验收。
+
+**活动主题与部分历史记录如实显示。** `symbol_at` 以 `file:line` 为显示主题（忽略 `column`），`outline` 的主题包含路径；共享的显示主题会折叠空白，并截到 120 字符、超出加省略号。这只影响显示与活动主题，不截断索引参数、结果或活动文件 schema，历史文件保持兼容。只要记录的 `totalCalls` 是有限数值，就仍显示已有事实：缺失或非有限的各项计数（`queryCalls`、`indexCalls`、`failedCalls`、`inFlightCalls`）显示为破折号「—」而不是零；没有有限 `totalCalls` 的旧记录不能使用。
 
 面板路由实现在 tool 包中。`GET /dsh-plugin-codegraph/api/state?sessionId=<id>` 优先解析会话已固定的作用域，尚未固定时解析 live 会话的作用域；不会把会话 cwd 猜成单根目标。成功返回 `ok`、`root`、`scope`、`indexed`、`status`、`staleFileCount`、`staleFileCountTruncated`、`failure`、`watch` 以及该会话的 `activity`（显式 `root` 请求省略 `activity`）。未知、不可访问或无法解析的会话返回 404 `panel.sessionUnavailable`，不泄露路径；会话根数超过 `maxWorkspaceRoots` 返回 400 `panel.sessionTooLarge`。`GET /state?root=<abs path>` 要求一个已存在的绝对目录——否则返回 400 `panel.invalidRoot`——遵循同一状态规则（统一图优先，缺失时可只读旧 v4），存储无法回答时新鲜度为 `null`，不会伪造零。`POST /dsh-plugin-codegraph/api/reindex` 接受 `{ "sessionId": "<id>" }` 或 `{ "root": "<abs path>" }`，始终构建统一图；同时给出两者返回 400 `panel.rootSessionConflict`，未知会话返回 404，同一图已有重建在进行返回 409 `panel.reindexBusy`（按 graphId 去重），重建失败返回 500 `panel.reindexFailed`。请求体过大或非法 JSON 返回 400 `panel.bodyTooLarge`/`panel.bodyInvalidJson`，未知端点返回 404 `panel.unknownEndpoint`，意外失败返回 500 `panel.requestFailed`。这些路由只读目标图的 sidecar 与会话活动记录，不暴露任意文件，也不向源码根写入。这些会话级界面取代了旧的 **设置 → 代码图谱** 标签页及手动路径输入。
+
+**目标错误与命令行反馈可操作。** 标签歧义、未知根与工作区过大保留原来的 `CodegraphError` code；消息与附带 details 提供候选 `rootId`/标签/路径、有效 roots、`maxWorkspaceRoots`/`rootCount`，或缺失的根以及使用 `rootId`/标签/`project_path` 的下一步。details 挂在 `CodegraphError` 实例上，但宿主可能只透传 `message`/`code`。`/codegraph` 把 14 个已知错误码映射为可操作的中文建议，并附候选或上限，同时保留 code；未知 code 与普通错误原样显示。其 `status` 展示真实语言列表、陈旧数（区分零与未知）、watch 状态与最近失败；`index` 展示真实开始 ISO 时间与实测耗时，并兼容旧的最小 mock。
 
 ## 安装
 
@@ -365,9 +383,11 @@ pnpm run check:pack       # 清理、重建、真实打包六个包并做冒烟�
 pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars   # 校验随仓库提交的语法文件
 ```
 
-`pnpm run check:pack` 使用临时目录，不访问 npm 注册表，也不改动清单；`check:grammars` 对照 `tree-sitter-wasm@2.0.5` 校验已提交的语法副本，不写回文件。`pnpm run bench` 即 `node scripts/bench/run.mjs`；原生 crate 由 `cargo test` 及 [`crates/indexer-rust/README.md`](crates/indexer-rust/README.md) 中的插件契约/一致性检查覆盖。
+`pnpm run check:pack` 使用临时目录，不访问 npm 注册表，也不改动清单；`check:grammars` 对照 `tree-sitter-wasm@2.0.5` 校验已提交的语法副本，不写回文件。`pnpm run bench` 即 `node scripts/bench/run.mjs`；原生 crate 由 `cargo test` 及 [`crates/indexer-rust/README.md`](crates/indexer-rust/README.md) 中的插件契约/一致性检查覆盖（包括只读的 `gen-expected.mjs --check` 期望检查）。
 
-`ci.yml` 定义了 Linux 测试任务（Node 22：发布版本门禁、typecheck、语法校验、覆盖率、打包冒烟）、原生 Rust 契约与一致性任务、兼容性矩阵（Ubuntu Node 24、Windows Node 22、macOS Node 22：typecheck 与测试），以及为 macOS arm64 和 Windows x64 构建并加载插件产物的跨平台原生可移植任务。`bench.yml` 是独立的非阻塞工作流，支持手动触发和每周计划；它在 Ubuntu 上构建插件、运行基准并把 JSON 上传为产物；没有匹配基线时比较结果为跳过。
+**最终测试与覆盖率记录。** `pnpm run typecheck` 通过。`pnpm test` 通过 135 个文件、跳过 1 个（共 136 个），通过 2,198 个测试、跳过 5 个（共 2,203 个）；`pnpm run test:coverage` 报告相同计数。总体覆盖率为 statements 93.65%、branches 87.71%、functions 97.04%、lines 96.53%（一次校准运行显示 93.67/87.73/96.96/96.56，因此存在小幅运行间波动）。92 条精确覆盖率阈值中有 14 条上调；四个包的覆盖率下限全部上调。派生的全局阈值中，statements 从 63 提高到 71，lines 从 65 提高到 79，没有任何阈值下调。这些是仓库测量记录，不是性能承诺。
+
+`ci.yml` 定义了 Linux 测试任务（Node 22：发布版本门禁、typecheck、语法校验、覆盖率、打包冒烟）。测试以单次完整的 Vitest 调用运行，不拆片、也不按包并行，因为冻结的按文件 v8 覆盖率映射需要整次运行；`slowTestThreshold` 为 500 ms，仅用于报告。该任务生成慢测试、相对路径耗时与每包覆盖率的紧凑 Markdown/JSON 摘要，并上传 `test-timing-report`（仅 Markdown/JSON）与 `coverage-report`（`coverage/`）工件，保留 14 天、`if-no-files-found: warn`；不上传失败消息、覆盖率映射或源码内容。原生任务在测试前运行 `gen-expected.mjs --check`，并运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、插件构建/契约检查与强制一致性检查。`ci.yml` 与 `publish.yml` 固定 Rust 1.100.1（含 rustfmt/clippy）、`@napi-rs/cli` 3.13.0 与 `Swatinem/rust-cache@v2.8.2`；发布工作流检查插件，并保留发布前的语法与打包冒烟门禁。独立的 `bench.yml` 仍使用浮动的 stable Rust 与未固定版本的 napi CLI，不是发布门禁。工作流还定义兼容性矩阵（Ubuntu Node 24、Windows Node 22、macOS Node 22：typecheck 与测试），以及为 macOS arm64 和 Windows x64 构建并加载插件产物的跨平台原生可移植任务。这些工作流定义与固定工具链检查已在本地验证（包括 Rust 测试、格式、clippy 与强制一致性），但尚未在 GitHub Actions 远程执行。`bench.yml` 是独立的非阻塞工作流，支持手动触发和每周计划；它在 Ubuntu 上构建插件、运行基准并把 JSON 上传为产物；没有匹配基线时比较结果为跳过。
 
 ### 基准入口与已测基线
 
@@ -375,6 +395,14 @@ pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars   # 
 - **比较与退出码。** `pnpm run bench -- --no-compare --save-baseline --profile` 记录基线；直接 `pnpm run bench` 对照 `benchmarks/baselines/<platform>-<arch>-node<major>.json`。只有平台、架构、Node 主版本与 fixture 摘要都相同才比较，否则报告 `skipped`。退出码 0 表示通过或无基线，2 表示退化，1 表示准备/运行错误。p50 退化超过阈值会失败；仅 p95 退化只告警，除非 p50 也失败。仓库只提交了 Windows x64 / Node 24 基线（`benchmarks/baselines/win32-x64-node24.json`），没有 Linux 或 macOS 基线。
 - **实测基线。** Windows 10 x64（build 19045）、Node v24.23.0、Intel i5-8600 3.10 GHz、6 个逻辑核、约 31.8 GiB 的共享开发机。原生冷索引：p50 500.350 ms / p95 882.081 ms；原生热索引：p50 406.309 ms / p95 761.206 ms，1,000/1,000 个缓存提取被复用且无回退。强制 JS 冷索引：p50 776.254 ms / p95 869.475 ms；其中 1,000 次 `fallback.disabled` 是强制 JS 的预期结果，不是失败。图含 4,814 个节点、9,013 条边、752 个未解析点；数据库 8,179,712 字节，解析缓存 2,226,673 字节。内存数据是约每 10 ms 轮询一次得到的整进程峰值（峰值 heapUsed 118,008,144 字节、RSS 283,082,752 字节、max RSS 284,336,128 字节），不是逐迭代归属。
 - **限制。** 这些数字只覆盖该 Windows x64 / Node 24 / i5-8600 共享机，规模为 1,000 个全部受原生支持的文件；没有 10k/50k 规模、真实混合语言回落负载，也没有 watcher、超时/取消、并发或发布延迟测量。索引基准直接调用 `indexWorkspace`，绕过 runtime、任务注册表、root gate 和 watcher；查询计时内联调用存储，绕过 provider、root gate 和查询工作线程池；尽管基线数据库大于 4 MiB 的工作线程阈值，这些查询数字既不是端到端延迟，也不是工作线程卸载延迟。`scanRows` 是 `EXPLAIN QUERY PLAN` 加表行数代理，不是 SQLite VM 计数器。`--profile` 只是单次运行的方向性信号，不能证明真实耗时占比或工作线程加速。普通单测只含结构护栏（`packages/tree-sitter/tests/bench-structural.spec.ts`），不断言墙钟时间。
+
+### 批次 D 的方向性观测与夹具观测
+
+这些测量独立于上面的 R18 基线；它们没有保存为新基线，也不替换或扩展 R18 的环境结论。
+
+- **提取热路径。** 仅在 1,000 文件夹具上，强制 JS 的冷索引场景 p50 降低约 9.5%，峰值堆内存降低约 4.4%。这是单一环境的方向性观测，不是流式重构、大仓库结果或跨平台承诺。
+- **有界查询工作量。** 在 30,000 节点的夹具上，宽泛 `search` 的页面耗时 45.32 ms，加上完整 `COUNT` 的 18.12 ms，共 60.69 ms。把它替换为单窗计数需要 128.77 ms，因此被拒绝，仍保留两阶段的页面加计数路径。该数字不是通用延迟保证。
+- **测试夹具。** 在本机上，`packages/sqlite/tests/store.spec.ts` 从约 44–47 秒降到约 5.3–5.9 秒；它使用只读、不可变的旧版 v4 数据库模板（`VACUUM INTO`，LRU 最多保留 32 份），但每个测试仍写入全新的独立临时目录并拥有独立数据库副本。Windows 上的临时目录清理采用有界重试。这是本机观测，不是通用加速承诺。
 
 超出上述改动的架构工作已在 [`benchmarks/r28-decision.md`](benchmarks/r28-decision.md) 决策但未实现：Phase 0 测量加固为 GO；构建用 `worker_threads` 与增量解析（resolve）在通过 Phase 0 门槛后为条件 GO；路径级增量重建和把更多语言扩展到 Rust 当前为 NO-GO。本批次未实现这些优化，该文档也不构成它们的加速承诺。
 

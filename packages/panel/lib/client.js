@@ -6,7 +6,8 @@
  * 行），默认读取当前会话的 cwd，不再让用户手输目录，也不再注册设置页。
  *
  * 数据全走同源 /dsh-plugin-codegraph/api/*：打开弹层、切换工作区和点击刷新/建图时读取；
- * 不轮询，也不缓存状态。状态胶囊与弹层分离，弹层经 portal 挂到 document.body，避免被底部
+ * 仅在页面可见时低频轮询，并在 visibilitychange/focus 时按最小间隔节流刷新，页面隐藏即暂停并清理计时器。
+ * 状态胶囊与弹层分离，弹层经 portal 挂到 document.body，避免被底部
  * 栏的 overflow 或层叠上下文裁掉。React 元素按显示所需的状态做记忆化，内容不变时不重复
  * 创建 portal；内容变化时重建，因此显示始终来自最新一次 /state 或 /reindex 的结果。
  */
@@ -40,6 +41,9 @@ window.__ModuleLoader__.load({
 
     /** 胶囊状态点颜色：与 data-codegraph-state 的 ok/warn/muted/danger 一一对应 */
     const STATE_COLOR = { ok: C.ok, warn: C.warn, muted: C.tertiary, danger: C.danger };
+    const AUTO_REFRESH_POLL_MS = 30000;
+    const AUTO_REFRESH_MIN_GAP_MS = 5000;
+    const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
     /** 字典命名空间由本包独占；宿主按 UI 语言实时选择 zh 或 en。 */
     const LOCALE_NAMESPACE = "dsh-plugin-codegraph.panel";
@@ -83,8 +87,12 @@ window.__ModuleLoader__.load({
         "dialog.noWorkspace": "没有工作区",
         "dialog.loading": "正在读取索引状态…",
         "dialog.building": "正在构建图谱…",
+        "dialog.elapsed": "已用 {seconds} 秒",
+        "dialog.rebuildElapsedNote": "索引重建同步进行；计时仅表示本页已等待的时间，不代表宿主进度。",
+        "status.asOf": "数据截至 {time}",
+        "dashboard.stateBuilding": "构建中",
         "dialog.failureTitle": "最近失败原因",
-        "action.refresh": "刷新索引",
+        "action.refresh": "重建索引",
         "action.build": "建立图谱",
         "action.building": "构建中…",
         "aria.viewStatus": "查看代码图谱状态",
@@ -190,8 +198,12 @@ window.__ModuleLoader__.load({
         "dialog.noWorkspace": "No workspace",
         "dialog.loading": "Reading index status…",
         "dialog.building": "Building graph…",
+        "dialog.elapsed": "{seconds}s elapsed",
+        "dialog.rebuildElapsedNote": "Index rebuild runs synchronously; the timer only shows how long this page has waited, not host progress.",
+        "status.asOf": "Data as of {time}",
+        "dashboard.stateBuilding": "Building",
         "dialog.failureTitle": "Latest failure",
-        "action.refresh": "Refresh index",
+        "action.refresh": "Rebuild index",
         "action.build": "Build graph",
         "action.building": "Building…",
         "aria.viewStatus": "View Codegraph status",
@@ -516,6 +528,95 @@ window.__ModuleLoader__.load({
         + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
     }
 
+    /** epoch 毫秒 → 本地 HH:mm，用于「数据截至」时间戳。 */
+    function formatClock(value) {
+      if (!isFiniteNumber(value) || value <= 0) return "—";
+      var date = new Date(value);
+      if (Number.isNaN(date.getTime())) return "—";
+      function pad(number) { return number < 10 ? "0" + number : String(number); }
+      return pad(date.getHours()) + ":" + pad(date.getMinutes());
+    }
+
+    /** 页面隐藏时不刷新、不保留计时器。 */
+    function documentIsVisible() {
+      return typeof document === "undefined" || !document || document.visibilityState !== "hidden";
+    }
+
+    /** Node 测试里的计时器不阻止进程退出；浏览器返回数字时此调用不存在。 */
+    function unrefTimer(timer) {
+      if (timer && typeof timer.unref === "function") timer.unref();
+      return timer;
+    }
+
+    /** 弹层内可 Tab 到的元素，文档顺序；不支持 DOM 查询的宿主返回空列表。 */
+    function focusableIn(container) {
+      if (!container || typeof container.querySelectorAll !== "function") return [];
+      try {
+        var nodes = container.querySelectorAll(FOCUSABLE_SELECTOR);
+        return Array.prototype.slice.call(nodes || []).filter(function (node) {
+          return node && typeof node.focus === "function" && node.disabled !== true && node.tabIndex !== -1;
+        });
+      } catch (error) {
+        return [];
+      }
+    }
+
+    /** 是否是「尚未建图」的两种正常空状态；服务端明确给出的当前错误键优先于旧的 reason 猜测。 */
+    function isNotBuiltState(view, failure) {
+      if (failure) return false;
+      if (!view) return false;
+      if (view.phase === "notBuilt") return true;
+      if (view.phase !== "error") return false;
+      var key = view.message && typeof view.message.key === "string" ? view.message.key : "";
+      if (key !== "") return key === "panel.stateMissing" || key === "panel.stateLegacy";
+      return view.reason === "missing" || view.reason === "legacy";
+    }
+
+    /**
+     * 胶囊与看板共用的状态派生。state：building / unavailable / loading / notBuilt / ready / failure。
+     * 「未建图」只用于无近期失败且服务端确认 missing/legacy；当前宿主的 sessionUnavailable、
+     * sessionTooLarge、rootSessionConflict 等带键错误一律是 failure，不被旧 reason 误判为可建图。
+     * 文案按 surface 选择胶囊或看板字典，语义与颜色来自同一处。
+     */
+    function derivePanelState(view, options) {
+      var opts = options || {};
+      var t = typeof opts.t === "function" ? opts.t : translateEnglish;
+      var surface = opts.surface === "dashboard" ? "dashboard" : "dock";
+      var available = opts.available !== false;
+      var settled = opts.settled !== false;
+      var failure = available && settled ? visibleFailure(view) : null;
+      if (opts.busy === true) {
+        return { state: "building", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateBuilding" : "pill.building"), failure: failure };
+      }
+      if (!available) {
+        return { state: "unavailable", tone: "muted", label: t(surface === "dashboard" ? "dashboard.noSession" : "pill.notBuilt"), failure: null };
+      }
+      if (!settled || !view || view.phase === "loading") {
+        return { state: "loading", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateLoading" : "pill.loading"), failure: null };
+      }
+      if (isNotBuiltState(view, failure)) {
+        return { state: "notBuilt", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateNotBuilt" : "pill.notBuilt"), failure: null };
+      }
+      if (view.phase === "ready" && view.status && failure === null) {
+        var staleCount = view.staleFileCount;
+        var stale = isFiniteNumber(staleCount) && staleCount > 0;
+        var tone = stale ? "warn" : "ok";
+        if (surface === "dashboard") {
+          return { state: "ready", tone: tone, label: t("dashboard.stateReady"), failure: null };
+        }
+        var symbolText = t(view.status.nodeCount === 1 ? "pill.symbols.one" : "pill.symbols.other", { count: numberText(view.status.nodeCount) });
+        var label = symbolText;
+        if (stale) {
+          label += t(staleCount === 1 ? "pill.stale.one" : "pill.stale.other", {
+            qualifier: view.staleFileCountTruncated === true ? "≥" : "",
+            stale: String(staleCount),
+          });
+        }
+        return { state: "ready", tone: tone, label: label, failure: null };
+      }
+      return { state: "failure", tone: "danger", label: t(surface === "dashboard" ? "dashboard.stateError" : "pill.failed"), failure: failure };
+    }
+
     /** 只接受 last-error.json 的已知形状；缺字段或未知来源一律当作没有记录。 */
     function parseFailure(value) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -823,7 +924,11 @@ window.__ModuleLoader__.load({
       return { response: response, body: body, parseFailed: parseFailed, retryWithRoot: legacyHostRejected };
     }
 
-    /** 校验并裁剪服务端返回的会话调用统计；旧宿主没有该字段时返回 null。 */
+    /**
+     * 校验并裁剪服务端返回的会话调用统计；旧宿主没有该字段时返回 null。
+     * totalCalls 是可用性的必要条件；各分类计数缺失或非有限数时保留 null（界面显示「—」），
+     * 绝不把未知补成 0。旧宿主仅提供 totalCalls 或部分计数时仍可读取已有事实。
+     */
     function parseActivity(value) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       if (!isFiniteNumber(value.totalCalls)) return null;
@@ -850,10 +955,10 @@ window.__ModuleLoader__.load({
       }
       return {
         totalCalls: value.totalCalls,
-        queryCalls: isFiniteNumber(value.queryCalls) ? value.queryCalls : 0,
-        indexCalls: isFiniteNumber(value.indexCalls) ? value.indexCalls : 0,
-        failedCalls: isFiniteNumber(value.failedCalls) ? value.failedCalls : 0,
-        inFlightCalls: isFiniteNumber(value.inFlightCalls) ? value.inFlightCalls : 0,
+        queryCalls: isFiniteNumber(value.queryCalls) ? value.queryCalls : null,
+        indexCalls: isFiniteNumber(value.indexCalls) ? value.indexCalls : null,
+        failedCalls: isFiniteNumber(value.failedCalls) ? value.failedCalls : null,
+        inFlightCalls: isFiniteNumber(value.inFlightCalls) ? value.inFlightCalls : null,
         lastCallAt: isFiniteNumber(value.lastCallAt) ? value.lastCallAt : null,
         lastTool: value.lastTool === "codegraph" || value.lastTool === "codegraph_index" ? value.lastTool : null,
         lastOperation: typeof value.lastOperation === "string" ? value.lastOperation : null,
@@ -909,15 +1014,23 @@ window.__ModuleLoader__.load({
       var [open, setOpen] = useState(false);
       var [notice, setNotice] = useState(null);
       var [actionError, setActionError] = useState(null);
+      var [asOf, setAsOf] = useState(null);
+      var [elapsedSeconds, setElapsedSeconds] = useState(0);
       var seqRef = useRef(0);
       var busyRef = useRef(false);
+      var inFlightRef = useRef(false);
+      var lastLoadRef = useRef(0);
+      var loadStateRef = useRef(null);
       var anchorRef = useRef(null);
+      var triggerRef = useRef(null);
       var dialogRef = useRef(null);
       var portalRef = useRef(null);
 
       async function loadState(targetRoot, quiet, targetSessionId) {
         var seq = ++seqRef.current;
+        inFlightRef.current = true;
         if (!quiet) {
+          setAsOf(null);
           setView({
             root: targetRoot,
             sessionId: targetSessionId,
@@ -932,40 +1045,50 @@ window.__ModuleLoader__.load({
             message: null,
           });
         }
-        var result = await fetchState(targetRoot, targetSessionId);
-        if (seqRef.current !== seq) return;
-        if (result.ok) {
-          setView({
-            root: targetRoot,
-            sessionId: targetSessionId,
-            phase: result.indexed === false ? "notBuilt" : "ready",
-            indexed: result.indexed !== false,
-            scope: result.scope || null,
-            status: result.status,
-            staleFileCount: result.staleFileCount,
-            staleFileCountTruncated: result.staleFileCountTruncated,
-            failure: result.failure,
-            reason: null,
-            message: null,
-          });
-        } else {
-          setView({
-            root: targetRoot,
-            sessionId: targetSessionId,
-            phase: "error",
-            indexed: false,
-            scope: null,
-            status: null,
-            staleFileCount: null,
-            staleFileCountTruncated: false,
-            failure: result.failure,
-            reason: result.reason,
-            message: result.message,
-          });
+        try {
+          var result = await fetchState(targetRoot, targetSessionId);
+          if (seqRef.current !== seq) return;
+          // lastLoadRef keeps the 5s focus/visibility throttle meaningful after any completed read.
+          lastLoadRef.current = Date.now();
+          if (result.ok) {
+            // Only a successful read advances the visible data timestamp; failures keep it unchanged.
+            setAsOf(lastLoadRef.current);
+            setView({
+              root: targetRoot,
+              sessionId: targetSessionId,
+              phase: result.indexed === false ? "notBuilt" : "ready",
+              indexed: result.indexed !== false,
+              scope: result.scope || null,
+              status: result.status,
+              staleFileCount: result.staleFileCount,
+              staleFileCountTruncated: result.staleFileCountTruncated,
+              failure: result.failure,
+              reason: null,
+              message: null,
+            });
+          } else {
+            setView({
+              root: targetRoot,
+              sessionId: targetSessionId,
+              phase: "error",
+              indexed: false,
+              scope: null,
+              status: null,
+              staleFileCount: null,
+              staleFileCountTruncated: false,
+              failure: result.failure,
+              reason: result.reason,
+              message: result.message,
+            });
+          }
+        } finally {
+          if (seqRef.current === seq) inFlightRef.current = false;
         }
       }
+      loadStateRef.current = loadState;
 
       useEffect(() => {
+        lastLoadRef.current = 0;
         if (root === "") {
           seqRef.current += 1;
           return;
@@ -973,9 +1096,118 @@ window.__ModuleLoader__.load({
         loadState(root, false, sessionKey);
       }, [root, sessionKey]);
 
+      // 只在页面可见时轮询；focus/visibilitychange 触发刷新但至少间隔 5 秒，隐藏时暂停并清掉计时器。
+      useEffect(function () {
+        if (root === "") return;
+        var stopped = false;
+        var timer = null;
+        function clearTimer() {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+        function schedule(delay) {
+          clearTimer();
+          if (stopped || !documentIsVisible()) return;
+          timer = unrefTimer(setTimeout(tick, delay));
+        }
+        function tick() {
+          // Direct focus/visibility ticks may run while the poll timer is still pending.
+          clearTimer();
+          if (stopped || !documentIsVisible()) return;
+          if (busyRef.current || inFlightRef.current) {
+            schedule(AUTO_REFRESH_POLL_MS);
+            return;
+          }
+          var since = lastLoadRef.current > 0 ? Date.now() - lastLoadRef.current : Infinity;
+          if (since < AUTO_REFRESH_MIN_GAP_MS) {
+            schedule(AUTO_REFRESH_MIN_GAP_MS - since);
+            return;
+          }
+          schedule(AUTO_REFRESH_POLL_MS);
+          loadStateRef.current(root, true, sessionKey);
+        }
+        function onVisibilityChange() {
+          if (documentIsVisible()) tick();
+          else clearTimer();
+        }
+        function onFocus() {
+          if (documentIsVisible()) tick();
+        }
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+          window.addEventListener("focus", onFocus);
+        }
+        schedule(AUTO_REFRESH_POLL_MS);
+        return function () {
+          stopped = true;
+          clearTimer();
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+          if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
+            window.removeEventListener("focus", onFocus);
+          }
+        };
+      }, [root, sessionKey]);
+
+      // 同步重建期间只展示本页真实已等待的秒数；没有宿主进度事件，也不伪造百分比或阶段。
+      useEffect(function () {
+        if (!busy) {
+          setElapsedSeconds(0);
+          return;
+        }
+        var started = Date.now();
+        setElapsedSeconds(0);
+        var timer = unrefTimer(setInterval(function () {
+          setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+        }, 1000));
+        return function () {
+          clearInterval(timer);
+        };
+      }, [busy]);
+
+      useEffect(() => {
+        if (!open) return;
+        var trigger = triggerRef.current;
+        var dialog = dialogRef.current;
+        if (dialog) {
+          var items = focusableIn(dialog);
+          var target = items.length > 0 ? items[0] : dialog;
+          if (typeof target.focus === "function") {
+            try { target.focus({ preventScroll: true }); } catch (error) { target.focus(); }
+          }
+        }
+        return () => {
+          if (trigger && typeof trigger.focus === "function") {
+            try { trigger.focus({ preventScroll: true }); } catch (error) { trigger.focus(); }
+          }
+        };
+      }, [open]);
+
       useEffect(() => {
         if (!open) return;
         function onKeyDown(event) {
+          if (event && event.key === "Tab") {
+            var dialog = dialogRef.current;
+            if (!dialog) return;
+            var items = focusableIn(dialog);
+            if (items.length === 0) {
+              event.preventDefault();
+              if (typeof dialog.focus === "function") dialog.focus();
+              return;
+            }
+            var active = typeof document !== "undefined" ? document.activeElement : null;
+            var index = items.indexOf(active);
+            if (event.shiftKey) {
+              if (index <= 0) {
+                event.preventDefault();
+                items[items.length - 1].focus();
+              }
+            } else if (index === -1 || index === items.length - 1) {
+              event.preventDefault();
+              items[0].focus();
+            }
+          }
           if (event && event.key === "Escape") setOpen(false);
         }
         function onPointerDown(event) {
@@ -1054,44 +1286,18 @@ window.__ModuleLoader__.load({
       var status = settled ? view.status : null;
       var staleFileCount = settled ? view.staleFileCount : null;
       var staleFileCountTruncated = settled ? view.staleFileCountTruncated === true : false;
-      var failure = settled ? visibleFailure(view) : null;
-      var notBuilt = root !== "" && (phase === "notBuilt" || (phase === "error"
-        && (view.reason === "missing" || view.reason === "legacy"))) && failure === null;
+      var derived = derivePanelState(view, { surface: "dock", available: root !== "", settled: settled, busy: busy, t: t });
+      var failure = derived.failure;
+      var tone = derived.tone;
+      var label = derived.label;
 
-      var tone = "muted";
-      var label = t("pill.notBuilt");
-      if (busy) {
-        label = t("pill.building");
-      } else if (root === "") {
-        tone = "muted";
-        label = t("pill.notBuilt");
-      } else if (phase === "loading") {
-        tone = "muted";
-        label = t("pill.loading");
-      } else if (notBuilt) {
-        tone = "muted";
-        label = t("pill.notBuilt");
-      } else if (phase === "ready" && status && failure === null) {
-        var symbolText = t(status.nodeCount === 1 ? "pill.symbols.one" : "pill.symbols.other", { count: numberText(status.nodeCount) });
-        if (isFiniteNumber(staleFileCount) && staleFileCount > 0) {
-          tone = "warn";
-          label = symbolText + t(staleFileCount === 1 ? "pill.stale.one" : "pill.stale.other", {
-            qualifier: staleFileCountTruncated ? "≥" : "", stale: String(staleFileCount),
-          });
-        } else {
-          tone = "ok";
-          label = symbolText;
-        }
-      } else {
-        tone = "danger";
-        label = t("pill.failed");
-      }
-
+      // 建图入口由目标本身是否有索引决定；失败记录仍应允许初次建立，而不是误称「重建索引」。
       var action = null;
       if (root !== "" && phase !== "loading") {
+        var hasNoIndex = phase === "notBuilt" || (phase === "error" && (view.reason === "missing" || view.reason === "legacy"));
         if (status) {
           action = "refresh";
-        } else if (phase === "notBuilt" || (phase === "error" && (view.reason === "missing" || view.reason === "legacy"))) {
+        } else if (hasNoIndex) {
           action = "build";
         } else if (phase === "error" || phase === "ready") {
           action = "refresh";
@@ -1171,7 +1377,12 @@ window.__ModuleLoader__.load({
         var diagnosticText = descriptor.diagnostic
           ? t("error.diagnostic", { detail: descriptor.diagnostic })
           : null;
-        return h("div", { key: key, style: S.block },
+        var live = style === S.notice
+          ? { role: "status", "aria-live": "polite", "aria-atomic": "true" }
+          : style === S.error || style === S.message
+            ? { role: "alert", "aria-atomic": "true" }
+            : {};
+        return h("div", Object.assign({ key: key, style: S.block }, live),
           h("div", { style: style }, mainText),
           diagnosticText === null ? null : h("div", { style: S.muted }, diagnosticText));
       }
@@ -1179,7 +1390,7 @@ window.__ModuleLoader__.load({
       var failureBlock = failure
         ? h(
             "div",
-            { style: S.block },
+            { role: "alert", "aria-atomic": "true", style: S.block },
             h("div", { style: S.failureTitle }, t("dialog.failureTitle")),
             h("div", { style: S.error }, t("error.diagnostic", { detail: failure.message })),
             h("div", { style: S.muted }, t(FAILURE_SOURCE[failure.source] || failure.source) + " · " + formatTime(failure.failedAt)),
@@ -1194,6 +1405,7 @@ window.__ModuleLoader__.load({
               type: "button",
               style: busy ? S.btnOff : S.btn,
               disabled: busy,
+              "aria-busy": busy === true,
               onClick: handleReindex,
             },
             busy ? t("action.building") : action === "build" ? t("action.build") : t("action.refresh"),
@@ -1221,6 +1433,8 @@ window.__ModuleLoader__.load({
           key: "codegraph-dialog",
           ref: dialogRef,
           role: "dialog",
+          "aria-modal": "true",
+          tabIndex: -1,
           id: "codegraph-status-dialog",
           "aria-label": t("dialog.title"),
           style: dialogStyle(),
@@ -1250,9 +1464,12 @@ window.__ModuleLoader__.load({
           ? messageBlock("action-error", actionError, S.error)
           : null,
         busy
-          ? h("div", { style: S.block }, h("div", { style: S.muted }, t("dialog.building")))
+          ? h("div", { style: S.block },
+              h("div", { style: S.muted }, t("dialog.building") + (elapsedSeconds > 0 ? " · " + t("dialog.elapsed", { seconds: String(elapsedSeconds) }) : "")),
+              h("div", { style: S.muted }, t("dialog.rebuildElapsedNote")))
           : null,
         stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
+        asOf !== null ? h("div", { style: S.muted }, t("status.asOf", { time: formatClock(asOf) })) : null,
         failureBlock,
         actionButton === null ? null : h("div", { style: S.actions }, actionButton),
       );
@@ -1269,6 +1486,7 @@ window.__ModuleLoader__.load({
         h(
           "button",
           {
+            ref: triggerRef,
             type: "button",
             "aria-haspopup": "dialog",
             "aria-expanded": open,
@@ -1297,6 +1515,8 @@ window.__ModuleLoader__.load({
         view.reason,
         view.message,
         busy,
+        elapsedSeconds,
+        asOf,
         notice,
         actionError,
         action,
@@ -1340,72 +1560,171 @@ window.__ModuleLoader__.load({
       var [busy, setBusy] = useState(false);
       var [notice, setNotice] = useState(null);
       var [actionError, setActionError] = useState(null);
+      var [asOf, setAsOf] = useState(null);
+      var [elapsedSeconds, setElapsedSeconds] = useState(0);
+      var [refreshing, setRefreshing] = useState(false);
       var seqRef = useRef(0);
       var busyRef = useRef(false);
+      var inFlightRef = useRef(false);
+      var refreshingRef = useRef(false);
+      var lastLoadRef = useRef(0);
+      var loadStateRef = useRef(null);
 
       async function loadState(quiet) {
         if (sessionKey === "") {
           seqRef.current += 1;
+          setAsOf(null);
           setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
           return false;
         }
         var seq = ++seqRef.current;
-        if (!quiet) setView(makeView("loading", null));
-        var result = await fetchState("", sessionKey);
-        if (seq !== seqRef.current) return false;
-        if (result.ok) {
+        inFlightRef.current = true;
+        if (!quiet) {
+          setAsOf(null);
+          setView(makeView("loading", null));
+        }
+        try {
+          var result = await fetchState("", sessionKey);
+          if (seq !== seqRef.current) return false;
+          // lastLoadRef keeps the 5s focus/visibility throttle meaningful after any completed read.
+          lastLoadRef.current = Date.now();
+          if (result.ok) {
+            // Only a successful read advances the visible data timestamp; failures keep it unchanged.
+            setAsOf(lastLoadRef.current);
+            setView({
+              root: result.root || null,
+              sessionId: sessionKey,
+              phase: result.indexed === false ? "notBuilt" : "ready",
+              indexed: result.indexed !== false,
+              scope: result.scope || null,
+              status: result.status || null,
+              staleFileCount: result.staleFileCount,
+              staleFileCountTruncated: result.staleFileCountTruncated === true,
+              failure: result.failure || null,
+              activity: result.activity || null,
+              watch: result.watch || null,
+              reason: null,
+              message: null,
+            });
+            return true;
+          }
           setView({
             root: result.root || null,
             sessionId: sessionKey,
-            phase: result.indexed === false ? "notBuilt" : "ready",
-            indexed: result.indexed !== false,
-            scope: result.scope || null,
-            status: result.status || null,
-            staleFileCount: result.staleFileCount,
-            staleFileCountTruncated: result.staleFileCountTruncated === true,
+            phase: "error",
+            indexed: false,
+            scope: null,
+            status: null,
+            staleFileCount: null,
+            staleFileCountTruncated: false,
             failure: result.failure || null,
             activity: result.activity || null,
             watch: result.watch || null,
-            reason: null,
-            message: null,
+            reason: result.reason || null,
+            message: result.message || null,
           });
-          return true;
+          return false;
+        } finally {
+          if (seqRef.current === seq) inFlightRef.current = false;
         }
-        setView({
-          root: result.root || null,
-          sessionId: sessionKey,
-          phase: "error",
-          indexed: false,
-          scope: null,
-          status: null,
-          staleFileCount: null,
-          staleFileCountTruncated: false,
-          failure: result.failure || null,
-          activity: result.activity || null,
-          watch: result.watch || null,
-          reason: result.reason || null,
-          message: result.message || null,
-        });
-        return false;
       }
+      loadStateRef.current = loadState;
 
       useEffect(function () {
+        lastLoadRef.current = 0;
         setNotice(null);
         setActionError(null);
         if (sessionKey === "") {
           seqRef.current += 1;
+          setAsOf(null);
           setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
           return;
         }
         loadState(false);
       }, [sessionKey]);
 
-      async function handleRefresh() {
+      // 与胶囊相同：仅可见时低频轮询，focus 触发受最小间隔约束，隐藏即暂停；卸载移除监听和计时器。
+      useEffect(function () {
         if (sessionKey === "") return;
+        var stopped = false;
+        var timer = null;
+        function clearTimer() {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+        function schedule(delay) {
+          clearTimer();
+          if (stopped || !documentIsVisible()) return;
+          timer = unrefTimer(setTimeout(tick, delay));
+        }
+        function tick() {
+          // Direct focus/visibility ticks may run while the poll timer is still pending.
+          clearTimer();
+          if (stopped || !documentIsVisible()) return;
+          if (busyRef.current || inFlightRef.current || refreshingRef.current) {
+            schedule(AUTO_REFRESH_POLL_MS);
+            return;
+          }
+          var since = lastLoadRef.current > 0 ? Date.now() - lastLoadRef.current : Infinity;
+          if (since < AUTO_REFRESH_MIN_GAP_MS) {
+            schedule(AUTO_REFRESH_MIN_GAP_MS - since);
+            return;
+          }
+          schedule(AUTO_REFRESH_POLL_MS);
+          loadStateRef.current(true);
+        }
+        function onVisibilityChange() {
+          if (documentIsVisible()) tick();
+          else clearTimer();
+        }
+        function onFocus() {
+          if (documentIsVisible()) tick();
+        }
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+          window.addEventListener("focus", onFocus);
+        }
+        schedule(AUTO_REFRESH_POLL_MS);
+        return function () {
+          stopped = true;
+          clearTimer();
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+          if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
+            window.removeEventListener("focus", onFocus);
+          }
+        };
+      }, [sessionKey]);
+
+      useEffect(function () {
+        if (!busy) {
+          setElapsedSeconds(0);
+          return;
+        }
+        var started = Date.now();
+        setElapsedSeconds(0);
+        var timer = unrefTimer(setInterval(function () {
+          setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+        }, 1000));
+        return function () {
+          clearInterval(timer);
+        };
+      }, [busy]);
+
+      async function handleRefresh() {
+        if (sessionKey === "" || refreshingRef.current) return;
+        refreshingRef.current = true;
+        setRefreshing(true);
         setNotice(null);
         setActionError(null);
-        var ok = await loadState(true);
-        if (ok) setNotice(makeMessage("dashboard.updated", null, null));
+        try {
+          var ok = await loadState(true);
+          if (ok) setNotice(makeMessage("dashboard.updated", null, null));
+        } finally {
+          refreshingRef.current = false;
+          setRefreshing(false);
+        }
       }
 
       async function handleReindex() {
@@ -1462,7 +1781,12 @@ window.__ModuleLoader__.load({
         var diagnosticText = descriptor.diagnostic
           ? t("error.diagnostic", { detail: descriptor.diagnostic })
           : null;
-        return h("div", { key: key, style: S.block },
+        var live = style === S.notice
+          ? { role: "status", "aria-live": "polite", "aria-atomic": "true" }
+          : style === S.error || style === S.message
+            ? { role: "alert", "aria-atomic": "true" }
+            : {};
+        return h("div", Object.assign({ key: key, style: S.block }, live),
           h("div", { style: style }, mainText),
           diagnosticText === null ? null : h("div", { style: S.muted }, diagnosticText));
       }
@@ -1471,31 +1795,13 @@ window.__ModuleLoader__.load({
       var status = view.status;
       var staleFileCount = view.staleFileCount;
       var staleFileCountTruncated = view.staleFileCountTruncated === true;
-      var failure = visibleFailure(view);
-      var notBuilt = phase === "notBuilt" || (phase === "error"
-        && (view.reason === "missing" || view.reason === "legacy")) && failure === null;
-
-      var tone = "muted";
-      var stateLabel = t("dashboard.stateLoading");
-      if (phase === "loading") {
-        tone = "muted";
-        stateLabel = t("dashboard.stateLoading");
-      } else if (sessionKey === "") {
-        tone = "muted";
-        stateLabel = t("dashboard.noSession");
-      } else if (notBuilt) {
-        tone = "muted";
-        stateLabel = t("dashboard.stateNotBuilt");
-      } else if (phase === "ready" && status && failure === null) {
-        tone = "ok";
-        stateLabel = t("dashboard.stateReady");
-      } else {
-        tone = "danger";
-        stateLabel = t("dashboard.stateError");
-      }
+      var derived = derivePanelState(view, { surface: "dashboard", available: sessionKey !== "", settled: true, busy: busy, t: t });
+      var failure = derived.failure;
+      var tone = derived.tone;
+      var stateLabel = derived.label;
 
       var failureBlock = failure
-        ? h("div", { key: "dashboard-failure", style: S.block },
+        ? h("div", { key: "dashboard-failure", role: "alert", "aria-atomic": "true", style: S.block },
             h("div", { style: S.failureTitle }, t("dialog.failureTitle")),
             h("div", { style: S.error }, t("error.diagnostic", { detail: failure.message })),
             h("div", { style: S.muted }, t(FAILURE_SOURCE[failure.source] || failure.source) + " · " + formatTime(failure.failedAt)))
@@ -1606,8 +1912,9 @@ window.__ModuleLoader__.load({
         {
           key: "dashboard-refresh",
           type: "button",
-          style: busy ? S.btnOff : S.btn,
-          disabled: busy,
+          style: busy || refreshing ? S.btnOff : S.btn,
+          disabled: busy || refreshing,
+          "aria-busy": refreshing === true,
           onClick: handleRefresh,
         },
         t("dashboard.refreshStatus"),
@@ -1619,8 +1926,9 @@ window.__ModuleLoader__.load({
             {
               key: "dashboard-rebuild",
               type: "button",
-              style: busy || phase === "loading" ? S.btnOff : S.btn,
-              disabled: busy || phase === "loading",
+              style: busy || refreshing || phase === "loading" ? S.btnOff : S.btn,
+              disabled: busy || refreshing || phase === "loading",
+              "aria-busy": busy === true,
               onClick: handleReindex,
             },
             busy ? t("action.building") : view.indexed ? t("action.refresh") : t("action.build"),
@@ -1628,7 +1936,7 @@ window.__ModuleLoader__.load({
 
       return h(
         "div",
-        { style: S.dashboard, "data-codegraph-view": "dashboard" },
+        { style: S.dashboard, "data-codegraph-view": "dashboard", "data-codegraph-state": tone },
         h(
           "div",
           { style: S.dashboardHeader },
@@ -1640,10 +1948,15 @@ window.__ModuleLoader__.load({
           ),
           h("div", { style: S.dashboardActions }, refreshButton, rebuildButton),
         ),
-        sessionKey === "" ? h("div", { style: S.muted }, t("dashboard.noSession")) : null,
+        sessionKey === "" ? h("div", { key: "dashboard-unavailable", style: S.stateRow },
+          h("span", { style: Object.assign({}, S.dot, { background: STATE_COLOR[tone] }) }), stateLabel) : null,
         notice ? dashboardMessage("dashboard-notice", notice, S.notice) : null,
         actionError ? dashboardMessage("dashboard-action-error", actionError, S.error) : null,
         phase === "loading" ? h("div", { style: S.muted }, t("dashboard.loading")) : null,
+        busy
+          ? h("div", { key: "dashboard-building", role: "status", "aria-live": "polite", style: S.muted },
+              t("dialog.building") + (elapsedSeconds > 0 ? " · " + t("dialog.elapsed", { seconds: String(elapsedSeconds) }) : "") + " — " + t("dialog.rebuildElapsedNote"))
+          : null,
         sessionKey === ""
           ? null
           : h(
@@ -1659,6 +1972,7 @@ window.__ModuleLoader__.load({
                 phase === "error" && view.message ? dashboardMessage("dashboard-state", view.message, S.message) : null,
                 failureBlock,
                 stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
+                asOf !== null ? h("div", { key: "dashboard-as-of", style: S.muted }, t("status.asOf", { time: formatClock(asOf) })) : null,
                 scopeRootsBlock,
               ),
               h(

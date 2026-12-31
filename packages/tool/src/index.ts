@@ -41,7 +41,7 @@ import { renderCodegraph } from "./render.js";
 import { applyExplainBrief, EXPLAIN_BRIEF_JSON_CHARS, EXPLAIN_BRIEF_RENDER_CHARS } from "./explain-brief.js";
 import { applyReviewBrief, REVIEW_BRIEF_JSON_CHARS, REVIEW_BRIEF_RENDER_CHARS, REVIEW_BRIEF_SYMBOLS_PER_FILE } from "./review-brief.js";
 import { applyOutputBudget, fullOutputBudgetLimits, OUTPUT_BUDGET_JSON_CHARS, OUTPUT_BUDGET_RENDER_CHARS } from "./output-budget.js";
-import { CODEGRAPH_INDEX_OUTPUT_SCHEMA, CODEGRAPH_INDEX_PARAMETERS, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from "./schema.js";
+import { CODEGRAPH_APPLIED_BOUNDS, CODEGRAPH_INDEX_OUTPUT_SCHEMA, CODEGRAPH_INDEX_PARAMETERS, CODEGRAPH_PARAMETERS, CODEGRAPH_QUERY_OUTPUT_SCHEMA } from "./schema.js";
 import type { CodegraphIndexToolArgs, CodegraphIndexValue, CodegraphQueryValue, CodegraphToolArgs, CodegraphValueFor } from "./schema.js";
 import { readSlice } from "./source.js";
 import type { SourceLimits } from "./source.js";
@@ -100,7 +100,10 @@ export const DEFAULT_EXPLAIN_LIMIT = 5;
 /** Paths named per list in a `review` answer; totals and truncation flags always carry the rest. */
 export const REVIEW_LIST_CAP = 10;
 /** The stable system-prompt guidance positioning the code graph against search and read. */
-export const CODEGRAPH_PROMPT_TEXT = 'Use codegraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change reaches, and how one symbol reaches another. It is more precise than grepping a name, which also matches comments, strings and unrelated identifiers. Use search/read for literal text or when codegraph reports no index.\n\nOperations: explain is a compact one-call symbol briefing (subject signature/docstring, direct production/test callers and callees, indexed reachable tests and risk) with a hard character budget; overview maps directory modules, cross-module edge families, hubs and test clues; search, node, outline and symbol_at locate declarations; callers, callees, impact, changed, tests and trace explore relationships (impact adds routes and production_count/test_count; changed maps workspace changes, git diff or files changed since indexing, to symbols and affected callers); status, files and unresolved report index state and gaps (files lists skipped/excluded/failed paths with reasons; unresolved lists call sites the indexer could not resolve); explore and context return related symbols with budgeted source. overview reads no source; it excludes test declarations by default when test metadata exists, and reports module and hub lists with independent truncation flags. node can include source with include_code; explore and context read the top 3 files at 4000 characters each by default, name test/generated files without expanding them, and name files omitted by the budget; pass include_tests, include_generated, max_source_files or max_source_chars to widen that. changed lists at most 10 symbols per file unless include_symbols is "full" (or false to omit the lists). callers, callees, impact and trace carry call-site source. impact, changed and tests also add a compact graph-only risk summary: production fan-in, indexed-test reach, direct production dependents with no indexed test reaching them, and unresolved likely-internal sites. Absent test metadata is reported as unknown, not zero; no indexed test reaching a symbol or caller is not proof it is untested. review maps zero-context new-side hunks of the uncommitted git diff to intersecting indexed declarations and returns compact direct callers, reachable indexed tests and graph-only risk; when git or hunks are unavailable it says so and falls back to whole-file changed semantics (mode "changed"). Large review answers are reduced by default to a brief within the configured render/JSON character budgets: every changed file keeps its summary and totals, details are trimmed with explicit truncated flags and omission reasons, and the answer says what was left out. Pass full: true for the pre-brief detail within a finite full cap (4x the configured budget), or narrow with path, limit or include_symbols. explain answers are reduced to a brief when they exceed explainBriefRenderChars/explainBriefJsonChars (default 2500/6000): subject, risk and every list total/truncation flag remain, brief_trimmed names shortened lists, and path or limit narrows the lookup. Budgeted queries (search, node, overview, callers, callees, impact, changed, tests, trace, files, status, outline, symbol_at, unresolved, mapping, review, config, explore, context) are also held to outputBudgetRenderChars/outputBudgetJsonChars (default 12000/24000): totals and truncated flags stay, truncated_by/budget_reason/budget_omitted name what was shortened, and omitted lists or source say so (including code_truncated/code_omitted, paths_total, candidates_total, mapping totals and site_code_omitted). Pass full: true for a larger finite full-detail cap (4x the configured caps), raise the config caps, or narrow with limit/path/max_source_files/max_source_chars.\n\nNarrow an ambiguous name with path (trace uses from_path/to_path): ties list candidates and ask for a path instead of guessing. Use config for Spring configuration keys: key definitions in application*/bootstrap* YAML, Java @Value/@ConfigurationProperties bindings, unmatched references and extraction gaps. It does not expose configuration values or generic YAML/XML code symbols. When status reports no index, call codegraph_index once; a large run returns a job id (read with job_output). Re-indexing reuses parses for unchanged files. Before editing, check callers/callees/impact; after editing, run codegraph_index before querying again.\n\nResults reflect the last index; newer declarations are absent. A [graph freshness] line means the graph is stale, being rebuilt, or not live-rebuilt — old line numbers and edges may be wrong; refresh and re-run. An empty or suspiciously incomplete answer can mean a missing edge: check unresolved and fall back to grep/read to confirm instead of concluding code is absent. Never treat a file missing from the graph as proof it does not exist; use files and status for skipped, excluded, failed or partially parsed files.';
+/** Maximum characters the static prompt may occupy; tests guard against regrowing the verbose contract. */
+export const CODEGRAPH_PROMPT_CHAR_BUDGET = 4500;
+/** Concise routing and safety guidance; parameter mechanics belong to the tool schema. */
+export const CODEGRAPH_PROMPT_TEXT = "Use codegraph for structural questions: where a symbol is declared, what calls it, what it calls, what a change affects, and how symbols reach each other. It is more precise than grepping a name; use search/read for literal text or when codegraph reports no index.\n\nRoute by question: search, node, outline and symbol_at locate declarations (node include_code reads source). callers, callees and impact show direct relations, reverse impact and routes; changed maps workspace/git changes to declarations and affected callers; tests lists reachable indexed tests; trace follows paths between symbols. explain is a compact one-call briefing (signature, direct callers/callees, reachable tests and risk); overview maps modules, hubs and test clues without reading source. review maps uncommitted hunks to intersecting declarations, direct callers, tests and risk, and says when it falls back to whole-file changed mode. explore and context combine search with source (test/generated files may be named without expansion); status, files and unresolved report index state, skipped files and missing edges. mapping covers SQL tables/entities/columns and consistency gaps; config covers Spring YAML keys and Java @Value/@ConfigurationProperties bindings only, never values or generic YAML/XML.\n\nDiscipline: narrow ambiguous names with path (trace uses from_path/to_path); ties list candidates, never guess. Results reflect the last index, so new declarations are absent. Call codegraph_index when status reports no index or freshness warns stale, rebuilding or degraded, then re-run the query; before editing inspect callers/callees/impact, and after editing refresh and re-query. Re-indexing reuses parses for unchanged files. An empty or suspicious answer can mean a missing edge: check unresolved and fall back to grep/read to confirm; a file absent from the graph is not proof it does not exist. Absent test metadata is unknown, not zero, and no reachable indexed test is not proof a symbol is untested.\n\nAnswers keep scope, totals and explicit truncation flags. Parameter names, defaults and numeric bounds live in the tool schema; limit/depth clamping is echoed as limit_applied/depth_applied. explain is reduced past explainBriefRenderChars/explainBriefJsonChars (brief_trimmed names cut lists); review past reviewBriefRenderChars/reviewBriefJsonChars (brief_trimmed and brief_budget_exceeded); other long answers past outputBudgetRenderChars/outputBudgetJsonChars (truncated_by, budget_reason, budget_omitted, plus code/paths/candidates/mapping/site omission flags). Narrow with path, limit or include_symbols, or pass full: true for a larger finite cap of 4x the configured budget; explain has no full switch.";
 export interface Config {
   /** Results returned when the model names no `limit` (default 20). */
   defaultLimit?: number
@@ -359,8 +362,23 @@ function buildTarget(scope: CodegraphScope, explicitProject: boolean, cwd: strin
         ...cwdRootId === undefined ? {} : { cwdRootId },
     };
 }
-/** Apply the optional root selector to an already resolved target. */
-function selectRoot(target: ToolTarget, rootArg: string | undefined): ToolTarget {
+/** Structured, JSON-safe details attached to actionable root-selection failures. */
+export type ToolErrorDetails =
+    | { readonly reason: 'root-ambiguous'; readonly requestedRoot: string; readonly candidates: readonly ToolRoot[]; readonly next: string }
+    | { readonly reason: 'root-unknown'; readonly requestedRoot: string; readonly roots: readonly ToolRoot[]; readonly next: string }
+    | { readonly reason: 'workspace-too-large'; readonly rootCount: number; readonly maxWorkspaceRoots?: number; readonly roots: readonly ToolRoot[]; readonly next: string };
+/** A CodegraphError that keeps its original code and class while carrying structured details. */
+export type ToolErrorWithDetails = CodegraphError & { readonly details: ToolErrorDetails };
+function actionableError(message: string, code: string, details: ToolErrorDetails): ToolErrorWithDetails {
+    const error = new CodegraphError(message, code) as CodegraphError & { details?: ToolErrorDetails };
+    error.details = details;
+    return error as ToolErrorWithDetails;
+}
+/**
+ * Apply the optional root selector to an already resolved target. Unknown and ambiguous labels
+ * fail with the original CodegraphError codes plus candidate roots, structured details and a next step.
+ */
+export function selectRoot(target: ToolTarget, rootArg: string | undefined): ToolTarget {
     if (rootArg === undefined)
         return target;
     const selectedRootId = target.roots.some(root => root.rootId === rootArg)
@@ -369,9 +387,12 @@ function selectRoot(target: ToolTarget, rootArg: string | undefined): ToolTarget
             const matches = target.roots.filter(root => root.label === rootArg);
             if (matches.length === 1)
                 return matches[0]?.rootId ?? rootArg;
-            if (matches.length > 1)
-                throw new CodegraphError(`root label "${rootArg}" is ambiguous; use a rootId`, 'CODEGRAPH_ROOT_AMBIGUOUS');
-            throw new CodegraphError(`unknown workspace root "${rootArg}"`, 'CODEGRAPH_ROOT_REQUIRED');
+            if (matches.length > 1) {
+                const next = `Pass root as one of these rootIds: ${matches.map(root => root.rootId).join(', ')} (or use project_path for one independent root).`;
+                throw actionableError(`root label "${rootArg}" is ambiguous; use a rootId. Candidates: ${matches.map(root => `${root.label} [rootId: ${root.rootId}, path: ${root.path}]`).join('; ')}. ${next}`, 'CODEGRAPH_ROOT_AMBIGUOUS', { reason: 'root-ambiguous', requestedRoot: rootArg, candidates: matches, next });
+            }
+            const next = 'Pass root using one of the listed rootIds or labels, or use project_path for one independent root.';
+            throw actionableError(`unknown workspace root "${rootArg}". Available roots: ${target.roots.map(root => `${root.label} [rootId: ${root.rootId}, path: ${root.path}]`).join('; ') || '(none)'}. ${next}`, 'CODEGRAPH_ROOT_REQUIRED', { reason: 'root-unknown', requestedRoot: rootArg, roots: target.roots, next });
         })();
     return { ...target, selectedRootId };
 }
@@ -405,7 +426,19 @@ export function resolveToolTarget(ctx: Context, args: ToolTargetArgs, exec: Tool
         resolution = codegraph.resolveSessionScope({ id: session.id, ...session.header === undefined ? {} : { header: session.header } });
     }
     if (resolution.reason === 'too-large') {
-        throw new CodegraphError('the session workspace has too many roots for a code graph', 'CODEGRAPH_WORKSPACE_TOO_LARGE');
+        const target = buildTarget(resolution.scope, false, cwd);
+        const maxWorkspaceRoots = typeof codegraph.workspaceStoreOptions === 'function'
+            ? codegraph.workspaceStoreOptions().maxWorkspaceRoots
+            : undefined;
+        const limit = maxWorkspaceRoots === undefined ? 'the configured maximum' : `maxWorkspaceRoots=${maxWorkspaceRoots}`;
+        const next = `Query one root with project_path, or reduce the workspace to at most ${maxWorkspaceRoots ?? 'the configured maximum'} roots.`;
+        throw actionableError(`the session workspace has too many roots for a code graph: ${target.roots.length} roots exceed ${limit}. ${next} Workspace roots: ${target.roots.map(root => `${root.label} [rootId: ${root.rootId}, path: ${root.path}]`).join('; ')}.`, 'CODEGRAPH_WORKSPACE_TOO_LARGE', {
+            reason: 'workspace-too-large',
+            rootCount: target.roots.length,
+            ...maxWorkspaceRoots === undefined ? {} : { maxWorkspaceRoots },
+            roots: target.roots,
+            next,
+        });
     }
     return selectRoot(buildTarget(resolution.scope, false, cwd), rootArg);
 }
@@ -755,23 +788,37 @@ export function registerUpdateNotice(ctx: Context, checker: UpdateChecker): void
  * @returns the card title naming the operation and whichever subject the operation takes.
  */
 export function callTitle(args: CodegraphToolArgs): string {
-    const subject = args.symbol ?? args.query ?? args.task
-        ?? (args.from === undefined ? undefined : `${args.from} → ${args.to ?? '?'}`)
-        ?? args.pattern ?? args.key ?? args.path;
-    return subject === undefined ? `codegraph ${args.operation}` : `codegraph ${args.operation} ${subject}`;
+    const subject = querySubject(args);
+    return subject === undefined ? `codegraph ${args.operation}` : `codegraph ${args.operation} ${clipActivitySubject(subject)}`;
 }
-/** Collapse whitespace and cap a dashboard call subject so one huge argument cannot bloat the panel. */
+/**
+ * Collapse whitespace and cap a displayed call subject so one huge argument cannot bloat the panel.
+ * The cap is 120 characters; a clipped subject ends in an explicit "...", never a silent cut. This
+ * is display-only truncation: activity records keep the same schema and call ids still identify calls.
+ */
 function clipActivitySubject(value: string): string {
     const compact = value.replace(/\s+/gu, ' ').trim();
     return compact.length > 120 ? compact.slice(0, 117) + '...' : compact;
 }
-/** The human-facing subject of one query call, mirroring the tool card's own title choices. */
-function queryActivitySubject(args: CodegraphToolArgs): string | undefined {
+/** One-line location subject shared by the pending card and activity log. */
+function querySubject(args: CodegraphToolArgs): string | undefined {
+    if (args.operation === 'symbol_at' && args.file !== undefined && args.file !== '') {
+        return args.line === undefined ? args.file : `${args.file}:${args.line}`;
+    }
+    if (args.operation === 'outline' && args.file !== undefined && args.file !== '') return args.file;
     const subject = args.symbol ?? args.query ?? args.task
         ?? (args.from === undefined ? undefined : `${args.from} → ${args.to ?? '?'}`)
         ?? args.pattern ?? args.key ?? args.path;
-    if (subject === undefined || subject === '') return undefined;
-    return clipActivitySubject(subject);
+    return subject === undefined || subject === '' ? undefined : subject;
+}
+/**
+ * The clipped subject stored on a recorded query activity (and shown on the pending card).
+ * @param args - the validated tool arguments.
+ * @returns the whitespace-collapsed, 120-character-capped subject, or undefined when the call has none.
+ */
+export function queryActivitySubject(args: CodegraphToolArgs): string | undefined {
+    const subject = querySubject(args);
+    return subject === undefined ? undefined : clipActivitySubject(subject);
 }
 /** The owning session id for telemetry: invocation context first, then the agent's public session. */
 function executionSessionIdOf(exec: ToolExecution): string | undefined {
@@ -995,6 +1042,34 @@ function indexSummaryLine(root: string, report: CodegraphIndexReport): string {
 function failureMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
+const CONFIG_ARGUMENT_NAMES = ['operation', 'project_path', 'root', 'key', 'path', 'limit'] as const;
+/** Reject misspelled or unsupported top-level arguments, naming the accepted surface. */
+function assertKnownArguments(args: CodegraphToolArgs, accepted: readonly string[], subject: string): void {
+    for (const name of Object.keys(args)) {
+        if (!accepted.includes(name))
+            throw new CodegraphError(subject + ' does not accept the argument "' + name + '"; accepted arguments: ' + accepted.join(', '), 'CODEGRAPH_INVALID_REQUEST');
+    }
+}
+/**
+ * Echo the effective limit/depth when a caller-supplied numeric bound was clamped by config.
+ * Only operations that actually consume that bound (CODEGRAPH_APPLIED_BOUNDS) emit a field, and
+ * only when clamping changed the requested value; omitted/defaulted bounds stay implicit.
+ */
+function withAppliedBounds<T extends CodegraphQueryValue>(value: T, args: CodegraphToolArgs, config: ResolvedConfig): T {
+    const used: readonly ('limit' | 'depth')[] = CODEGRAPH_APPLIED_BOUNDS[value.operation];
+    const applied: { limit_applied?: number; depth_applied?: number } = {};
+    if (used.includes('limit') && typeof args.limit === 'number' && Number.isFinite(args.limit)) {
+        const effective = value.operation === 'explain'
+            ? bounded(args.limit, DEFAULT_EXPLAIN_LIMIT, config.maxLimit)
+            : bounded(args.limit, config.defaultLimit, config.maxLimit);
+        if (effective !== args.limit) applied.limit_applied = effective;
+    }
+    if (used.includes('depth') && typeof args.depth === 'number' && Number.isFinite(args.depth)) {
+        const effective = bounded(args.depth, config.defaultDepth, config.maxDepth);
+        if (effective !== args.depth) applied.depth_applied = effective;
+    }
+    return Object.keys(applied).length === 0 ? value : { ...value, ...applied } as T;
+}
 /**
  * Answer one tool call.
  * @param ctx - the plugin context.
@@ -1007,15 +1082,13 @@ async function run(ctx: Context, config: ResolvedConfig, args: CodegraphToolArgs
     // The implicit parameter map is an open object, so the host schema checks the types of known
     // fields but cannot reject an unknown field on its own. Never let a misspelled argument look
     // like it was applied: fail loudly before dispatch.
-    for (const name of Object.keys(args)) {
-        if (!Object.hasOwn(CODEGRAPH_PARAMETERS, name))
-            throw new CodegraphError(`the codegraph tool does not accept the argument "${name}"`, 'CODEGRAPH_INVALID_REQUEST');
-    }
+    const configOperation = args.operation === 'config';
+    assertKnownArguments(args, configOperation ? CONFIG_ARGUMENT_NAMES : Object.keys(CODEGRAPH_PARAMETERS), configOperation ? 'the codegraph "config" operation' : 'the codegraph tool');
     const target = resolveToolTarget(ctx, args, exec);
     const root = target.projectPath;
     const holder: ScopeHolder = {};
     const callCtx = scopedToolContext(ctx, target, holder);
-    const value = await dispatch(callCtx, config, args, exec, target);
+    const value = withAppliedBounds(await dispatch(callCtx, config, args, exec, target), args, config);
     const withScope = <T extends CodegraphQueryValue>(result: T): T => {
         const scope = holder.scope ?? unindexedScope(target);
         if (result.operation === 'overview') {
@@ -1354,8 +1427,8 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 from: result.from === null ? null : toSymbol(result.from, projection),
                 to: result.to === null ? null : toSymbol(result.to, projection),
                 paths,
-                paths_total: result.paths.length,
-                paths_truncated: false,
+                paths_total: (result as typeof result & { readonly pathsTotal?: number }).pathsTotal ?? result.paths.length,
+                paths_truncated: (result as typeof result & { readonly pathsTruncated?: boolean }).pathsTruncated === true,
                 ambiguous: result.ambiguous ?? false,
                 from_candidates: (result.fromCandidates ?? []).map(node => toSymbol(node, projection)),
                 to_candidates: (result.toCandidates ?? []).map(node => toSymbol(node, projection)),
@@ -1412,7 +1485,43 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
             if (result.indexed === false) {
                 return { operation: 'status', project_path: root, indexed: false, ...lastFailure, ...watchState };
             }
-            const engine = readIndexStatusAt(paths)?.engine;
+            const statusRecord = readIndexStatusAt(paths);
+            const engine = statusRecord?.engine;
+            const engineDiagnostics = statusRecord?.engineDiagnostics;
+            const diagnosticsValue = engineDiagnostics === undefined ? {} : {
+                engine_diagnostics: {
+                    native_files: engineDiagnostics.nativeFiles,
+                    declined_files: engineDiagnostics.declinedFiles,
+                    fallback_files: engineDiagnostics.fallbackFiles,
+                    fallback_reasons: engineDiagnostics.fallbackReasons.map(entry => ({ reason: entry.reason, count: entry.count })),
+                },
+            };
+            const fileIssues = statusRecord?.fileIssues;
+            const fileIssuesValue = fileIssues === undefined ? {} : {
+                file_issues: {
+                    items: fileIssues.items.map(issue => ({ root_id: issue.rootId, path: issue.path, reason: issue.reason, skipped: issue.skipped })),
+                    total: fileIssues.total,
+                    truncated: fileIssues.truncated,
+                },
+            };
+            const lastBuild = statusRecord?.lastBuild;
+            const lastBuildValue = lastBuild === undefined ? {} : {
+                last_build: {
+                    finished_at: lastBuild.finishedAt,
+                    duration_ms: lastBuild.durationMs,
+                    stages: {
+                        walk_ms: lastBuild.stages.walkMs,
+                        extract_ms: lastBuild.stages.extractMs,
+                        resolve_ms: lastBuild.stages.resolveMs,
+                        write_ms: lastBuild.stages.writeMs,
+                    },
+                    files: lastBuild.files,
+                    nodes: lastBuild.nodes,
+                    reused_files: lastBuild.reusedFiles,
+                    native_files: lastBuild.nativeFiles,
+                    declined_files: lastBuild.declinedFiles,
+                },
+            };
             return {
                 operation: 'status',
                 project_path: root,
@@ -1428,6 +1537,9 @@ async function dispatch(ctx: Context, config: ResolvedConfig, args: CodegraphToo
                 ...lastFailure,
                 ...watchState,
                 ...engine === undefined ? {} : { engine: engineValue(engine) },
+                ...diagnosticsValue,
+                ...fileIssuesValue,
+                ...lastBuildValue,
                 ...result.fileIssueCount === undefined ? {} : {
                     file_issue_count: result.fileIssueCount,
                     ...result.fileIssueCounts === undefined ? {} : { file_issue_counts: result.fileIssueCounts },

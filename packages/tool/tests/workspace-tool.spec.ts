@@ -38,7 +38,7 @@ function fakeSession(id: SessionId, cwd: string): Session {
 }
 
 describe('multi-root workspace tool surface', () => {
-  async function setup(options: { index?: boolean } = {}) {
+  async function setup(options: { index?: boolean; maxWorkspaceRoots?: number } = {}) {
     const base = await tempDir()
     const a = join(base, 'alpha')
     const b = join(base, 'beta')
@@ -71,7 +71,7 @@ describe('multi-root workspace tool surface', () => {
     await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: a })
     ctx.provide('workspaceRegistry' as never, registry as never)
-    await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: 8 })
+    await ctx.plugin(Codegraph, { workspaceStoreDir: store, maxWorkspaceRoots: options.maxWorkspaceRoots ?? 8 })
     await ctx.plugin(CodegraphSqlite)
     await ctx.plugin(CodegraphTreeSitter, { watch: false })
     if (options.index !== false) await ctx.codegraph.index(scope as never)
@@ -211,5 +211,85 @@ describe('multi-root workspace tool surface', () => {
     expect(hint).toContain('code graph')
     expect(hint).toContain('alpha')
     expect(hint).toContain('beta')
+  })
+
+  it('lists available roots and recovery actions when a root selector is unknown', async () => {
+    const t = await setup({ index: false })
+    const missing = await t.call({ operation: 'status', root: 'nope' })
+    expect(missing.isError).toBe(true)
+    const text = missing.content.map(block => block.type === 'text' ? block.text : '').join('')
+    expect(text).toContain('unknown workspace root "nope"')
+    expect(text).toContain('Available roots:')
+    expect(text).toContain('alpha [rootId: ' + t.rootIds.a + ', path: ' + normalizeRootPath(t.a) + ']')
+    expect(text).toContain('beta [rootId: ' + t.rootIds.b + ', path: ' + normalizeRootPath(t.b) + ']')
+    expect(text).toContain('project_path')
+    expect(text).toContain('rootIds or labels')
+  })
+
+  it('names the limit and effective roots when the session workspace exceeds maxWorkspaceRoots', async () => {
+    const t = await setup({ index: false, maxWorkspaceRoots: 1 })
+    const result = await t.call({ operation: 'status' })
+    expect(result.isError).toBe(true)
+    const text = result.content.map(block => block.type === 'text' ? block.text : '').join('')
+    expect(text).toContain('the session workspace has too many roots for a code graph: 2 roots exceed maxWorkspaceRoots=1')
+    expect(text).toContain('alpha [rootId: ' + t.rootIds.a + ', path: ' + normalizeRootPath(t.a) + ']')
+    expect(text).toContain('beta [rootId: ' + t.rootIds.b + ', path: ' + normalizeRootPath(t.b) + ']')
+    expect(text).toContain('Query one root with project_path, or reduce the workspace to at most 1 roots')
+  })
+
+  it('attaches structured candidate, available-root and too-large details to original error codes', async () => {
+    const a = normalizeRootPath('/workspace/alpha')
+    const b = normalizeRootPath('/workspace/beta')
+    const scope = { kind: 'graph' as const, roots: [a, b], graphId: 'g-direct', storeDir: '/workspace/store' }
+    const exec = { agent: { session: { id: 'direct-session', header: { cwd: a } } } } as never
+    const fakeCtx = (resolution: unknown) => ({
+      get: (name: string) => name === 'codegraph' ? {
+        pinnedSessionScope: () => resolution,
+        resolveSessionScope: () => resolution,
+        workspaceStoreOptions: () => ({ maxWorkspaceRoots: 8 }),
+      } : undefined,
+    }) as never
+    const thrown = (fn: () => unknown): ToolCodegraph.ToolErrorWithDetails => {
+      try { fn() } catch (error) { return error as ToolCodegraph.ToolErrorWithDetails }
+      throw new Error('expected target resolution to throw')
+    }
+
+    const tooLarge = thrown(() => ToolCodegraph.resolveToolTarget(fakeCtx({ reason: 'too-large', scope }), {}, exec))
+    expect(tooLarge.code).toBe('CODEGRAPH_WORKSPACE_TOO_LARGE')
+    expect(tooLarge.message).toContain('maxWorkspaceRoots=8')
+    expect(tooLarge.message).toContain('2 roots exceed maxWorkspaceRoots=8')
+    expect(tooLarge.details).toMatchObject({ reason: 'workspace-too-large', rootCount: 2, maxWorkspaceRoots: 8 })
+    if (tooLarge.details.reason !== 'workspace-too-large') throw new Error('wrong detail kind')
+    expect(tooLarge.details.roots.map(root => [root.label, root.path])).toEqual([['alpha', a], ['beta', b]])
+    expect(tooLarge.details.next).toContain('project_path')
+
+    const unknown = thrown(() => ToolCodegraph.resolveToolTarget(fakeCtx({ reason: 'bound', scope }), { root: 'missing' }, exec))
+    expect(unknown.code).toBe('CODEGRAPH_ROOT_REQUIRED')
+    expect(unknown.message).toContain('unknown workspace root "missing"')
+    expect(unknown.message).toContain('Available roots:')
+    expect(unknown.message).toContain('project_path')
+    expect(unknown.details).toMatchObject({ reason: 'root-unknown', requestedRoot: 'missing' })
+    if (unknown.details.reason !== 'root-unknown') throw new Error('wrong detail kind')
+    expect(unknown.details.roots.map(root => [root.label, root.path])).toEqual([['alpha', a], ['beta', b]])
+    expect(unknown.details.next).toContain('listed rootIds or labels')
+
+    const dupRoots = [
+      { rootId: 'id-alpha', label: 'dup', path: a },
+      { rootId: 'id-beta', label: 'dup', path: b },
+    ]
+    const target: ToolCodegraph.ToolTarget = {
+      scope: { roots: [a, b], graphId: 'g-ambiguous', storeDir: '/workspace/store' },
+      projectPath: a, explicitProject: false, roots: dupRoots,
+      byId: new Map(dupRoots.map(root => [root.rootId, root])),
+    }
+    const ambiguous = thrown(() => ToolCodegraph.selectRoot(target, 'dup'))
+    expect(ambiguous.code).toBe('CODEGRAPH_ROOT_AMBIGUOUS')
+    expect(ambiguous.message).toContain('root label "dup" is ambiguous; use a rootId')
+    expect(ambiguous.message).toContain('rootId: id-alpha')
+    expect(ambiguous.message).toContain('rootId: id-beta')
+    expect(ambiguous.details).toMatchObject({ reason: 'root-ambiguous', requestedRoot: 'dup' })
+    if (ambiguous.details.reason !== 'root-ambiguous') throw new Error('wrong detail kind')
+    expect(ambiguous.details.candidates.map(root => root.rootId)).toEqual(['id-alpha', 'id-beta'])
+    expect(ambiguous.details.next).toContain('id-alpha, id-beta')
   })
 })

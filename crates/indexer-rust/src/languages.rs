@@ -98,26 +98,25 @@ pub struct LanguageSpec {
 /// same array under `languages`. Anything else is a hard error: silently extracting
 /// with no rules would report an empty graph as truth.
 pub fn parse_rules(rules_json: &str) -> Result<Vec<LanguageSpec>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(rules_json).map_err(|error| format!("rulesJson is not JSON: {error}"))?;
-    let array = match value {
-        serde_json::Value::Array(array) => array,
-        serde_json::Value::Object(mut object) => match object.remove("languages") {
-            Some(serde_json::Value::Array(array)) => array,
+    let value: serde_json::Value = serde_json::from_str(rules_json)
+        .map_err(|error| format!("rulesJson is not JSON: {error}"))?;
+    let array =
+        match value {
+            serde_json::Value::Array(array) => array,
+            serde_json::Value::Object(mut object) => match object.remove("languages") {
+                Some(serde_json::Value::Array(array)) => array,
+                _ => return Err(
+                    "rulesJson must be a LanguageSpec array, or an object with a `languages` array"
+                        .to_string(),
+                ),
+            },
             _ => {
                 return Err(
                     "rulesJson must be a LanguageSpec array, or an object with a `languages` array"
                         .to_string(),
                 )
             }
-        },
-        _ => {
-            return Err(
-                "rulesJson must be a LanguageSpec array, or an object with a `languages` array"
-                    .to_string(),
-            )
-        }
-    };
+        };
     serde_json::from_value(serde_json::Value::Array(array))
         .map_err(|error| format!("rulesJson does not match LanguageSpec: {error}"))
 }

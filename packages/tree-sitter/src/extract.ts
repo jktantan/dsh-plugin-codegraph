@@ -1208,10 +1208,28 @@ function rescriptImports(node: SyntaxNode): RawImport[] {
   return [{ localName: '', importedName: '*', specifier }]
 }
 
-/** The definition rule matching `node`, or `undefined` when it introduces no declaration. */
-function matchDefinition(node: SyntaxNode, definitions: readonly DefinitionRule[]): DefinitionRule | undefined {
+/**
+ * Group definition rules by their grammar node type once per file, preserving each type's original
+ * rule order. The visitor tests every named node in the tree, while only a small fraction of nodes
+ * have a matching rule type; bucketing avoids rescanning every rule for every node.
+ */
+function definitionsByNodeType(definitions: readonly DefinitionRule[]): ReadonlyMap<string, readonly DefinitionRule[]> {
+  const indexed = new Map<string, DefinitionRule[]>()
   for (const rule of definitions) {
-    if (node.type !== rule.nodeType) continue
+    let rules = indexed.get(rule.nodeType)
+    if (rules === undefined) {
+      rules = []
+      indexed.set(rule.nodeType, rules)
+    }
+    rules.push(rule)
+  }
+  return indexed
+}
+
+/** The first matching rule for `node` among the rules already bucketed under `node.type`. */
+function matchDefinition(node: SyntaxNode, definitions: readonly DefinitionRule[] | undefined): DefinitionRule | undefined {
+  if (definitions === undefined) return undefined
+  for (const rule of definitions) {
     if (rule.parentType !== undefined && node.parent?.type !== rule.parentType) continue
     if (rule.grandparentType !== undefined && node.parent?.parent?.type !== rule.grandparentType) continue
     if (rule.value !== undefined) {
@@ -2143,7 +2161,12 @@ function sameSpan(left: SyntaxNode | null, right: SyntaxNode): boolean {
 
 /** The declaration's direct `type_parameters` child, if the grammar gives it one. */
 function typeParametersNode(node: SyntaxNode): SyntaxNode | undefined {
-  return namedChildren(node).find(child => child.type === 'type_parameters')
+  // The named-children getter already allocates its result; scan it in place instead of allocating
+  // a second filtered array for every ECMAScript node the visitor inspects.
+  for (const child of node.namedChildren) {
+    if (child !== null && child.type === 'type_parameters') return child
+  }
+  return undefined
 }
 
 /** Declared type parameter texts, e.g. `['T extends Foo', 'U']`; empty outside ECMAScript. */
@@ -2154,11 +2177,11 @@ function ecmascriptTypeParameters(node: SyntaxNode, language: string): string[] 
   return namedChildren(parameters).map(child => child.text.trim()).filter(text => text !== '')
 }
 
-/** Names bound by a node's own `type_parameters` child, for skipping in-scope type references. */
-function ecmascriptTypeParameterNames(node: SyntaxNode, language: string): string[] {
-  if (!ECMASCRIPT_LANGUAGES.has(language)) return []
+/** Names bound by a node's own `type_parameters` child, or `undefined` when it has none. */
+function ecmascriptTypeParameterNames(node: SyntaxNode, language: string): string[] | undefined {
+  if (!ECMASCRIPT_LANGUAGES.has(language)) return undefined
   const parameters = typeParametersNode(node)
-  if (parameters === undefined) return []
+  if (parameters === undefined) return undefined
   const names: string[] = []
   for (const parameter of namedChildren(parameters)) {
     const name = parameter.childForFieldName('name')
@@ -2332,7 +2355,9 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
   const containerNames: string[] = []
   const containerKeys: (string | null)[] = [null]
   const typeParamScopes: string[][] = []
-  const commonJsExports = ECMASCRIPT_LANGUAGES.has(spec.language) ? commonJsExportedNames(tree.rootNode) : EMPTY_NAME_SET
+  const isEcmascript = ECMASCRIPT_LANGUAGES.has(spec.language)
+  const definitionRules = definitionsByNodeType(spec.definitions)
+  const commonJsExports = isEcmascript ? commonJsExportedNames(tree.rootNode) : EMPTY_NAME_SET
   // Bash commands have no syntactic distinction between a local function and an external command;
   // this set lets the call pass keep only file-local function calls (see `bashFunctionNames`).
   const bashFunctions = spec.language === 'bash' ? bashFunctionNames(tree.rootNode) : undefined
@@ -2340,6 +2365,13 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
   // body, or inside a function/method body — see `DefinitionRule.scopeRestricted` and
   // `LanguageSpec.bareFunctionScopeTypes`.
   const scopeKinds: ScopeKind[] = ['module']
+
+  /** Visit named children without copying the getter's array through an identity filter. */
+  function visitNamedChildren(node: SyntaxNode): void {
+    for (const child of node.namedChildren) {
+      if (child !== null) visit(child)
+    }
+  }
 
   function visit(node: SyntaxNode): void {
     // Lua assignment targets and their values are siblings: `variable_list` holds the named
@@ -2368,7 +2400,7 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
       return
     }
 
-    const rule = matchDefinition(node, spec.definitions)
+    const rule = matchDefinition(node, definitionRules.get(node.type))
     // A `scopeRestricted` rule matched inside a function/method body is treated as no match at all —
     // the node still gets visited below, just without becoming a definition or a container.
     const captured = rule !== undefined
@@ -2466,9 +2498,10 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
           || (spec.language === 'rescript' && kind === 'type_alias')
         scopeKinds.push(kind === 'class' || kind === 'struct' ? 'class' : moduleScoped ? 'module' : 'other')
         const capturedTypeParams = ecmascriptTypeParameterNames(node, spec.language)
-        typeParamScopes.push(capturedTypeParams)
-        for (const child of namedChildren(node)) visit(child)
-        typeParamScopes.pop()
+        const tracksTypeParams = capturedTypeParams !== undefined && capturedTypeParams.length > 0
+        if (tracksTypeParams) typeParamScopes.push(capturedTypeParams)
+        visitNamedChildren(node)
+        if (tracksTypeParams) typeParamScopes.pop()
         scopeKinds.pop()
         containerKeys.pop()
         containerNames.pop()
@@ -2476,7 +2509,7 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
       }
     }
 
-    if (ECMASCRIPT_LANGUAGES.has(spec.language)) {
+    if (isEcmascript) {
       if (node.type === 'new_expression') {
         const constructor = node.childForFieldName('constructor')
         if (constructor !== null && constructor.type === 'identifier') {
@@ -2580,7 +2613,7 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
       imports.push(...extractImports(node, spec.language))
     }
 
-    if (node.type === 'call_expression' && ECMASCRIPT_LANGUAGES.has(spec.language)) {
+    if (node.type === 'call_expression' && isEcmascript) {
       const requireImport = commonJsRequireImport(node)
       if (requireImport !== undefined) imports.push(requireImport)
     }
@@ -2600,10 +2633,13 @@ export function extractFile(tree: Tree, spec: LanguageSpec): FileExtraction {
     // in its body is still function-local, so its scope must flip to `'other'` here regardless.
     const entersBareFunctionScope = spec.bareFunctionScopeTypes.includes(node.type)
     if (entersBareFunctionScope) scopeKinds.push('other')
-    const ownTypeParams = ecmascriptTypeParameterNames(node, spec.language)
-    if (ownTypeParams.length > 0) typeParamScopes.push(ownTypeParams)
-    for (const child of namedChildren(node)) visit(child)
-    if (ownTypeParams.length > 0) typeParamScopes.pop()
+    // Only ECMAScript grammars attach `type_parameters`; skipping other languages avoids growing
+    // an empty names array for every node (notably Java, whose syntax has no such node).
+    const ownTypeParams = isEcmascript ? ecmascriptTypeParameterNames(node, spec.language) : undefined
+    const entersTypeParamScope = ownTypeParams !== undefined && ownTypeParams.length > 0
+    if (entersTypeParamScope) typeParamScopes.push(ownTypeParams)
+    visitNamedChildren(node)
+    if (entersTypeParamScope) typeParamScopes.pop()
     if (entersBareFunctionScope) scopeKinds.pop()
   }
 

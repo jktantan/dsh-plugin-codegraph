@@ -12,16 +12,17 @@
  * @module @jktantan/dsh-plugin-codegraph-tool/command
  */
 
+import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   CodegraphScope, CodegraphScopeInfo, CodegraphStatusResult,
 } from '@jktantan/dsh-plugin-codegraph-service'
-import { resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots } from '@jktantan/dsh-plugin-codegraph-service'
+import { CodegraphError, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots } from '@jktantan/dsh-plugin-codegraph-service'
 import type { SessionScopeResolution } from '@jktantan/dsh-plugin-codegraph-service'
 import { engineUsageText, engineValue } from './engine-usage.ts'
 import {
   formatIndexedAt, readIndexFailureFileAt, readIndexStatusAt, readSidecarPaths,
-  sessionIdOf, workspaceOf,
+  readWatchStateAt, sessionIdOf, workspaceOf,
 } from './status-hint.ts'
 import { recordCommandRun } from './command-log.ts'
 
@@ -39,6 +40,129 @@ export const COMMAND_USAGE = `用法：/${COMMAND_NAME} ${COMMAND_INPUT_HINT}`
 
 /** Files `files` lists at most: one screenful, not the whole index. */
 const MAX_COMMAND_FILES = 10
+
+/** Actionable explanations for the stable service error codes a human can meet at the command. */
+const COMMAND_ERROR_GUIDANCE: Readonly<Record<string, { readonly meaning: string; readonly next: string }>> = {
+  CODEGRAPH_UNAVAILABLE: {
+    meaning: '代码图谱不可用：工作区还没有已建立的图谱，或没有可提供查询的存储',
+    next: `先运行 /${COMMAND_NAME} status 确认索引状态；尚未索引时运行 /${COMMAND_NAME} index 建立图谱，然后重试。`,
+  },
+  CODEGRAPH_MALFORMED_INDEX: {
+    meaning: '图谱索引结构损坏或内容不一致，无法安全读取',
+    next: `运行 /${COMMAND_NAME} index 重新构建索引；若仍失败，请保留上面的原始诊断并检查索引写入。`,
+  },
+  CODEGRAPH_UNSUPPORTED_FORMAT: {
+    meaning: '图谱格式版本或作用域不受支持',
+    next: `运行 /${COMMAND_NAME} index 以当前格式重新构建图谱；旧版单根 v4 图谱只能作单根只读查询。`,
+  },
+  CODEGRAPH_CANCELLED: {
+    meaning: '操作已取消',
+    next: '如仍需要结果，请重新运行该命令。',
+  },
+  CODEGRAPH_TIMEOUT: {
+    meaning: '操作等待超时',
+    next: `稍后重试；工作区较大时可先运行 /${COMMAND_NAME} status 查看已索引范围与状态。`,
+  },
+  CODEGRAPH_WORKSPACE_TOO_LARGE: {
+    meaning: '会话工作区的根数量超过允许上限',
+    next: `减少当前会话绑定的工作区根后重试 /${COMMAND_NAME} status 或 /${COMMAND_NAME} index；若只需一个根，可在模型工具中传入 project_path。`,
+  },
+  CODEGRAPH_ROOT_AMBIGUOUS: {
+    meaning: '工作区根选择不唯一：名称匹配到多个根',
+    next: `改用唯一的根 ID，或减少会话中重名的工作区根后重试 /${COMMAND_NAME} status 或 /${COMMAND_NAME} index；模型工具可用 rootId 或 project_path 指定单个根。`,
+  },
+  CODEGRAPH_ROOT_REQUIRED: {
+    meaning: '缺少工作区根，或指定的根不存在/无法定位',
+    next: `检查当前会话是否绑定了工作区，并运行 /${COMMAND_NAME} status 核对根列表；请求若指定了根，请改用存在且唯一的根 ID 或路径。`,
+  },
+  CODEGRAPH_INVALID_REQUEST: {
+    meaning: '请求参数或作用域无效',
+    next: `检查命令语法（${COMMAND_USAGE}）和当前会话工作区后重试。`,
+  },
+  CODEGRAPH_WORKSPACE_REQUIRED: {
+    meaning: '当前调用没有会话工作区，也没有显式指定 project_path',
+    next: '请在绑定了工作区的会话中运行；模型工具调用请传入 project_path。',
+  },
+  CODEGRAPH_NO_INDEXER: {
+    meaning: '没有可用的代码图谱索引器能处理该工作区',
+    next: `确认 tree-sitter 索引器插件已加载并支持工作区里的文件类型，然后重试 /${COMMAND_NAME} index。`,
+  },
+  CODEGRAPH_INVALID_PROVIDER: {
+    meaning: '代码图谱存储或索引器的提供方注册无效',
+    next: '重新加载代码图谱插件；若仍失败，请检查提供方 ID 与插件装配。',
+  },
+  CODEGRAPH_CONFLICT: {
+    meaning: '多个存储或索引器同时声明该目标，无法确定唯一处理方',
+    next: '只保留一个匹配的代码图谱存储或索引器插件，重载后重试。',
+  },
+  CODEGRAPH_DISPOSED: {
+    meaning: '代码图谱服务已卸载或释放',
+    next: '重新加载代码图谱插件或重开当前会话后重试。',
+  },
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
+}
+
+function errorMessageOf(error: unknown): string {
+  if (typeof error === 'object' && error !== null && typeof (error as { message?: unknown }).message === 'string') {
+    return (error as { message: string }).message
+  }
+  return String(error)
+}
+
+function rootEntryText(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const entry = value as { label?: unknown; rootId?: unknown; path?: unknown }
+  const label = typeof entry.label === 'string' && entry.label !== ''
+    ? entry.label
+    : typeof entry.rootId === 'string' ? entry.rootId : typeof entry.path === 'string' ? entry.path : '未命名根'
+  const id = typeof entry.rootId === 'string' ? ` <${entry.rootId}>` : ''
+  const path = typeof entry.path === 'string' ? ` ${entry.path}` : ''
+  return `${label}${id}${path}`
+}
+
+/** Surface structured root candidates when a service error carries them. */
+function errorDetailNote(code: string, error: unknown, original: string): string {
+  if (typeof error !== 'object' || error === null) return ''
+  const raw = (error as { details?: unknown }).details
+  if (typeof raw !== 'object' || raw === null) return ''
+  const details = raw as { rootCount?: unknown; maxWorkspaceRoots?: unknown; roots?: unknown; candidates?: unknown }
+  const pieces: string[] = []
+  if (code === 'CODEGRAPH_WORKSPACE_TOO_LARGE') {
+    if (typeof details.rootCount === 'number') pieces.push(`根数量：${details.rootCount}`)
+    if (typeof details.maxWorkspaceRoots === 'number') pieces.push(`上限：${details.maxWorkspaceRoots}`)
+  }
+  const list = code === 'CODEGRAPH_ROOT_AMBIGUOUS' ? details.candidates : details.roots
+  if (Array.isArray(list)) {
+    const rendered = list.map(rootEntryText).filter((entry): entry is string => entry !== undefined)
+    if (rendered.length > 0) {
+      const joined = rendered.join('；')
+      if (!original.includes(joined)) pieces.push(`${code === 'CODEGRAPH_ROOT_AMBIGUOUS' ? '候选根' : '根列表'}：${joined}`)
+    }
+  }
+  return pieces.join('；')
+}
+
+/**
+ * Turn a service error into an actionable Chinese command failure while retaining its stable code
+ * and original diagnostic. Errors without a recognized `CODEGRAPH_*` code keep their raw text, so an
+ * unexpected runtime failure is never dressed up as a known condition.
+ * @param error - the value a command call threw.
+ * @returns the rendered error result text.
+ */
+export function formatCommandError(error: unknown): string {
+  const code = errorCodeOf(error)
+  const guidance = code === undefined ? undefined : COMMAND_ERROR_GUIDANCE[code]
+  if (code === undefined || guidance === undefined) return String(error)
+  const original = errorMessageOf(error).replace(/\s+/gu, ' ').trim().replace(/[。.]+$/u, '')
+  const note = errorDetailNote(code, error, original)
+  const diagnostic = [original, note].filter(part => part !== '').join('；')
+  return `[${code}] ${guidance.meaning}${diagnostic === '' ? '' : `：${diagnostic}`}。下一步：${guidance.next}`
+}
 
 /**
  * Branded identity of this definition, mirroring `CommandDefinitionId` from
@@ -174,6 +298,28 @@ interface CommandTarget {
 interface CommandSessionScopeApi {
   pinnedSessionScope?(sessionId: string): SessionScopeResolution | undefined
   resolveSessionScope?(session: Record<string, unknown>): SessionScopeResolution
+  workspaceStoreOptions?(): { readonly maxWorkspaceRoots?: number }
+}
+
+/** Build a structured over-limit failure naming the roots and the configured ceiling. */
+function workspaceTooLargeError(scope: CodegraphScope, codegraph: CommandSessionScopeApi): CodegraphError {
+  let limit: number | undefined
+  try {
+    const configured = codegraph.workspaceStoreOptions?.().maxWorkspaceRoots
+    if (typeof configured === 'number' && Number.isFinite(configured)) limit = configured
+  } catch {
+    // A missing options reader must not hide the over-limit condition itself.
+  }
+  const roots = scope.roots.map(path => {
+    const id = rootId(path)
+    const label = rootLabels([{ rootId: id, path }]).get(id) ?? path
+    return rootEntryText({ label, rootId: id, path }) ?? path
+  }).join('；')
+  const ceiling = limit === undefined ? '，超过允许的上限' : `，超过上限 ${limit} 个`
+  return new CodegraphError(
+    `当前会话工作区有 ${scope.roots.length} 个根${ceiling}${roots === '' ? '' : `；根列表：${roots}`}`,
+    'CODEGRAPH_WORKSPACE_TOO_LARGE',
+  )
 }
 
 /**
@@ -190,8 +336,9 @@ function resolveCommandTarget(ctx: Context, invocation: CommandInvocation): Comm
   const codegraph = (typeof getter === 'function' ? getter.call(ctx, 'codegraph') : undefined) as CommandSessionScopeApi | undefined
   const fallback = (): CommandTarget => ({ scope: scopeForRoots([root], resolveWorkspaceStoreDir(process.env)) })
   if (sessionId === undefined || codegraph === undefined) return fallback()
+  let resolution: SessionScopeResolution | undefined
   try {
-    let resolution = codegraph.pinnedSessionScope?.(sessionId)
+    resolution = codegraph.pinnedSessionScope?.(sessionId)
     if (resolution === undefined && typeof codegraph.resolveSessionScope === 'function' && typeof session?.snapshotEvents === 'function') {
       const input: Record<string, unknown> = { id: sessionId, cwd: root, session }
       const origin = session?.header?.origin
@@ -200,11 +347,11 @@ function resolveCommandTarget(ctx: Context, invocation: CommandInvocation): Comm
       if (typeof parentSession === 'string') input['parentSession'] = parentSession
       resolution = codegraph.resolveSessionScope(input)
     }
-    if (resolution !== undefined && resolution.reason !== 'too-large') return { scope: resolution.scope }
-    if (resolution?.reason === 'too-large') return undefined
   } catch {
     // A scope lookup is advisory for a human command; fall back to the unambiguous cwd scope.
   }
+  if (resolution?.reason === 'too-large') throw workspaceTooLargeError(resolution.scope, codegraph)
+  if (resolution !== undefined) return { scope: resolution.scope }
   return fallback()
 }
 
@@ -240,15 +387,15 @@ function workspaceLines(scope: CodegraphScope, info?: CodegraphScopeInfo): strin
 }
 
 async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Promise<CommandResult> {
-  const target = resolveCommandTarget(ctx, invocation)
-  if (target === undefined) {
-    return { kind: 'error', text: '这个命令需要会话工作区：请在一个绑定了工作区的会话里运行' }
-  }
   const trimmed = invocation.rawInput.trim()
   // The registry keeps the separator whitespace in `rawInput`, so a bare `/codegraph` arrives as an
   // empty string (or spaces) and must still mean `status`.
   const [subcommand = 'status', ...rest] = trimmed === '' ? [] : trimmed.split(/\s+/u)
   try {
+    const target = resolveCommandTarget(ctx, invocation)
+    if (target === undefined) {
+      return { kind: 'error', text: '这个命令需要会话工作区：请在一个绑定了工作区的会话里运行' }
+    }
     switch (subcommand) {
       case 'status':
         return await statusCommand(ctx, target, invocation.signal)
@@ -260,7 +407,7 @@ async function dispatchCommand(ctx: Context, invocation: CommandInvocation): Pro
         return { kind: 'error', text: `未知的子命令 "${subcommand}"。${COMMAND_USAGE}` }
     }
   } catch (error) {
-    return { kind: 'error', text: String(error) }
+    return { kind: 'error', text: formatCommandError(error) }
   }
 }
 
@@ -280,6 +427,38 @@ async function statusCommand(ctx: Context, target: CommandTarget, signal?: Abort
   return workspaceStatusCommand(ctx, target.scope, signal)
 }
 
+/** A real watcher sidecar is displayed as recorded; an absent or unreadable record is left unknown. */
+function watchStateLine(paths: ReturnType<typeof readSidecarPaths>): string {
+  const state = readWatchStateAt(paths)
+  if (state === undefined) return ''
+  if (state.watching) return '\n实时重建：运行中。'
+  const reason = state.code === undefined ? '' : `，原因代码：${state.code}`
+  return `\n实时重建：未运行（监看已停止${reason}）；修改后不会自动刷新，请运行 /${COMMAND_NAME} index。`
+}
+
+/** Freshness and language details a real store reported; "unknown" is never rendered as zero. */
+function statusDetailLines(status: CodegraphStatusResult): string {
+  const lines: string[] = []
+  const languages: string[] = []
+  for (const entry of Array.isArray(status.languages) ? status.languages : []) {
+    if (typeof entry?.language === 'string' && typeof entry?.fileCount === 'number') {
+      languages.push(`${entry.language} ${entry.fileCount}`)
+    }
+  }
+  if (languages.length > 0) lines.push(`语言：${languages.join('、')}。`)
+  const stale = typeof status.staleFileCount === 'number' && Number.isFinite(status.staleFileCount)
+    ? status.staleFileCount
+    : undefined
+  const truncated = status.staleFileCountTruncated === true
+  if (stale !== undefined && (stale > 0 || truncated || languages.length > 0)) {
+    const bound = truncated ? '（已达到新鲜度检查上限，实际可能更多）' : ''
+    lines.push(`过期文件：${stale} 个${bound}。`)
+  } else if (stale === undefined && truncated) {
+    lines.push('过期文件：未知（已达到新鲜度检查上限，结果可能不完整）。')
+  }
+  return lines.map(line => `\n${line}`).join('')
+}
+
 /** The /codegraph status answer for a session's unified graph scope. */
 async function workspaceStatusCommand(ctx: Context, scope: CodegraphScope, signal?: AbortSignal): Promise<CommandResult> {
   const paths = readSidecarPaths(scope)
@@ -287,6 +466,7 @@ async function workspaceStatusCommand(ctx: Context, scope: CodegraphScope, signa
   const lastFailure = failure === undefined
     ? ''
     : `\n上次索引尝试（${failure.source}）失败：${failure.message}。可以跑 /${COMMAND_NAME} index 重试。`
+  const watchLine = watchStateLine(paths)
   let result: Awaited<ReturnType<typeof ctx.codegraph.query>>
   try {
     result = await ctx.codegraph.query({ operation: 'status', scope }, signal)
@@ -294,9 +474,9 @@ async function workspaceStatusCommand(ctx: Context, scope: CodegraphScope, signa
     const code = typeof error === 'object' && error !== null && 'code' in error
       ? (error as { code?: unknown }).code
       : undefined
-    if (code !== 'CODEGRAPH_UNAVAILABLE') return { kind: 'error', text: String(error) }
+    if (code !== 'CODEGRAPH_UNAVAILABLE') return { kind: 'error', text: formatCommandError(error) }
     const lines = workspaceLines(scope)
-    return { kind: 'success', text: `${lines.join('\n')}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}\n（${String(error)}）` }
+    return { kind: 'success', text: `${lines.join('\n')}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}\n（${String(error)}）${watchLine}` }
   }
   const status = result as unknown as CodegraphStatusResult & { readonly indexed?: boolean; readonly scope?: unknown }
   const rawScope = status.scope
@@ -305,11 +485,11 @@ async function workspaceStatusCommand(ctx: Context, scope: CodegraphScope, signa
     : undefined
   const header = workspaceLines(scope, info).join('\n')
   if (status.indexed === false) {
-    return { kind: 'success', text: `${header}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}` }
+    return { kind: 'success', text: `${header}\n这个工作区图谱还没有索引。先跑 /${COMMAND_NAME} index${lastFailure}${watchLine}` }
   }
   const engine = readIndexStatusAt(paths)?.engine
   const engineLine = engine === undefined ? '' : `\n${engineUsageText(engineValue(engine), 'zh')}`
-  return { kind: 'success', text: `${header}\n${statusLine(status)}${engineLine}${lastFailure}` }
+  return { kind: 'success', text: `${header}\n${statusLine(status)}${engineLine}${statusDetailLines(status)}${lastFailure}${watchLine}` }
 }
 
 /**
@@ -332,9 +512,22 @@ function statusLine(result: CodegraphStatusResult): string {
  * @param signal - stops the run.
  * @returns the completed run's summary line.
  */
+function hasStructuredIndexReport(report: unknown): boolean {
+  if (typeof report !== 'object' || report === null) return false
+  const record = report as Record<string, unknown>
+  return ['projectRoot', 'graphId', 'filesReused', 'edgeCount', 'roots', 'languages'].some(key => key in record)
+}
+
+function formatElapsedMs(ms: number): string {
+  return `${ms < 10 ? ms.toFixed(1) : String(Math.round(ms))} ms`
+}
+
 async function indexCommand(ctx: Context, target: CommandTarget, signal?: AbortSignal): Promise<CommandResult> {
   const scope = target.scope
+  const startedAt = Date.now()
+  const started = performance.now()
   const report = await ctx.codegraph.index(scope, signal)
+  const elapsedMs = performance.now() - started
   let info: CodegraphScopeInfo | undefined
   try {
     const status = await ctx.codegraph.query({ operation: 'status', scope }, signal)
@@ -348,7 +541,13 @@ async function indexCommand(ctx: Context, target: CommandTarget, signal?: AbortS
   const header = workspaceLines(scope, info).join('\n')
   const engine = report.engine === undefined ? '' : `\n${engineUsageText(engineValue(report.engine), 'zh')}`
   const partial = info?.partial === true ? '（部分根可用）' : ''
-  return { kind: 'success', text: `${header}\n已重建 ${scope.graphId}：${report.filesIndexed} 文件 / ${report.nodeCount} 符号${partial}${engine}` }
+  // A synchronous command can only answer after the build settles. A full index report therefore
+  // carries the real start timestamp and measured duration; a minimal legacy/stub report keeps the
+  // original result shape. No background job, progress ticks or cancellation are implied.
+  const timing = hasStructuredIndexReport(report)
+    ? `开始重建：${new Date(startedAt).toISOString()}；耗时：${formatElapsedMs(elapsedMs)}。\n`
+    : ''
+  return { kind: 'success', text: `${header}\n${timing}已重建 ${scope.graphId}：${report.filesIndexed} 文件 / ${report.nodeCount} 符号${partial}${engine}` }
 }
 
 /**

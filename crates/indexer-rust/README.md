@@ -55,9 +55,11 @@ declare function endExtraction(id: number): void
 
 ```sh
 cd crates/indexer-rust
-npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
+npx --yes -p @napi-rs/cli@3.13.0 napi build --platform --release --output-dir artifacts
 # => artifacts/codegraph-indexer.<suffix>.node (+ generated index.js/index.d.ts)
 ```
+
+The build and release workflows pin `@napi-rs/cli@3.13.0` (Node 20.17+, 22.13+ or 23.5+) and Rust `1.100.1`, installed through `dtolnay/rust-toolchain@1.100.1`; they also cache Cargo under `crates/indexer-rust/target`. `Cargo.toml` keeps `rust-version = "1.82"` as the crate's declared MSRV and `Cargo.lock` remains committed, but the CI toolchain is the pinned 1.100.1 rather than floating `stable`. The native CI job installs the `rustfmt` and `clippy` components and runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` before its tests.
 
 The suffix is the published platform suffix: `darwin-arm64`, `darwin-x64`,
 `linux-x64-gnu`, `linux-arm64-gnu`, or `win32-x64-msvc`. The workflow in
@@ -81,8 +83,8 @@ development host (a Windows build uses the MSVC toolchain):
    toolchain:
 
    ```sh
-   RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin \
-     npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
+   RUSTUP_TOOLCHAIN=1.100.1-aarch64-apple-darwin \
+     npx --yes -p @napi-rs/cli@3.13.0 napi build --platform --release --output-dir artifacts
    ```
 
    or keep the default toolchain and cross-build with
@@ -94,10 +96,13 @@ development host (a Windows build uses the MSVC toolchain):
 cd crates/indexer-rust
 cargo test                                                     # unit + fixture parity
 node --experimental-strip-types tools/gen-expected.mjs         # regenerate expectations from JS
+node --experimental-strip-types tools/gen-expected.mjs --check # read-only drift gate (CI)
 node tools/check-addon.mjs                                      # contract assertions on the built .node
 node --experimental-strip-types tools/parity-adx.mjs [root]    # real-workspace parity + timing
 cargo run --release --example bench -- <inputs.json> <rules.json>   # parse/extract/serialize split
 ```
+
+`gen-expected.mjs --check` recomputes every expectation and `tests/fixtures/language-rules.json` in memory, reports each missing or out-of-date file and exits non-zero without writing anything. The CI native job runs this gate after the frozen install and before `cargo test`; after changing `extract.ts` or adding a fixture, regenerate with the write form and commit the results.
 
 Seventeen fixtures live in `tests/fixtures/{ts,tsx,js,jsx,java}` (5 TS, 3 TSX, 4 JS, 3 JSX,
 2 Java), each beside the `.expected.json` the JS extractor wrote for it. The Java fixtures

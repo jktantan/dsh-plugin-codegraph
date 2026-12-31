@@ -29,8 +29,52 @@ jobs:
       - name: Validate vendored grammars
         run: pnpm --filter @jktantan/dsh-plugin-codegraph-tree-sitter run check:grammars
 
+      # Keep the full suite and its coverage gate in one Vitest process. Sharding splits tests across
+      # processes, so a shard cannot satisfy the frozen per-file coverage thresholds for files whose
+      # tests run elsewhere. Revisit only with a verified coverage-preserving merge strategy.
       - name: Test
-        run: pnpm run test:coverage
+        id: test
+        run: |
+          mkdir -p test-results
+          pnpm exec vitest run --coverage \
+            --reporter=default \
+            --reporter=json \
+            --outputFile.json=test-results/vitest-report.json \
+            --coverage.reporter=text \
+            --coverage.reporter=html \
+            --coverage.reporter=clover \
+            --coverage.reporter=json \
+            --coverage.reporter=json-summary \
+            --coverage.reportOnFailure
+
+      # These steps run after a test or coverage-threshold failure too. Only sanitized summaries
+      # and coverage output are uploaded; the raw Vitest report is not an artifact. Retention is
+      # 14 days, and a missing file warns instead of masking the original test failure.
+      - name: Summarize test timings and coverage
+        if: always() && steps.test.outcome != 'skipped'
+        env:
+          TEST_STEP_OUTCOME: ${{ steps.test.outcome }}
+        run: node scripts/ci-test-report.mjs
+
+      - name: Upload test timing report
+        if: always() && steps.test.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timing-report
+          path: |
+            test-results/test-timing.md
+            test-results/test-timing.json
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload coverage report
+        if: always() && steps.test.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Pack and smoke-test release artifacts
         run: pnpm run check:pack
@@ -47,9 +91,25 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pin the Rust toolchain so a release of stable cannot change what CI validates.
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2.8.2
+        with:
+          workspaces: 'crates/indexer-rust -> target'
 
       - run: pnpm install --frozen-lockfile
+
+      - name: Verify generated fixture expectations
+        run: node --experimental-strip-types crates/indexer-rust/tools/gen-expected.mjs --check
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path crates/indexer-rust/Cargo.toml --check
+
+      - name: Lint Rust
+        run: cargo clippy --manifest-path crates/indexer-rust/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit and fixture parity tests
         working-directory: crates/indexer-rust
@@ -57,7 +117,7 @@ jobs:
 
       - name: Build native addon
         working-directory: crates/indexer-rust
-        run: npx --yes -p @napi-rs/cli napi build --platform --release --output-dir artifacts
+        run: npx --yes -p @napi-rs/cli@3.13.0 napi build --platform --release --output-dir artifacts
 
       - name: Native addon contract check
         run: node crates/indexer-rust/tools/check-addon.mjs
@@ -128,15 +188,20 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2.8.2
+        with:
+          workspaces: 'crates/indexer-rust -> target'
+          key: ${{ matrix.target }}
 
       - run: pnpm install --frozen-lockfile
 
       - name: Build native addon
         working-directory: crates/indexer-rust
-        run: npx --yes -p @napi-rs/cli napi build --platform --release --target ${{ matrix.target }} --output-dir artifacts
+        run: npx --yes -p @napi-rs/cli@3.13.0 napi build --platform --release --target ${{ matrix.target }} --output-dir artifacts
 
       - name: Native addon contract check
         run: node crates/indexer-rust/tools/check-addon.mjs

@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_PATH = resolve(HERE, '../lib/client.js')
@@ -184,10 +184,70 @@ function setup(options: SetupOptions = {}) {
   let pendingEffects: HookStore['pendingEffects'] = new Map()
   let cursor = 0
   const portalCalls: Array<{ node: any; container: any }> = []
+  const refObjects = new Set<any>()
+  const elementNodes = new WeakMap<any, any>()
+  const listeners = new Map<string, Set<(event: any) => void>>()
+  const winListeners = new Map<string, Set<(event: any) => void>>()
+  let doc: any
+
+  /** 最小 DOM 节点：只实现弹层焦点管理用到的 focus/contains/querySelectorAll。 */
+  function nodeFor(element: any) {
+    let node = elementNodes.get(element)
+    if (node) return node
+    node = {
+      _el: element,
+      get tagName() { return String(element.type).toUpperCase() },
+      get disabled() { return element.props.disabled === true },
+      get tabIndex() {
+        if (element.props.tabIndex !== undefined) return element.props.tabIndex
+        return element.type === 'button' || element.type === 'a' ? 0 : -1
+      },
+      focus() { doc.activeElement = node },
+      contains(target: any) {
+        if (!target) return false
+        if (target === node) return true
+        const underlying = target._el ?? target
+        return containsEl(element, underlying)
+      },
+      querySelectorAll(selector: string) {
+        const out: any[] = []
+        walk(element, (el) => {
+          if (typeof selector !== 'string') return
+          const focusable = el.type === 'button'
+            ? el.props.disabled !== true && (el.props.tabIndex === undefined || el.props.tabIndex !== -1)
+            : (el.props.href !== undefined || (typeof el.props.tabIndex === 'number' && el.props.tabIndex >= 0))
+          if (focusable) out.push(nodeFor(el))
+        })
+        return out
+      },
+    }
+    elementNodes.set(element, node)
+    return node
+  }
+
+  function containsEl(root: any, target: any): boolean {
+    if (root === target) return true
+    if (!isEl(root)) return false
+    return (root.children ?? []).some((child: any) => containsEl(child, target))
+  }
+
+  function bindRefs(node: any) {
+    if (node === null || node === undefined || node === false) return
+    if (Array.isArray(node)) {
+      for (const child of node) bindRefs(child)
+      return
+    }
+    if (!isEl(node)) return
+    const ref = node.props.ref
+    if (ref && typeof ref === 'object') ref.current = nodeFor(node)
+    for (const child of node.children ?? []) bindRefs(child)
+  }
 
   const React = {
     createElement(type: any, props: any, ...children: any[]) {
-      return { type, props: props ?? {}, children }
+      const element = { type, props: props ?? {}, children }
+      if (props && props.ref && typeof props.ref === 'object') refObjects.add(props.ref)
+      return element
     },
     useState(initial: any) {
       const index = cursor++
@@ -222,9 +282,10 @@ function setup(options: SetupOptions = {}) {
     },
   }
 
-  const listeners = new Map<string, Set<(event: any) => void>>()
-  const doc: any = {
+  doc = {
     body: { tagName: 'BODY' },
+    visibilityState: 'visible',
+    activeElement: null,
     addEventListener(type: string, fn: any) {
       if (!listeners.has(type)) listeners.set(type, new Set())
       listeners.get(type)!.add(fn)
@@ -239,9 +300,23 @@ function setup(options: SetupOptions = {}) {
       return listeners.get(type)?.size ?? 0
     },
   }
+  doc.activeElement = doc.body
   const win: any = {
     innerWidth: 1024,
     innerHeight: 768,
+    addEventListener(type: string, fn: any) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type)!.add(fn)
+    },
+    removeEventListener(type: string, fn: any) {
+      winListeners.get(type)?.delete(fn)
+    },
+    dispatch(type: string, event: any) {
+      for (const fn of Array.from(winListeners.get(type) ?? [])) fn(event)
+    },
+    listenerCount(type: string) {
+      return winListeners.get(type)?.size ?? 0
+    },
     __ModuleLoader__: {
       load(spec: any) {
         loads.push(spec)
@@ -249,7 +324,25 @@ function setup(options: SetupOptions = {}) {
     },
   }
   const loads: any[] = []
-  const sandbox: any = { window: win, document: doc, console: consoleSpy }
+  // 计时器与 Date 动态委托给当前全局，使测试里的 vi.useFakeTimers() 能接管客户端代码。
+  function PanelDate(...args: any[]) {
+    if (args.length === 0) return new globalThis.Date()
+    return new (globalThis.Date as any)(...args)
+  }
+  ;(PanelDate as any).now = () => globalThis.Date.now()
+  ;(PanelDate as any).parse = (text: string) => globalThis.Date.parse(text)
+  ;(PanelDate as any).UTC = (...args: any[]) => Reflect.apply(globalThis.Date.UTC, globalThis.Date, args)
+  ;(PanelDate as any).prototype = globalThis.Date.prototype
+  const sandbox: any = {
+    window: win,
+    document: doc,
+    console: consoleSpy,
+    Date: PanelDate,
+    setTimeout: (...args: any[]) => (globalThis.setTimeout as any)(...args),
+    clearTimeout: (...args: any[]) => (globalThis.clearTimeout as any)(...args),
+    setInterval: (...args: any[]) => (globalThis.setInterval as any)(...args),
+    clearInterval: (...args: any[]) => (globalThis.clearInterval as any)(...args),
+  }
   runInNewContext(SOURCE, sandbox, { filename: CLIENT_PATH })
   if (loads.length !== 1) throw new Error('期望客户端刚好注册一次模块，实际 ' + loads.length)
   const spec = loads[0]
@@ -356,8 +449,11 @@ function setup(options: SetupOptions = {}) {
     effectSlots = store.effectSlots
     pendingEffects = store.pendingEffects
     cursor = 0
+    for (const ref of refObjects) ref.current = null
     const t = translationsFor(registration?.params?.locale)
-    return component ? component(t ? { sessionId, useSessions, t } : { sessionId, useSessions }) : null
+    const tree = component ? component(t ? { sessionId, useSessions, t } : { sessionId, useSessions }) : null
+    bindRefs(tree)
+    return tree
   }
 
   function renderView() {
@@ -376,13 +472,34 @@ function setup(options: SetupOptions = {}) {
     }
   }
 
+  /** 模拟卸载：运行该组件已注册的 effect cleanup，之后计时器与监听不得残留。 */
+  function unmount(component: any = Component) {
+    const store = stores.get(component)
+    if (!store) return
+    for (const slot of store.effectSlots) {
+      if (slot && typeof slot.cleanup === 'function') {
+        slot.cleanup()
+        slot.cleanup = undefined
+      }
+    }
+  }
+
   return {
     spec,
     module: mod,
     sandbox,
     window: win,
     document: doc,
+    windowListeners: winListeners,
     sessionState,
+    nodeOf(element: any) {
+      return nodeFor(element)
+    },
+    unmount,
+    setVisibility(state: 'visible' | 'hidden', dispatch = true) {
+      doc.visibilityState = state
+      if (dispatch) doc.dispatch('visibilitychange', {})
+    },
     setCwd(value: string | null | undefined) {
       if (value === null || value === undefined) delete sessionState.byId[sessionId].cwd
       else sessionState.byId[sessionId].cwd = value
@@ -394,6 +511,10 @@ function setup(options: SetupOptions = {}) {
     get viewParams() {
       const registration = registerCalls.find((entry) => entry.params?.name === 'conversation.view')
       return registration ? registration.params : undefined
+    },
+    get viewComponent() {
+      const registration = registerCalls.find((entry) => entry.params?.name === 'conversation.view')
+      return registration ? registration.component : undefined
     },
     Component,
     render,
@@ -553,7 +674,7 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(dialog)).toContain('/tmp/ws')
     expect(textOf(dialog)).toContain(message)
     expect(buttons(dialog).map(textOf)).toContain('建立图谱')
-    expect(buttons(dialog).map(textOf)).not.toContain('刷新索引')
+    expect(buttons(dialog).map(textOf)).not.toContain('重建索引')
   })
 
   it.each([
@@ -673,7 +794,7 @@ describe('会话底部图谱状态胶囊', () => {
     }).fn
     let tree = await boot(app)
     tree = await openPanel(app, tree)
-    await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
+    await buttonByText(dialogOf(tree)!, 'Rebuild index').props.onClick()
     tree = app.render()
     const dialogText = textOf(dialogOf(tree)!)
     expect(dialogText).toContain('Provide either root or sessionId, not both')
@@ -729,7 +850,7 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(dialog)).toContain('Error: disk full')
     expect(textOf(dialog)).toContain('自动索引')
     expect(textOf(dialog)).toMatch(/索引时间\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
-    expect(buttons(dialog).map(textOf)).toContain('刷新索引')
+    expect(buttons(dialog).map(textOf)).toContain('重建索引')
   })
 
   it('未建图且存在最近失败：红色「图谱 失败」，弹层显示失败并提供「建立图谱」', async () => {
@@ -767,7 +888,7 @@ describe('会话底部图谱状态胶囊', () => {
     expect(textOf(dialogOf(tree)!)).not.toContain('Error: old failure')
   })
 
-  it('状态文件读取失败（unreadable）显示红色失败与原因，并提供「刷新索引」', async () => {
+  it('状态文件读取失败（unreadable）显示红色失败与原因，并提供「重建索引」', async () => {
     const app = setup()
     const message = '索引状态文件无法解析，先跑一次 codegraph_index 重建'
     const fetchMock = makeFetch(() =>
@@ -781,7 +902,7 @@ describe('会话底部图谱状态胶囊', () => {
 
     tree = await openPanel(app, tree)
     expect(textOf(dialogOf(tree)!)).toContain(message)
-    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('刷新索引')
+    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
   })
 
   it.each([
@@ -799,7 +920,7 @@ describe('会话底部图谱状态胶囊', () => {
 
     tree = await openPanel(app, tree)
     expect(textOf(dialogOf(tree)!)).toContain(message)
-    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('刷新索引')
+    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
   })
 })
 
@@ -823,9 +944,11 @@ describe('图谱弹层', () => {
     const dialog = dialogOf(tree)!
     expect(dialog).toBeTruthy()
     expect(pillOf(tree).props['aria-expanded']).toBe(true)
-    expect(app.portalCalls).toHaveLength(1)
-    expect(app.portalCalls[0]!.container).toBe(app.document.body)
-    expect(app.portalCalls[0]!.node).toBe(dialog)
+    // 打开时的静默刷新会更新「数据截至」时间，因此 portal 内容确有一次更新；最新 portal 是当前弹层。
+    expect(app.portalCalls).toHaveLength(2)
+    const latestPortal = app.portalCalls[app.portalCalls.length - 1]!
+    expect(latestPortal.container).toBe(app.document.body)
+    expect(latestPortal.node).toBe(dialog)
     expect(fetchMock.calls).toHaveLength(2)
     expect(findAll(tree, (el) => el.type === 'input')).toHaveLength(0)
 
@@ -846,7 +969,7 @@ describe('图谱弹层', () => {
     expect(text).toContain('JS 回退 3')
     expect(text).toContain('回退原因 原生不可用 1 · 响应无效 2')
     expect(text).toContain('语言分布 typescript 9 javascript 3')
-    expect(buttons(dialog).map(textOf)).toContain('刷新索引')
+    expect(buttons(dialog).map(textOf)).toContain('重建索引')
     expect(findAll(dialog, (el) => el.props.readOnly === true)).toHaveLength(0)
     expect(findAll(dialog, (el) => el.props.contentEditable === true)).toHaveLength(0)
 
@@ -854,7 +977,7 @@ describe('图谱弹层', () => {
     tree = app.render()
     expect(dialogOf(tree)).toBeUndefined()
     expect(pillOf(tree).props['aria-expanded']).toBe(false)
-    expect(app.portalCalls).toHaveLength(1)
+    expect(app.portalCalls).toHaveLength(2)
   })
 
   it('按 Escape 关闭弹层并移除 document 监听', async () => {
@@ -891,8 +1014,8 @@ describe('图谱弹层', () => {
   })
 })
 
-describe('刷新索引与建立图谱', () => {
-  it('刷新索引：POST 当前 root，构建中显示并禁止重复点击，成功后重读状态', async () => {
+describe('重建索引与建立图谱', () => {
+  it('重建索引：POST 当前 root，构建中显示并禁止重复点击，成功后重读状态', async () => {
     const app = setup()
     let rebuilt = false
     let releasePost: (value: any) => void = () => {}
@@ -914,7 +1037,7 @@ describe('刷新索引与建立图谱', () => {
     expect(dialogOf(tree)).toBeTruthy()
     const callsBefore = fetchMock.calls.length
 
-    const pending = buttonByText(dialogOf(tree)!, '刷新索引').props.onClick()
+    const pending = buttonByText(dialogOf(tree)!, '重建索引').props.onClick()
     tree = app.render()
     expect(textOf(pillOf(tree))).toBe('图谱 构建中…')
     expect(toneOf(tree)).toBe('muted')
@@ -934,7 +1057,7 @@ describe('刷新索引与建立图谱', () => {
     const dialog = dialogOf(tree)!
     expect(textOf(dialog)).toContain('已重建：12 文件 / 50 符号')
     expect(textOf(dialog)).toContain('符号 50')
-    expect(buttonByText(dialog, '刷新索引').props.disabled).toBe(false)
+    expect(buttonByText(dialog, '重建索引').props.disabled).toBe(false)
 
     const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
     expect(posts).toHaveLength(1)
@@ -943,7 +1066,7 @@ describe('刷新索引与建立图谱', () => {
     expect(JSON.parse(posts[0]!.init.body)).toEqual({ sessionId: 'session-1' })
   })
 
-  it('刷新索引失败：保留错误、重读失败记录，显示红色失败并允许重试', async () => {
+  it('重建索引失败：保留错误、重读失败记录，显示红色失败并允许重试', async () => {
     const app = setup()
     let failed = false
     const failure = { failedAt: STATUS.indexedAt + 60_000, message: 'Error: disk full', source: 'auto' }
@@ -958,7 +1081,7 @@ describe('刷新索引与建立图谱', () => {
 
     let tree = await boot(app)
     tree = await openPanel(app, tree)
-    await buttonByText(dialogOf(tree)!, '刷新索引').props.onClick()
+    await buttonByText(dialogOf(tree)!, '重建索引').props.onClick()
     tree = app.render()
 
     expect(textOf(pillOf(tree))).toBe('图谱 失败')
@@ -967,7 +1090,7 @@ describe('刷新索引与建立图谱', () => {
     expect(textOf(dialog)).toContain('Error: disk full')
     expect(textOf(dialog)).toContain('最近失败原因')
     expect(textOf(dialog)).toContain('自动索引')
-    expect(buttonByText(dialog, '刷新索引').props.disabled).toBe(false)
+    expect(buttonByText(dialog, '重建索引').props.disabled).toBe(false)
     expect(textOf(pillOf(tree))).not.toContain('构建中')
   })
 
@@ -996,7 +1119,7 @@ describe('刷新索引与建立图谱', () => {
     expect(toneOf(tree)).toBe('ok')
     const after = dialogOf(tree)!
     expect(textOf(after)).toContain('已建立图谱：12 文件 / 34 符号')
-    expect(buttonByText(after, '刷新索引')).toBeTruthy()
+    expect(buttonByText(after, '重建索引')).toBeTruthy()
     expect(buttons(after).map(textOf)).not.toContain('建立图谱')
 
     const posts = fetchMock.calls.filter((call) => call.url === API + '/reindex')
@@ -1080,28 +1203,28 @@ describe('界面语言与官方 locale', () => {
     let tree = await boot(app)
     expect(textOf(pillOf(tree))).toBe('图谱 34 符号 · 3 文件待更新')
     tree = await openPanel(app, tree)
-    expect(app.portalCalls).toHaveLength(1)
+    expect(app.portalCalls).toHaveLength(2)
     expect(dialogOf(tree)!.props['aria-label']).toBe('代码图谱')
-    expect(buttonByText(dialogOf(tree)!, '刷新索引')).toBeTruthy()
+    expect(buttonByText(dialogOf(tree)!, '重建索引')).toBeTruthy()
 
     app.setLocale('en')
     tree = app.render()
     expect(textOf(pillOf(tree))).toBe('Codegraph: 34 symbols · 3 files stale')
     expect(dialogOf(tree)!.props['aria-label']).toBe('Codegraph')
     expect(textOf(dialogOf(tree)!)).toContain('Session workspace')
-    expect(buttonByText(dialogOf(tree)!, 'Refresh index')).toBeTruthy()
-    expect(textOf(dialogOf(tree)!)).not.toContain('刷新索引')
-    expect(app.portalCalls).toHaveLength(2)
+    expect(buttonByText(dialogOf(tree)!, 'Rebuild index')).toBeTruthy()
+    expect(textOf(dialogOf(tree)!)).not.toContain('重建索引')
+    expect(app.portalCalls).toHaveLength(3)
 
     tree = app.render()
-    expect(app.portalCalls).toHaveLength(2)
+    expect(app.portalCalls).toHaveLength(3)
 
     app.setLocale('zh')
     tree = app.render()
     expect(textOf(pillOf(tree))).toBe('图谱 34 符号 · 3 文件待更新')
     expect(dialogOf(tree)!.props['aria-label']).toBe('代码图谱')
-    expect(buttonByText(dialogOf(tree)!, '刷新索引')).toBeTruthy()
-    expect(app.portalCalls).toHaveLength(3)
+    expect(buttonByText(dialogOf(tree)!, '重建索引')).toBeTruthy()
+    expect(app.portalCalls).toHaveLength(4)
   })
 
   it('英文弹层覆盖全部统计、单数待更新文件、引擎回退原因和失败来源', async () => {
@@ -1117,7 +1240,7 @@ describe('界面语言与官方 locale', () => {
       'Unresolved 7', 'Likely internal gaps 2', 'Generated files skipped 3', 'Stale files 1',
       'Extraction engine auto → mixed', 'Rust extraction 4', 'JS fallback 3',
       'Fallback reasons Native addon unavailable 1 · Invalid response 2',
-      'Languages typescript 9 javascript 3', 'Refresh index',
+      'Languages typescript 9 javascript 3', 'Rebuild index',
     ]) expect(text).toContain(expected)
 
     const failed = setup({ locale: 'en' })
@@ -1151,7 +1274,7 @@ describe('界面语言与官方 locale', () => {
   it.each([
     ['missing', missingBody(), 'Codegraph: not built', 'This workspace has no index yet; run codegraph_index first', 'Build graph'],
     ['legacy', { ok: false, root: '/tmp/ws', reason: 'legacy', failure: null, message: '这个工作区的索引由旧版本构建，没有状态摘要；先跑一次 codegraph_index 重建' }, 'Codegraph: not built', 'This workspace has a legacy index with no status summary; run codegraph_index to rebuild it', 'Build graph'],
-    ['unreadable', { ok: false, root: '/tmp/ws', reason: 'unreadable', failure: null, message: '索引状态文件无法解析，先跑一次 codegraph_index 重建' }, 'Codegraph: failed', 'The index status file could not be read; run codegraph_index to rebuild it', 'Refresh index'],
+    ['unreadable', { ok: false, root: '/tmp/ws', reason: 'unreadable', failure: null, message: '索引状态文件无法解析，先跑一次 codegraph_index 重建' }, 'Codegraph: failed', 'The index status file could not be read; run codegraph_index to rebuild it', 'Rebuild index'],
   ])('英文界面仍能本地化旧宿主无 messageKey 的 %s 响应', async (reason, body, pillLabel, message, actionLabel) => {
     const app = setup({ locale: 'en' })
     app.sandbox.fetch = makeFetch(() => jsonResponse(body, 404)).fn
@@ -1180,14 +1303,14 @@ describe('界面语言与官方 locale', () => {
     }).fn
     let tree = await boot(app)
     tree = await openPanel(app, tree)
-    await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
+    await buttonByText(dialogOf(tree)!, 'Rebuild index').props.onClick()
     tree = app.render()
     expect(textOf(pillOf(tree))).toBe('Codegraph: failed')
     let dialogText = textOf(dialogOf(tree)!)
     expect(dialogText).toContain('Rebuild failed')
     expect(dialogText).toContain('Diagnostic: Error: EACCES')
     expect(dialogText).not.toContain('中文服务端错误不应显示')
-    expect(buttonByText(dialogOf(tree)!, 'Refresh index').props.disabled).toBe(false)
+    expect(buttonByText(dialogOf(tree)!, 'Rebuild index').props.disabled).toBe(false)
 
     app.setLocale('zh')
     tree = app.render()
@@ -1212,7 +1335,7 @@ describe('界面语言与官方 locale', () => {
     }).fn
     let tree = await boot(app)
     tree = await openPanel(app, tree)
-    await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
+    await buttonByText(dialogOf(tree)!, 'Rebuild index').props.onClick()
     tree = app.render()
     expect(textOf(pillOf(tree))).toBe('Codegraph: 50 symbols')
     let dialogText = textOf(dialogOf(tree)!)
@@ -1238,7 +1361,7 @@ describe('界面语言与官方 locale', () => {
     }).fn
     let tree = await boot(app)
     tree = await openPanel(app, tree)
-    await buttonByText(dialogOf(tree)!, 'Refresh index').props.onClick()
+    await buttonByText(dialogOf(tree)!, 'Rebuild index').props.onClick()
     tree = app.render()
     expect(textOf(dialogOf(tree)!)).toContain('Rebuilt: 12 files / 50 symbols')
   })
@@ -1366,7 +1489,7 @@ describe('会话「图谱上下文」看板', () => {
       ))
     }).fn
     let tree = await bootView(app)
-    await buttonByText(tree, '刷新索引').props.onClick()
+    await buttonByText(tree, '重建索引').props.onClick()
     tree = app.renderView()
     expect(built).toBe(true)
     expect(textOf(tree)).toContain('已重建：12 文件 / 50 符号')
@@ -1407,5 +1530,565 @@ describe('会话「图谱上下文」看板', () => {
     const text = textOf(tree)
     expect(text).toContain('宿主版本未提供调用统计')
     expect(text).not.toContain('本会话尚未调用 codegraph 或 codegraph_index')
+  })
+})
+
+function statValue(tree: any, label: string): string | undefined {
+  const row = findAll(tree, (el) =>
+    el.type === 'div'
+    && el.children.length === 2
+    && el.children[0]?.type === 'span'
+    && el.children[1]?.type === 'span'
+    && textOf(el.children[0]) === label,
+  )[0]
+  return row ? textOf(row.children[1]) : undefined
+}
+
+function boardStateLabel(tree: any): string | undefined {
+  const row = findAll(tree, (el) =>
+    el.type === 'div'
+    && el.children.length === 2
+    && el.children[0]?.type === 'span'
+    && el.children[0]?.props?.style?.borderRadius === '50%'
+    && typeof el.children[1] === 'string',
+  )[0]
+  return row ? textOf(row) : undefined
+}
+
+describe('面板状态一致性、可访问性与自动刷新', () => {
+  it('胶囊与看板对未建图、正常、待更新、失败和会话不可用给出一致的色值及中英文标签', async () => {
+    const failure = {
+      source: 'auto', failedAt: Date.UTC(2026, 10, 3, 2, 0), message: 'disk full',
+    }
+    const failedBody = {
+      ok: false, root: '/tmp/ws', reason: 'missing', message: '工作区还没有构建图谱', failure,
+    }
+    const cases: Array<{
+      name: string
+      response: () => any
+      tone: string
+      dock: string
+      board: string
+    }> = [
+      {
+        name: 'notBuilt',
+        response: () => jsonResponse({ ok: true, root: '/tmp/ws', scope: SCOPE, indexed: false, status: null, staleFileCount: null, staleFileCountTruncated: false, failure: null }),
+        tone: 'muted', dock: '图谱 未建立', board: '未建立',
+      },
+      {
+        name: 'ready',
+        response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })),
+        tone: 'ok', dock: '图谱 34 符号', board: '已建立',
+      },
+      {
+        name: 'stale',
+        response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', staleFileCount: 3, staleFileCountTruncated: true })),
+        tone: 'warn', dock: '图谱 34 符号 · ≥3 文件待更新', board: '已建立',
+      },
+      {
+        name: 'failure',
+        response: () => jsonResponse(failedBody, 404),
+        tone: 'danger', dock: '图谱 失败', board: '异常',
+      },
+      {
+        name: 'sessionUnavailable',
+        response: () => jsonResponse({ ok: false, messageKey: 'panel.sessionUnavailable' }, 404),
+        tone: 'danger', dock: '图谱 失败', board: '异常',
+      },
+    ]
+    for (const locale of ['zh', 'en'] as const) {
+      for (const entry of cases) {
+        const app = setup({ locale })
+        app.sandbox.fetch = makeFetch(entry.response).fn
+        const dockTree = await boot(app)
+        const expectedDock = locale === 'zh' ? entry.dock : ({
+          '图谱 未建立': 'Codegraph: not built',
+          '图谱 34 符号': 'Codegraph: 34 symbols',
+          '图谱 34 符号 · ≥3 文件待更新': 'Codegraph: 34 symbols · ≥3 files stale',
+          '图谱 失败': 'Codegraph: failed',
+        } as Record<string, string>)[entry.dock]
+        const expectedBoard = locale === 'zh' ? entry.board : ({
+          '未建立': 'Not built', '已建立': 'Ready', '异常': 'Error',
+        } as Record<string, string>)[entry.board]
+        expect(toneOf(dockTree), locale + ' ' + entry.name + ' dock tone').toBe(entry.tone)
+        expect(textOf(pillOf(dockTree)), locale + ' ' + entry.name + ' dock label').toBe(expectedDock)
+        const board = await bootView(app)
+        expect(board.props['data-codegraph-state'], locale + ' ' + entry.name + ' board tone').toBe(entry.tone)
+        expect(boardStateLabel(board), locale + ' ' + entry.name + ' board label').toBe(expectedBoard)
+        app.unmount()
+        app.unmount(app.viewParams.component)
+      }
+
+      const noWorkspace = setup({ locale, cwd: null })
+      const idleFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      noWorkspace.sandbox.fetch = idleFetch.fn
+      const noWorkspaceTree = await boot(noWorkspace)
+      expect(toneOf(noWorkspaceTree)).toBe('muted')
+      expect(textOf(pillOf(noWorkspaceTree))).toBe(locale === 'zh' ? '图谱 未建立' : 'Codegraph: not built')
+      expect(idleFetch.calls).toHaveLength(0)
+      noWorkspace.unmount()
+
+      const noSession = setup({ locale, sessionId: '' })
+      const sessionFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      noSession.sandbox.fetch = sessionFetch.fn
+      const noSessionTree = await bootView(noSession)
+      expect(noSessionTree.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(noSessionTree)).toBe(locale === 'zh' ? '当前会话不可用' : 'Current session is unavailable')
+      expect(sessionFetch.calls).toHaveLength(0)
+      noSession.unmount(noSession.viewComponent)
+    }
+  })
+
+  it('胶囊仅在页面可见时轮询，focus/可见性变化按最小间隔节流，隐藏暂停，卸载清理计时器和监听器', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let version = 34
+      const fetchMock = makeFetch(() => jsonResponse(okBody({ ...STATUS, nodeCount: version }, { scope: SCOPE, root: '/tmp/ws' })))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      expect(vi.getTimerCount()).toBe(1)
+
+      version = 35
+      await vi.advanceTimersByTimeAsync(30000)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(textOf(pillOf(tree))).toBe('图谱 35 符号')
+
+      app.window.dispatch('focus', {})
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(fetchMock.calls).toHaveLength(2)
+      version = 36
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(textOf(pillOf(tree))).toBe('图谱 36 符号')
+
+      app.setVisibility('hidden')
+      expect(vi.getTimerCount()).toBe(0)
+      app.window.dispatch('focus', {})
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(fetchMock.calls).toHaveLength(3)
+
+      version = 37
+      app.setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(4)
+      expect(textOf(pillOf(tree))).toBe('图谱 37 符号')
+      expect(vi.getTimerCount()).toBe(1)
+      expect(app.document.listenerCount('visibilitychange')).toBe(1)
+      expect(app.window.listenerCount('focus')).toBe(1)
+
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(app.document.listenerCount('visibilitychange')).toBe(0)
+      expect(app.window.listenerCount('focus')).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('看板自动刷新遵守隐藏暂停与卸载清理，手动刷新显示真实数据截至时间并公告状态', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let version = 34
+      let holdRefresh = false
+      let releaseRefresh: (() => void) | undefined
+      let releaseRebuild: (() => void) | undefined
+      let built = false
+      const fetchMock = makeFetch(async (url: string) => {
+        if (url === API + '/reindex') {
+          await new Promise<void>((resolve) => { releaseRebuild = resolve })
+          built = true
+          return jsonResponse({ ok: true, message: 'rebuilt', messageKey: 'panel.reindexSuccess', messageParams: { files: 12, nodes: 50 } })
+        }
+        if (holdRefresh) {
+          holdRefresh = false
+          await new Promise<void>((resolve) => { releaseRefresh = resolve })
+        }
+        return jsonResponse(okBody({ ...STATUS, nodeCount: built ? 50 : version }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY }))
+      })
+      app.sandbox.fetch = fetchMock.fn
+      let tree = app.renderView()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(textOf(tree)).toContain('数据截至 21:45')
+      expect(vi.getTimerCount()).toBe(1)
+
+      version = 35
+      await vi.advanceTimersByTimeAsync(30000)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(textOf(tree)).toContain('数据截至 21:46')
+      expect(statValue(tree, '符号')).toBe('35')
+
+      app.setVisibility('hidden')
+      expect(vi.getTimerCount()).toBe(0)
+      app.window.dispatch('focus', {})
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(fetchMock.calls).toHaveLength(2)
+
+      version = 36
+      app.setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(statValue(tree, '符号')).toBe('36')
+      expect(vi.getTimerCount()).toBe(1)
+
+      holdRefresh = true
+      const refreshing = buttonByText(tree, '刷新状态').props.onClick()
+      tree = app.renderView()
+      expect(buttonByText(tree, '刷新状态').props.disabled).toBe(true)
+      expect(buttonByText(tree, '刷新状态').props['aria-busy']).toBe(true)
+      releaseRefresh!()
+      await refreshing
+      tree = app.renderView()
+      app.flushEffects()
+      tree = app.renderView()
+      expect(buttonByText(tree, '刷新状态').props.disabled).toBe(false)
+      expect(buttonByText(tree, '刷新状态').props['aria-busy']).toBe(false)
+      const updated = findAll(tree, (el) => el.props.role === 'status' && textOf(el).includes('状态已刷新'))[0]
+      expect(updated).toBeTruthy()
+      expect(updated!.props['aria-live']).toBe('polite')
+
+      const rebuilding = buttonByText(tree, '重建索引').props.onClick()
+      tree = app.renderView()
+      app.flushEffects()
+      tree = app.renderView()
+      const busy = buttonByText(tree, '构建中…')
+      expect(busy.props.disabled).toBe(true)
+      expect(busy.props['aria-busy']).toBe(true)
+      expect(tree.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(tree)).toBe('构建中')
+      expect(textOf(tree)).toContain('索引重建同步进行；计时仅表示本页已等待的时间，不代表宿主进度。')
+      await vi.advanceTimersByTimeAsync(1100)
+      tree = app.renderView()
+      expect(textOf(tree)).toContain('已用 1 秒')
+      releaseRebuild!()
+      await rebuilding
+      tree = app.renderView()
+      app.flushEffects()
+      tree = app.renderView()
+      expect(boardStateLabel(tree)).toBe('已建立')
+      expect(textOf(tree)).toContain('已重建：12 文件 / 50 符号')
+      expect(buttonByText(tree, '重建索引').props['aria-busy']).toBe(false)
+      expect(app.document.listenerCount('visibilitychange')).toBe(1)
+      expect(app.window.listenerCount('focus')).toBe(1)
+
+      expect(vi.getTimerCount()).toBe(1)
+      app.unmount(app.viewComponent)
+      expect(app.document.listenerCount('visibilitychange')).toBe(0)
+      expect(app.window.listenerCount('focus')).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('弹层声明模态、打开聚焦并困住 Tab，Escape 关闭后焦点回到触发按钮且监听器清理', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody(RICH_STATUS, { scope: SCOPE, root: '/tmp/ws' }))).fn
+    let tree = await boot(app)
+    expect(dialogOf(tree)).toBeUndefined()
+    await pillOf(tree).props.onClick()
+    tree = app.render()
+    app.flushEffects()
+    let dialog = dialogOf(tree)!
+    expect(dialog.props.role).toBe('dialog')
+    expect(dialog.props['aria-modal']).toBe('true')
+    expect(dialog.props.tabIndex).toBe(-1)
+    expect(dialog.props.id).toBe(pillOf(tree).props['aria-controls'])
+    const actionNode = app.nodeOf(buttonByText(dialog, '重建索引'))
+    expect(actionNode._el.type).toBe('button')
+    expect(app.document.activeElement).toBe(actionNode)
+
+    const dialogNode = app.nodeOf(dialog)
+    const second: any = { focus() { app.document.activeElement = second } }
+    const originalQuery = dialogNode.querySelectorAll
+    dialogNode.querySelectorAll = () => [actionNode, second]
+    let prevented = 0
+    const key = (value: string, shiftKey: boolean) => ({
+      key: value, shiftKey, preventDefault() { prevented += 1 },
+    })
+    app.document.dispatch('keydown', key('Tab', true))
+    expect(app.document.activeElement).toBe(second)
+    expect(prevented).toBe(1)
+    app.document.dispatch('keydown', key('Tab', false))
+    expect(app.document.activeElement).toBe(actionNode)
+    expect(prevented).toBe(2)
+    // The first item's forward Tab is left to the browser's native next-item move.
+    app.document.dispatch('keydown', key('Tab', false))
+    expect(app.document.activeElement).toBe(actionNode)
+    expect(prevented).toBe(2)
+    app.document.activeElement = app.document.body
+    app.document.dispatch('keydown', key('Tab', false))
+    expect(app.document.activeElement).toBe(actionNode)
+    expect(prevented).toBe(3)
+    dialogNode.querySelectorAll = originalQuery
+
+    app.document.dispatch('keydown', { key: 'Escape', preventDefault() {} })
+    tree = app.render()
+    app.flushEffects()
+    expect(dialogOf(tree)).toBeUndefined()
+    expect(app.document.activeElement).not.toBe(app.document.body)
+    expect(app.document.activeElement._el.type).toBe('button')
+    expect(app.document.activeElement._el.props['aria-haspopup']).toBe('dialog')
+    expect(app.document.listenerCount('keydown')).toBe(0)
+    expect(app.document.listenerCount('pointerdown')).toBe(0)
+    app.unmount()
+  })
+
+  it('同步重建期间禁用按钮、aria-busy 为真，只显示真实等待秒数；成功用 polite status，失败用 alert', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let releaseReindex: (() => void) | undefined
+      let failNext = false
+      let built = false
+      const fetchMock = makeFetch(async (url: string) => {
+        if (url === API + '/reindex') {
+          if (failNext) {
+            return jsonResponse({ ok: false, messageKey: 'panel.reindexFailed', diagnostic: 'Error: disk full' }, 500)
+          }
+          await new Promise<void>((resolve) => { releaseReindex = resolve })
+          built = true
+          return jsonResponse({ ok: true, message: 'rebuilt', messageKey: 'panel.reindexSuccess', messageParams: { files: 12, nodes: 50 } })
+        }
+        return jsonResponse(okBody(built ? { ...STATUS, nodeCount: 50 } : STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY }))
+      })
+      app.sandbox.fetch = fetchMock.fn
+      let tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      await pillOf(tree).props.onClick()
+      tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      let dialog = dialogOf(tree)!
+      expect(dialog.props['aria-modal']).toBe('true')
+      expect(buttonByText(dialog, '重建索引').props['aria-busy']).toBe(false)
+
+      const pending = buttonByText(dialog, '重建索引').props.onClick()
+      tree = app.render()
+      app.flushEffects()
+      dialog = dialogOf(tree)!
+      const busy = buttonByText(dialog, '构建中…')
+      expect(busy.props.disabled).toBe(true)
+      expect(busy.props['aria-busy']).toBe(true)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 构建中…')
+      expect(textOf(dialog)).toContain('索引重建同步进行；计时仅表示本页已等待的时间，不代表宿主进度。')
+      expect(textOf(dialog)).not.toContain('%')
+      await vi.advanceTimersByTimeAsync(2100)
+      tree = app.render()
+      dialog = dialogOf(tree)!
+      expect(textOf(dialog)).toContain('已用 2 秒')
+      expect(fetchMock.calls.filter((call) => call.url === API + '/reindex')).toHaveLength(1)
+      releaseReindex!()
+      await pending
+      tree = app.render()
+      app.flushEffects()
+      tree = app.render()
+      dialog = dialogOf(tree)!
+      expect(textOf(pillOf(tree))).toBe('图谱 50 符号')
+      const notice = findAll(dialog, (el) => el.props.role === 'status')[0]
+      expect(notice).toBeTruthy()
+      expect(notice!.props['aria-live']).toBe('polite')
+      expect(textOf(notice!)).toContain('已重建：12 文件 / 50 符号')
+      expect(buttonByText(dialog, '重建索引').props.disabled).toBe(false)
+      expect(buttonByText(dialog, '重建索引').props['aria-busy']).toBe(false)
+
+      failNext = true
+      await buttonByText(dialog, '重建索引').props.onClick()
+      tree = app.render()
+      app.flushEffects()
+      tree = app.render()
+      dialog = dialogOf(tree)!
+      const alert = findAll(dialog, (el) => el.props.role === 'alert')[0]
+      expect(alert).toBeTruthy()
+      expect(alert!.props['aria-atomic']).toBe('true')
+      expect(textOf(alert!)).toContain('索引重建失败')
+      expect(textOf(alert!)).toContain('Error: disk full')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('调用统计缺失的分类计数显示未知破折号而不是零，部分旧记录仍读取已有事实', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, {
+      scope: SCOPE, root: '/tmp/ws',
+      activity: { totalCalls: 3, queryCalls: 2, calls: [] },
+    }))).fn
+    const tree = await bootView(app)
+    expect(statValue(tree, '调用总数')).toBe('3')
+    expect(statValue(tree, 'codegraph 查询')).toBe('2')
+    expect(statValue(tree, 'codegraph_index 建图')).toBe('—')
+    expect(statValue(tree, '失败调用')).toBe('—')
+    expect(statValue(tree, '进行中')).toBe('—')
+    expect(textOf(tree)).not.toContain('本会话尚未调用 codegraph 或 codegraph_index')
+
+    const zero = setup()
+    zero.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, {
+      scope: SCOPE, root: '/tmp/ws',
+      activity: { totalCalls: 0, calls: [] },
+    }))).fn
+    const zeroTree = await bootView(zero)
+    expect(statValue(zeroTree, '调用总数')).toBe('0')
+    expect(statValue(zeroTree, 'codegraph 查询')).toBe('—')
+    expect(statValue(zeroTree, 'codegraph_index 建图')).toBe('—')
+    expect(statValue(zeroTree, '失败调用')).toBe('—')
+    expect(statValue(zeroTree, '进行中')).toBe('—')
+    expect(textOf(zeroTree)).toContain('本会话尚未调用 codegraph 或 codegraph_index')
+  })
+
+  it('胶囊首次读取失败不产生数据截至时间', async () => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({
+      ok: false, root: '/tmp/ws', reason: 'unreadable',
+      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
+    }, 500))
+    app.sandbox.fetch = fetchMock.fn
+    let tree = await boot(app)
+    expect(textOf(pillOf(tree))).toBe('图谱 失败')
+    tree = await openPanel(app, tree)
+    const dialog = textOf(dialogOf(tree)!)
+    expect(dialog).toContain('索引状态文件无法解析')
+    expect(dialog).not.toContain('数据截至')
+    expect(fetchMock.calls.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('看板首次读取失败不产生数据截至时间', async () => {
+    const app = setup()
+    app.sandbox.fetch = makeFetch(() => jsonResponse({
+      ok: false, root: '/tmp/ws', reason: 'unreadable',
+      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
+    }, 500)).fn
+    const tree = await bootView(app)
+    const text = textOf(tree)
+    expect(boardStateLabel(tree)).toBe('异常')
+    expect(text).toContain('索引状态文件无法解析')
+    expect(text).not.toContain('数据截至')
+  })
+
+  it('胶囊仅成功读取更新数据截至，成功后的失败轮询保留上次成功时间', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let fail = false
+      const fetchMock = makeFetch(() => fail
+        ? jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unreadable', message: '索引状态暂时不可读', failure: null }, 500)
+        : jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(textOf(dialogOf(tree))).not.toContain('数据截至')
+
+      await pillOf(tree).props.onClick()
+      tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
+
+      fail = true
+      await vi.advanceTimersByTimeAsync(30000)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      expect(textOf(dialogOf(tree)!)).toContain('索引状态文件无法解析')
+      expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
+      expect(textOf(dialogOf(tree)!)).not.toContain('数据截至 21:46')
+
+      fail = false
+      app.window.dispatch('focus', {})
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(4)
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:46')
+      expect(textOf(dialogOf(tree)!)).not.toContain('数据截至 21:45')
+
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(app.document.listenerCount('visibilitychange')).toBe(0)
+      expect(app.window.listenerCount('focus')).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('看板仅成功读取更新数据截至，成功后的失败轮询保留上次成功时间', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let fail = false
+      const fetchMock = makeFetch(() => fail
+        ? jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unreadable', message: '索引状态暂时不可读', failure: null }, 500)
+        : jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = app.renderView()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(boardStateLabel(tree)).toBe('已建立')
+      expect(textOf(tree)).toContain('数据截至 21:45')
+
+      fail = true
+      await vi.advanceTimersByTimeAsync(30000)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(boardStateLabel(tree)).toBe('异常')
+      expect(textOf(tree)).toContain('索引状态文件无法解析')
+      expect(textOf(tree)).toContain('数据截至 21:45')
+      expect(textOf(tree)).not.toContain('数据截至 21:46')
+
+      fail = false
+      app.window.dispatch('focus', {})
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(fetchMock.calls).toHaveLength(2)
+      tree = app.renderView()
+      expect(textOf(tree)).toContain('数据截至 21:45')
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(boardStateLabel(tree)).toBe('已建立')
+      expect(textOf(tree)).toContain('数据截至 21:46')
+      expect(textOf(tree)).not.toContain('数据截至 21:45')
+
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(app.document.listenerCount('visibilitychange')).toBe(0)
+      expect(app.window.listenerCount('focus')).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

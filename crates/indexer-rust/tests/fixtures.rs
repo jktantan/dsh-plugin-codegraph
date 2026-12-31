@@ -13,7 +13,9 @@ use serde_json::Value;
 use tree_sitter::{Language, Parser};
 
 fn fixtures_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
 }
 
 fn supported_specs() -> Vec<LanguageSpec> {
@@ -61,7 +63,13 @@ fn collect_fixtures() -> Vec<Fixture> {
         let directory = fixtures_root().join(group);
         let mut names: Vec<String> = fs::read_dir(&directory)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", directory.display()))
-            .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
         names.sort();
         for name in names {
@@ -163,7 +171,7 @@ fn every_fixture_matches_the_js_extractor() {
         let tree = parser
             .parse(&fixture.source, None)
             .expect("parse produces a tree");
-        let extraction = extract_file(&tree, &fixture.source, &spec);
+        let extraction = extract_file(&tree, &fixture.source, spec);
         let actual = serde_json::to_value(&extraction).expect("extraction serializes");
         if let Some(difference) = first_difference(&fixture.name, &fixture.expected, &actual) {
             failures.push(difference);
@@ -193,9 +201,14 @@ fn each_fixture_has_at_least_one_definition() {
             fixture.name
         );
     }
-    let languages: std::collections::HashSet<&str> =
-        fixtures.iter().map(|fixture| fixture.language.as_str()).collect();
+    let languages: std::collections::HashSet<&str> = fixtures
+        .iter()
+        .map(|fixture| fixture.language.as_str())
+        .collect();
     let mut languages: Vec<&str> = languages.into_iter().collect();
     languages.sort_unstable();
-    assert_eq!(languages, vec!["java", "javascript", "jsx", "tsx", "typescript"]);
+    assert_eq!(
+        languages,
+        vec!["java", "javascript", "jsx", "tsx", "typescript"]
+    );
 }

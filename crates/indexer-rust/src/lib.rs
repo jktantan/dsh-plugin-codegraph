@@ -20,7 +20,9 @@ use napi_derive::napi;
 use rayon::prelude::*;
 use serde::Serialize;
 
-pub use extract::{extract_file, FileExtraction, RawCall, RawDefinition, RawHeritageRef, RawImport};
+pub use extract::{
+    extract_file, FileExtraction, RawCall, RawDefinition, RawHeritageRef, RawImport,
+};
 pub use languages::{parse_rules, LanguageSpec, SUPPORTED_LANGUAGES};
 
 /// One file to parse, as the JS side hands it over.
@@ -112,8 +114,18 @@ pub fn extract_workspace(
     rules_json: String,
     cancellation_id: Option<u32>,
 ) -> AsyncTask<ExtractTask> {
-    let cancellation = cancellation_id.and_then(|id| extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(Arc::clone));
-    AsyncTask::new(ExtractTask { inputs, rules_json, cancellation })
+    let cancellation = cancellation_id.and_then(|id| {
+        extraction_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(Arc::clone)
+    });
+    AsyncTask::new(ExtractTask {
+        inputs,
+        rules_json,
+        cancellation,
+    })
 }
 
 /// Per-call cancellation tokens. Every async extraction owns a unique id, so cancelling one
@@ -132,14 +144,21 @@ fn next_token_id() -> u32 {
 #[napi(js_name = "beginExtraction")]
 pub fn begin_extraction() -> u32 {
     let id = next_token_id();
-    extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::new(AtomicBool::new(false)));
+    extraction_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, Arc::new(AtomicBool::new(false)));
     id
 }
 
 /// Request cooperative cancellation of the extraction call identified by id.
 #[napi(js_name = "cancelExtraction")]
 pub fn cancel_extraction(id: u32) {
-    if let Some(token) = extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+    if let Some(token) = extraction_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+    {
         token.store(true, Ordering::SeqCst);
     }
 }
@@ -147,7 +166,10 @@ pub fn cancel_extraction(id: u32) {
 /// Drop a cancellation token when its JS call settles; unknown or repeated ids are harmless.
 #[napi(js_name = "endExtraction")]
 pub fn end_extraction(id: u32) {
-    extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    extraction_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
 }
 
 fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
@@ -162,8 +184,10 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 
 /// Parsed rule sets are immutable and expensive to deserialize; reuse the last successful
 /// parse for identical JSON across batches (and across calls). A new rules string replaces it.
+type RulesCache = Mutex<Option<(String, Arc<Vec<LanguageSpec>>)>>;
+
 fn cached_rules(rules_json: &str) -> Result<Arc<Vec<LanguageSpec>>, String> {
-    static RULES: OnceLock<Mutex<Option<(String, Arc<Vec<LanguageSpec>>)>>> = OnceLock::new();
+    static RULES: OnceLock<RulesCache> = OnceLock::new();
     let cache = RULES.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,7 +215,11 @@ fn run(inputs: &[ExtractInput], rules_json: &str) -> Result<String, String> {
     run_with_cancellation(inputs, rules_json, None)
 }
 
-fn run_with_cancellation(inputs: &[ExtractInput], rules_json: &str, cancellation: Option<&AtomicBool>) -> Result<String, String> {
+fn run_with_cancellation(
+    inputs: &[ExtractInput],
+    rules_json: &str,
+    cancellation: Option<&AtomicBool>,
+) -> Result<String, String> {
     if cancelled(cancellation) {
         return Err("extraction cancelled".to_string());
     }
@@ -199,7 +227,8 @@ fn run_with_cancellation(inputs: &[ExtractInput], rules_json: &str, cancellation
     let mut by_language: HashMap<&str, &LanguageSpec> = HashMap::new();
     let mut supported: Vec<String> = Vec::new();
     for spec in specs.iter() {
-        if !languages::is_supported(&spec.language) || languages::grammar_for(&spec.language).is_none()
+        if !languages::is_supported(&spec.language)
+            || languages::grammar_for(&spec.language).is_none()
         {
             continue;
         }
@@ -236,38 +265,47 @@ fn run_with_cancellation(inputs: &[ExtractInput], rules_json: &str, cancellation
                 if cancelled(cancellation) {
                     return Err("extraction cancelled".to_string());
                 }
-                let attempt = catch_unwind(AssertUnwindSafe(|| -> Result<Option<ExtractionResult>, String> {
-                    #[cfg(test)]
-                    {
-                        if TEST_PANIC_PATH.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(job.path) {
-                            panic!("injected extraction panic for {}", job.path);
+                let attempt = catch_unwind(AssertUnwindSafe(
+                    || -> Result<Option<ExtractionResult>, String> {
+                        #[cfg(test)]
+                        {
+                            if TEST_PANIC_PATH
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_deref()
+                                == Some(job.path)
+                            {
+                                panic!("injected extraction panic for {}", job.path);
+                            }
                         }
-                    }
-                    let language = languages::grammar_for(&job.spec.language)
-                        .ok_or_else(|| format!("no grammar for language {:?}", job.spec.language))?;
-                    parser
-                        .set_language(&language)
-                        .map_err(|error| format!("cannot load {:?} grammar: {error}", job.spec.language))?;
-                    let tree = parser
-                        .parse(job.text, None)
-                        .ok_or_else(|| format!("parse returned no tree for {}", job.path))?;
-                    if cancelled(cancellation) {
-                        return Err("extraction cancelled".to_string());
-                    }
-                    // Error recovery is grammar-version-specific: extracting from a recovered tree
-                    // would put a second, different interpretation of a broken file into the graph.
-                    // Omit the path so the caller extracts it with its own parser instead.
-                    if tree.root_node().has_error() {
-                        return Ok(None);
-                    }
-                    if cancelled(cancellation) {
-                        return Err("extraction cancelled".to_string());
-                    }
-                    Ok(Some(ExtractionResult {
-                        path: job.path.to_string(),
-                        extraction: extract_file(&tree, job.text, job.spec),
-                    }))
-                }));
+                        let language =
+                            languages::grammar_for(&job.spec.language).ok_or_else(|| {
+                                format!("no grammar for language {:?}", job.spec.language)
+                            })?;
+                        parser.set_language(&language).map_err(|error| {
+                            format!("cannot load {:?} grammar: {error}", job.spec.language)
+                        })?;
+                        let tree = parser
+                            .parse(job.text, None)
+                            .ok_or_else(|| format!("parse returned no tree for {}", job.path))?;
+                        if cancelled(cancellation) {
+                            return Err("extraction cancelled".to_string());
+                        }
+                        // Error recovery is grammar-version-specific: extracting from a recovered tree
+                        // would put a second, different interpretation of a broken file into the graph.
+                        // Omit the path so the caller extracts it with its own parser instead.
+                        if tree.root_node().has_error() {
+                            return Ok(None);
+                        }
+                        if cancelled(cancellation) {
+                            return Err("extraction cancelled".to_string());
+                        }
+                        Ok(Some(ExtractionResult {
+                            path: job.path.to_string(),
+                            extraction: extract_file(&tree, job.text, job.spec),
+                        }))
+                    },
+                ));
                 match attempt {
                     Ok(result) => result,
                     Err(_) => {
@@ -386,7 +424,10 @@ mod tests {
         let rules = rules_for(&["typescript"]);
         let first = cached_rules(&rules).expect("first parse");
         let second = cached_rules(&rules).expect("cached parse");
-        assert!(Arc::ptr_eq(&first, &second), "identical rules JSON must reuse the parsed table");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "identical rules JSON must reuse the parsed table"
+        );
         let other = rules_for(&["typescript", "javascript"]);
         let refreshed = cached_rules(&other).expect("new rules parse");
         assert_eq!(refreshed.len(), 2);
@@ -398,19 +439,39 @@ mod tests {
     fn a_panicking_job_is_omitted_without_discarding_other_files() {
         let rules = rules_for(&["typescript"]);
         let inputs = vec![
-            ExtractInput { path: "good.ts".to_string(), language: "typescript".to_string(), text: "export function preserved() {}
-".to_string() },
-            ExtractInput { path: "panic.ts".to_string(), language: "typescript".to_string(), text: "export function exploded() {}
-".to_string() },
-            ExtractInput { path: "tail.ts".to_string(), language: "typescript".to_string(), text: "export const tail = 1
-".to_string() },
+            ExtractInput {
+                path: "good.ts".to_string(),
+                language: "typescript".to_string(),
+                text: "export function preserved() {}
+"
+                .to_string(),
+            },
+            ExtractInput {
+                path: "panic.ts".to_string(),
+                language: "typescript".to_string(),
+                text: "export function exploded() {}
+"
+                .to_string(),
+            },
+            ExtractInput {
+                path: "tail.ts".to_string(),
+                language: "typescript".to_string(),
+                text: "export const tail = 1
+"
+                .to_string(),
+            },
         ];
         *TEST_PANIC_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some("panic.ts".to_string());
         let outcome = run(&inputs, &rules);
         *TEST_PANIC_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let json = outcome.expect("whole batch must not fail");
         let value: serde_json::Value = serde_json::from_str(&json).expect("json");
-        let mut paths: Vec<&str> = value["results"].as_array().expect("results").iter().map(|r| r["path"].as_str().expect("path")).collect();
+        let mut paths: Vec<&str> = value["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|r| r["path"].as_str().expect("path"))
+            .collect();
         paths.sort();
         assert_eq!(paths, vec!["good.ts", "tail.ts"]);
         assert_eq!(value["supported"], serde_json::json!(["typescript"]));
@@ -419,23 +480,55 @@ mod tests {
     #[test]
     fn cancellation_ids_are_isolated_and_removed_on_end() {
         let rules = rules_for(&["typescript"]);
-        let inputs = vec![ExtractInput { path: "a.ts".to_string(), language: "typescript".to_string(), text: "export const a = 1
-".to_string() }];
+        let inputs = vec![ExtractInput {
+            path: "a.ts".to_string(),
+            language: "typescript".to_string(),
+            text: "export const a = 1
+"
+            .to_string(),
+        }];
         let first = begin_extraction();
         let second = begin_extraction();
         assert_ne!(first, second);
         cancel_extraction(first);
-        let first_token = extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&first).cloned().expect("first token");
-        let second_token = extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&second).cloned().expect("second token");
-        assert!(run_with_cancellation(&inputs, &rules, Some(&first_token)).expect_err("cancelled").contains("cancelled"));
-        assert!(run_with_cancellation(&inputs, &rules, Some(&second_token)).is_ok(), "another call's token stays untouched");
+        let first_token = extraction_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&first)
+            .cloned()
+            .expect("first token");
+        let second_token = extraction_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&second)
+            .cloned()
+            .expect("second token");
+        assert!(run_with_cancellation(&inputs, &rules, Some(&first_token))
+            .expect_err("cancelled")
+            .contains("cancelled"));
+        assert!(
+            run_with_cancellation(&inputs, &rules, Some(&second_token)).is_ok(),
+            "another call's token stays untouched"
+        );
         end_extraction(first);
         end_extraction(second);
         end_extraction(second);
-        assert!(extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&first).is_none());
+        assert!(extraction_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&first)
+            .is_none());
         let third = begin_extraction();
-        let third_token = extraction_tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&third).cloned().expect("third token");
-        assert!(run_with_cancellation(&inputs, &rules, Some(&third_token)).is_ok(), "a fresh id is never pre-cancelled");
+        let third_token = extraction_tokens()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&third)
+            .cloned()
+            .expect("third token");
+        assert!(
+            run_with_cancellation(&inputs, &rules, Some(&third_token)).is_ok(),
+            "a fresh id is never pre-cancelled"
+        );
         end_extraction(third);
     }
 }

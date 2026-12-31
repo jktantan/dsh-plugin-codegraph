@@ -18,7 +18,7 @@ import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import Codegraph, { CodegraphIndexerId, CodegraphNodeId, CodegraphStoreId, normalizeRootPath, resolveWorkspaceStoreDir, rootId, rootLabels, scopeForRoots, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphIndexReport, CodegraphNode, CodegraphRequest, CodegraphStoreProvider } from '@jktantan/dsh-plugin-codegraph-service'
 import * as ToolCodegraph from '../src/index.ts'
-import { callTitle, projectRoot } from '../src/index.ts'
+import { callTitle, projectRoot, queryActivitySubject } from '../src/index.ts'
 import {
   COMMAND_DEFINITION_ID,
   COMMAND_DESCRIPTION,
@@ -35,7 +35,7 @@ import { expandTerms, ZH_SYNONYMS } from '../src/zh-synonyms.ts'
 import { toAffected, toHop, toRelation, toSymbol } from '../src/projection.ts'
 import { clearCommandRuns, commandRunHint, recordCommandRun } from '../src/command-log.ts'
 import { renderCodegraph as renderCodegraphTyped } from '../src/render.ts'
-import { CODEGRAPH_PARAMETERS } from '../src/schema.ts'
+import { CODEGRAPH_OPERATIONS, CODEGRAPH_PARAMETERS } from '../src/schema.ts'
 import type { CodegraphToolValue } from '../src/schema.ts'
 import { readSlice } from '../src/source.ts'
 import { GIT_CHANGED_MAX_BYTES, GIT_CHANGED_TIMEOUT_MS, parseUnifiedDiff, readGitChangedPaths, readGitReview } from '../src/changed-files.ts'
@@ -1062,6 +1062,22 @@ describe('call labelling and workspace resolution', () => {
     expect(callTitle({ operation: 'files', pattern: '*.ts' })).toBe('codegraph files *.ts')
     expect(callTitle({ operation: 'files', path: 'src' })).toBe('codegraph files src')
     expect(callTitle({ operation: 'status' })).toBe('codegraph status')
+    expect(callTitle({ operation: 'symbol_at', file: 'src/app.ts', line: 42 })).toBe('codegraph symbol_at src/app.ts:42')
+    expect(callTitle({ operation: 'symbol_at', file: 'src/app.ts', line: 42, column: 3 })).toBe('codegraph symbol_at src/app.ts:42')
+    expect(callTitle({ operation: 'outline', file: 'src/app.ts' })).toBe('codegraph outline src/app.ts')
+    const longPath = 'src/' + 'nested/'.repeat(20) + 'file.ts'
+    const clipped = callTitle({ operation: 'outline', file: 'src/  ' + longPath })
+    expect(clipped.length).toBeLessThanOrEqual('codegraph outline '.length + 120)
+    expect(clipped.endsWith('...')).toBe(true)
+    expect(clipped).toContain('codegraph outline src/ src/nested/')
+    expect(clipped).not.toContain('  ')
+
+    // The recorded activity subject shares the location-aware shape and the same display clipping.
+    expect(queryActivitySubject({ operation: 'symbol_at', file: 'src/app.ts', line: 42 })).toBe('src/app.ts:42')
+    expect(queryActivitySubject({ operation: 'symbol_at', file: 'src/app.ts', line: 42, column: 3 })).toBe('src/app.ts:42')
+    expect(queryActivitySubject({ operation: 'outline', file: 'src/app.ts' })).toBe('src/app.ts')
+    expect(queryActivitySubject({ operation: 'outline', file: 'src/  ' + longPath })).toBe(clipped.slice('codegraph outline '.length))
+    expect(queryActivitySubject({ operation: 'status' })).toBeUndefined()
   })
 
   it('prefers an explicit project path over the session workspace', () => {
@@ -1702,6 +1718,20 @@ describe('the tool plugin', () => {
       .toContain('Use codegraph for structural questions')
   })
 
+  it('keeps the prompt within budget, names every operation and delegates parameters to the schema', () => {
+    const prompt = ToolCodegraph.CODEGRAPH_PROMPT_TEXT
+    expect(prompt.length).toBeLessThanOrEqual(ToolCodegraph.CODEGRAPH_PROMPT_CHAR_BUDGET)
+    for (const operation of CODEGRAPH_OPERATIONS) {
+      const token = operation === 'index' ? 'codegraph_index' : operation
+      expect(prompt, token).toMatch(new RegExp('(^|[^a-z_])' + token + '(?![a-z_])', 'i'))
+    }
+    for (const contract of [
+      'from_path/to_path', 'grep/read', 'codegraph_index', '4x', 'limit_applied/depth_applied',
+      'outputBudgetRenderChars', 'explainBriefRenderChars', 'reviewBriefRenderChars', 'explain has no full switch',
+    ]) expect(prompt, contract).toContain(contract)
+    expect(prompt).toContain('Parameter names, defaults and numeric bounds live in the tool schema')
+  })
+
   it('gives each tool only its own output schema and keeps the combined export', async () => {
     const root = await workspace()
     const ctx = await mount(root)
@@ -2107,6 +2137,79 @@ describe('the tool plugin', () => {
     expect(legacy.isError ? undefined : legacy.value).not.toHaveProperty('engine')
   })
 
+  it('projects and renders bounded build diagnostics while tolerating old and malformed status blocks', async () => {
+    const summary = {
+      indexedAt: 1, filesIndexed: 12, filesMinified: 0, nodeCount: 45, edgeCount: 80,
+      unresolvedCount: 3, unresolvedLikelyInternalCount: 1,
+      engine: { requested: 'auto', actual: 'mixed', nativeFiles: 4, fallback: { disabled: 0, unavailable: 1, callFailed: 0, invalidResponse: 0, declined: 2, unsupportedLanguage: 0 } },
+    }
+    const items = Array.from({ length: 9 }, (_, index) => ({
+      rootId: index === 7 ? 'root-b' : 'root-a',
+      path: `src/file-${index + 1}.ts`,
+      reason: index === 7 ? 'parse_error' : 'too_large',
+      skipped: index !== 7,
+    }))
+    const engineDiagnostics = {
+      nativeFiles: 4, declinedFiles: 2, fallbackFiles: 3,
+      fallbackReasons: [{ reason: 'unavailable', count: 1 }, { reason: 'declined', count: 2 }],
+    }
+    const fileIssues = { items, total: 12, truncated: true }
+    const lastBuild = {
+      finishedAt: Date.UTC(2026, 0, 1), durationMs: 321,
+      stages: { walkMs: 12, extractMs: 250, resolveMs: 40, writeMs: 19 },
+      files: 12, nodes: 45, reusedFiles: 1, nativeFiles: 4, declinedFiles: 2,
+    }
+    const root = await workspace()
+    await writeGraphFile(root, 'status.json', JSON.stringify({ ...summary, engineDiagnostics, fileIssues, lastBuild }))
+    const ctx = await mount(root)
+    const owner = await agent(ctx, root)
+    const current = await call(ctx, owner, { operation: 'status' }, 'diagnostic-status')
+    expect(current.isError).toBe(false)
+    expect(current.isError ? undefined : current.value).toMatchObject({
+      operation: 'status', indexed: true, engine: ENGINE,
+      engine_diagnostics: {
+        native_files: 4, declined_files: 2, fallback_files: 3,
+        fallback_reasons: [{ reason: 'unavailable', count: 1 }, { reason: 'declined', count: 2 }],
+      },
+      file_issues: { total: 12, truncated: true },
+      last_build: {
+        finished_at: Date.UTC(2026, 0, 1), duration_ms: 321,
+        stages: { walk_ms: 12, extract_ms: 250, resolve_ms: 40, write_ms: 19 },
+        files: 12, nodes: 45, reused_files: 1, native_files: 4, declined_files: 2,
+      },
+    })
+    const currentValue = current.isError ? undefined : current.value as { file_issues?: { items: Record<string, unknown>[] } }
+    expect(currentValue?.file_issues?.items).toHaveLength(9)
+    expect(currentValue?.file_issues?.items[0]).toEqual({ root_id: 'root-a', path: 'src/file-1.ts', reason: 'too_large', skipped: true })
+    const text = resultText(current)
+    expect(text).toContain('Engine diagnostics: 4 native, 2 declined, 3 fallback (unavailable 1, declined 2).')
+    expect(text).toContain('Last build: 321 ms (walk 12 ms, extract 250 ms, resolve 40 ms, write 19 ms); 12 files, 45 nodes, 1 reused, 4 native, 2 declined; finished 2026-01-01T00:00:00.000Z.')
+    expect(text).toContain('Build file issues: 12 total; status.json stores only 9 (paths and reasons, no source snippets).')
+    expect(text).toContain('  [root-a] src/file-1.ts: too_large (skipped)')
+    expect(text).toContain('  [root-b] src/file-8.ts: parse_error (indexed with parse errors)')
+    expect(text).toContain('  ... 1 more recorded in status.json.')
+    expect(text).not.toContain('  [root-a] src/file-9.ts')
+
+    await writeGraphFile(root, 'status.json', JSON.stringify(summary))
+    const old = await call(ctx, owner, { operation: 'status' }, 'old-status')
+    expect(old.isError).toBe(false)
+    expect(old.isError ? undefined : old.value).not.toHaveProperty('engine_diagnostics')
+    expect(old.isError ? undefined : old.value).not.toHaveProperty('file_issues')
+    expect(old.isError ? undefined : old.value).not.toHaveProperty('last_build')
+    const oldText = resultText(old)
+    expect(oldText).not.toContain('Engine diagnostics:')
+    expect(oldText).not.toContain('Last build:')
+    expect(oldText).not.toContain('Build file issues:')
+
+    await writeGraphFile(root, 'status.json', JSON.stringify({ ...summary, engineDiagnostics: { ...engineDiagnostics, fallbackFiles: 99 }, fileIssues: { ...fileIssues, items: [{ ...items[0], path: 'x'.repeat(201) }] }, lastBuild: { ...lastBuild, stages: { ...lastBuild.stages, writeMs: -1 } } }))
+    const malformed = await call(ctx, owner, { operation: 'status' }, 'malformed-status')
+    expect(malformed.isError).toBe(false)
+    expect(malformed.isError ? undefined : malformed.value).toMatchObject({ operation: 'status', indexed: true, engine: ENGINE })
+    expect(malformed.isError ? undefined : malformed.value).not.toHaveProperty('engine_diagnostics')
+    expect(malformed.isError ? undefined : malformed.value).not.toHaveProperty('file_issues')
+    expect(malformed.isError ? undefined : malformed.value).not.toHaveProperty('last_build')
+  })
+
   it('projects engine usage from an index report onto the codegraph_index result', async () => {
     const root = await workspace()
     const engine = {
@@ -2128,13 +2231,29 @@ describe('the tool plugin', () => {
     const root = await workspace()
     const ctx = await mount(root, { defaultLimit: 7, maxLimit: 9, defaultDepth: 2, maxDepth: 3 })
     const owner = await agent(ctx, root)
-    await call(ctx, owner, { operation: 'search', query: 'main' }, 'default')
-    await call(ctx, owner, { operation: 'search', query: 'main', limit: 500 }, 'over')
-    await call(ctx, owner, { operation: 'search', query: 'main', limit: 0 }, 'under')
-    await call(ctx, owner, { operation: 'impact', symbol: 'main', depth: 99 }, 'depth')
+    const plain = valueOf(await call(ctx, owner, { operation: 'search', query: 'main' }, 'default'))
+    const over = valueOf(await call(ctx, owner, { operation: 'search', query: 'main', limit: 500 }, 'over'))
+    const under = valueOf(await call(ctx, owner, { operation: 'search', query: 'main', limit: 0 }, 'under'))
+    const depth = valueOf(await call(ctx, owner, { operation: 'impact', symbol: 'main', depth: 99 }, 'depth'))
+    const explainDefault = valueOf(await call(ctx, owner, { operation: 'explain', symbol: 'main' }, 'explain-default'))
+    const explainClamped = valueOf(await call(ctx, owner, { operation: 'explain', symbol: 'main', limit: 99 }, 'explain-over'))
     const limits = seen.filter(request => request.operation === 'search').map(request => request.limit)
     expect(limits).toEqual([7, 9, 1])
     expect(seen.find(request => request.operation === 'impact')?.depth).toBe(3)
+    expect(seen.filter(request => request.operation === 'explain').map(request => request.limit)).toEqual([5, 9])
+    expect(plain).not.toHaveProperty('limit_applied')
+    expect(plain).not.toHaveProperty('depth_applied')
+    expect(over.limit_applied).toBe(9)
+    expect(over).not.toHaveProperty('depth_applied')
+    expect(under.limit_applied).toBe(1)
+    expect(depth.depth_applied).toBe(3)
+    expect(depth).not.toHaveProperty('limit_applied')
+    expect(explainDefault).not.toHaveProperty('limit_applied')
+    expect(explainClamped.limit_applied).toBe(9)
+    const schema = ctx.tools.get('codegraph')!.output.schema
+    expect(validateJsonSchemaValue(schema, over, 'value')).toEqual([])
+    expect(validateJsonSchemaValue(schema, depth, 'value')).toEqual([])
+    expect(validateJsonSchemaValue(schema, explainClamped, 'value')).toEqual([])
   })
 
   it('searches the English identifiers a Chinese task stands for', async () => {
@@ -3941,7 +4060,7 @@ describe('the tool plugin', () => {
     expect(value.files[0]).toMatchObject({ truncated: true })
     expect(value.files[1]?.code).toHaveLength(4000)
     expect(value.files[2]).toMatchObject({ code: null, source_omitted: 'budget' })
-    expect(resultText(result)).toContain('(source truncated)')
+    expect(resultText(result)).toContain(': source truncated (per-file source length limit reached, not an output-budget trim; raise max_source_chars or narrow the query)')
     expect(resultText(result)).toContain('source omitted (source budget spent; narrow the query, raise max_source_chars, or raise max_source_files)')
     expect(resultText(result)).toContain('1 more matching file not shown; narrow the query or path, or raise max_source_files')
 
@@ -4711,7 +4830,7 @@ describe('status against a root no store claims', () => {
     const id = rootId(path)
     const label = labelOf(root)
     const body = `No index for \`${path}\`. Run codegraph_index to build one.${suffix === undefined ? '' : `\n${suffix}`}`
-    return `Workspace graph ${scope.graphId} (1 roots, 0 indexed):\n  - ${label} (${id}) [unindexed] ${path}\n\n${body}`
+    return `Workspace graph ${scope.graphId}: ${label} (${id}) [unindexed] ${path}\n\n${body}`
   }
 
   it('answers indexed:false rather than failing when nothing claims the root', async () => {
@@ -5011,7 +5130,8 @@ describe('rendering permutations of an otherwise identical answer', () => {
       ...base, operation: 'context', task: 'ship', entry_points: [symbol], related: [],
       files: [{ path: 'a.ts', symbols: [], code: 'x', truncated: true }],
     })
-    expect(text).toContain('(source truncated)')
+    expect(text).toContain('a.ts: source truncated (per-file source length limit reached, not an output-budget trim; raise max_source_chars or narrow the query)')
+    expect(text).not.toContain('(source truncated)')
   })
 
   it('appends a risk summary to empty impact and tests answers', () => {

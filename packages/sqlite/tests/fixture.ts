@@ -1,7 +1,7 @@
 // A schema-v4 knowledge graph built in a temp directory, so every test runs against the real
 // on-disk format rather than a stand-in: the store's SQL, its FTS5 search, and its format-version
 // gate are all exercised exactly as they are against an index the external indexer wrote.
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -107,24 +107,8 @@ export type SeedInput = {
   readonly [K in keyof Seed]: Seed[K] extends readonly (infer T)[] | undefined ? readonly T[] | undefined : Seed[K]
 }
 
-/**
- * Write (or overwrite) a schema-v4 graph and its source files at an existing project root. Used both
- * by {@link seedProject} for a fresh temp directory and directly by tests that need to replace the
- * graph at a root that already has one — e.g. to exercise a store's reaction to the file being swapped
- * out from under a connection it already opened.
- * @param root - an existing project root; `.codegraph/codegraph.db` there is replaced.
- * @param seed - the graph and files to write.
- */
-export async function writeGraphAt(root: string, seed: SeedInput): Promise<void> {
-  await mkdir(join(root, '.codegraph'), { recursive: true })
-  const path = join(root, DATABASE_RELATIVE_PATH)
-  // A fresh file, distinct from whatever (if anything) was at this path before: this is the fixture's
-  // stand-in for a real indexing run replacing the graph, which is what the tests using this on an
-  // already-seeded root want to exercise.
-  await rm(path, { force: true })
-  await rm(`${path}-wal`, { force: true })
-  await rm(`${path}-shm`, { force: true })
-  const db = new DatabaseSync(path)
+/** Populate a fresh in-memory legacy-v4 database from a seed with resolved file timestamps. */
+function populateGraph(db: DatabaseSync, seed: SeedInput): void {
   db.exec(SCHEMA)
   db.prepare('INSERT INTO schema_versions (version, applied_at, description) VALUES (?, ?, ?)')
     .run(seed.formatVersion ?? 4, 1, 'test fixture')
@@ -158,26 +142,109 @@ export async function writeGraphAt(root: string, seed: SeedInput): Promise<void>
   const insertFile = db.prepare(`INSERT INTO files
     (path, content_hash, language, size, modified_at, indexed_at, node_count)
     VALUES (?, 'hash', ?, ?, ?, 20, ?)`)
+  const insertTestFile = db.prepare('INSERT INTO test_files (path) VALUES (?)')
   for (const file of seed.files ?? []) {
-    let modifiedAt = file.modifiedAt ?? 10
-    if (file.text !== undefined) {
-      const absolute = join(root, file.path)
-      await mkdir(join(absolute, '..'), { recursive: true })
-      await writeFile(absolute, file.text)
-      // Ceiling rather than rounding: the index's own `modified_at` must be at or after the real
-      // mtime it captured, or a fractional-millisecond mtime rounded down would read back as newer
-      // than what the index recorded and register as a false-positive stale file.
-      if (file.modifiedAt === undefined) modifiedAt = Math.ceil((await stat(absolute)).mtimeMs)
-    }
-    insertFile.run(file.path, file.language ?? 'typescript', file.size ?? 100, modifiedAt, file.nodeCount ?? 0)
-    if (file.isTest === true) db.prepare('INSERT INTO test_files (path) VALUES (?)').run(file.path)
+    insertFile.run(file.path, file.language ?? 'typescript', file.size ?? 100, file.modifiedAt ?? 10, file.nodeCount ?? 0)
+    if (file.isTest === true) insertTestFile.run(file.path)
   }
 
   const insertIssue = db.prepare('INSERT INTO file_issues (path, reason, detail, indexed) VALUES (?, ?, ?, ?)')
   for (const issue of seed.issues ?? []) {
     insertIssue.run(issue.path, issue.reason, issue.detail ?? '', issue.indexed === true ? 1 : 0)
   }
-  db.close()
+}
+
+/** Write any source files a fixture needs and resolve the mtimes its database rows must record. */
+async function resolveSourceFiles(root: string, seed: SeedInput): Promise<SeedInput> {
+  const files = seed.files ?? []
+  if (!files.some(file => file.text !== undefined)) return seed
+  const resolved: SeedFile[] = []
+  for (const file of files) {
+    if (file.text === undefined) {
+      resolved.push(file)
+      continue
+    }
+    const absolute = join(root, file.path)
+    await mkdir(join(absolute, '..'), { recursive: true })
+    await writeFile(absolute, file.text)
+    let modifiedAt = file.modifiedAt
+    // Ceiling rather than rounding: the index's own `modified_at` must be at or after the real
+    // mtime it captured, or a fractional-millisecond mtime rounded down would read back as newer
+    // than what the index recorded and register as a false-positive stale file.
+    if (modifiedAt === undefined) modifiedAt = Math.ceil((await stat(absolute)).mtimeMs)
+    resolved.push({ ...file, modifiedAt })
+  }
+  return { ...seed, files: resolved }
+}
+
+async function materializeGraph(root: string, seed: SeedInput, flag: 'w' | 'wx'): Promise<void> {
+  await mkdir(join(root, '.codegraph'), { recursive: true })
+  const path = join(root, DATABASE_RELATIVE_PATH)
+  if (flag === 'w') {
+    // A fresh file, distinct from whatever (if anything) was at this path before: this is the fixture's
+    // stand-in for a real indexing run replacing the graph, which is what the tests using this on an
+    // already-seeded root want to exercise.
+    await rm(path, { force: true })
+    await rm(`${path}-wal`, { force: true })
+    await rm(`${path}-shm`, { force: true })
+  }
+  const resolved = await resolveSourceFiles(root, seed)
+  const bytes = await graphTemplate(resolved)
+  await writeFile(path, bytes, { flag })
+}
+
+/**
+ * Write (or overwrite) a schema-v4 graph and its source files at an existing project root. Used both
+ * by {@link seedProject} for a fresh temp directory and directly by tests that need to replace the
+ * graph at a root that already has one — e.g. to exercise a store's reaction to the file being swapped
+ * out from under a connection it already opened.
+ * @param root - an existing project root; `.codegraph/codegraph.db` there is replaced.
+ * @param seed - the graph and files to write.
+ */
+export async function writeGraphAt(root: string, seed: SeedInput): Promise<void> {
+  await materializeGraph(root, seed, 'w')
+}
+
+/**
+ * A seeded graph contains only schema and rows, so each distinct graph is built once in memory
+ * and copied as bytes into every fixture. The serialized bytes are never opened as a live database:
+ * every caller gets a fresh independent file, so table drops, writes and optimizer state in one
+ * test cannot leak into another. Callers with source files resolve their mtime before lookup.
+ */
+const templateCache = new Map<string, Uint8Array>()
+const TEMPLATE_CACHE_LIMIT = 32
+
+async function graphTemplate(seed: SeedInput): Promise<Uint8Array> {
+  const key = JSON.stringify(seed)
+  const cached = templateCache.get(key)
+  if (cached !== undefined) {
+    // Refresh insertion order so the shared fixtures stay resident alongside one-off inline seeds.
+    templateCache.delete(key)
+    templateCache.set(key, cached)
+    return cached
+  }
+  // VACUUM INTO is available on every supported Node version (unlike newer DatabaseSync helpers),
+  // and gives a compact, self-contained legacy-v4 image that readFile can retain in memory.
+  const staging = await mkdtemp(join(tmpdir(), 'dsh-codegraph-template-'))
+  try {
+    const templatePath = join(staging, 'graph.db')
+    const db = new DatabaseSync(':memory:')
+    try {
+      populateGraph(db, seed)
+      db.exec(`VACUUM INTO '${templatePath.replaceAll("'", "''")}'`)
+    } finally {
+      db.close()
+    }
+    const bytes = await readFile(templatePath)
+    templateCache.set(key, bytes)
+    if (templateCache.size > TEMPLATE_CACHE_LIMIT) {
+      const oldest = templateCache.keys().next().value
+      if (oldest !== undefined) templateCache.delete(oldest)
+    }
+    return bytes
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -187,7 +254,7 @@ export async function writeGraphAt(root: string, seed: SeedInput): Promise<void>
  */
 export async function seedProject(seed: SeedInput): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-codegraph-'))
-  await writeGraphAt(root, seed)
+  await materializeGraph(root, seed, 'wx')
   return root
 }
 

@@ -5,7 +5,7 @@
 > 报告日期：2026-12-31（P0 证据抽查于同日针对当前工作区源码执行）。
 > 条目计数：40 项（P0 7 / P1 21 / P2 12），编号 R01–R40 连续、无缺号。
 >
-> 处置更新（2026-12-31）：P0 七项（R01–R07）已全部修复并通过独立复验（t14：R01–R07 全 pass，首轮 F1/F2 已关闭）；批次 B（R08–R14、R20、R21）已实施并完成文档/注释同步；批次 C 的 R15–R17、R22–R27 已实施，R18 已交付基准 runner、结构护栏与 Windows x64 基线（不等于通用性能结论），R19 已新增 CI 工作流但未在远程运行确认，R28 仅形成架构决策记录（未实施架构改造）；R29–R40 仍待批次 D 评估。§2.3 为状态总表，§3–§5 正文保留原始审计发现、证据与验收要点作为历史；§6.3–§6.4 区分审计期限制与实施后的验证边界。
+> 处置更新（2026-12-31）：P0 七项（R01–R07）已全部修复并通过独立复验（t14：R01–R07 全 pass，首轮 F1/F2 已关闭）；批次 B（R08–R14、R20、R21）已实施并完成文档/注释同步；批次 C 的 R15–R17、R22–R27 已实施，R18 已交付基准 runner、结构护栏与 Windows x64 基线（不等于通用性能结论），R19 已新增 CI 工作流但未在远程运行确认，R28 仅形成架构决策记录（未实施架构改造）；批次 D 对 R29–R40 按条件处置：多数已完成有边界的部分或全部实施（R29 的热路径快赢、R30 的查询预算与两阶段计数、R31–R37 的契约/交互、R38 的固定工具链与只读检查、R39 的诊断投影、R40 的只读模板夹具与 CI 报告），但流式重构、Unicode 搜索扩展、面板后台任务/取消、提示词在线效果、集中 manifest/完整平台依赖矩阵等明确未做，详见 §2.3、各条目处置状态与 §6.5。§2.3 为状态总表，§3–§5 正文保留原始审计发现、证据与验收要点作为历史；§6.3 是审计期限制，§6.4 是批次 C 的历史验证边界，§6.5 是批次 D 的验证与剩余边界。
 
 ## 1. 背景与方法
 
@@ -130,7 +130,13 @@
 | R18（批次 C，先行） | 基准与护栏已交付；结论适用范围有限 | 已新增 `pnpm run bench` 分段基准 runner、结构护栏与单一 Windows x64 基线；仅代表特定开发机上的 1k 合成多语言夹具，不等于端到端或跨平台性能结论。详见 §6.4。 |
 | R19（批次 C） | 工作流已新增，远程未验证 | `.github/workflows/ci.yml` 增加兼容矩阵与原生可移植性任务，独立 `.github/workflows/bench.yml` 提供手动/定时基准；截至文档同步未在远程 GitHub Actions 实际运行确认，不能宣称跨平台全绿或发布路径已验证。 |
 | R28（批次 C，架构） | 仅决策记录，未实现 | `benchmarks/r28-decision.md`：整体仅 Phase 0（测量加固）GO；worker_threads 构建与增量 resolve 为满足门槛后的条件 GO（非开工许可）；路径级增量重建与 Rust 扩语言当前 NO-GO。本批未实现 worker 化、增量 resolve、路径级重建或 Rust 语言扩展。 |
-| R29–R40（P2，批次 D） | 未作为独立条目实施/验收 | 仍为后续工程债；B/C 的附带改动（如 R31 的未知顶层参数拒绝、R38 的部分工具链/矩阵工作）不表示其完整目标已完成。 |
+| R29（批次 D） | 完成有界的热路径快赢，未做流式重构 | 规则按节点类型预建索引、减少分配、按需扫描，共享 Java 辅助文本；以逐字节等价和 Rust parity 验证。只做 1,000 文件夹具的方向性观测，未做流式流水线、更大规模或跨平台结论。 |
+| R30（批次 D） | 部分实施：查询预算与页/计数快赢 | `trace` 有候选边行预算并报告遍历完整性；`search` 先取 `limit + 1`，只有确实还有更多行才执行原 `COUNT`。未扩展 trigram 阈值、Unicode 折叠或换成单窗计数。 |
+| R31（批次 D） | 已完成契约内可用部分，保留命名兼容 | 六个数字参数改为整数并声明/运行时强制上下限，回显仅针对显式消费且被夹取的 `limit`/`depth`；全部操作拒绝未知顶层参数并列出可接受项；补清 `project_path` 语义。未重命名混用的 `root_id`/`rootId`。 |
+| R32–R37（批次 D） | 已实施并验证，边界见下 | R32 紧凑 scope 与截断原因；R33 可操作错误与命令/状态提示；R34 共享状态派生、可见时轮询、无障碍；R35 焦点圈闭与播报；R36 活动主体与未知计数；R37 精简提示词、修正 Reason code、增加有界失败提示。R34 未实现后台进度与取消；R37 未测在线提示效果，render 的 failureLine 仍只保留开头片段。 |
+| R38（批次 D） | 已实施工具链与只读校验；未做集中矩阵 | `gen-expected --check`、固定 Rust/napi 版本、缓存、fmt/clippy 与发布构建检查已落地；未做集中 fixture manifest、DSH 完整版本矩阵、ADX Java harness、大规模去重，未在远程 CI/publish 验证，mac/Rosetta/Linux 实机与干净远端 npx 待验证。 |
+| R39（批次 D） | 已实施状态诊断与结构化日志，未做趋势/进度 | 成功 `status.json` 增加可选 `engineDiagnostics`、`fileIssues`、`lastBuild`，工具投影为 snake_case，render 展示前 8 条问题；无新持久化文件、面板无新增 UI 卡片、无查询延迟分位/趋势或后台 job 阶段进度。 |
+| R40（批次 D） | 部分实施：夹具模板与 CI 报告已交付 | SQLite 只读字节模板仍为每用例复制独立数据库，store.spec 隔离回归与 Windows 有界清理；CI 保持单次完整 Vitest，增加慢测试/每包覆盖率摘要与工件。未分片或按包并行、未拆大 spec 或重写 mock、未触发远程 Actions。 |
 
 ## 3. P0 — 立即执行（7 项，R01–R07）
 
@@ -520,7 +526,7 @@
 
 ### R24 · P1 · 工程改进｜测试代码不参与类型检查，且无 lint；测试 / 源码类型漂移无静态门禁
 
-> **处置状态**：已实施：新增 `tsconfig.tests.json` 覆盖全部 6 个包的 tests，并将 `pnpm run typecheck` 改为 `tsc -b && tsc -p tsconfig.tests.json`；新增 7 个覆盖率测试套件，关键包阈值按实际基线设置、只上调不回退（尤其 sqlite database/index/traverse/worker）。任务报告的全量验证为 2,147 passed / 5 skipped，整体覆盖率 93.54% statements、87.67% branches、96.9% functions、96.46% lines。未引入全仓 ESLint/格式规则，仍以 TypeScript 静态门禁和测试为主。 **证据**：`package.json` 的 `typecheck` 脚本、`tsconfig.tests.json`、`vitest.config.ts` 与任务报告的全量验证记录。
+> **处置状态**：已实施：新增 `tsconfig.tests.json` 覆盖全部 6 个包的 tests，并将 `pnpm run typecheck` 改为 `tsc -b && tsc -p tsconfig.tests.json`；新增 7 个覆盖率测试套件，关键包阈值按实际基线设置、只上调不回退（尤其 sqlite database/index/traverse/worker）。批次 C 当时的任务报告全量验证为 2,147 passed / 5 skipped，整体覆盖率 93.54% statements、87.67% branches、96.9% functions、96.46% lines；批次 D 收口后的全量验证为 2,198 passed / 5 skipped，整体覆盖率 93.65% statements、87.71% branches、97.04% functions、96.53% lines（校准运行有约 0.02–0.08 个百分点波动，见 §6.5）。仍以 TypeScript 静态门禁和测试为主，未引入全仓 ESLint/格式规则。 **证据**：`package.json` 的 `typecheck` 脚本、`tsconfig.tests.json`、`vitest.config.ts` 与任务报告的全量验证记录。
 
 **成本 / 影响**：M / 中；涉及根 tsconfig、各包 tsconfig、测试。**证据等级**：B（静态配置 / 源码定位；t4 P1-2 实测 tsc -b exit 0）。
 
@@ -589,6 +595,8 @@
 
 ### R29 · P2 · 性能优化｜内存峰值≈全工作区源码总量×数份保留（待 profile）
 
+> **处置状态**：**部分实施（热路径快赢，非流式重构）**：`extract.ts` 按节点/规则类型预建索引，减少 `namedChildren` filter、空数组和 fallback 包装分配，非 ECMAScript 类型参数改为按需扫描；walk 复用并共享 Java pending 文本与辅助源。输出逐字节等价由既有严格匹配和原生 Rust parity 验证，另有 3 个回归测试。仅基于 1,000 文件夹具记录方向性收益（强制 JS 冷启动 p50 约 −9.5%、峰值堆约 −4.4% 等），未做批读取→抽取→释放的流式流水线、辅助源限流重构，也没有更大规模或跨平台结论。证据见 §6.5。
+
 **成本 / 风险**：L / M。**证据等级**：B（机制确认；幅度待测，t1 I-6 / I-12）。
 
 **证据**：packages/tree-sitter/src/walk.ts:713-790 先把全部 prepareCandidate 结果（PendingFile 含 text）收集在数组中才 extractPending；:365-426 未命中缓存时整文件读入；:543-635 Rust 输入再复制构造输入数组；:250-290 辅助源（.java/.xml/.sql）全文保留；packages/tree-sitter/src/workspace-index.ts:203-217；packages/tree-sitter/src/walk-defaults.ts:38-44（maxFiles 50000、maxFileBytes 2MB）。extract.ts 热路径：packages/tree-sitter/src/extract.ts:1212-1247 每节点线性遍历规则，:139-141 namedChildren filter 分配，:2564 多次 childForFieldName，:2158-2170 空数组分配。
@@ -598,6 +606,10 @@
 **风险 / 依赖**：t1 标 I-6 机制确认、幅度待测，I-12 为假设，未剖析不投入。
 
 ### R30 · P2 · 性能优化｜查询最坏情况：trace 保存所有最短层边、search trigram 限制与回退
+
+> **处置状态**：**部分实施（明确的预算/计数快赢，未改搜索召回阈值）**：`walkTrace` 对候选边物化施加行预算，每块最多读取剩余 allowance 加一行并按 `e.id` 排序，只合并全局最早前缀，不再物化稠密 frontier；预算计新节点与候选边行，覆盖平行边、重访和同层到达。已确定的最短路仍返回，但可标为遍历下界：SQLite 结果可选 `pathsTotal`/`pathsTruncated`（空或 ambiguous 也包含），工具映射为 `paths_total`/`paths_truncated`，旧纯数组结果视为完整，`total = 0` 不报截断。
+
+`search` 先取 `limit + 1` 行；没有额外行时直接从返回行推导总数并跳过原 `COUNT`，只有探测到更多行时才运行原计数，过滤、LIKE/FTS/trigram 候选复核、排序与范围不变。30k 节点合成基线上宽搜索页面约 45.32 ms 加计数 18.12 ms（合计 60.69 ms）；单窗 count 方案反而约 128.77 ms，已拒绝。未改 schema、trigram 2,048 候选阈值或依赖，也未新增非 ASCII/Unicode 折叠；不构成任意大图性能保证。
 
 **成本 / 风险**：M / M。**证据等级**：B（静态源码 + t2 内存 EXPLAIN；最坏情况幅度待基准）。
 
@@ -609,6 +621,8 @@
 
 ### R31 · P2 · 体验优化 / 缺陷修复｜schema 与参数契约
 
+> **处置状态**：**已实施（契约内可用部分，未做破坏性命名统一）**：六个数字参数 `line`/`column`/`limit`/`depth`/`max_source_files`/`max_source_chars` 的 schema 改为 `integer` 并带默认值与上下限说明，另有 `CODEGRAPH_NUMERIC_ARGUMENTS` 机器可读元数据；宿主工具 DSL 不支持 `minimum`/`maximum`，边界由运行时 `bounded()`/`requireInteger` 强制执行并在描述中披露。仅当调用方显式传入、该操作确实消费且值被夹取时才回显 `limit_applied`/`depth_applied`，默认值或未消费参数不回显；20 个查询的输出字段保持兼容。所有操作现在拒绝未知顶层参数并列出可接受参数，`config` 保留其专项校验与正整数 `limit`。`project_path` 的描述明确它是独立的显式单根目标，不改变或替换会话目标、可与多根会话共存、不需要预先存在索引，且与 `root` 互斥（支持“选择目标无需先建索引”）。未将 `root_id`/`rootId` 混用重命名为 breaking change，只补文档说明。
+
 **成本 / 风险**：S–M / S。**证据等级**：B（静态源码定位）。
 
 **证据**：packages/tool/src/schema.ts:49-52 的 ROOT_STAMP 用 snake_case root_id / root_label，而 :69-95 的 scope.roots[] 用 camelCase rootId / label，同一 JSON 混用；:1061-1088 的 line / column / limit / depth / max_source_files / max_source_chars 为 number 而非 integer，无 minimum / maximum；packages/tool/src/index.ts:541-546 的 bounded() 静默截断（limit:0→1、超大值→上限）且不回显生效值；只有 config 拒绝未知参数（packages/tool/src/index.ts:1538-1545），其他操作对拼错参数沉默，schema 无 additionalProperties:false；packages/tool/src/schema.ts:1091-1094 的 project_path 描述未说明独立单根目标、不改变会话目标、可与多根会话共存、无需预建索引，互斥只写在 root 描述。
@@ -618,6 +632,8 @@
 **风险 / 依赖**：改动错误返回会破坏依赖“静默忽略”的旧调用，需版本说明与快照更新；与 R07 的文案回归联动。
 
 ### R32 · P2 · 体验优化｜渲染信噪比
+
+> **处置状态**：**已实施**：单根 `scope` 改为紧凑一行并保留 graph、coverage、partial、legacy、`legacyAvailable` 等信号；多根使用正确复数并列出各根。`explore`/`context` 的截断说明区分输出预算、单文件长度截断、源不可读或未展开，并给出真实可用的恢复参数（例如收窄范围、调大源预算或 `full: true` 的有限上限）。`trace` 渲染区分输出裁剪、遍历预算导致的下界与旧结果未知原因，`paths_total = 0` 不声称截断，同时保留已找到路径。相关金样/契约测试已同步。
 
 **成本 / 风险**：S–M / S。**证据等级**：B（静态源码定位）。
 
@@ -629,6 +645,8 @@
 
 ### R33 · P2 · 体验优化｜错误可操作性与 /codegraph 一致性
 
+> **处置状态**：**已实施（命令内提示与状态一致；不含后台任务）**：歧义根标签、未知根、工作区超出根数上限仍保留原 `CodegraphError.code`，消息给出候选 `rootId`/标签/路径、有效 roots、`maxWorkspaceRoots`/`rootCount` 或缺失根及下一步（使用有效根或改用 `project_path`）；结构化 details 附在 `CodegraphError` 实例上，宿主只透传 message/code 时也可操作。`/codegraph` 将 14 个已知错误码映射为带候选/上限/下一步的中文说明并保留 code，未知 code 与普通 Error 原样呈现。命令 `status` 展示真实 `languages`、stale（区分 0 与未知）、watch 与 last-error；`index` 显示真实 ISO 开始时间和实测耗时，并兼容旧的最小 mock。
+
 **成本 / 风险**：S–M / S。**证据等级**：B（静态源码定位）。
 
 **证据**：packages/tool/src/index.ts:354-368 的 root label ambiguous / unknown 不列候选 rootId / label 或有效根；:398-400 的 TOO_LARGE 不给 maxWorkspaceRoots 与建议，:375-402 其他错误同样缺 details；packages/tool/src/command.ts:242-265 的目标解析失败（含 TOO_LARGE）统一落入“这个命令需要会话工作区”，异常直接 String(error)（:263、:297）；:284-313 的 /codegraph status 不显示 staleFileCount、watcher 降级、languages，而 status 工具 / 弹窗有；:335-352 的 /codegraph index 同步 await index，大仓阻塞聊天输入且无进度 / 取消（:328-329 注明无 job_output）。
@@ -638,6 +656,10 @@
 **风险 / 依赖**：命令输出 / 错误文本快照会变。
 
 ### R34 · P2 · 体验优化｜面板刷新与重建体验
+
+> **处置状态**：**部分实施（共享状态、自动刷新与文案已做；后台进度/取消未做）**：胶囊与看板共用 `derivePanelState()`，区分 `notBuilt`（无失败，muted）、`failure`（danger，含 R01 旧本地化错误 messageKey）、`unavailable`（muted）与 `building`（muted）。胶囊重建动作中文「重建索引」、英文 “Rebuild index”，看板状态读取保留「刷新状态」/“Refresh status”。两个入口仅在页面可见时每 30 秒轻量轮询；`visibilitychange`/`focus` 触发受 5 秒最小间隔节流，隐藏时清计时器且不请求，卸载清理。只有成功读取才更新 `asOf` 并显示「数据截至 HH:mm」/“Data as of HH:mm”；首次读取失败不显示该行，成功后轮询失败保留上次成功的 `asOf`，恢复成功后才推进。`lastLoadRef` 仍记录每次完成读取（包括失败）用于 5 秒节流，但失败请求时间不会写入显示；胶囊与看板均有首次失败、成功后失败轮询与恢复成功的真实 DOM 回归断言。同步重建只显示真实的客户端等待秒数，并明确不代表宿主构建进度。
+
+服务端 `POST /reindex` 仍是同步 `await index` 配合 `activeReindexes` 防重入（冲突 409 `panel.reindexBusy`，另有 400/500），没有 202、`jobId`、状态轮询或取消路由；宿主也没有被确认的公开按 job id 查询/取消契约，因此未实现后台进度或取消，未改 `panel.ts`，未伪造阶段百分比。
 
 **成本 / 风险**：M–L / M。**证据等级**：B（静态源码定位；宿主 job / 路由契约待确认）。
 
@@ -649,6 +671,8 @@
 
 ### R35 · P2 · 体验优化｜无障碍
 
+> **处置状态**：**已实施（自动化契约；未记录真实读屏软件人工验收）**：弹窗设置 `aria-modal="true"`，打开时焦点进入首个可用操作，否则进入 dialog；Tab/Shift+Tab 在弹窗内圈闭，Escape 或外部 pointerdown 关闭，关闭/卸载时把焦点还给触发按钮并清理监听。通知使用 `role="status"`、`aria-live="polite"`、`aria-atomic`，错误使用 `role="alert"`，重建/刷新执行期间按钮禁用并设置 `aria-busy="true"`。
+
 **成本 / 风险**：S / S。**证据等级**：B（静态源码定位；需人工可访问性验收）。
 
 **证据**：packages/panel/lib/client.js:1213-1215 弹窗只有 role="dialog" 与 aria-label，无 aria-modal="true"、打开焦点移入 / 关闭归还、Tab 圈闭（:966-985 支持 Escape / 遮罩关闭，但构建中也可关）；触发器已有 aria-haspopup / expanded / controls（:1263-1265）；全文件无 aria-live / role="alert" / aria-busy，重读结果、dashboard.updated、操作错误、构建中状态、活动列表（:1594-1661 普通 div）屏幕阅读器不播报。
@@ -658,6 +682,8 @@
 **风险 / 依赖**：需可访问性验收。
 
 ### R36 · P2 · 体验优化 / 缺陷修复｜活动记录：定位主体缺行号、parseActivity 缺省计为 0
+
+> **处置状态**：**已实施（保持历史文件兼容）**：`symbol_at` 的活动主体记录为 `file:line`（忽略列号，活动定位不区分列），`outline` 主体带 `path`；`callTitle`/`queryActivitySubject` 共用 `querySubject()`，显示主体折叠空白、超过 120 字符加省略号，只影响展示/活动 subject，不截断索引参数或结果。活动 schema 未改，历史持久化文件仍兼容。`parseActivity` 仍要求有限 `totalCalls`，否则整段视为不可用；`queryCalls`/`indexCalls`/`failedCalls`/`inFlightCalls` 缺失或非有限时保留 `null`，界面显示「—」而非 0；只有 `totalCalls` 的部分旧记录仍可显示已确认的计数。
 
 **成本 / 风险**：S / S。**证据等级**：B（静态源码定位）。
 
@@ -669,6 +695,8 @@
 
 ### R37 · P2 · 体验优化｜提示词与文案小疵（config 列表见 R20）
 
+> **处置状态**：**部分实施**：`CODEGRAPH_PROMPT_TEXT` 从约 4,952 字符精简到约 2,711 字符（预算 4,500），保留工具路由、unresolved/grep/read 安全回退、索引不是查询、freshness、输出预算与 `full: true` 的有限上限、review/explain 契约，逐参数细节留给 schema；仅完成长度、操作清单与契约确定性测试，未测在线模型提示效果。`status-hint` 修正为 `Reason code:`；有可读的真实 `last-error.json` 时，状态提示增加有界单行失败摘要（空白归一化，约 200 字符截断、带重试建议及完整记录路径），无记录或坏记录不增加噪声。普通 `render` 的 `failureLine` 未改成头尾双片段或指向 status 全文，仍只保留消息开头片段，保留原审计建议作为后续改进项。
+
 **成本 / 风险**：S–M / S。**证据等级**：B（静态源码定位）。
 
 **证据**：packages/tool/src/index.ts:102 的 CODEGRAPH_PROMPT_TEXT 单行数千字符，与工具描述（约 :636）、schema 参数描述（packages/tool/src/schema.ts:1025-1099）和结构提示多处重复，每请求随 system prompt 重复付费；建议按“何时用哪个操作”的路由表精简，把参数细节留给 schema，并加预算清单一致性测试。packages/tool/src/status-hint.ts:264-273 的 watchStateHintAt 输出 “Reasons code: <code>.” 语法错误，应为 “Reason code: …” 或 “Reason: … (code)”。packages/tool/src/render.ts:194-199 的 failureLine 把失败消息截到 200 字符后直接接 “Run codegraph_index to retry.”，尾部根因丢失且无 status / 日志指引；建议保留前后片段并提示用 status 的 last_failure 取全文。
@@ -678,6 +706,10 @@
 **风险 / 依赖**：提示词精简需做提示效果回归。
 
 ### R38 · P2 · 工程改进｜Rust parity 维护与工具链 / 依赖矩阵
+
+> **处置状态**：**部分实施（锁定/检查已做；完整矩阵与集中 manifest 未做）**：`gen-expected.mjs` 新增只读 `--check`，逐字节比较 17 个 fixture 期望与 5 种原生语言规则期望，陈旧或缺失以 exit 1 失败且不写文件；CI native 在测试前调用。CI 与 publish 固定 Rust 1.100.1（native 工具链含 rustfmt/clippy）、`@napi-rs/cli` 3.13.0、`Swatinem/rust-cache@v2.8.2`，新增 `cargo fmt --check` 与 `clippy --all-targets -- -D warnings`；`crates/indexer-rust/README.md` 记录工具链、缓存、只读检查与 MSRV。Rust 侧完成行为保持型 lint 与 8 个文件的 rustfmt，不改 Cargo 依赖或锁文件。
+
+已验证本地 `cargo test`（8 个单测 + 2 个 fixture）、`check-addon` 六项、`CODEGRAPH_REQUIRE_NATIVE=1` parity 24/24、精确 3.13.0 的 release 构建、actionlint、`check:versions`、typecheck 与 diff 检查。未在远程跑 CI/publish；未集中 fixture/语言 manifest，未完成 DSH 版本全矩阵、ADX Java 性能 harness 或大规模去重；mac/Rosetta/Linux 实机与干净远端 `npx` 路径仍待验证。独立 `bench.yml` 仍是浮动 Rust stable 与未锁版本的 napi，不属于本次固定发布工具链。
 
 **成本 / 风险**：S–M / S。**证据等级**：B（静态源码 / 配置定位）。
 
@@ -689,6 +721,10 @@
 
 ### R39 · P2 · 工程改进｜可观测性
 
+> **处置状态**：**已实施（成功构建的诊断与日志；无趋势或阶段进度）**：成功写入的 `status.json` 增加可选块：`engineDiagnostics`（`nativeFiles`、`declinedFiles`、`fallbackFiles`、`fallbackReasons[{reason,count}]`）、`fileIssues`（`items[{rootId,path,reason,skipped}]` 最多 20 条，rootId ≤64、path ≤200、reason ≤64 字符，超长加省略号；另有 `total`、`truncated`）、`lastBuild`（`finishedAt`、`durationMs`、`stages{walkMs,extractMs,resolveMs,writeMs}`、`files`、`nodes`、`reusedFiles`、`nativeFiles`、`declinedFiles`）。工具投影为 `engine_diagnostics`、`file_issues`、`last_build`，`render` 展示前 8 条问题并标注余量；缺失或损坏的块不补 0，失败/取消不写成功状态。面板 `/state` 透传这些字段，但没有新增诊断 UI 卡片；不引入新的持久化文件。
+
+日志优先使用公开 `ctx.logger` 的结构化事件，不可用时退回 console/字符串且不重复记录，不输出源码片段。查询延迟分位、缓存命中率、降级原因趋势和后台索引任务阶段进度仍未实现。
+
 **成本 / 风险**：M / M。**证据等级**：B（静态源码定位；部分为文档与实现差距观察）。
 
 **证据**：已有 status.json（engine / fallback / languages / file_issues）、last-error.json、watch-state.json、manifest.json、panel /state、activity（最多 30 条、64KiB）；相关实现分布于 packages/service/src/status.ts（status 结构）、packages/tree-sitter/src/workspace-manager.ts（last-error / watch-state）、packages/tool/src/panel.ts（/state）、packages/tool/src/activity.ts 与 packages/tool/src/activity-store.ts（活动记录）。缺口：status 只给 file_issue_count 与引擎聚合，无法知道哪 11 个文件 parse_error / 为何 declined；无 walk / extract / resolve / write 各阶段耗时（bench 独立、不进状态）；无查询延迟分位 / 缓存命中率 / 降级原因趋势；auto-index 失败文档称 console.error+last-error，未见结构化 logger / 诊断导出；codegraph_index 后台 job 无阶段进度。
@@ -698,6 +734,12 @@
 **风险 / 依赖**：注意状态文件大小与隐私（不输出源码片段）。
 
 ### R40 · P2 · 工程改进｜测试与 CI 收尾
+
+> **处置状态**：**部分实施（夹具模板与 CI 报告已做；未分片/拆大文件）**：SQLite fixture 对每个 seed 先在内存构建 legacy-v4 数据库，再以 `VACUUM INTO` 固化为只读字节模板（LRU 上限 32）；每个用例仍复制到全新独立临时目录并得到完整独立数据库文件，文本源文件和变更型 `writeGraphAt` 也由模板保留独立副本。`store.spec` 增加显式隔离回归，Windows 临时目录清理使用有界重试；不改变业务源码、断言意图或覆盖率阈值。
+
+Vitest `slowTestThreshold = 500` 仅用于报告；CI `test` 作业保留单次完整 Vitest，不拆片也不按包并行，显式输出 default + json reporter，coverage 为 text/html/clover/json/json-summary 且 `reportOnFailure`。`Test` 步骤 id 为 `test`，Summary 始终（非 skipped）生成紧凑的耗时/慢测试/每包覆盖率 Markdown 与 JSON，上传 `test-timing-report`（仅 md/json）和 `coverage-report`（`coverage/`），保留 14 天、缺失仅警告；不复制 `failureMessages`、`coverageMap` 或 `sourcesContent`。冻结的 perFile 阈值需要单次完整 v8 映射，分片会漏跨文件覆盖且需额外合并，因此不采用。
+
+本地观测 `store.spec` wall time 从约 44–47 s 降到约 5.3–5.9 s，仅是本机样本，不作为通用承诺；未触发远程 Actions。原建议中的大 spec 拆分、替换 mock、`v8 ignore` 规范与按包并行/分片仍未做。
 
 **成本 / 风险**：M / M。**证据等级**：B（t4 实测数据与静态文件盘点；本次未重跑）。
 
@@ -718,11 +760,11 @@
 | C | 2–4 周，需设计 / 基准 | R18 基准先行；R15 连接池（含 Windows 并发）；R16 Rust 批次保留；R17 取消；R19 CI 矩阵；R22、R23 查询聚合重写；R24、R25 测试类型与死代码；R26 worker 生命周期；R27 参数转发；R28 仅依据 R18 结果启动 worker / 增量 resolve 的试验 | 先测量再重写；跨平台与并发设计先行；R28 不在无基准时直接投入 XL 改造。 |
 | D | 按条件触发 | R29–R40 | 其中 R29 / R30 依赖 profile / 真实数据；R34、R38、R39、R40 作为持续工程债排期；R34 依赖宿主 job API / 路由契约；R38 依赖工具链锁定与文档同步。 |
 
-**执行状态（截至本次状态同步）**：A（R01–R07）已修复并独立复验；B（R08–R14、R20、R21）已完成；C 的 R15–R17、R22–R27 已实施，R18 仅交付测量工具/护栏与 Windows 单机基线、R19 仅新增工作流且未远程运行、R28 仅形成决策记录且未实施架构优化；D（R29–R40）尚未按批次完整实施。逐项边界见 §2.3、各 R 条目下的处置状态与 §6.4。
+**执行状态（截至本次状态同步）**：A（R01–R07）已修复并独立复验；B（R08–R14、R20、R21）已完成；C 的 R15–R17、R22–R27 已实施，R18 仅交付测量工具/护栏与 Windows 单机基线、R19 仅新增工作流且未远程运行、R28 仅形成决策记录且未实施架构优化；D（R29–R40）已按条件处置：R31–R33、R35–R37、R39 的契约内目标已实施，R29、R30、R34、R37、R38、R40 为部分实施，R28 的 XL 架构改造仍未实施。逐项边界见 §2.3、各 R 条目下的处置状态、§6.4（批次 C 历史记录）与 §6.5（批次 D 最终口径）。
 
 ### 6.2 依赖、冲突与编辑备注
 
-> **历史说明**：以下依赖、冲突与编辑备注是审计时对实施顺序的分析，保留作为决策背景；并非当前仍未解决的事项清单。实际处置：R03/R04 的计数与 brief 已按同一契约修复并覆盖；R04/R10 接口整理、R09 清理、R15/R26 drain 与生命周期、R16/R17 原生批次/取消、R18 基准护栏、R10 overview 排序与 R31 未知顶层参数拒绝均已有对应实施记录（见 §2.3 与 §6.4）。R28 的条件门槛与 R38 的浮动工具链等未闭合事项仍以当前源码/CI 为准。
+> **历史说明**：以下依赖、冲突与编辑备注是审计时对实施顺序的分析，保留作为决策背景；并非当前仍未解决的事项清单。实际处置：R03/R04 的计数与 brief 已按同一契约修复并覆盖；R04/R10 接口整理、R09 清理、R15/R26 drain 与生命周期、R16/R17 原生批次/取消、R18 基准护栏、R10 overview 排序与 R31 未知顶层参数拒绝均已有对应实施记录（见 §2.3 与 §6.4）。R28 的条件门槛与 R38 的未闭合事项仍以当前源码/CI 为准；批次 D 已进一步处理 R29–R40（R38 的 CI/publish 固定工具链与只读生成检查已落地，独立 bench.yml 仍浮动；R31 的统一拒绝在所有操作生效，详见 §2.3、各条处置状态与 §6.5）。
 
 **跨项依赖与联动**：
 - **R03 ↔ R04（同一症状链的两层，不可合并）**：R03 修 SQL 源头的全量计数，R04 修 review-brief 展示层不重算；任何一层单独修复都会被另一层打回。两处必须用同一组“limit 小于 total / brief 触发”的契约测试联合验收；packages/service/src/types.ts:625-628、655、683 的注释需先统一定义。
@@ -742,7 +784,7 @@
 
 ### 6.3 验证限制（不得据此下错误结论）
 
-> 以下 1–8 保留初稿（t6）审计阶段的限制，是当时证据的适用范围，不是对实施后状态的断言；实施后的验证记录与剩余边界见 §6.4。
+> 以下 1–8 保留初稿（t6）审计阶段的限制，是当时证据的适用范围，不是对实施后状态的断言；批次 C 的历史验证见 §6.4，批次 D 的最终验证与剩余边界见 §6.5。
 
 1. **t2 的测试限制**：因 pnpm store operation lock EPERM、Vite spawn EPERM 未能运行 Vitest，未得到任何测试通过 / 失败结论；t2 的结论只基于源码与 node:sqlite 内存库 EXPLAIN，不是生产耗时。
 2. **t4 的官方命令限制**：官方 pnpm test / test:coverage 在沙箱失败（AppData pnpm store lock os error 5；Vite Windows spawn EPERM），改用临时等价配置；bundle 3 failed / 27 failed 与 tree-sitter 3 failed 均发生在 spawnSync EPERM 的 release gate / parity-harness / worktree 用例；tree-sitter 默认 threads 偶发 0xC0000005；这些是沙箱 / 线程限制，不能断言仓库缺陷。可确认的通过项：tsc -b exit 0；cargo test --locked --offline 7 passed（5 unit + 2 fixture）；panel 45、service 81、sqlite 224 passed / 2 skipped、tool 567 passed / 1 skipped、tree-sitter 单 worker 994 passed / 3 env failed / 2 skipped。
@@ -753,9 +795,11 @@
 7. **基准与原生环境**：t1 的 I-2、I-5、I-6、I-12 标“机制确认 / 假设，幅度待测”；当前 checkout 只有 crates/indexer-rust/artifacts 下的 win32-x64、0.8.0 时期 addon，packages/tree-sitter/artifacts 不存在，当前原生加速未复测；本机 Node v24.23.0（t4 实测）与 CI Node 22 不同。
 8. **执行批次 A 时**：R05 的 8 个 vi.mock 改造需逐个跑对应 spec；R03 / R04 会改变快照，属于预期变化，应更新金样而不是回退语义；R01 新增错误码需同步服务端、客户端、README 与旧宿主兼容测试。
 
-### 6.4 实施后的验证记录与剩余边界
+### 6.4 批次 C 的验证记录与当时的剩余边界
 
-**自动化验证（批次 C 实施任务的报告口径；本次文档同步未重跑全量套件）**：
+> 以下保留批次 C 文档同步时的验证记录。旧计数、浮动的 CI 工具链与“R29–R40 未实施”等表述是当时快照；批次 D 的最终口径与后续变化见 §6.5，不改写这些历史数据。
+
+**自动化验证（批次 C 实施任务的报告口径；当时文档同步未重跑全量套件）**：
 - R24 后 `pnpm run typecheck` 为 `tsc -b && tsc -p tsconfig.tests.json`，覆盖生产源码及全部 6 个包的 tests；新增 7 个覆盖率测试套件，sqlite 的 database/index/traverse/worker 阈值只上调不回退。全量 `pnpm test` / `test:coverage` 通过：2,148 passed / 5 skipped；2026-12-31 修复 R23 回归并补结构回归用例后复测整体覆盖率 93.56% statements、87.67% branches、96.98% functions、96.47% lines。
 - 批次 B/C 的定向回归包括：工具提示/预算、`review`/`explain` 源码与 brief、SQLite 连接租约/drain/worker 健康/取消与微批查询、root gate 公平性、Rust 批次保留/取消与 parity、索引器取消/回滚、参数转发与严格校验。R23 的 config 少量定义读取按 200 键分批，覆盖 3,340 键超深夹具回归。
 - R15–R27 已实施不等于所有性能假设均被量化：下列 R18 基线仅用于特定环境回归，不替代端到端、跨平台或大数据量收益证明。
@@ -776,16 +820,39 @@
 - 测量限制：仅 Windows x64 / Node 24 / 单台共享 i5-8600 和 1k 合成、全部为原生支持语言的工作负载；没有 10k/50k、真实混合回落、watcher、超时取消、并发或发布延迟数据。索引数字直调 `indexWorkspace`，绕过 runtime/job/gate/watcher；查询数字直接内联 `runStoreQuery(new GraphPool(4), …)`，绕过 provider/root gate/QueryWorkerPool（该基线数据库约 8.18 MB，高于 4 MiB worker 分流阈值，因此查询数字不是端到端延迟）。`scanRows` 是 EXPLAIN 计划与表行数代理；profile 只是单次方向信号，未归属开销较大，不能把某个百分比当作真实占比，也不能据此声称 worker 加速倍数或热缓存节省的具体毫秒数。
 
 **其它剩余边界**：
-- R19：CI 兼容矩阵、macOS arm64 / Windows x64 原生可移植性与 `bench.yml` 只完成文件新增；截至本次同步没有远程执行回执，不能宣称跨平台全绿。CI 仍使用浮动的 `dtolnay/rust-toolchain@stable` 与 `npx -p @napi-rs/cli`，R38 的版本锁定未完成；`bench.yml` 非阻塞、无 Linux 保存基线时跳过比较。
+- R19（批次 C 时点）：CI 兼容矩阵、macOS arm64 / Windows x64 原生可移植性与 `bench.yml` 只完成文件新增；当时没有远程执行回执，不能宣称跨平台全绿。当时 CI 仍使用浮动的 `dtolnay/rust-toolchain@stable` 与 `npx -p @napi-rs/cli`，R38 的版本锁定尚未完成；批次 D 已固定 CI/publish 工具链并补只读校验与报告，但远程执行与其它边界见 §6.5。`bench.yml` 非阻塞、无 Linux 保存基线时跳过比较。
 - R28：只完成架构决策记录。Phase 0 测量加固为 GO；worker_threads 构建与增量 resolve 为门槛满足后的条件 GO，不是开工许可；路径级增量与 Rust 扩语言当前 NO-GO。未实现任何 worker 化/路径级增量/Rust 语言扩展，也没有架构收益数字。
-- R29–R40：未作为批次 D 独立实施或验收；B/C 中附带的 R31 未知顶层参数拒绝、R38 的部分兼容矩阵等不表示这些条目整体完成。
+- R29–R40（批次 C 时点）：当时未作为批次 D 独立实施或验收；B/C 中附带的 R31 未知顶层参数拒绝、R38 的部分兼容矩阵等不表示这些条目整体完成。批次 D 后续的实际处置见 §2.3、各条处置状态与 §6.5。
 - 文档同步只更新 README、CHANGELOG、RELEASING、包/原生 crate 文档与本报告；批次 C 的运行时代码、测试与配置变更来自对应实施任务，不因文档更新而改变行为或契约。
+
+## 6.5 批次 D 的最终验证记录与剩余边界
+
+> 本节记录批次 D 实施与最终覆盖率收口后的实测口径；t62 修正面板「数据截至」语义并补回归断言后已重新执行下面的全量验证，随后仅同步文档口径本身不改变行为。远程 CI、Rust 发布构建与性能基准未在本轮重跑；各条的行为与范围见 §2.3 和 R29–R40 的处置状态。
+
+**自动化验证（最终收口记录）**：
+- `pnpm run typecheck`（`tsc -b && tsc -p tsconfig.tests.json`，覆盖生产源码与全部 6 个包的 tests）exit 0。
+- `pnpm test` exit 0：135 个文件 passed、1 个 skipped（共 136），2,202 个用例 passed、5 个 skipped（共 2,207）。`pnpm run test:coverage` exit 0、全部阈值通过，收紧阈值后整体覆盖率为 93.68% statements、87.73% branches、97.04% functions、96.56% lines（t59 校准/收口运行约 93.67% / 87.73% / 96.96% / 96.56%，存在小幅波动）。t59 收口仅调整 `vitest.config.ts` 与少量结构/契约测试；92 个精确行中 14 行上调，4 个包的 floor 全部上调，由所选行推导的全局门槛 statements 63→71、lines 65→79，无下调。t62 不调整阈值，仅修正面板时间戳语义并新增 4 条真实 DOM 回归用例；其后全量阈值仍全部通过。
+- 定向验证记录：提取热路径有 3 个回归测试并以既有严格输出匹配和 Rust parity 校验逐字节等价；R30 的 30k 节点合成基线验证预算/两阶段计数；R31–R39 的 schema、错误、渲染、面板、活动、提示词与诊断契约由对应工具/面板/运行时测试覆盖。t62 针对性运行 `client.spec.ts`、`workspace-panel.spec.ts`、`panel-activity.spec.ts` 共 3 文件 79 用例通过。未新增通用 ESLint/格式门禁，仍以严格 TypeScript 和测试为主。
+
+**批次 D 新增的性能观测（均为限定负载的方向性数据，不是 R18 新基线）**：
+- R29 仅在 1,000 文件夹具记录热路径快赢的方向性结果：强制 JS 冷启动 p50 约 −9.5%、峰值堆约 −4.4% 等；未做流式重构，不能外推到更大工作区、其他语言组合或平台，也没有把该观测写成新的端到端或 R18 基线。
+- R30 在 30k 节点合成基线上，宽 `search` 页面约 45.32 ms，加完整 `COUNT` 18.12 ms 共 60.69 ms；试验的单窗 count 约 128.77 ms 更慢，已拒绝，保留两阶段 page + count。未改变 trigram 阈值、召回规则或 schema，不保证任意大图/宽查询都达到此数。
+- 批次 D 没有重测或替换 §6.4 的 R18 Windows x64 基线；那里仍是批次 C 的历史实测数据（1,000 文件合成夹具）。R34 未新增后台构建基准，R39 未做延迟分位/趋势统计，R40 的 `store.spec` 约 5.3–5.9 s 仅是本机观测，不能混作 R18 或跨平台结果。
+
+**R38 工具链与本地验证**：
+- `gen-expected.mjs --check` 是只读的，逐字节校验 17 个 fixture 期望与 5 种原生语言规则期望；陈旧/缺失返回 exit 1，不写文件。CI 与 publish 的构建固定 Rust 1.100.1、`@napi-rs/cli` 3.13.0、`Swatinem/rust-cache@v2.8.2`，native 作业另运行 rustfmt/clippy。Rust lint/格式化不改变行为，也未改 Cargo 依赖或锁文件。
+- 本地验证记录：`cargo test` 8 个单测与 2 个 fixture、`check-addon` 六项、`CODEGRAPH_REQUIRE_NATIVE=1` parity 24/24、精确 3.13.0 的 release 构建、actionlint、`check:versions`、typecheck 与 diff 检查通过。没有远程 CI/publish 执行回执；集中 manifest、DSH 版本完整矩阵、ADX Java 性能 harness、大规模去重、macOS/Rosetta/Linux 实机与干净远端 `npx` 路径仍是待验证项。独立 `bench.yml` 仍使用浮动 Rust stable 与未固定 napi，不应当作已锁定发布工具链的证据。
+
+**仍未实现或未验证的边界**：
+- R28 仍只有决策记录：Phase 0（测量加固）是建议 GO，不表示已执行 XL 改造；worker_threads 构建与增量 resolve 是满足门槛后的条件 GO，不是开工许可；路径级增量与 Rust 扩语言当前 NO-GO。批次 D 的提取分配优化、trace/search 预算等没有实现 worker_threads、增量 resolve、路径级重建或 Rust 语言扩展，也没有架构收益实测。
+- R29 未做流式重构；R30 未做 Unicode/非 ASCII 搜索扩展；R31 保留 `root_id`/`rootId` 命名兼容；R32/R33 的显式错误 details 只在 `CodegraphError` 实例上，宿主只透传 message/code 时依靠消息文本；R34 没有后台任务、阶段进度或取消，`/reindex` 仍同步；R35 未记录真实读屏软件人工验收；R37 未验证在线提示效果，普通 render 的 `failureLine` 仍不保留尾部或全文指引。
+- R38 的固定工具链仅覆盖 CI/publish；R39 未实现查询延迟分位、缓存命中趋势、降级趋势或后台 job 阶段进度；R40 未分片/按包并行、未拆大 spec 或重写 mock，CI 的摘要/工件生成只在本地做结构/YAML 验证，尚未在远程 Actions 实际运行。
 
 ## 7. 附录
 
 ### 附录 A：来源与成文说明
 
-> **修订说明**：以下来源、抽查与边界记录初稿（t6）的只读审计；后续 B/C 的实施与状态同步不改写原始审计证据。B/C 的源码/测试/配置改动由对应实施任务完成并验证；本报告后续仅更新处置状态、验证边界与文档冲突的处置说明。
+> **修订说明**：以下来源、抽查与边界记录初稿（t6）的只读审计；后续 B/C/D 的实施与状态同步不改写原始审计证据。B/C/D 的源码/测试/配置改动由对应实施任务完成并验证；本报告后续仅更新处置状态、验证边界与文档冲突的处置说明。批次 D 之后，§2.3、R29–R40 的处置状态与 §6.5 是当前状态口径；§6.4 保留为批次 C 历史记录。
 
 - 数据来源：.agent-teams/optimization-audit/team.json 的 tasks 数组 output（只读访问，未修改）：
   - t1（indexer-auditor）：索引构建链路只读审计报告（I-1–I-14、已确认良好点、建议测量），完整内容见 output。
@@ -800,7 +867,7 @@
 
 ### 附录 B：未验证假设与证据不足清单（t5 §5.2）
 
-> **历史说明**：以下为初稿审计时的假设与证据缺口，保留用于解释原始风险；其中若干项已由后续实现或测量边界处理（例如 R25 的 readConfig 已删除、R09 的打包已用真实 pack smoke 验证、R18 已有单机基线）。它们不自动推翻 §6.4 的限制：未有生产/跨平台/大数据量基准的幅度问题仍未验证。
+> **历史说明**：以下为初稿审计时的假设与证据缺口，保留用于解释原始风险；其中若干项已由后续实现或测量边界处理（例如 R25 的 readConfig 已删除、R09 的打包已用真实 pack smoke 验证、R18 已有单机基线；R29 的 1k 方向性观测与 R30 的 30k 合成基线见 §6.5）。它们不自动推翻 §6.4–§6.5 的限制：未有生产/跨平台/大数据量基准的幅度问题仍未验证。
 
 1. **性能幅度全部未有生产基准**：t1 的 I-2、I-5、I-6、I-12 标“机制确认 / 假设，幅度待测”；t2 的 EXPLAIN 是 node:sqlite :memory: 按 schema-v5 DDL 的计划证据，不是生产耗时；本机只有 crates/indexer-rust/artifacts 的 win32-x64、0.8.0 时期 addon，packages/tree-sitter/artifacts 不存在，当前 checkout 的 native 加速未复测。因此 R28 / R15 / R22 / R23 / R29 / R30 的先后与幅度必须由 R18 的 1k / 10k / 50k（含 Java、多根、冷 / 热缓存）基准决定。
 2. **超时后的并发写风险**：t1 I-7 指出的“后台构建仍占 CPU、下一次构建在 withGraphLock（ACQUIRE_MS=10s）下竞争，是否覆盖旧图取决于锁竞争结果”属假设；需并发故障注入 / 锁测试验证，再定 R17 的写前检查与 inFlight 释放时机。
@@ -830,4 +897,4 @@
 4. **review-brief 注释 vs 代码**：packages/tool/src/review-brief.ts:135 注释称 exported 声明与小文件优先，:138-145 实际按原顺序；代码为行为事实，修实现或删注释（→ R21）。
 5. **overview 排序契约**：packages/service/src/types.ts:1159 声明 symbols desc；v5 实现字母序；v4 实现 symbols 差优先；packages/sqlite/tests/workspace-relations.spec.ts:229-233 锁定 root 顺序。不是简单“谁是 bug”，需先决定统一排序规范（→ R10）。
 
-—— 报告初稿完（t6 · technical-writer；基于 t1–t5 只读审计产物整理；P0 七项关键引用已于 2026-12-31 对当前源码抽查，唯一引用更正见 §1.4 / R04）。后续文档状态同步仅记录批次 B/C 的处置状态、验证边界与剩余未实现项（§2.3、R15–R28 处置状态、§6.4），未重新审计或重跑基准/全量测试；当前事实以实施后的源码与测试为准。
+—— 报告初稿完（t6 · technical-writer；基于 t1–t5 只读审计产物整理；P0 七项关键引用已于 2026-12-31 对当前源码抽查，唯一引用更正见 §1.4 / R04）。后续文档状态同步仅记录批次 B/C/D 的处置状态、验证边界与剩余未实现项（§2.3、R15–R40 处置状态、§6.4 批次 C 历史记录、§6.5 批次 D 最终口径）；状态同步未重新审计或重跑基准/全量测试，当前事实以实施后的源码与测试为准。
