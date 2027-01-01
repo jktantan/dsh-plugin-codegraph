@@ -125,7 +125,8 @@ export async function discoverSpringConfig(
 ): Promise<SpringConfigDiscovery> {
   const signal = options.signal
   signal?.throwIfAborted()
-  const root = await realpath(resolve(projectRoot))
+  const requestedRoot = resolve(projectRoot)
+  const root = await realpath(requestedRoot)
   const excluded = new Set(options.exclude ?? DEFAULT_EXCLUDE)
   const rules: GitignoreRule[] = options.respectGitignore === false ? [] : await loadGitignore(root)
   const skipMinified = options.skipMinified ?? true
@@ -173,7 +174,12 @@ export async function discoverSpringConfig(
 
   const resolveTarget = async (targetText: string): Promise<TargetResult> => {
     const lexical = isAbsolute(targetText) ? resolve(targetText) : resolve(root, targetText)
-    if (relativeInside(root, lexical) === null) return { ok: false, kind: 'config_import_outside_workspace' }
+    // Callers may spell the workspace through an alias (macOS /var -> /private/var, a Windows
+    // junction or an 8.3 name). Accept either spelling lexically before resolving any symlink;
+    // realpath below still rejects links that leave the canonical workspace.
+    const lexicallyInside = relativeInside(root, lexical) !== null
+      || relativeInside(requestedRoot, lexical) !== null
+    if (!lexicallyInside) return { ok: false, kind: 'config_import_outside_workspace' }
     if (!isYamlName(lexical)) return { ok: false, kind: 'config_import_unsupported' }
     let real: string
     try {

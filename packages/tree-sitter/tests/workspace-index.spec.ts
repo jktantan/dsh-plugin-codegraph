@@ -1,4 +1,4 @@
-import { mkdtemp, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile as readTextFile, stat, writeFile as writeTextFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,11 +7,11 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { rootId, rootLabels, workspaceGraphId, workspaceGraphPaths } from '@jktantan/dsh-plugin-codegraph-service'
-import { readParseCacheAt } from '../src/cache.ts'
+import { readParseCacheAt, writeParseCacheAt } from '../src/cache.ts'
 import type { ParseCacheFileSystem } from '../src/cache.ts'
 import type { WalkConfig } from '../src/walk.ts'
 import { writeProject } from './fixture.ts'
-import { indexWorkspace, writeWorkspaceFailure } from '../src/workspace-index.ts'
+import { indexWorkspace, probeWorkspaceRoot, writeWorkspaceFailure } from '../src/workspace-index.ts'
 import type { RootProbe, WorkspaceIndexInput, WorkspaceIndexRoot } from '../src/workspace-index.ts'
 import type { IndexStatusFile } from '../../service/src/status.ts'
 
@@ -330,4 +330,206 @@ describe('indexWorkspace (schema v5)', () => {
     // The auto-mode totals are the walk's real counts, not independently guessed numbers.
     expect(status.lastBuild).toMatchObject({ files: report.filesIndexed, nodes: status.nodeCount, nativeFiles: engine.nativeFiles, declinedFiles: engine.fallback.declined })
   })
+
+  it('classifies real workspace root paths as available, missing or unreadable', async () => {
+    const base = await storeDir()
+    const directory = join(base, 'project')
+    const plainFile = join(base, 'plain-file')
+    await mkdir(directory)
+    await writeTextFile(plainFile, 'not a directory')
+    await expect(probeWorkspaceRoot(directory)).resolves.toBe('available')
+    await expect(probeWorkspaceRoot(plainFile)).resolves.toBe('missing')
+    await expect(probeWorkspaceRoot(join(plainFile, 'child'))).resolves.toBe('missing')
+    await expect(probeWorkspaceRoot(join(base, 'absent'))).resolves.toBe('missing')
+    await expect(probeWorkspaceRoot(directory + String.fromCharCode(0) + 'invalid')).resolves.toBe('unreadable')
+  })
+
+  it('records non-Error failure reasons and keeps failure recording best-effort', async () => {
+    const store = await storeDir()
+    await writeWorkspaceFailure(store, 'g-string-reason', 'watch', 'filesystem unavailable')
+    const paths = workspaceGraphPaths(store, 'g-string-reason')
+    const failure = JSON.parse(await readTextFile(paths.failure, 'utf8')) as { message: string; source: string }
+    expect(failure).toMatchObject({ message: 'filesystem unavailable', source: 'watch' })
+    const blockedStore = await storeDir()
+    const blockedPaths = workspaceGraphPaths(blockedStore, 'g-blocked')
+    await writeTextFile(blockedPaths.directory, 'occupied')
+    await expect(writeWorkspaceFailure(blockedStore, 'g-blocked', 'auto', new Error('ignored'))).resolves.toBeUndefined()
+    await expect(readTextFile(blockedPaths.directory, 'utf8')).resolves.toBe('occupied')
+  })
+
+  it('commits SQL and Spring facts when a live signal is never aborted', async () => {
+    const root = await writeProject({
+      'src/app.ts': 'export function app() { return 1 }\n',
+      'src/main/resources/mapper/UserMapper.xml': [
+        '<mapper namespace="com.acme.mapper.UserMapper">',
+        '  <resultMap id="UserMap" type="com.acme.entity.User">',
+        '    <id column="id" property="id"/>',
+        '  </resultMap>',
+        '  <select id="findUser" resultMap="UserMap">SELECT id FROM t_user WHERE id = #{id}</select>',
+        '</mapper>',
+      ].join('\n'),
+      'src/main/java/com/acme/mapper/UserMapper.java': [
+        'package com.acme.mapper;',
+        'public interface UserMapper {',
+        '  int findUser(long id);',
+        '}',
+      ].join('\n'),
+      'src/main/resources/application.yml': ['app:', '  name: example', ''].join('\n'),
+    })
+    const controller = new AbortController()
+    const { report, paths } = await run([root], { signal: controller.signal, config: { ...WALK, engine: 'js' } })
+    expect(controller.signal.aborted).toBe(false)
+    expect(report.partial).toBe(false)
+    expect(report.engine).toMatchObject({ requested: 'js', actual: 'js' })
+    const tables = queryDatabase<{ id: string }>(paths.database, "SELECT id FROM nodes WHERE id = 'table:default:t_user'")
+    expect(tables).toHaveLength(1)
+    const configKeys = queryDatabase<{ kind: string }>(paths.database, "SELECT kind FROM nodes WHERE kind = 'config_key'")
+    expect(configKeys.length).toBeGreaterThan(0)
+    const calls = queryDatabase<{ source: string; target: string }>(paths.database, "SELECT source, target FROM edges WHERE kind = 'calls' AND provenance = 'mybatis'")
+    expect(calls.length).toBeGreaterThan(0)
+    for (const edge of calls) {
+      expect(edge.source.startsWith(`${rootId(root)}:src/main/java/`)).toBe(true)
+      expect(edge.target).toMatch(new RegExp(`^${rootId(root)}:statement:`))
+    }
+  })
+
+  it('publishes an indexed empty graph with engine actual none and zero diagnostics', async () => {
+    const root = await writeProject({})
+    const { report, paths } = await run([root])
+    expect(report.partial).toBe(false)
+    expect(report.filesIndexed).toBe(0)
+    expect(report.filesSkipped).toBe(0)
+    expect(report.filesMinified).toBe(0)
+    expect(report.filesReused).toBe(0)
+    expect(report.nodeCount).toBe(0)
+    expect(report.edgeCount).toBe(0)
+    expect(report.unresolvedCount).toBe(0)
+    expect(report.unresolvedLikelyInternalCount).toBe(0)
+    expect(report.languages).toEqual([])
+    expect(report.engine).toEqual({
+      requested: 'auto', actual: 'none', nativeFiles: 0,
+      fallback: { disabled: 0, unavailable: 0, callFailed: 0, invalidResponse: 0, declined: 0, unsupportedLanguage: 0 },
+    })
+    expect(report.roots).toMatchObject([{ rootId: rootId(root), coverage: 'indexed', filesIndexed: 0 }])
+    const status = JSON.parse(await readTextFile(paths.status, 'utf8')) as IndexStatusFile
+    expect(status).toMatchObject({
+      filesIndexed: 0, filesMinified: 0, nodeCount: 0, edgeCount: 0, unresolvedCount: 0, unresolvedLikelyInternalCount: 0, languages: [],
+    })
+    expect(status.engine).toEqual(report.engine)
+    expect(status.engineDiagnostics).toEqual({ nativeFiles: 0, declinedFiles: 0, fallbackFiles: 0, fallbackReasons: [] })
+    expect(status.fileIssues).toEqual({ items: [], total: 0, truncated: false })
+    expect(status.scope).toMatchObject({ partial: false, roots: [{ rootId: rootId(root), coverage: 'indexed', filesIndexed: 0 }] })
+    expect(status.lastBuild).toMatchObject({ files: 0, nodes: 0, reusedFiles: 0, nativeFiles: 0, declinedFiles: 0 })
+    expect(queryDatabase<{ count: number }>(paths.database, 'SELECT COUNT(*) AS count FROM files')).toEqual([{ count: 0 }])
+    expect(queryDatabase<{ count: number }>(paths.database, 'SELECT COUNT(*) AS count FROM nodes')).toEqual([{ count: 0 }])
+  })
+
+  it('skips reading and writing the parse cache when reuseParsedCache is disabled', async () => {
+    const root = await writeProject({ 'src/a.ts': 'export function a() { return 1 }\n' })
+    const { report, paths } = await run([root], { config: { ...WALK, reuseParsedCache: false } })
+    expect(report.filesIndexed).toBe(1)
+    expect(report.filesReused).toBe(0)
+    expect(existsSync(paths.cache)).toBe(false)
+    const status = JSON.parse(await readTextFile(paths.status, 'utf8')) as IndexStatusFile
+    expect(status.filesIndexed).toBe(1)
+    expect(status.nodeCount).toBeGreaterThan(0)
+  })
+
+  it('reports mixed-language counts, minified diagnostics and unresolved attribution', async () => {
+    const longPath = 'src/' + 'nested/'.repeat(28) + 'bundle.min.js'
+    const root = await writeProject({
+      'src/two.ts': "import { missing } from './missing'\nimport ext from 'missing-external-package'\nexport function first() { missing(); ext(); undeclaredHelper() }\n",
+      'src/three.ts': 'export function second() { return 2 }\n',
+      'src/four.js': 'export function fourth() { return 4 }\n',
+      'src/five.py': 'def fifth():\n    return 5\n',
+      [longPath]: 'export const bundled = 1\n',
+    })
+    const { report, paths } = await run([root], { config: { ...WALK, engine: 'js' } })
+    const expectedLanguages = [
+      { language: 'typescript', fileCount: 2 },
+      { language: 'javascript', fileCount: 1 },
+      { language: 'python', fileCount: 1 },
+    ]
+    expect(report.filesIndexed).toBe(4)
+    expect(report.filesSkipped).toBe(0)
+    expect(report.filesMinified).toBe(1)
+    expect(report.languages).toEqual(expectedLanguages)
+    expect(report.unresolvedLikelyInternalCount).toBeGreaterThan(0)
+    expect(report.unresolvedLikelyInternalCount).toBeLessThan(report.unresolvedCount)
+    const status = JSON.parse(await readTextFile(paths.status, 'utf8')) as IndexStatusFile
+    expect(status.languages).toEqual(expectedLanguages)
+    expect(status.filesMinified).toBe(1)
+    expect(status.unresolvedCount).toBe(report.unresolvedCount)
+    expect(status.unresolvedLikelyInternalCount).toBe(report.unresolvedLikelyInternalCount)
+    expect(status.fileIssues).toEqual({
+      items: [{ rootId: rootId(root), path: longPath.slice(0, 199) + '…', reason: 'minified', skipped: true }],
+      total: 1, truncated: false,
+    })
+    expect(status.fileIssues?.items[0]?.path).toHaveLength(200)
+  })
+
+  it('retains unavailable-root cache entries while dropping unscoped and stale entries', async () => {
+    const sourceRoot = await writeProject({ 'src/seed.ts': 'export function seed() { return 1 }\n' })
+    const sourceRun = await run([sourceRoot])
+    const sourceCache = await readParseCacheAt(fs, sourceRun.paths.cache)
+    expect(sourceCache.size).toBe(1)
+    const seedEntry = [...sourceCache.values()][0]!
+    const root = await writeProject({ 'src/live.ts': 'export function live() { return 2 }\n' })
+    const missing = join(root, 'gone')
+    const roots = workspaceRoots([root, missing])
+    const graphId = workspaceGraphId(roots.map(entry => entry.rootId))
+    const store = await storeDir()
+    const paths = workspaceGraphPaths(store, graphId)
+    await mkdir(join(store, graphId, 'cache'), { recursive: true })
+    const seeded = new Map([
+      ['unscoped-cache-entry', seedEntry],
+      [`${roots[1]!.rootId}\u0000src/old.ts`, seedEntry],
+      [`${roots[0]!.rootId}\u0000src/deleted.ts`, seedEntry],
+    ])
+    await expect(writeParseCacheAt(fs, paths.cache, seeded)).resolves.toBe(true)
+    const report = await indexWorkspace({
+      graphId, storeDir: store, roots, config: WALK, fs, indexedAt: 1_700_000_000_000,
+    })
+    expect(report.partial).toBe(true)
+    expect(report.filesIndexed).toBe(1)
+    expect(report.filesReused).toBe(0)
+    expect(report.roots).toMatchObject([
+      { rootId: roots[0]!.rootId, coverage: 'indexed', filesIndexed: 1 },
+      { rootId: roots[1]!.rootId, coverage: 'unavailable', unavailableReason: 'missing' },
+    ])
+    const rewritten = await readParseCacheAt(fs, paths.cache)
+    expect([...rewritten.keys()].sort()).toEqual([
+      `${roots[0]!.rootId}\u0000src/live.ts`,
+      `${roots[1]!.rootId}\u0000src/old.ts`,
+    ].sort())
+  })
+
+  it('propagates cancellation during a walk instead of publishing a partial graph', async () => {
+    const root = await writeProject({ 'src/a.ts': 'export function a() { return 1 }\n' })
+    const roots = workspaceRoots([root])
+    const graphId = workspaceGraphId(roots.map(entry => entry.rootId))
+    const store = await storeDir()
+    const paths = workspaceGraphPaths(store, graphId)
+    const controller = new AbortController()
+    const probe: RootProbe = async () => { controller.abort(); return 'available' }
+    await expect(indexWorkspace({
+      graphId, storeDir: store, roots, config: WALK, fs, indexedAt: 1_700_000_000_000,
+      signal: controller.signal, probeRoot: probe,
+    })).rejects.toThrow()
+    expect(controller.signal.aborted).toBe(true)
+    expect(existsSync(paths.database)).toBe(false)
+  })
+
+  it('treats discovery failure on a non-directory root as missing after a positive probe', async () => {
+    const parent = await writeProject({})
+    const notDirectory = join(parent, 'plain-file')
+    await writeTextFile(notDirectory, 'not a directory')
+    const { report } = await run([notDirectory], { probeRoot: async () => 'available' })
+    expect(report.partial).toBe(true)
+    expect(report.filesIndexed).toBe(0)
+    expect(report.roots).toMatchObject([{
+      rootId: rootId(notDirectory), coverage: 'unavailable', unavailableReason: 'missing',
+    }])
+  })
+
 })

@@ -159,7 +159,49 @@ describe('Spring config discovery', () => {
     expect(result.definitions).toEqual([
       { key: 'extra.key', filePath: 'shared/extra.yml', line: 1, column: 0, document: 0 },
     ])
+    // All escapes on line 1 share one source position, so gap dedup reports one entry there.
     expect(result.gaps.filter(g => g.kind === 'config_import_outside_workspace')).toHaveLength(1)
+  })
+
+  it('D-08 accepts an absolute internal location spelled through a workspace alias while rejecting each outside declaration', async () => {
+    const outside = await project({ 'outside.yml': 'SENTINEL.secret: SENTINEL\n' })
+    const root = await project({ 'shared/extra.yml': 'extra.key: 1\n' })
+    const aliasParent = await mkdtemp(join(tmpdir(), 'sg-config-alias-'))
+    roots.push(aliasParent)
+    const alias = join(aliasParent, 'workspace')
+    await symlink(root, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    await writeFile(join(root, 'application.yml'), [
+      'spring.config.location: file:' + join(alias, 'shared', 'extra.yml').replaceAll('\\', '/'),
+      'spring.config.import: file:./../outside.yml',
+      'spring.config.additional-location: file:' + join(outside, 'outside.yml').replaceAll('\\', '/'),
+    ].join('\n'), 'utf8')
+    const result = await discoverSpringConfig(alias, { exclude: ['node_modules'] })
+    expect(result.sources.map(s => s.path)).toEqual(['application.yml', 'shared/extra.yml'])
+    expect(result.definitions).toEqual([
+      { key: 'extra.key', filePath: 'shared/extra.yml', line: 1, column: 0, document: 0 },
+    ])
+    expect(result.gaps
+      .filter(g => g.kind === 'config_import_outside_workspace')
+      .map(g => [g.filePath, g.line, g.column])).toEqual([
+      ['application.yml', 2, 0],
+      ['application.yml', 3, 0],
+    ])
+    expect(JSON.stringify(result)).not.toContain('SENTINEL')
+  })
+
+  it('D-09 rejects an escaping directory link without reading outside sentinel YAML', async () => {
+    const outside = await project({ 'secret.yml': 'SENTINEL.secret: SENTINEL\n' })
+    const root = await project({
+      'application.yml': 'spring.config.import: optional:file:./escape-dir/secret.yml\n',
+    })
+    await symlink(outside, join(root, 'escape-dir'), process.platform === 'win32' ? 'junction' : 'dir')
+    const result = await discoverSpringConfig(root, { exclude: ['node_modules'] })
+    expect(result.sources.map(s => s.path)).toEqual(['application.yml'])
+    expect(result.definitions).toEqual([])
+    expect(result.gaps.map(g => [g.kind, g.filePath, g.line, g.column])).toEqual([
+      ['config_import_outside_workspace', 'application.yml', 1, 0],
+    ])
+    expect(JSON.stringify(result)).not.toContain('SENTINEL')
   })
 
   it('E-04 never reads outside sentinel YAML through traversal, absolute, symlink or remote declarations', async () => {
