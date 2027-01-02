@@ -54,7 +54,7 @@ async function until(check: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 interface FakeWatcherRecord { readonly config: WatchConfig; started: number; stopped: number; }
-function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; watchAllowed?: boolean; realWatcher?: boolean; useEventSink?: boolean; silentLog?: boolean; logEvent?: (event: WorkspaceRuntimeLogEvent) => void; fs?: WatchFileSystem } = {}) {
+function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?: number; autoIndexMaxFiles?: number; autoIndexTimeoutMs?: number; autoIndexConcurrency?: number; watchAllowed?: boolean; realWatcher?: boolean; useEventSink?: boolean; silentLog?: boolean; logEvent?: (event: WorkspaceRuntimeLogEvent) => void; fs?: WatchFileSystem } = {}) {
   const storeDir = tempDir()
   const builds: { scope: CodegraphScope; signal: AbortSignal }[] = []
   const watchers: FakeWatcherRecord[] = []
@@ -72,6 +72,7 @@ function harness(overrides: { autoIndexOnSession?: boolean; autoRefreshAfterMs?:
     autoRefreshAfterMs: overrides.autoRefreshAfterMs ?? 60_000,
     autoIndexMaxFiles: overrides.autoIndexMaxFiles ?? 2,
     autoIndexTimeoutMs: overrides.autoIndexTimeoutMs ?? 1_000,
+    autoIndexConcurrency: overrides.autoIndexConcurrency ?? 1,
     autoIndexOnSession: overrides.autoIndexOnSession ?? true,
     exclude: ['.git'],
     respectGitignore: false,
@@ -177,6 +178,104 @@ describe('workspace runtime manager', () => {
     expect(h.watchers).toHaveLength(1)
   })
 
+  it('caps simultaneous automatic builds and drains queued graphs in FIFO order', async () => {
+    const h = harness({ autoIndexConcurrency: 1 })
+    const first = scopeFor(h.storeDir, ['aa', 'bb'])
+    const second = scopeFor(h.storeDir, ['cc', 'dd'])
+    const third = scopeFor(h.storeDir, ['ee', 'ff'])
+    const releases = new Map<string, () => void>()
+    h.setBuild(scope => new Promise<CodegraphIndexReport>((resolve) => {
+      releases.set(scope.graphId, () => resolve(report(scope.graphId)))
+    }))
+    h.manager.onScopePinned('s-first', first)
+    h.manager.onScopePinned('s-second', second)
+    h.manager.onScopePinned('s-third', third)
+    await until(() => h.builds.length === 1)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([first.graphId])
+    expect(h.manager.isBuilding(first.graphId)).toBe(true)
+    expect(h.manager.isBuilding(second.graphId)).toBe(true)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    releases.get(first.graphId)!()
+    await until(() => h.builds.length === 2)
+    expect(h.builds[1]!.scope.graphId).toBe(second.graphId)
+    expect(h.manager.isBuilding(first.graphId)).toBe(false)
+    expect(h.manager.isBuilding(second.graphId)).toBe(true)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    releases.get(second.graphId)!()
+    await until(() => h.builds.length === 3)
+    expect(h.builds[2]!.scope.graphId).toBe(third.graphId)
+    releases.get(third.graphId)!()
+    await until(() => !h.manager.isBuilding(third.graphId))
+  })
+
+  it('releases an automatic slot after a failed build so the next queued graph still runs', async () => {
+    const h = harness({ autoIndexConcurrency: 1 })
+    const failing = scopeFor(h.storeDir, ['aa', 'bb'])
+    const next = scopeFor(h.storeDir, ['cc', 'dd'])
+    h.setBuild(async (scope) => {
+      if (scope.graphId === failing.graphId) throw new Error('first graph failed')
+      return report(scope.graphId)
+    })
+    h.manager.onScopePinned('s-failing', failing)
+    h.manager.onScopePinned('s-next', next)
+    await until(() => h.builds.length === 2)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([failing.graphId, next.graphId])
+    await until(() => !h.manager.isBuilding(failing.graphId) && !h.manager.isBuilding(next.graphId))
+    expect(existsSync(workspaceGraphPaths(h.storeDir, failing.graphId).failure)).toBe(true)
+  })
+
+  it('lets explicit rebuilds bypass the automatic queue and take over a queued graph', async () => {
+    const h = harness({ autoIndexConcurrency: 1 })
+    const automatic = scopeFor(h.storeDir, ['aa', 'bb'])
+    const queued = scopeFor(h.storeDir, ['cc', 'dd'])
+    const direct = scopeFor(h.storeDir, ['ee', 'ff'])
+    const releases = new Map<string, () => void>()
+    h.setBuild(scope => new Promise<CodegraphIndexReport>((resolve) => {
+      releases.set(scope.graphId, () => resolve(report(scope.graphId)))
+    }))
+    h.manager.onScopePinned('s-auto', automatic)
+    h.manager.onScopePinned('s-queued', queued)
+    await until(() => h.builds.length === 1)
+    expect(h.manager.isBuilding(queued.graphId)).toBe(true)
+    const takeover = h.manager.indexExplicit(queued)
+    await until(() => h.builds.length === 2)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([automatic.graphId, queued.graphId])
+    const explicit = h.manager.indexExplicit(direct)
+    await until(() => h.builds.length === 3)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([automatic.graphId, queued.graphId, direct.graphId])
+    releases.get(direct.graphId)!()
+    await explicit
+    releases.get(queued.graphId)!()
+    await takeover
+    releases.get(automatic.graphId)!()
+    await until(() => !h.manager.isBuilding(automatic.graphId))
+    expect(h.builds.filter(entry => entry.scope.graphId === queued.graphId)).toHaveLength(1)
+    expect(h.builds.filter(entry => entry.scope.graphId === direct.graphId)).toHaveLength(1)
+  })
+
+  it('repairs a fresh status when an at-least-as-new failure record survives', async () => {
+    const h = harness({ autoRefreshAfterMs: 60_000 })
+    const scope = scopeFor(h.storeDir, ['ab', 'cd'])
+    await writeFreshUnified(h.storeDir, scope, 999_500)
+    writeFileSync(workspaceGraphPaths(h.storeDir, scope.graphId).failure, JSON.stringify({ failedAt: 999_500, message: 'repair me', source: 'auto' }))
+    h.manager.onScopePinned('s1', scope)
+    await until(() => h.builds.length === 1)
+    expect(h.builds[0]!.scope.graphId).toBe(scope.graphId)
+    await until(() => !h.manager.isBuilding(scope.graphId))
+    expect(h.builds).toHaveLength(1)
+  })
+
+  it('does not repair a fresh status when its failure record predates the publish', async () => {
+    const h = harness({ autoRefreshAfterMs: 60_000 })
+    const scope = scopeFor(h.storeDir, ['ab', 'cd'])
+    await writeFreshUnified(h.storeDir, scope, 999_500)
+    writeFileSync(workspaceGraphPaths(h.storeDir, scope.graphId).failure, JSON.stringify({ failedAt: 999_499, message: 'already superseded', source: 'auto' }))
+    h.manager.onScopePinned('s1', scope)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(h.builds).toHaveLength(0)
+    expect(h.watchers).toHaveLength(1)
+  })
+
   it('forces cleanup and rebuild for a legacy source .codegraph directory even when status is fresh', async () => {
     const h = harness({ autoRefreshAfterMs: 1000 })
     const root = tempDir()
@@ -257,7 +356,7 @@ describe('workspace runtime manager', () => {
     expect(h.manager.hasWatcher(scope.graphId)).toBe(false)
   })
 
-  it('times out a hung automatic build, keeps its slot until it settles and ignores a late success', async () => {
+  it('times out a hung automatic build, releases its slot, hides building and ignores a late success', async () => {
     const h = harness({ autoIndexTimeoutMs: 20, useEventSink: true })
     const scope = scopeFor(h.storeDir, ['alpha', 'beta'])
     let aborted = false
@@ -269,23 +368,79 @@ describe('workspace runtime manager', () => {
     h.manager.onScopePinned('s1', scope)
     const paths = workspaceGraphPaths(h.storeDir, scope.graphId)
     await until(() => existsSync(paths.failure) && aborted)
-    expect(JSON.parse(readFileSync(paths.failure, 'utf8')).message).toContain('timed out')
+    const failure = JSON.parse(readFileSync(paths.failure, 'utf8')) as { failedAt: number; message: string; source: string }
+    expect(failure.message).toContain('timed out')
+    expect(failure.source).toBe('auto')
+    expect(Number.isFinite(failure.failedAt)).toBe(true)
     expect(h.events).toContainEqual(expect.objectContaining({ event: 'build-timed-out', level: 'error', graphId: scope.graphId, source: 'auto', error: expect.stringContaining('timed out') }))
-    // Asking to stop is not settlement: the slot, watcher and publication stay gated on the build.
-    expect(h.manager.isBuilding(scope.graphId)).toBe(true)
+    // The deadline frees the automatic slot and stops reporting building immediately, even though
+    // the aborted build is still tracked until it actually settles.
+    expect(h.manager.isBuilding(scope.graphId)).toBe(false)
     expect(h.watchers).toHaveLength(0)
     const shared = h.manager.indexExplicit(scope)
-    await until(() => h.builds.length === 1)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(h.builds).toHaveLength(1)
     const rejected = expect(shared).rejects.toThrow('the workspace index was aborted')
     settle(report(scope.graphId))
     await rejected
-    await until(() => !h.manager.isBuilding(scope.graphId))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(h.manager.isBuilding(scope.graphId)).toBe(false)
     expect(h.watchers).toHaveLength(0)
+    expect(h.events.filter(event => event.event === 'build-completed')).toHaveLength(0)
+    expect(JSON.parse(readFileSync(paths.failure, 'utf8')).message).toContain('timed out')
     h.setBuild(async (s) => report(s.graphId))
     await h.manager.indexExplicit(scope)
     expect(h.builds).toHaveLength(2)
     expect(h.watchers).toHaveLength(1)
     expect(h.events.filter(event => event.event === 'build-completed')).toHaveLength(1)
+  })
+
+  it('hands a timed-out automatic slot to the next queued graph exactly once', async () => {
+    const h = harness({ autoIndexConcurrency: 1, autoIndexTimeoutMs: 300, useEventSink: true })
+    const first = scopeFor(h.storeDir, ['aa', 'bb'])
+    const second = scopeFor(h.storeDir, ['cc', 'dd'])
+    const third = scopeFor(h.storeDir, ['ee', 'ff'])
+    const releases = new Map<string, () => void>()
+    const aborted = new Set<string>()
+    h.setBuild((scope, signal) => new Promise<CodegraphIndexReport>((resolve) => {
+      releases.set(scope.graphId, () => resolve(report(scope.graphId)))
+      signal.addEventListener('abort', () => { aborted.add(scope.graphId) }, { once: true })
+    }))
+    h.manager.onScopePinned('s-first', first)
+    h.manager.onScopePinned('s-second', second)
+    h.manager.onScopePinned('s-third', third)
+    await until(() => h.builds.length === 1)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([first.graphId])
+    expect(h.manager.isBuilding(first.graphId)).toBe(true)
+    expect(h.manager.isBuilding(second.graphId)).toBe(true)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    const firstPaths = workspaceGraphPaths(h.storeDir, first.graphId)
+    await until(() => h.builds.length === 2 && aborted.has(first.graphId) && existsSync(firstPaths.failure))
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([first.graphId, second.graphId])
+    expect(h.manager.isBuilding(first.graphId)).toBe(false)
+    expect(h.manager.isBuilding(second.graphId)).toBe(true)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    expect(JSON.parse(readFileSync(firstPaths.failure, 'utf8')).message).toContain('timed out')
+    // The hung build settling late must not release the slot a second time and start the third
+    // graph while the second is still running, nor publish the first graph's stale report.
+    releases.get(first.graphId)!()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([first.graphId, second.graphId])
+    expect(h.manager.isBuilding(second.graphId)).toBe(true)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    expect(h.manager.hasWatcher(first.graphId)).toBe(false)
+    expect(h.events.filter(event => event.event === 'build-completed' && event.graphId === first.graphId)).toHaveLength(0)
+    releases.get(second.graphId)!()
+    await until(() => h.builds.length === 3)
+    expect(h.builds.map(entry => entry.scope.graphId)).toEqual([first.graphId, second.graphId, third.graphId])
+    expect(h.manager.isBuilding(second.graphId)).toBe(false)
+    expect(h.manager.isBuilding(third.graphId)).toBe(true)
+    releases.get(third.graphId)!()
+    await until(() => !h.manager.isBuilding(third.graphId))
+    expect(h.events.filter(event => event.event === 'build-completed').map(event => event.graphId)).toEqual([second.graphId, third.graphId])
+    expect(h.manager.hasWatcher(first.graphId)).toBe(false)
+    expect(h.manager.hasWatcher(second.graphId)).toBe(true)
+    expect(h.manager.hasWatcher(third.graphId)).toBe(true)
   })
 
   it('emits structured build outcomes through the optional sink and keeps the text log', async () => {

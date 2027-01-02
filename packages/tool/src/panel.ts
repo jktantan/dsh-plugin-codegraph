@@ -147,6 +147,11 @@ export interface PanelWorkspaceStateResponse {
   readonly scope: CodegraphScopeInfo
   /** Whether a unified graph exists for the scope. */
   readonly indexed: boolean
+  /**
+   * Whether a build for this graph is running or waiting for its automatic concurrency slot.
+   * While true the panel shows the building state, and {@link failure} only describes an older run.
+   */
+  readonly building?: boolean
   /** The persisted summary, or `null` before the first build. */
   readonly status: IndexStatusFile | null
   /** Files the store found modified or missing, or `null` when freshness is unknown. */
@@ -447,6 +452,41 @@ function fallbackScopeInfo(scope: CodegraphScope, coverage: 'indexed' | 'unindex
   }
 }
 
+/** A non-negative finite count from the store, or zero when it exposes no such counter. */
+function finitePanelCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+/**
+ * Build the structurally complete minimal status when the database is published but `status.json`
+ * is missing or unreadable. The store's status answer carries files, nodes, edges, languages and
+ * indexedAt; counters it does not expose (generated-file and unresolved-site totals) stay zero
+ * rather than inventing figures or returning a null status next to `indexed: true`.
+ */
+function synthesizeStatusFromQuery(current: Record<string, unknown>): IndexStatusFile {
+  const rawLanguages = current['languages']
+  const languages = Array.isArray(rawLanguages)
+    ? rawLanguages.flatMap((entry) => {
+        if (typeof entry !== 'object' || entry === null) return []
+        const language = (entry as { language?: unknown }).language
+        const fileCount = (entry as { fileCount?: unknown }).fileCount
+        return typeof language === 'string' && typeof fileCount === 'number' && Number.isFinite(fileCount) && fileCount >= 0
+          ? [{ language, fileCount }]
+          : []
+      })
+    : []
+  return {
+    indexedAt: finitePanelCount(current['indexedAt']),
+    filesIndexed: finitePanelCount(current['fileCount']),
+    filesMinified: finitePanelCount(current['filesMinified']),
+    nodeCount: finitePanelCount(current['nodeCount']),
+    edgeCount: finitePanelCount(current['edgeCount']),
+    unresolvedCount: finitePanelCount(current['unresolvedCount']),
+    unresolvedLikelyInternalCount: finitePanelCount(current['unresolvedLikelyInternalCount']),
+    ...(languages.length > 0 ? { languages } : {}),
+  }
+}
+
 /** The answer a session id that does not name a live, scoped session gets; it never names a path. */
 function sessionUnavailable(): RouteResult {
   return {
@@ -482,8 +522,9 @@ function sessionTooLarge(ctx: Context): RouteResult {
 async function workspaceStateResult(ctx: Context, scope: CodegraphScope, root: string): Promise<RouteResult> {
   const paths = workspaceGraphPaths(scope.storeDir, scope.graphId)
   const statusSidecar = readIndexStatusAt(paths)
-  const failure = readIndexFailureFileAt(paths) ?? null
+  const rawFailure = readIndexFailureFileAt(paths) ?? null
   const watch = readWatchStateAt(paths) ?? null
+  const building = ctx.codegraph.isGraphBuilding?.(scope.graphId) === true
   let current: Record<string, unknown> | undefined
   let indexed = false
   let staleFileCount: number | null = null
@@ -507,8 +548,16 @@ async function workspaceStateResult(ctx: Context, scope: CodegraphScope, root: s
   const scopeInfo = typeof queryScope === 'object' && queryScope !== null && (queryScope as { kind?: unknown }).kind === 'graph'
     ? queryScope as CodegraphScopeInfo
     : fallbackScopeInfo(scope, indexed ? 'indexed' : 'unindexed')
-  const status = statusSidecar ?? null
-  const effectiveIndexed = indexed && (status !== null || staleFileCount !== null || current?.['indexed'] === true)
+  // A published database must always be paired with a structurally complete status. If its
+  // sidecar disappeared or was unreadable, synthesize the required counters from the store's own
+  // status answer instead of handing the client the illegal `indexed: true, status: null` pair.
+  const status = statusSidecar ?? (indexed && current?.['indexed'] === true ? synthesizeStatusFromQuery(current) : null)
+  const effectiveIndexed = indexed && status !== null
+  // An in-progress (running or queued) build supersedes an earlier failure; so does a published
+  // status at least as new as the failure record. Neither may surface as a terminal red failure.
+  const failure = building || (rawFailure !== null && effectiveIndexed && status !== null && rawFailure.failedAt <= status.indexedAt)
+    ? null
+    : rawFailure
   return {
     code: 200,
     body: {
@@ -516,6 +565,7 @@ async function workspaceStateResult(ctx: Context, scope: CodegraphScope, root: s
       root,
       scope: effectiveIndexed ? { ...scopeInfo, partial: (queryScope as CodegraphScopeInfo | undefined)?.partial ?? scopeInfo.partial } : scopeInfo,
       indexed: effectiveIndexed,
+      building,
       status: effectiveIndexed ? status : null,
       staleFileCount: effectiveIndexed ? staleFileCount : null,
       staleFileCountTruncated: effectiveIndexed ? staleFileCountTruncated : false,

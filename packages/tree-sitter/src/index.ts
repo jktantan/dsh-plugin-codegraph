@@ -196,6 +196,12 @@ export const DEFAULT_AUTO_REFRESH_AFTER_MS = 10 * 60 * 1000
  */
 export const DEFAULT_AUTO_INDEX_TIMEOUT_MS = 15 * 60 * 1000
 
+/**
+ * Default number of automatic session-start indexes allowed to run at once (one).
+ * Other pinned workspace graphs wait in FIFO order; explicit builds never wait behind this queue.
+ */
+export const DEFAULT_AUTO_INDEX_CONCURRENCY = 1
+
 /** Plugin configuration: the indexer's identity and every deployment-varying bound on a run. */
 export interface Config {
   /**
@@ -305,6 +311,11 @@ export interface Config {
   autoIndexMaxFiles?: number
   autoIndexOnSession?: boolean
   /**
+   * How many automatic session-start indexes may run at the same time (default 1). Remaining
+   * graphs wait by graphId; a queued or running graph is reported as building to the panel.
+   */
+  autoIndexConcurrency?: number
+  /**
    * How stale an existing index may be before a new session refreshes it in the background (default
    * 600000, ten minutes). An index older than this is rebuilt on session start using the parse cache,
    * which is milliseconds — and rebuilding is also what restarts the file watcher, since watching
@@ -357,6 +368,7 @@ export const Config = z.object({
   /** Cap on candidate source files a session-start scan may find before it declines to index. */
   autoIndexMaxFiles: z.number().default(DEFAULT_AUTO_INDEX_MAX_FILES),
   autoIndexOnSession: z.boolean().default(true),
+  autoIndexConcurrency: z.number().default(DEFAULT_AUTO_INDEX_CONCURRENCY),
   autoRefreshAfterMs: z.number().default(DEFAULT_AUTO_REFRESH_AFTER_MS),
   autoIndexTimeoutMs: z.number().default(DEFAULT_AUTO_INDEX_TIMEOUT_MS),
   sqlDatabases: z.array(z.object({
@@ -384,6 +396,7 @@ export function apply(ctx: Context, config: Config): void {
   assertPositiveInteger('maxWatchedDirectories', resolved.maxWatchedDirectories)
   assertPositiveInteger('maxWatchedEntries', resolved.maxWatchedEntries)
   assertPositiveInteger('autoIndexTimeoutMs', resolved.autoIndexTimeoutMs)
+  assertPositiveInteger('autoIndexConcurrency', resolved.autoIndexConcurrency)
   validateSqlConfig({ rules: resolved.sqlDatabases, defaultDatabase: resolved.defaultDatabase })
 
   // A caller-supplied exclude list replaces the schema default wholesale. The plugin's own graph
@@ -481,6 +494,7 @@ export function apply(ctx: Context, config: Config): void {
       autoIndexMaxFiles: runConfig.autoIndexMaxFiles,
       autoIndexTimeoutMs: runConfig.autoIndexTimeoutMs,
       autoIndexOnSession: runConfig.autoIndexOnSession,
+      autoIndexConcurrency: runConfig.autoIndexConcurrency,
       exclude: runConfig.exclude,
       respectGitignore: runConfig.respectGitignore,
       watchDebounceMs: runConfig.watchDebounceMs,
@@ -526,6 +540,9 @@ export function apply(ctx: Context, config: Config): void {
         ? scopeForRoots([target], resolveWorkspaceStoreDir(process.env))
         : target
       return workspaceRuntime.indexExplicit(scope, signal)
+    },
+    isBuilding(graphId) {
+      return workspaceRuntime.isBuilding(graphId)
     },
   }
 

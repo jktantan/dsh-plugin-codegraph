@@ -5435,6 +5435,7 @@ describe('the composer status routes', () => {
       root,
       scope: panelScope(root, 'indexed'),
       indexed: true,
+      building: false,
       status: PANEL_STATUS,
       staleFileCount: 4,
       staleFileCountTruncated: true,
@@ -5457,6 +5458,7 @@ describe('the composer status routes', () => {
       root,
       scope: panelScope(root, 'indexed'),
       indexed: true,
+      building: false,
       status: PANEL_STATUS,
       staleFileCount: null,
       staleFileCountTruncated: false,
@@ -5508,6 +5510,7 @@ describe('the composer status routes', () => {
       root,
       scope: panelScope(root, 'unindexed'),
       indexed: false,
+      building: false,
       status: null,
       staleFileCount: null,
       staleFileCountTruncated: false,
@@ -5527,6 +5530,7 @@ describe('the composer status routes', () => {
       root,
       scope: panelScope(root, 'unindexed'),
       indexed: false,
+      building: false,
       status: null,
       staleFileCount: null,
       staleFileCountTruncated: false,
@@ -5537,17 +5541,52 @@ describe('the composer status routes', () => {
 
   it('reports an indexed graph that has no summary sidecar', async () => {
     const root = await panelWorkspace({ 'codegraph.db': '' })
-    const { route } = panelSubject({ async query() { return { indexed: true } } })
+    const calls: unknown[] = []
+    const { route } = panelSubject({
+      async query(request: unknown) {
+        calls.push(request)
+        return {
+          indexed: true,
+          indexedAt: PANEL_STATUS.indexedAt - 5_000,
+          fileCount: 7,
+          filesMinified: 2,
+          nodeCount: 19,
+          edgeCount: 23,
+          unresolvedCount: 3,
+          unresolvedLikelyInternalCount: 1,
+          languages: [
+            { language: 'typescript', fileCount: 5 },
+            { language: 'javascript', fileCount: 2 },
+          ],
+          staleFileCount: 4,
+          staleFileCountTruncated: true,
+        }
+      },
+    })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
     expect(answer.statusCode).toBe(200)
+    expect(calls).toEqual([{ operation: 'status', scope: scopeOf(root) }])
     expect(panelBody(answer)).toEqual({
       ok: true,
       root,
       scope: panelScope(root, 'indexed'),
       indexed: true,
-      status: null,
-      staleFileCount: null,
-      staleFileCountTruncated: false,
+      building: false,
+      status: {
+        indexedAt: PANEL_STATUS.indexedAt - 5_000,
+        filesIndexed: 7,
+        filesMinified: 2,
+        nodeCount: 19,
+        edgeCount: 23,
+        unresolvedCount: 3,
+        unresolvedLikelyInternalCount: 1,
+        languages: [
+          { language: 'typescript', fileCount: 5 },
+          { language: 'javascript', fileCount: 2 },
+        ],
+      },
+      staleFileCount: 4,
+      staleFileCountTruncated: true,
       failure: null,
       watch: null,
     })
@@ -5555,7 +5594,20 @@ describe('the composer status routes', () => {
 
   it('treats a summary file it cannot parse as absent', async () => {
     const root = await panelWorkspace({ 'status.json': '{ not json' })
-    const { route } = panelSubject({ async query() { return { indexed: true } } })
+    const { route } = panelSubject({
+      async query() {
+        return {
+          indexed: true,
+          indexedAt: PANEL_STATUS.indexedAt - 10_000,
+          fileCount: 9,
+          nodeCount: 21,
+          edgeCount: 18,
+          languages: [{ language: 'typescript', fileCount: 9 }],
+          staleFileCount: 2,
+          staleFileCountTruncated: false,
+        }
+      },
+    })
     const answer = await invokePanel(route, panelRequest(stateUrl(root)))
     expect(answer.statusCode).toBe(200)
     expect(panelBody(answer)).toEqual({
@@ -5563,8 +5615,18 @@ describe('the composer status routes', () => {
       root,
       scope: panelScope(root, 'indexed'),
       indexed: true,
-      status: null,
-      staleFileCount: null,
+      building: false,
+      status: {
+        indexedAt: PANEL_STATUS.indexedAt - 10_000,
+        filesIndexed: 9,
+        filesMinified: 0,
+        nodeCount: 21,
+        edgeCount: 18,
+        unresolvedCount: 0,
+        unresolvedLikelyInternalCount: 0,
+        languages: [{ language: 'typescript', fileCount: 9 }],
+      },
+      staleFileCount: 2,
       staleFileCountTruncated: false,
       failure: null,
       watch: null,

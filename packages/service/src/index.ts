@@ -673,6 +673,13 @@ export class Codegraph extends Service implements CodegraphService {
     return indexer.index(normalized, signal)
   }
 
+  isGraphBuilding(graphId: string): boolean {
+    for (const indexer of this.indexers.values()) {
+      if (indexer.isBuilding?.(graphId) === true) return true
+    }
+    return false
+  }
+
   async query<R extends CodegraphRequest>(request: R, signalOrOptions?: AbortSignal | CodegraphQueryOptions): Promise<CodegraphResultFor<R>> {
     const normalized = this.scopeRequest(request) as R
     const scope = normalized.scope!

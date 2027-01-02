@@ -1391,6 +1391,12 @@ export interface CodegraphIndexer {
    * @returns a summary of what the run produced.
    */
   index(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport>
+  /**
+   * Optional diagnostic: whether a build for `graphId` is running or queued, without starting one.
+   * @param graphId - the resolved workspace graph identity.
+   * @returns true while work for that graph is pending or active.
+   */
+  isBuilding?(graphId: string): boolean
 }
 
 /** `ctx.codegraph`: the store registry, the indexer registry, and the query entry point. */
@@ -1440,6 +1446,13 @@ export interface CodegraphService {
    * @returns the report the indexer produced.
    */
   index(target: string | CodegraphScope, signal?: AbortSignal): Promise<CodegraphIndexReport>
+  /**
+   * Optional diagnostic across registered indexers: whether `graphId` has a build running or queued.
+   * Never starts work and returns false when no indexer reports state for the graph.
+   * @param graphId - the resolved workspace graph identity.
+   * @returns true while that graph is building or waiting for an automatic slot.
+   */
+  isGraphBuilding?(graphId: string): boolean
   /**
    * Route one query to the store that indexes `request.projectRoot`.
    * @param request - the normalized query.

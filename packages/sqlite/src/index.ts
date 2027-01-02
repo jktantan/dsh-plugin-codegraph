@@ -14,8 +14,7 @@
  * @module @jktantan/dsh-plugin-codegraph-sqlite
  */
 
-import { statSync } from 'node:fs'
-import { access } from 'node:fs/promises'
+import { access, stat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { rootGate, CodegraphStoreId } from '@jktantan/dsh-plugin-codegraph-service'
@@ -139,10 +138,13 @@ export function apply(ctx: Context, config: Config): void {
       }
       let databaseSize = 0
       try {
-        databaseSize = statSync(target.path).size
+        // Probe the size asynchronously: the offload decision needs it, but blocking the event loop
+        // on it would defeat offloading. A missing or unreadable database stays on the inline path,
+        // which reports the store's own structured error rather than turning a stat failure into a
+        // worker failure.
+        databaseSize = (await stat(target.path)).size
       } catch {
-        // A missing or unreadable database stays on the inline path, which reports the store's own
-        // structured error rather than turning a stat failure into a worker failure.
+        // See above: an absent/unreadable file remains inline for structured error reporting.
       }
       if (shouldOffloadQuery(request, databaseSize)) {
         try {

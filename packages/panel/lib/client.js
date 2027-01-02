@@ -43,6 +43,13 @@ window.__ModuleLoader__.load({
     const STATE_COLOR = { ok: C.ok, warn: C.warn, muted: C.tertiary, danger: C.danger };
     const AUTO_REFRESH_POLL_MS = 30000;
     const AUTO_REFRESH_MIN_GAP_MS = 5000;
+    /** /state 读取超时、启动瞬态重试退避与总预算，以及宿主报告构建中时的重读间隔。 */
+    const STATE_FETCH_TIMEOUT_MS = 10000;
+    const STATE_RETRY_DELAYS_MS = [250, 500, 1000, 2000];
+    const STATE_RETRY_BUDGET_MS = 10000;
+    const BUILDING_REFRESH_MS = 2000;
+    /** 模块级 SWR 缓存的条目上限；按最近写入/读取顺序淘汰最旧会话，避免长时间运行无限增长。 */
+    const STATE_CACHE_LIMIT = 32;
     const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
     /** 字典命名空间由本包独占；宿主按 UI 语言实时选择 zh 或 en。 */
@@ -121,6 +128,7 @@ window.__ModuleLoader__.load({
         "error.requestFailed": "请求失败：{detail}",
         "error.noStatusResponse": "宿主没有返回索引状态",
         "error.httpStatus": "HTTP {status}",
+        "error.timeout": "请求超时",
         "error.noRebuildResult": "宿主没有返回重建结果",
         "error.diagnostic": "诊断：{detail}",
         "notice.updated": "索引已更新",
@@ -232,6 +240,7 @@ window.__ModuleLoader__.load({
         "error.requestFailed": "Request failed: {detail}",
         "error.noStatusResponse": "The host did not return index status",
         "error.httpStatus": "HTTP {status}",
+        "error.timeout": "Request timed out",
         "error.noRebuildResult": "The host did not return a rebuild result",
         "error.diagnostic": "Diagnostic: {detail}",
         "notice.updated": "Index updated",
@@ -561,6 +570,306 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** cwd 归一化：trim、统一分隔符、合并重复分隔符、去掉尾部分隔符；保留大小写语义。 */
+    function normalizeCwd(value) {
+      if (typeof value !== "string") return "";
+      var text = value.trim();
+      if (text === "") return "";
+      text = text.replace(/[\\/]+/g, "/");
+      while (text.length > 1 && text.charAt(text.length - 1) === "/") {
+        if (/^[A-Za-z]:\/$/.test(text)) break;
+        text = text.slice(0, -1);
+      }
+      return text;
+    }
+
+    /**
+     * 响应 root 与显式目标是否指向同一目录：POSIX 路径保留大小写语义；Windows 盘符路径
+     * 大小写不敏感（宿主会话路由会回显小写规范路径），只在比较时忽略大小写，不改写 cwd 或缓存键。
+     */
+    function stateRootsEquivalent(left, right) {
+      var a = normalizeCwd(left);
+      var b = normalizeCwd(right);
+      if (a === b) return true;
+      var winA = /^[A-Za-z]:\//.test(a);
+      var winB = /^[A-Za-z]:\//.test(b);
+      return winA && winB && a.toLowerCase() === b.toLowerCase();
+    }
+
+    /**
+     * SWR 缓存与 in-flight 合并的键：同一 sessionId 也按归一化目标 root 隔离。
+     * 无 root 的看板使用空 root 槽位；具名 root 的结果按响应里的真实 root 归档，供无 root 看板回退读取。
+     */
+    function stateCacheKey(sessionId, root) {
+      var id = typeof sessionId === "string" ? sessionId : "";
+      var normalizedRoot = normalizeCwd(root);
+      if (id !== "") return "session:" + id + "|root:" + normalizedRoot;
+      return normalizedRoot === "" ? "" : "root:" + normalizedRoot;
+    }
+
+    var stateCache = new Map();
+    var stateInFlight = new Map();
+
+    function cachedState(key) {
+      if (key === "" || !stateCache.has(key)) return null;
+      var entry = stateCache.get(key);
+      if (entry === undefined) return null;
+      // Map 的插入顺序即 LRU 顺序：读取也视为一次使用，移到最新端。
+      stateCache.delete(key);
+      stateCache.set(key, entry);
+      return entry;
+    }
+
+    function cacheState(key, result, at) {
+      if (key === "" || !result || result.ok !== true) return;
+      // 同 key 更新先删后写，只刷新顺序而不增加条目数。
+      stateCache.delete(key);
+      stateCache.set(key, { result: result, at: isFiniteNumber(at) ? at : Date.now() });
+      while (stateCache.size > STATE_CACHE_LIMIT) {
+        var oldest = stateCache.keys().next().value;
+        if (oldest === undefined) break;
+        stateCache.delete(oldest);
+      }
+    }
+
+    /**
+     * 看板只有 sessionId，没有自己的 root：先查 rootless 槽位；若这个会话只留下
+     * 具名 root 的成功缓存，则取最近使用的那个作为 SWR 首屏，之后仍会静默 revalidate。
+     */
+    function cachedStateForSession(sessionId) {
+      var id = typeof sessionId === "string" ? sessionId : "";
+      if (id === "") return null;
+      var generic = cachedState(stateCacheKey(id, ""));
+      if (generic) return generic;
+      var prefix = "session:" + id + "|root:";
+      var foundKey = null;
+      stateCache.forEach(function (entry, key) {
+        if (key.indexOf(prefix) === 0 && key.length > prefix.length) foundKey = key;
+      });
+      return foundKey === null ? null : cachedState(foundKey);
+    }
+
+    /**
+     * 成功结果归档到哪个 key：显式目标（含 root-only）只在响应 root 归一化后等于目标，或旧宿主
+     * 未回显 root 时留在目标槽位；明确不同的 root 返回空串，绝不写入请求目标或覆盖其他条目。
+     * 只有 sessionId 的无 root 请求按响应里的真实 root 归档（未回显时留 rootless 槽位）。
+     */
+    function stateResultCacheKey(requestedKey, sessionId, requestedRoot, result) {
+      var id = typeof sessionId === "string" ? sessionId : "";
+      var expected = normalizeCwd(requestedRoot);
+      var actual = normalizeCwd(result && result.root);
+      if (expected !== "") {
+        if (actual !== "" && !stateRootsEquivalent(actual, expected)) return "";
+        return requestedKey;
+      }
+      if (id === "" || actual === "") return requestedKey;
+      return stateCacheKey(id, actual);
+    }
+
+    /**
+     * 成功结果是否属于请求目标：只有 sessionId 的无 root 看板接受任意成功结果；显式目标要求
+     * 归一化后的响应 root 严格等于目标。响应未回显 root 时按旧宿主兼容视为目标结果。
+     */
+    function stateResultMatchesRoot(result, expectedRoot) {
+      var expected = normalizeCwd(expectedRoot);
+      if (expected === "") return true;
+      if (!result || result.ok !== true) return false;
+      var actual = normalizeCwd(result.root);
+      return actual === "" || stateRootsEquivalent(actual, expected);
+    }
+
+    /** 测试隔离钩子：清空模块级 SWR 缓存并中止仍挂起的共享请求。 */
+    function resetPanelStateCache() {
+      stateCache.clear();
+      stateInFlight.forEach(function (entry) {
+        if (!entry) return;
+        entry.cancelled = true;
+        entry.subscribers.forEach(function (token) {
+          if (token && typeof token === "object") token.stateDetached = true;
+        });
+        if (entry.controller) {
+          try { entry.controller.abort(); } catch (error) {}
+        }
+      });
+      stateInFlight.clear();
+    }
+
+    /** 启动或加入一个精确目标 key 的共享请求；原始结果只缓存一次，订阅者各自校验目标。 */
+    function startStateRequest(key, root, sessionId) {
+      var existing = stateInFlight.get(key);
+      if (existing) return existing;
+      var id = typeof sessionId === "string" ? sessionId : "";
+      var targetRoot = normalizeCwd(root);
+      var controller = typeof AbortController === "function" ? new AbortController() : null;
+      var entry = {
+        key: key,
+        sessionId: id,
+        targetRoot: targetRoot,
+        controller: controller,
+        subscribers: new Set(),
+        settled: false,
+        cancelled: false,
+        promise: null,
+      };
+      entry.promise = fetchState(root, sessionId, { controller: controller }).then(function (result) {
+        entry.settled = true;
+        entry.subscribers.clear();
+        if (stateInFlight.get(key) === entry) stateInFlight.delete(key);
+        if (!entry.cancelled && result && result.ok === true) {
+          var cacheKey = stateResultCacheKey(key, id, targetRoot, result);
+          if (cacheKey !== "") cacheState(cacheKey, result, Date.now());
+        }
+        return result;
+      });
+      stateInFlight.set(key, entry);
+      return entry;
+    }
+
+    /**
+     * 同一精确目标的并发请求合并为一个共享 Promise；订阅者按 token 独立分离。
+     * 根目录感知的胶囊与只有 sessionId 的看板在「对方目标可能相同」时可以先共享在途请求：
+     * 具名 root 只能借用无 root 会话请求的、校验为同一 root 的成功结果；无 root 看板可以借用
+     * 任意同会话具名请求的成功结果。借来的终态失败或 root 不匹配绝不当成调用方自己的结论，
+     * 而是改发/加入自己的精确请求（旧宿主 404 时胶囊因此仍能回退 ?root=）。
+     */
+    async function acquireStateRequest(key, root, sessionId, token) {
+      var id = typeof sessionId === "string" ? sessionId : "";
+      var expectedRoot = normalizeCwd(root);
+      var candidate = key === "" ? null : stateInFlight.get(key) || null;
+      var borrowed = false;
+      if (!candidate) {
+        if (expectedRoot !== "" && id !== "") {
+          var genericEntry = stateInFlight.get(stateCacheKey(id, ""));
+          if (genericEntry && !genericEntry.settled && genericEntry.subscribers.size > 0) {
+            candidate = genericEntry;
+            borrowed = true;
+          }
+        } else if (expectedRoot === "" && id !== "") {
+          var sibling = null;
+          stateInFlight.forEach(function (entry) {
+            if (entry && !entry.settled && entry.sessionId === id && entry.targetRoot !== "") sibling = entry;
+          });
+          if (sibling) {
+            candidate = sibling;
+            borrowed = true;
+          }
+        }
+      }
+      if (!candidate) candidate = startStateRequest(key, root, sessionId);
+      candidate.subscribers.add(token);
+      var result = await candidate.promise;
+      // 原始请求结算时会清空订阅者；显式取消/切 key 的 token 已被标记，不能在这里继续发起回退请求。
+      var detached = !!(token && typeof token === "object" && token.stateDetached === true);
+      if (borrowed && !detached) {
+        if (result && result.ok === true && stateResultMatchesRoot(result, expectedRoot)) return result;
+        var own = startStateRequest(key, root, sessionId);
+        own.subscribers.add(token);
+        result = await own.promise;
+      }
+      // own 与借用回退后的成功结果都在交给 loadState 渲染/缓存前校验；明确错配按可重试失败处理。
+      if (result && result.ok === true && !stateResultMatchesRoot(result, expectedRoot)) {
+        return stateFailureResult(makeMessage("error.noStatusResponse", null, null), true);
+      }
+      return result;
+    }
+
+    /** 订阅者离开：只有无人再等时才中止对应共享请求，避免一个入口卸载/切 key 误伤另一个入口。 */
+    function detachStateRequest(token) {
+      if (token && typeof token === "object") token.stateDetached = true;
+      var matches = [];
+      stateInFlight.forEach(function (entry, key) {
+        if (entry && entry.subscribers.has(token)) matches.push({ key: key, entry: entry });
+      });
+      for (var index = 0; index < matches.length; index += 1) {
+        var key = matches[index].key;
+        var entry = matches[index].entry;
+        entry.subscribers.delete(token);
+        if (entry.subscribers.size === 0 && !entry.settled) {
+          entry.cancelled = true;
+          if (stateInFlight.get(key) === entry) stateInFlight.delete(key);
+          if (entry.controller) {
+            try { entry.controller.abort(); } catch (error) {}
+          }
+        }
+      }
+    }
+
+    function dockLoadingView(root, sessionId, key) {
+      return {
+        key: key,
+        root: root,
+        sessionId: sessionId,
+        phase: "loading",
+        building: false,
+        indexed: false,
+        scope: null,
+        status: null,
+        staleFileCount: null,
+        staleFileCountTruncated: false,
+        failure: null,
+        reason: null,
+        message: null,
+      };
+    }
+
+    function dockViewFromResult(result, root, sessionId, key) {
+      var building = result.building === true;
+      return {
+        key: key,
+        root: root,
+        sessionId: sessionId,
+        phase: building ? "building" : result.indexed === false ? "notBuilt" : "ready",
+        building: building,
+        indexed: result.indexed !== false,
+        scope: result.scope || null,
+        status: result.status || null,
+        staleFileCount: result.staleFileCount === undefined ? null : result.staleFileCount,
+        staleFileCountTruncated: result.staleFileCountTruncated === true,
+        failure: result.failure || null,
+        reason: null,
+        message: null,
+      };
+    }
+
+    function dockErrorView(result, root, sessionId, key) {
+      return {
+        key: key,
+        root: root,
+        sessionId: sessionId,
+        phase: "error",
+        building: false,
+        indexed: false,
+        scope: null,
+        status: null,
+        staleFileCount: null,
+        staleFileCountTruncated: false,
+        failure: result.failure || null,
+        reason: result.reason || null,
+        message: result.message || null,
+      };
+    }
+
+    function dashboardViewFromResult(result, sessionId, key) {
+      var building = result.building === true;
+      return {
+        key: key,
+        root: result.root || null,
+        sessionId: sessionId,
+        phase: building ? "building" : result.indexed === false ? "notBuilt" : "ready",
+        building: building,
+        indexed: result.indexed !== false,
+        scope: result.scope || null,
+        status: result.status || null,
+        staleFileCount: result.staleFileCount === undefined ? null : result.staleFileCount,
+        staleFileCountTruncated: result.staleFileCountTruncated === true,
+        failure: result.failure || null,
+        activity: result.activity || null,
+        watch: result.watch || null,
+        reason: null,
+        message: null,
+      };
+    }
+
     /** 是否是「尚未建图」的两种正常空状态；服务端明确给出的当前错误键优先于旧的 reason 猜测。 */
     function isNotBuiltState(view, failure) {
       if (failure) return false;
@@ -583,7 +892,9 @@ window.__ModuleLoader__.load({
       var t = typeof opts.t === "function" ? opts.t : translateEnglish;
       var surface = opts.surface === "dashboard" ? "dashboard" : "dock";
       var available = opts.available !== false;
-      var settled = opts.settled !== false;
+      // 当前 cacheKey 与 view.key 不一致时一律按未就绪处理，任何一帧都不能把旧会话渲染成已就绪。
+      var keyMatches = typeof opts.key !== "string" || (!!view && view.key === opts.key);
+      var settled = opts.settled !== false && keyMatches;
       var failure = available && settled ? visibleFailure(view) : null;
       if (opts.busy === true) {
         return { state: "building", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateBuilding" : "pill.building"), failure: failure };
@@ -593,6 +904,9 @@ window.__ModuleLoader__.load({
       }
       if (!settled || !view || view.phase === "loading") {
         return { state: "loading", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateLoading" : "pill.loading"), failure: null };
+      }
+      if (view.phase === "building" || view.building === true) {
+        return { state: "building", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateBuilding" : "pill.building"), failure: null };
       }
       if (isNotBuiltState(view, failure)) {
         return { state: "notBuilt", tone: "muted", label: t(surface === "dashboard" ? "dashboard.stateNotBuilt" : "pill.notBuilt"), failure: null };
@@ -627,14 +941,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 失败记录只有在它比最近一次成功索引更新时才解释为「失败」。旧失败记录不能把已经
-     * 重建成功的图谱染红；未建图（没有 indexedAt）时任何可读的失败记录都算数。
+     * 失败记录只有在它比最近一次成功索引更新得更晚时才解释为「失败」。旧失败记录不能把已经
+     * 重建成功的图谱染红（同毫秒的成功构建也算已恢复）；宿主报告构建中时隐藏旧 failure。
+     * 未建图（没有 indexedAt）时任何可读的失败记录都算数。
      */
     function visibleFailure(view) {
+      if (!view) return null;
+      if (view.phase === "building" || view.building === true) return null;
       var failure = parseFailure(view.failure);
       if (!failure) return null;
       var indexedAt = view.status && view.status.indexedAt;
-      if (view.phase === "ready" && isFiniteNumber(indexedAt) && failure.failedAt < indexedAt) return null;
+      if (view.phase === "ready" && isFiniteNumber(indexedAt) && failure.failedAt <= indexedAt) return null;
       return failure;
     }
 
@@ -807,16 +1124,96 @@ window.__ModuleLoader__.load({
      * request. A current host answer (session unavailable, invalid root, too-large, conflict) is
      * final, and an empty root never sends a `?root=` request of its own.
      */
-    async function fetchState(root, sessionId) {
+    function stateFailureResult(message, retryable) {
+      return {
+        ok: false,
+        retryable: retryable === true,
+        pending: false,
+        message: message,
+        reason: null,
+        failure: null,
+        scope: null,
+        indexed: false,
+        root: null,
+        activity: null,
+        watch: null,
+        building: false,
+      };
+    }
+
+    function stateFailureIsRetryable(status, descriptor, reason, messageKey) {
+      var key = descriptor && typeof descriptor.key === "string" ? descriptor.key : "";
+      // 「未建图」是确定的业务状态，不是可重试的启动瞬态；即使旧宿主给它配了 5xx 也立即显示。
+      if (key === "panel.stateMissing" || key === "panel.stateLegacy") return false;
+      if (messageKey === "panel.stateMissing" || messageKey === "panel.stateLegacy") return false;
+      if (isFiniteNumber(status) && status >= 500) return true;
+      if (key === "panel.sessionUnavailable" || key === "panel.requestFailed") return true;
+      if (messageKey === "panel.sessionUnavailable" || messageKey === "panel.requestFailed") return true;
+      return false;
+    }
+
+    async function fetchState(root, sessionId, options) {
+      var opts = options || {};
+      var controller = opts.controller || null;
+      if (!controller && typeof AbortController === "function") controller = new AbortController();
+      var timeoutMs = isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : STATE_FETCH_TIMEOUT_MS;
+      var timer = null;
+      var timedOut = false;
+      var signal = controller ? controller.signal : undefined;
+      var onAbort = null;
+      var timeoutPromise = new Promise(function (resolve) {
+        // 调用方取消（卸载/切 key/切 root）也必须释放超时计时器；不能依赖底层 fetch 是否尊重 signal。
+        function settleAbort() {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          resolve({ aborted: true, timeout: timedOut });
+        }
+        timer = unrefTimer(setTimeout(function () {
+          timer = null;
+          timedOut = true;
+          if (controller) {
+            try { controller.abort(); } catch (error) {}
+          }
+          resolve({ timeout: true });
+        }, timeoutMs));
+        if (signal) {
+          if (signal.aborted) settleAbort();
+          else {
+            onAbort = settleAbort;
+            signal.addEventListener("abort", onAbort);
+          }
+        }
+      });
+      var work = fetchStateInner(root, sessionId, signal).then(function (result) {
+        return { result: result };
+      }, function (error) {
+        return { result: stateFailureResult(makeMessage("error.requestFailed", { detail: errorMessage(error) }, null), true) };
+      });
+      var winner = await Promise.race([work, timeoutPromise]);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) {
+        try { signal.removeEventListener("abort", onAbort); } catch (error) {}
+      }
+      if (winner.timeout === true) return stateFailureResult(makeMessage("error.timeout", null, null), true);
+      if (winner.aborted === true) return stateFailureResult(makeMessage("error.requestFailed", { detail: "aborted" }, null), true);
+      return winner.result;
+    }
+
+    async function fetchStateInner(root, sessionId, signal) {
       var id = typeof sessionId === "string" ? sessionId : "";
       var first = id !== ""
-        ? await requestState(API + "/state?sessionId=" + encodeURIComponent(id))
+        ? await requestState(API + "/state?sessionId=" + encodeURIComponent(id), signal)
         : null;
-      var hasRoot = typeof root === "string" && root.trim() !== "";
+      var hasRoot = typeof root === "string" && normalizeCwd(root) !== "";
       var useFirst = first !== null && (first.retryWithRoot !== true || !hasRoot);
-      var answer = useFirst ? first : await requestState(API + "/state?root=" + encodeURIComponent(root));
+      var answer = useFirst ? first : await requestState(API + "/state?root=" + encodeURIComponent(normalizeCwd(root)), signal);
       if (answer.networkError) {
-        return { ok: false, message: makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
+        return stateFailureResult(makeMessage("error.requestFailed", { detail: errorMessage(answer.networkError) }, null), true);
       }
       var response = answer.response;
       var body = answer.body;
@@ -824,48 +1221,95 @@ window.__ModuleLoader__.load({
       var bodyObject = body && typeof body === "object" && !Array.isArray(body) ? body : null;
       if (parseFailed) {
         if (response.ok === true) {
-          return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
+          return stateFailureResult(makeMessage("error.noStatusResponse", null, null), true);
         }
-        return { ok: false, message: makeMessage("error.httpStatus", { status: String(response.status) }, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
+        var parseDescriptor = makeMessage("error.httpStatus", { status: String(response.status) }, null);
+        return stateFailureResult(parseDescriptor, stateFailureIsRetryable(response.status, parseDescriptor, null, null));
       }
       if (response.ok === true) {
-        if (bodyObject && bodyObject.ok === true
-          && bodyObject.scope && typeof bodyObject.scope === "object" && !Array.isArray(bodyObject.scope)
-          && bodyObject.scope.kind === "graph" && bodyObject.indexed === false) {
+        if (bodyObject && bodyObject.ok === true) {
+          var scopeValue = bodyObject.scope && typeof bodyObject.scope === "object" && !Array.isArray(bodyObject.scope) && bodyObject.scope.kind === "graph"
+            ? bodyObject.scope
+            : null;
+          var statusValue = bodyObject.status && typeof bodyObject.status === "object" && !Array.isArray(bodyObject.status)
+            ? bodyObject.status
+            : null;
+          var building = bodyObject.building === true;
+          var activityValue = parseActivity(bodyObject.activity);
+          var watchValue = parseWatch(bodyObject.watch);
+          var failureValue = parseFailure(bodyObject.failure);
+          if (building) {
+            return {
+              ok: true,
+              indexed: bodyObject.indexed !== false,
+              status: statusValue,
+              scope: scopeValue,
+              root: typeof bodyObject.root === "string" ? bodyObject.root : root,
+              staleFileCount: isFiniteNumber(bodyObject.staleFileCount) ? bodyObject.staleFileCount : null,
+              staleFileCountTruncated: bodyObject.staleFileCountTruncated === true,
+              failure: failureValue,
+              activity: activityValue,
+              watch: watchValue,
+              building: true,
+            };
+          }
+          if (scopeValue !== null && bodyObject.indexed === false) {
+            return {
+              ok: true,
+              indexed: false,
+              status: null,
+              scope: scopeValue,
+              root: typeof bodyObject.root === "string" ? bodyObject.root : root,
+              staleFileCount: null,
+              staleFileCountTruncated: false,
+              failure: failureValue,
+              activity: activityValue,
+              watch: watchValue,
+              building: false,
+            };
+          }
+          if (statusValue !== null) {
+            return {
+              ok: true,
+              indexed: true,
+              status: statusValue,
+              scope: scopeValue,
+              root: typeof bodyObject.root === "string" ? bodyObject.root : root,
+              staleFileCount: isFiniteNumber(bodyObject.staleFileCount) ? bodyObject.staleFileCount : null,
+              staleFileCountTruncated: bodyObject.staleFileCountTruncated === true,
+              failure: failureValue,
+              activity: activityValue,
+              watch: watchValue,
+              building: false,
+            };
+          }
+          // indexed:true 但 status 缺失（构建发布窗口的防御性兼容）：视为同步中并自动重试。
+          var missingStatus = makeMessage("error.noStatusResponse", null, null);
           return {
-            ok: true,
+            ok: false,
+            retryable: true,
+            pending: true,
+            message: missingStatus,
+            reason: null,
+            failure: failureValue,
+            scope: scopeValue,
             indexed: false,
-            status: null,
-            scope: bodyObject.scope,
             root: typeof bodyObject.root === "string" ? bodyObject.root : root,
-            staleFileCount: null,
-            staleFileCountTruncated: false,
-            failure: parseFailure(bodyObject.failure),
-            activity: parseActivity(bodyObject.activity),
-            watch: parseWatch(bodyObject.watch),
-          };
-        }
-        if (bodyObject && bodyObject.ok === true
-          && bodyObject.status && typeof bodyObject.status === "object" && !Array.isArray(bodyObject.status)) {
-          return {
-            ok: true,
-            indexed: true,
-            status: bodyObject.status,
-            scope: bodyObject.scope && typeof bodyObject.scope === "object" && bodyObject.scope.kind === "graph" ? bodyObject.scope : null,
-            root: typeof bodyObject.root === "string" ? bodyObject.root : root,
-            staleFileCount: isFiniteNumber(bodyObject.staleFileCount) ? bodyObject.staleFileCount : null,
-            staleFileCountTruncated: bodyObject.staleFileCountTruncated === true,
-            failure: parseFailure(bodyObject.failure),
-            activity: parseActivity(bodyObject.activity),
-            watch: parseWatch(bodyObject.watch),
+            activity: activityValue,
+            watch: watchValue,
+            building: false,
           };
         }
         if (bodyObject && bodyObject.ok === false) {
           var legacyMessage = typeof bodyObject.message === "string" ? bodyObject.message : "";
           var stateReason = classifyReason(bodyObject.reason, legacyMessage);
+          var stateDescriptor = stateErrorDescriptor(bodyObject, stateReason) || makeMessage("error.noStatusResponse", null, null);
+          var stateRetryable = stateFailureIsRetryable(response.status, stateDescriptor, stateReason, bodyObject.messageKey);
           return {
             ok: false,
-            message: stateErrorDescriptor(bodyObject, stateReason) || makeMessage("error.noStatusResponse", null, null),
+            retryable: stateRetryable,
+            pending: false,
+            message: stateDescriptor,
             reason: stateReason,
             failure: parseFailure(bodyObject.failure),
             scope: null,
@@ -873,18 +1317,25 @@ window.__ModuleLoader__.load({
             root: typeof bodyObject.root === "string" ? bodyObject.root : null,
             activity: parseActivity(bodyObject.activity),
             watch: parseWatch(bodyObject.watch),
+            building: false,
           };
         }
-        return { ok: false, message: makeMessage("error.noStatusResponse", null, null), reason: null, failure: null, scope: null, indexed: false, root: null, activity: null, watch: null };
+        if (bodyObject === null || bodyObject.ok !== true) {
+          return stateFailureResult(makeMessage("error.noStatusResponse", null, null), true);
+        }
       }
       var rawMessage = bodyObject && typeof bodyObject.message === "string" && bodyObject.message !== ""
         ? bodyObject.message
         : "";
       var responseReason = classifyReason(bodyObject && bodyObject.reason, rawMessage);
+      var responseDescriptor = stateErrorDescriptor(bodyObject, responseReason)
+        || (rawMessage ? rawDescriptor(rawMessage) : makeMessage("error.httpStatus", { status: String(response.status) }, null));
+      var responseRetryable = stateFailureIsRetryable(response.status, responseDescriptor, responseReason, bodyObject && bodyObject.messageKey);
       return {
         ok: false,
-        message: stateErrorDescriptor(bodyObject, responseReason)
-          || (rawMessage ? rawDescriptor(rawMessage) : makeMessage("error.httpStatus", { status: String(response.status) }, null)),
+        retryable: responseRetryable,
+        pending: false,
+        message: responseDescriptor,
         reason: responseReason,
         failure: parseFailure(bodyObject && bodyObject.failure),
         scope: null,
@@ -892,14 +1343,15 @@ window.__ModuleLoader__.load({
         root: typeof bodyObject === "object" && bodyObject !== null && typeof bodyObject.root === "string" ? bodyObject.root : null,
         activity: null,
         watch: null,
+        building: false,
       };
     }
 
     /** Perform one state request; network failures become a structured error instead of throwing. */
-    async function requestState(url) {
+    async function requestState(url, signal) {
       var response;
       try {
-        response = await fetch(url);
+        response = signal ? await fetch(url, { signal: signal }) : await fetch(url);
       } catch (error) {
         return {
           response: { ok: false, status: 0 },
@@ -994,106 +1446,217 @@ window.__ModuleLoader__.load({
         var session = state && state.byId ? state.byId[sessionId] : undefined;
         return session ? session.cwd : undefined;
       });
-      var root = typeof cwd === "string" ? cwd.trim() : "";
+      var root = normalizeCwd(cwd);
       var sessionKey = typeof sessionId === "string" ? sessionId : "";
+      var cacheKey = stateCacheKey(sessionKey, root);
+      var cachedInitial = cachedState(cacheKey);
 
-      var [view, setView] = useState(() => ({
-        root: null,
-        sessionId: null,
-        phase: "loading",
-        indexed: false,
-        scope: null,
-        status: null,
-        staleFileCount: null,
-        staleFileCountTruncated: false,
-        failure: null,
-        reason: null,
-        message: null,
-      }));
+      var [storedView, setView] = useState(() => cachedInitial
+        ? dockViewFromResult(cachedInitial.result, root, sessionKey, cacheKey)
+        : dockLoadingView(root, sessionKey, cacheKey));
       var [busy, setBusy] = useState(false);
       var [open, setOpen] = useState(false);
       var [notice, setNotice] = useState(null);
       var [actionError, setActionError] = useState(null);
-      var [asOf, setAsOf] = useState(null);
+      var [asOf, setAsOf] = useState(() => cachedInitial ? cachedInitial.at : null);
       var [elapsedSeconds, setElapsedSeconds] = useState(0);
       var seqRef = useRef(0);
       var busyRef = useRef(false);
       var inFlightRef = useRef(false);
       var lastLoadRef = useRef(0);
       var loadStateRef = useRef(null);
+      var activeRequestRef = useRef(null);
+      var retryTimerRef = useRef(null);
+      var retryCountRef = useRef(0);
+      var retryStartedAtRef = useRef(null);
+      var retryPausedAtRef = useRef(null);
+      var stateTimerPausedRef = useRef(null);
+      var stateTimerKindRef = useRef(null);
+      var stateTimerDelayRef = useRef(null);
       var anchorRef = useRef(null);
       var triggerRef = useRef(null);
       var dialogRef = useRef(null);
       var portalRef = useRef(null);
 
+      function clearArmedTimer() {
+        if (retryTimerRef.current !== null) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        stateTimerKindRef.current = null;
+        stateTimerDelayRef.current = null;
+      }
+
+      function clearRetryTimer() {
+        clearArmedTimer();
+        stateTimerPausedRef.current = null;
+      }
+
+      function resetRetryBudget() {
+        clearRetryTimer();
+        retryCountRef.current = 0;
+        retryStartedAtRef.current = null;
+        retryPausedAtRef.current = null;
+      }
+
+      function cancelActiveRequest() {
+        var active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          detachStateRequest(active.token);
+        }
+        inFlightRef.current = false;
+      }
+
+      /** 隐藏期间冻结退避预算的时钟：只累计页面可见时的活跃耗时。 */
+      function retryActiveNow() {
+        return retryPausedAtRef.current === null ? Date.now() : retryPausedAtRef.current;
+      }
+
+      function scheduleStateTimer(delay, targetRoot, targetSessionId, kind) {
+        clearArmedTimer();
+        var timerKind = kind === "building" ? "building" : "retry";
+        var pausedPlan = { kind: timerKind, delay: delay, targetRoot: targetRoot, targetSessionId: targetSessionId };
+        if (!documentIsVisible()) {
+          // 隐藏页绝不保留 retry/构建刷新定时器；只记住计划，等恢复可见后继续。
+          stateTimerPausedRef.current = pausedPlan;
+          if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+          return;
+        }
+        stateTimerPausedRef.current = null;
+        stateTimerKindRef.current = timerKind;
+        stateTimerDelayRef.current = delay;
+        retryTimerRef.current = unrefTimer(setTimeout(function () {
+          retryTimerRef.current = null;
+          stateTimerKindRef.current = null;
+          stateTimerDelayRef.current = null;
+          if (!documentIsVisible()) {
+            stateTimerPausedRef.current = pausedPlan;
+            if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+            return;
+          }
+          // 仅当写操作占用时稍后再读；计划中的重试/构建刷新延迟本身不能被本次 loadState 尚未执行的 finally 缩短。
+          if (busyRef.current) {
+            scheduleStateTimer(Math.min(delay, 250), targetRoot, targetSessionId, timerKind);
+            return;
+          }
+          if (typeof loadStateRef.current === "function") loadStateRef.current(targetRoot, true, targetSessionId);
+        }, delay));
+      }
+
+      /** 隐藏：清掉已武装的 retry/building 定时器并冻结预算时钟，不丢弃待恢复的计划。 */
+      function pauseStateTimer() {
+        var kind = stateTimerKindRef.current;
+        var delay = stateTimerDelayRef.current;
+        var armed = retryTimerRef.current !== null;
+        clearArmedTimer();
+        if (armed && kind !== null) {
+          stateTimerPausedRef.current = { kind: kind, delay: delay, targetRoot: root, targetSessionId: sessionKey };
+        }
+        if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+      }
+
+      /** 恢复可见：把隐藏时长从退避预算中扣除，并重新武装隐藏前待执行的刷新/重试。 */
+      function resumeStateTimer() {
+        var now = Date.now();
+        if (retryPausedAtRef.current !== null) {
+          if (retryStartedAtRef.current !== null) {
+            retryStartedAtRef.current += Math.max(0, now - retryPausedAtRef.current);
+          }
+          retryPausedAtRef.current = null;
+        }
+        if (!documentIsVisible()) return;
+        var paused = stateTimerPausedRef.current;
+        stateTimerPausedRef.current = null;
+        if (paused) scheduleStateTimer(paused.delay, paused.targetRoot, paused.targetSessionId, paused.kind);
+      }
+
+      function planRetryDelay() {
+        var now = retryActiveNow();
+        if (retryStartedAtRef.current === null) retryStartedAtRef.current = now;
+        var count = retryCountRef.current;
+        var delay = STATE_RETRY_DELAYS_MS[Math.min(count, STATE_RETRY_DELAYS_MS.length - 1)];
+        if (now + delay - retryStartedAtRef.current > STATE_RETRY_BUDGET_MS) return null;
+        retryCountRef.current = count + 1;
+        return delay;
+      }
+
       async function loadState(targetRoot, quiet, targetSessionId) {
+        var key = stateCacheKey(targetSessionId, targetRoot);
         var seq = ++seqRef.current;
+        cancelActiveRequest();
+        clearRetryTimer();
         inFlightRef.current = true;
         if (!quiet) {
-          setAsOf(null);
-          setView({
-            root: targetRoot,
-            sessionId: targetSessionId,
-            phase: "loading",
-            indexed: false,
-            scope: null,
-            status: null,
-            staleFileCount: null,
-            staleFileCountTruncated: false,
-            failure: null,
-            reason: null,
-            message: null,
-          });
+          var cached = cachedState(key);
+          if (cached) {
+            setAsOf(cached.at);
+            setView(dockViewFromResult(cached.result, targetRoot, targetSessionId, key));
+          } else {
+            setAsOf(null);
+            setView(dockLoadingView(targetRoot, targetSessionId, key));
+          }
         }
+        var token = {};
+        activeRequestRef.current = { key: key, token: token };
         try {
-          var result = await fetchState(targetRoot, targetSessionId);
-          if (seqRef.current !== seq) return;
+          var result = await acquireStateRequest(key, targetRoot, targetSessionId, token);
+          if (seqRef.current !== seq) return false;
           // lastLoadRef keeps the 5s focus/visibility throttle meaningful after any completed read.
           lastLoadRef.current = Date.now();
-          if (result.ok) {
+          if (result.ok === true) {
+            resetRetryBudget();
             // Only a successful read advances the visible data timestamp; failures keep it unchanged.
             setAsOf(lastLoadRef.current);
-            setView({
-              root: targetRoot,
-              sessionId: targetSessionId,
-              phase: result.indexed === false ? "notBuilt" : "ready",
-              indexed: result.indexed !== false,
-              scope: result.scope || null,
-              status: result.status,
-              staleFileCount: result.staleFileCount,
-              staleFileCountTruncated: result.staleFileCountTruncated,
-              failure: result.failure,
-              reason: null,
-              message: null,
-            });
-          } else {
-            setView({
-              root: targetRoot,
-              sessionId: targetSessionId,
-              phase: "error",
-              indexed: false,
-              scope: null,
-              status: null,
-              staleFileCount: null,
-              staleFileCountTruncated: false,
-              failure: result.failure,
-              reason: result.reason,
-              message: result.message,
-            });
+            setView(dockViewFromResult(result, targetRoot, targetSessionId, key));
+            if (result.building === true) scheduleStateTimer(BUILDING_REFRESH_MS, targetRoot, targetSessionId, "building");
+            return true;
           }
+          if (result.retryable === true) {
+            var retryDelay = planRetryDelay();
+            if (retryDelay !== null) {
+              setView(function (previous) {
+                if (previous && previous.key === key
+                  && (previous.phase === "ready" || previous.phase === "notBuilt" || previous.phase === "building")) return previous;
+                return dockLoadingView(targetRoot, targetSessionId, key);
+              });
+              scheduleStateTimer(retryDelay, targetRoot, targetSessionId, "retry");
+              return false;
+            }
+          }
+          resetRetryBudget();
+          setView(dockErrorView(result, targetRoot, targetSessionId, key));
+          return false;
         } finally {
-          if (seqRef.current === seq) inFlightRef.current = false;
+          if (seqRef.current === seq) {
+            inFlightRef.current = false;
+            if (activeRequestRef.current && activeRequestRef.current.token === token) activeRequestRef.current = null;
+          }
         }
       }
       loadStateRef.current = loadState;
 
+      // 刷新、重挂载或切回已缓存的目标时，先渲染上次成功状态；即使 effect 尚未运行也不闪回读取中。
+      // 新目标没有缓存时绝不回显上一个 root/session 的 storedView，effect 运行前也保持中性的读取中视图。
+      var cachedForRender = storedView && storedView.key === cacheKey ? null : cachedState(cacheKey);
+      var view = storedView && storedView.key === cacheKey
+        ? storedView
+        : cachedForRender ? dockViewFromResult(cachedForRender.result, root, sessionKey, cacheKey) : dockLoadingView(root, sessionKey, cacheKey);
+
       useEffect(() => {
         lastLoadRef.current = 0;
+        resetRetryBudget();
         if (root === "") {
           seqRef.current += 1;
-          return;
+          cancelActiveRequest();
+          return undefined;
         }
         loadState(root, false, sessionKey);
+        return function () {
+          clearRetryTimer();
+          seqRef.current += 1;
+          cancelActiveRequest();
+        };
       }, [root, sessionKey]);
 
       // 只在页面可见时轮询；focus/visibilitychange 触发刷新但至少间隔 5 秒，隐藏时暂停并清掉计时器。
@@ -1129,8 +1692,13 @@ window.__ModuleLoader__.load({
           loadStateRef.current(root, true, sessionKey);
         }
         function onVisibilityChange() {
-          if (documentIsVisible()) tick();
-          else clearTimer();
+          if (documentIsVisible()) {
+            resumeStateTimer();
+            tick();
+          } else {
+            clearTimer();
+            pauseStateTimer();
+          }
         }
         function onFocus() {
           if (documentIsVisible()) tick();
@@ -1281,12 +1849,15 @@ window.__ModuleLoader__.load({
         }
       }
 
-      var settled = root !== "" && view.root === root && view.sessionId === sessionKey;
+      var settled = root !== "" && view.key === cacheKey && view.root === root && view.sessionId === sessionKey;
+      var viewAsOf = !settled ? null : storedView && storedView.key === cacheKey ? asOf : cachedForRender ? cachedForRender.at : null;
+      var dialogNotice = settled ? notice : null;
+      var dialogActionError = settled ? actionError : null;
       var phase = root === "" ? "workspace" : settled ? view.phase : "loading";
       var status = settled ? view.status : null;
       var staleFileCount = settled ? view.staleFileCount : null;
       var staleFileCountTruncated = settled ? view.staleFileCountTruncated === true : false;
-      var derived = derivePanelState(view, { surface: "dock", available: root !== "", settled: settled, busy: busy, t: t });
+      var derived = derivePanelState(view, { surface: "dock", available: root !== "", settled: settled, key: cacheKey, busy: busy, t: t });
       var failure = derived.failure;
       var tone = derived.tone;
       var label = derived.label;
@@ -1457,11 +2028,14 @@ window.__ModuleLoader__.load({
         phase === "loading"
           ? h("div", { style: S.block }, h("div", { style: S.muted }, t("dialog.loading")))
           : null,
-        notice
-          ? messageBlock("notice", notice, S.notice)
+        phase === "building" && !busy
+          ? h("div", { style: S.block }, h("div", { style: S.muted }, t("dialog.building")))
           : null,
-        actionError
-          ? messageBlock("action-error", actionError, S.error)
+        dialogNotice
+          ? messageBlock("notice", dialogNotice, S.notice)
+          : null,
+        dialogActionError
+          ? messageBlock("action-error", dialogActionError, S.error)
           : null,
         busy
           ? h("div", { style: S.block },
@@ -1469,7 +2043,7 @@ window.__ModuleLoader__.load({
               h("div", { style: S.muted }, t("dialog.rebuildElapsedNote")))
           : null,
         stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
-        asOf !== null ? h("div", { style: S.muted }, t("status.asOf", { time: formatClock(asOf) })) : null,
+        viewAsOf !== null ? h("div", { style: S.muted }, t("status.asOf", { time: formatClock(viewAsOf) })) : null,
         failureBlock,
         actionButton === null ? null : h("div", { style: S.actions }, actionButton),
       );
@@ -1516,9 +2090,9 @@ window.__ModuleLoader__.load({
         view.message,
         busy,
         elapsedSeconds,
-        asOf,
-        notice,
-        actionError,
+        viewAsOf,
+        dialogNotice,
+        dialogActionError,
         action,
         translationId(t),
         t("dialog.title"),
@@ -1537,12 +2111,16 @@ window.__ModuleLoader__.load({
       var sessionId = props && props.sessionId;
       var t = props && typeof props.t === "function" ? props.t : translateEnglish;
       var sessionKey = typeof sessionId === "string" ? sessionId : "";
+      var cacheKey = stateCacheKey(sessionKey, "");
+      var cachedInitial = cachedStateForSession(sessionKey);
 
       function makeView(phase, message) {
         return {
+          key: cacheKey,
           root: null,
           sessionId: sessionKey,
           phase: phase,
+          building: false,
           indexed: false,
           scope: null,
           status: null,
@@ -1556,11 +2134,16 @@ window.__ModuleLoader__.load({
         };
       }
 
-      var [view, setView] = useState(function () { return makeView("loading", null); });
+      var [storedView, setView] = useState(function () {
+        if (sessionKey === "") return makeView("error", makeMessage("dashboard.noSession", null, null));
+        return cachedInitial
+          ? dashboardViewFromResult(cachedInitial.result, sessionKey, cacheKey)
+          : makeView("loading", null);
+      });
       var [busy, setBusy] = useState(false);
       var [notice, setNotice] = useState(null);
       var [actionError, setActionError] = useState(null);
-      var [asOf, setAsOf] = useState(null);
+      var [asOf, setAsOf] = useState(function () { return cachedInitial ? cachedInitial.at : null; });
       var [elapsedSeconds, setElapsedSeconds] = useState(0);
       var [refreshing, setRefreshing] = useState(false);
       var seqRef = useRef(0);
@@ -1569,78 +2152,213 @@ window.__ModuleLoader__.load({
       var refreshingRef = useRef(false);
       var lastLoadRef = useRef(0);
       var loadStateRef = useRef(null);
+      var activeRequestRef = useRef(null);
+      var retryTimerRef = useRef(null);
+      var retryCountRef = useRef(0);
+      var retryStartedAtRef = useRef(null);
+      var retryPausedAtRef = useRef(null);
+      var stateTimerPausedRef = useRef(null);
+      var stateTimerKindRef = useRef(null);
+      var stateTimerDelayRef = useRef(null);
+
+      function clearArmedTimer() {
+        if (retryTimerRef.current !== null) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        stateTimerKindRef.current = null;
+        stateTimerDelayRef.current = null;
+      }
+
+      function clearRetryTimer() {
+        clearArmedTimer();
+        stateTimerPausedRef.current = null;
+      }
+
+      function resetRetryBudget() {
+        clearRetryTimer();
+        retryCountRef.current = 0;
+        retryStartedAtRef.current = null;
+        retryPausedAtRef.current = null;
+      }
+
+      function cancelActiveRequest() {
+        var active = activeRequestRef.current;
+        if (active) {
+          activeRequestRef.current = null;
+          detachStateRequest(active.token);
+        }
+        inFlightRef.current = false;
+      }
+
+      /** 隐藏期间冻结退避预算的时钟：只累计页面可见时的活跃耗时。 */
+      function retryActiveNow() {
+        return retryPausedAtRef.current === null ? Date.now() : retryPausedAtRef.current;
+      }
+
+      function scheduleStateTimer(delay, kind) {
+        clearArmedTimer();
+        var timerKind = kind === "building" ? "building" : "retry";
+        var pausedPlan = { kind: timerKind, delay: delay };
+        if (!documentIsVisible()) {
+          stateTimerPausedRef.current = pausedPlan;
+          if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+          return;
+        }
+        stateTimerPausedRef.current = null;
+        stateTimerKindRef.current = timerKind;
+        stateTimerDelayRef.current = delay;
+        retryTimerRef.current = unrefTimer(setTimeout(function () {
+          retryTimerRef.current = null;
+          stateTimerKindRef.current = null;
+          stateTimerDelayRef.current = null;
+          if (!documentIsVisible()) {
+            stateTimerPausedRef.current = pausedPlan;
+            if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+            return;
+          }
+          // 用户刷新/重建正在进行时让路；不要因本次 loadState 还在 finally 前就缩短退避。
+          if (busyRef.current || refreshingRef.current) {
+            scheduleStateTimer(Math.min(delay, 250), timerKind);
+            return;
+          }
+          if (typeof loadStateRef.current === "function") loadStateRef.current(true);
+        }, delay));
+      }
+
+      /** 隐藏：清掉已武装的 retry/building 定时器并冻结预算时钟，待恢复可见后继续。 */
+      function pauseStateTimer() {
+        var kind = stateTimerKindRef.current;
+        var delay = stateTimerDelayRef.current;
+        var armed = retryTimerRef.current !== null;
+        clearArmedTimer();
+        if (armed && kind !== null) stateTimerPausedRef.current = { kind: kind, delay: delay };
+        if (retryPausedAtRef.current === null) retryPausedAtRef.current = Date.now();
+      }
+
+      /** 恢复可见：把隐藏时长从退避预算中扣除，并重新武装隐藏前待执行的刷新/重试。 */
+      function resumeStateTimer() {
+        var now = Date.now();
+        if (retryPausedAtRef.current !== null) {
+          if (retryStartedAtRef.current !== null) {
+            retryStartedAtRef.current += Math.max(0, now - retryPausedAtRef.current);
+          }
+          retryPausedAtRef.current = null;
+        }
+        if (!documentIsVisible()) return;
+        var paused = stateTimerPausedRef.current;
+        stateTimerPausedRef.current = null;
+        if (paused) scheduleStateTimer(paused.delay, paused.kind);
+      }
+
+      function planRetryDelay() {
+        var now = retryActiveNow();
+        if (retryStartedAtRef.current === null) retryStartedAtRef.current = now;
+        var count = retryCountRef.current;
+        var delay = STATE_RETRY_DELAYS_MS[Math.min(count, STATE_RETRY_DELAYS_MS.length - 1)];
+        if (now + delay - retryStartedAtRef.current > STATE_RETRY_BUDGET_MS) return null;
+        retryCountRef.current = count + 1;
+        return delay;
+      }
 
       async function loadState(quiet) {
         if (sessionKey === "") {
           seqRef.current += 1;
+          cancelActiveRequest();
+          clearRetryTimer();
           setAsOf(null);
           setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
           return false;
         }
         var seq = ++seqRef.current;
+        cancelActiveRequest();
+        clearRetryTimer();
         inFlightRef.current = true;
         if (!quiet) {
-          setAsOf(null);
-          setView(makeView("loading", null));
+          var cached = cachedStateForSession(sessionKey);
+          if (cached) {
+            setAsOf(cached.at);
+            setView(dashboardViewFromResult(cached.result, sessionKey, cacheKey));
+          } else {
+            setAsOf(null);
+            setView(makeView("loading", null));
+          }
         }
+        var token = {};
+        activeRequestRef.current = { key: cacheKey, token: token };
         try {
-          var result = await fetchState("", sessionKey);
+          var result = await acquireStateRequest(cacheKey, "", sessionKey, token);
           if (seq !== seqRef.current) return false;
           // lastLoadRef keeps the 5s focus/visibility throttle meaningful after any completed read.
           lastLoadRef.current = Date.now();
-          if (result.ok) {
+          if (result.ok === true) {
+            resetRetryBudget();
             // Only a successful read advances the visible data timestamp; failures keep it unchanged.
             setAsOf(lastLoadRef.current);
-            setView({
-              root: result.root || null,
-              sessionId: sessionKey,
-              phase: result.indexed === false ? "notBuilt" : "ready",
-              indexed: result.indexed !== false,
-              scope: result.scope || null,
-              status: result.status || null,
-              staleFileCount: result.staleFileCount,
-              staleFileCountTruncated: result.staleFileCountTruncated === true,
-              failure: result.failure || null,
-              activity: result.activity || null,
-              watch: result.watch || null,
-              reason: null,
-              message: null,
-            });
+            setView(dashboardViewFromResult(result, sessionKey, cacheKey));
+            if (result.building === true) scheduleStateTimer(BUILDING_REFRESH_MS, "building");
             return true;
           }
-          setView({
+          if (result.retryable === true) {
+            var retryDelay = planRetryDelay();
+            if (retryDelay !== null) {
+              setView(function (previous) {
+                if (previous && previous.key === cacheKey
+                  && (previous.phase === "ready" || previous.phase === "notBuilt" || previous.phase === "building")) return previous;
+                return makeView("loading", null);
+              });
+              scheduleStateTimer(retryDelay, "retry");
+              return false;
+            }
+          }
+          resetRetryBudget();
+          setView(Object.assign(makeView("error", result.message || null), {
             root: result.root || null,
-            sessionId: sessionKey,
-            phase: "error",
-            indexed: false,
-            scope: null,
-            status: null,
-            staleFileCount: null,
-            staleFileCountTruncated: false,
             failure: result.failure || null,
             activity: result.activity || null,
             watch: result.watch || null,
             reason: result.reason || null,
-            message: result.message || null,
-          });
+          }));
           return false;
         } finally {
-          if (seqRef.current === seq) inFlightRef.current = false;
+          if (seqRef.current === seq) {
+            inFlightRef.current = false;
+            if (activeRequestRef.current && activeRequestRef.current.token === token) activeRequestRef.current = null;
+          }
         }
       }
       loadStateRef.current = loadState;
 
+      // 与胶囊共用 SWR：切换会话/切回时先用该会话上次成功的状态，再静默 revalidate。
+      // 新 session 无缓存时只显示中性读取中；effect 运行前绝不把上一个会话的 storedView 画出来。
+      var cachedForRender = sessionKey !== "" && storedView && storedView.key === cacheKey ? null : cachedStateForSession(sessionKey);
+      var view = storedView && storedView.key === cacheKey
+        ? storedView
+        : cachedForRender ? dashboardViewFromResult(cachedForRender.result, sessionKey, cacheKey)
+        : sessionKey === "" ? makeView("error", makeMessage("dashboard.noSession", null, null)) : makeView("loading", null);
+      var viewSettled = sessionKey !== "" && view.key === cacheKey;
+      var viewAsOf = !viewSettled ? null : storedView && storedView.key === cacheKey ? asOf : cachedForRender ? cachedForRender.at : null;
+      var viewNotice = viewSettled ? notice : null;
+      var viewActionError = viewSettled ? actionError : null;
+
       useEffect(function () {
         lastLoadRef.current = 0;
+        resetRetryBudget();
         setNotice(null);
         setActionError(null);
         if (sessionKey === "") {
           seqRef.current += 1;
+          cancelActiveRequest();
           setAsOf(null);
           setView(makeView("error", makeMessage("dashboard.noSession", null, null)));
-          return;
+          return undefined;
         }
         loadState(false);
+        return function () {
+          clearRetryTimer();
+          seqRef.current += 1;
+          cancelActiveRequest();
+        };
       }, [sessionKey]);
 
       // 与胶囊相同：仅可见时低频轮询，focus 触发受最小间隔约束，隐藏即暂停；卸载移除监听和计时器。
@@ -1676,8 +2394,13 @@ window.__ModuleLoader__.load({
           loadStateRef.current(true);
         }
         function onVisibilityChange() {
-          if (documentIsVisible()) tick();
-          else clearTimer();
+          if (documentIsVisible()) {
+            resumeStateTimer();
+            tick();
+          } else {
+            clearTimer();
+            pauseStateTimer();
+          }
         }
         function onFocus() {
           if (documentIsVisible()) tick();
@@ -1795,7 +2518,7 @@ window.__ModuleLoader__.load({
       var status = view.status;
       var staleFileCount = view.staleFileCount;
       var staleFileCountTruncated = view.staleFileCountTruncated === true;
-      var derived = derivePanelState(view, { surface: "dashboard", available: sessionKey !== "", settled: true, busy: busy, t: t });
+      var derived = derivePanelState(view, { surface: "dashboard", available: sessionKey !== "", settled: viewSettled, key: cacheKey, busy: busy, t: t });
       var failure = derived.failure;
       var tone = derived.tone;
       var stateLabel = derived.label;
@@ -1950,9 +2673,12 @@ window.__ModuleLoader__.load({
         ),
         sessionKey === "" ? h("div", { key: "dashboard-unavailable", style: S.stateRow },
           h("span", { style: Object.assign({}, S.dot, { background: STATE_COLOR[tone] }) }), stateLabel) : null,
-        notice ? dashboardMessage("dashboard-notice", notice, S.notice) : null,
-        actionError ? dashboardMessage("dashboard-action-error", actionError, S.error) : null,
+        viewNotice ? dashboardMessage("dashboard-notice", viewNotice, S.notice) : null,
+        viewActionError ? dashboardMessage("dashboard-action-error", viewActionError, S.error) : null,
         phase === "loading" ? h("div", { style: S.muted }, t("dashboard.loading")) : null,
+        phase === "building" && !busy
+          ? h("div", { key: "dashboard-remote-building", role: "status", style: S.muted }, t("dialog.building"))
+          : null,
         busy
           ? h("div", { key: "dashboard-building", role: "status", "aria-live": "polite", style: S.muted },
               t("dialog.building") + (elapsedSeconds > 0 ? " · " + t("dialog.elapsed", { seconds: String(elapsedSeconds) }) : "") + " — " + t("dialog.rebuildElapsedNote"))
@@ -1972,7 +2698,7 @@ window.__ModuleLoader__.load({
                 phase === "error" && view.message ? dashboardMessage("dashboard-state", view.message, S.message) : null,
                 failureBlock,
                 stats.length > 0 ? h("div", { style: S.stats }, stats) : null,
-                asOf !== null ? h("div", { key: "dashboard-as-of", style: S.muted }, t("status.asOf", { time: formatClock(asOf) })) : null,
+                viewAsOf !== null ? h("div", { key: "dashboard-as-of", style: S.muted }, t("status.asOf", { time: formatClock(viewAsOf) })) : null,
                 scopeRootsBlock,
               ),
               h(
@@ -2065,6 +2791,9 @@ window.__ModuleLoader__.load({
     exports.name = "codegraph-panel-client";
     exports.inject = ["slots", "locale"];
     exports.apply = apply;
+    // 测试隔离钩子：清空模块级 SWR 缓存并中止挂起的共享请求；正常运行时不调用。
+    exports.__resetPanelStateCache = resetPanelStateCache;
+    exports.__resetPanelCache = resetPanelStateCache;
     return module.exports;
   },
 });

@@ -1,8 +1,8 @@
 /**
  * Off-main-thread SQLite query workers. Large graphs are answered by a small bounded worker pool so
- * one workspace's expensive overview or changed query cannot stall the host's event loop and every
- * other workspace's status/search. Small graphs stay inline: spawning a worker costs more than the
- * query itself.
+ * one workspace's expensive overview, changed or status query cannot stall the host's event loop
+ * and every other workspace's status/search. Small graphs stay inline: spawning a worker costs more
+ * than the query itself.
  *
  * Scheduling contract (R26): a request waits in a per-graph fair queue and does not touch the root
  * gate. Only when it is dequeued and a worker slot is about to serve it does the pool acquire the
@@ -73,13 +73,18 @@ export interface QueryWorkerPoolOptions {
   readonly now?: () => number
 }
 
-/** Whether a request should leave the main thread for a worker. */
+/**
+ * Whether a request should leave the main thread for a worker. Every operation, `status` included,
+ * is offloaded once the database reaches the size threshold: status's synchronous SQLite snapshot
+ * and bounded freshness stat sweep then run inside the worker instead of serializing on the host
+ * event loop. Small graphs stay inline, and a worker failure falls back to the same inline path.
+ */
 export function shouldOffloadQuery(
-  request: CodegraphRequest,
+  _request: CodegraphRequest,
   databaseSize: number,
   thresholdBytes = DEFAULT_QUERY_WORKER_THRESHOLD_BYTES,
 ): boolean {
-  return request.operation !== 'status' && databaseSize >= thresholdBytes
+  return databaseSize >= thresholdBytes
 }
 
 /** Error fields preserved across the worker boundary (name/code/errcode and common companions). */

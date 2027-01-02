@@ -173,6 +173,8 @@ function setup(options: SetupOptions = {}) {
   const sessionState: any = { ids: [sessionId], byId: {}, phase: 'ready', projectionsBySession: {} }
   const initialCwd = options.cwd === undefined ? '/tmp/ws' : options.cwd
   sessionState.byId[sessionId] = initialCwd === null ? { id: sessionId } : { id: sessionId, cwd: initialCwd }
+  // 同一组件实例可切换会话，用于验证模块级缓存/请求按 sessionId 隔离。
+  let currentSessionId = sessionId
   const useSessions = (selector: (state: any) => any) => selector(sessionState)
 
   const warnings: any[][] = []
@@ -251,11 +253,13 @@ function setup(options: SetupOptions = {}) {
     },
     useState(initial: any) {
       const index = cursor++
-      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial
+      // 捕获本次渲染所属组件的 hooks；另一个会话面稍后渲染时，旧闭包仍更新自己的状态。
+      const ownHooks = hooks
+      if (!(index in ownHooks)) ownHooks[index] = typeof initial === 'function' ? initial() : initial
       const set = (next: any) => {
-        hooks[index] = typeof next === 'function' ? next(hooks[index]) : next
+        ownHooks[index] = typeof next === 'function' ? next(ownHooks[index]) : next
       }
-      return [hooks[index], set]
+      return [ownHooks[index], set]
     },
     useRef(initial: any) {
       const index = cursor++
@@ -342,6 +346,7 @@ function setup(options: SetupOptions = {}) {
     clearTimeout: (...args: any[]) => (globalThis.clearTimeout as any)(...args),
     setInterval: (...args: any[]) => (globalThis.setInterval as any)(...args),
     clearInterval: (...args: any[]) => (globalThis.clearInterval as any)(...args),
+    AbortController: globalThis.AbortController,
   }
   runInNewContext(SOURCE, sandbox, { filename: CLIENT_PATH })
   if (loads.length !== 1) throw new Error('期望客户端刚好注册一次模块，实际 ' + loads.length)
@@ -451,7 +456,7 @@ function setup(options: SetupOptions = {}) {
     cursor = 0
     for (const ref of refObjects) ref.current = null
     const t = translationsFor(registration?.params?.locale)
-    const tree = component ? component(t ? { sessionId, useSessions, t } : { sessionId, useSessions }) : null
+    const tree = component ? component(t ? { sessionId: currentSessionId, useSessions, t } : { sessionId: currentSessionId, useSessions }) : null
     bindRefs(tree)
     return tree
   }
@@ -501,8 +506,17 @@ function setup(options: SetupOptions = {}) {
       if (dispatch) doc.dispatch('visibilitychange', {})
     },
     setCwd(value: string | null | undefined) {
-      if (value === null || value === undefined) delete sessionState.byId[sessionId].cwd
-      else sessionState.byId[sessionId].cwd = value
+      if (value === null || value === undefined) delete sessionState.byId[currentSessionId].cwd
+      else sessionState.byId[currentSessionId].cwd = value
+    },
+    setSessionId(next: string, cwd?: string | null) {
+      currentSessionId = next
+      if (!sessionState.ids.includes(next)) sessionState.ids.push(next)
+      if (!sessionState.byId[next]) sessionState.byId[next] = { id: next }
+      if (cwd !== undefined) {
+        if (cwd === null) delete sessionState.byId[next].cwd
+        else sessionState.byId[next].cwd = cwd
+      }
     },
     injectCalls,
     injectResults,
@@ -559,6 +573,28 @@ async function bootView(app: App) {
   return tree
 }
 
+/** 假时钟下的首屏：不等待真实计时器，只冲刷微任务（用于可重试/超时/轮询测试）。 */
+async function bootFake(app: App, view = false) {
+  let tree = view ? app.renderView() : app.render()
+  app.flushEffects()
+  await vi.advanceTimersByTimeAsync(0)
+  tree = view ? app.renderView() : app.render()
+  return tree
+}
+
+/** 启动瞬态预算耗尽：250+500+1000+2000+2000+2000+2000 毫秒的重试窗口。 */
+async function exhaustFake(app: App, totalMs = 10_000, view = false) {
+  await vi.advanceTimersByTimeAsync(totalMs)
+  return view ? app.renderView() : app.render()
+}
+
+/** 可手动结算的 fetch 响应，用于挂起、超时、竞态与 in-flight 合并测试。 */
+function deferred<T = any>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((res) => { resolve = res })
+  return { promise, resolve }
+}
+
 describe('客户端模块契约', () => {
   it('注册会话底部胶囊与 conversation.view 看板，不碰 settings.section', () => {
     const app = setup()
@@ -594,7 +630,7 @@ describe('客户端模块契约', () => {
 describe('会话底部图谱状态胶囊', () => {
   it('默认按当前会话 cwd 读取：读取中 → 最新（绿色），不再接受手输目录', async () => {
     const app = setup({ cwd: '/tmp/工程 a' })
-    const fetchMock = makeFetch(() => jsonResponse(okBody()))
+    const fetchMock = makeFetch(() => jsonResponse(okBody(STATUS, { root: '/tmp/工程 a' })))
     app.sandbox.fetch = fetchMock.fn
 
     let tree = app.render()
@@ -602,7 +638,8 @@ describe('会话底部图谱状态胶囊', () => {
     expect(toneOf(tree)).toBe('muted')
     app.flushEffects()
     expect(fetchMock.calls[0]!.url).toBe(API + '/state?sessionId=session-1')
-    expect(fetchMock.calls[0]!.init).toBeUndefined()
+    expect(fetchMock.calls[0]!.init).toMatchObject({ signal: expect.any(Object) })
+    expect((fetchMock.calls[0]!.init.signal as AbortSignal).aborted).toBe(false)
 
     await settle()
     tree = app.render()
@@ -617,8 +654,8 @@ describe('会话底部图谱状态胶囊', () => {
     let calls = 0
     const fetchMock = makeFetch(() => {
       calls += 1
-      if (calls > 1) return jsonResponse(okBody({ ...STATUS, nodeCount: 50 }))
-      return jsonResponse(okBody())
+      if (calls > 1) return jsonResponse(okBody({ ...STATUS, nodeCount: 50 }, { root: '/tmp/b' }))
+      return jsonResponse(okBody(STATUS, { root: '/tmp/a' }))
     })
     app.sandbox.fetch = fetchMock.fn
 
@@ -692,9 +729,56 @@ describe('会话底部图谱状态胶囊', () => {
   it.each([
     [404, 'panel.sessionUnavailable', '会话不存在或当前进程无法访问该会话'],
     [400, 'panel.sessionUnavailable', '会话不存在或当前进程无法访问该会话'],
+  ] as const)('当前宿主 %i %s 启动瞬态：按 250/500/1000/2000ms 退避重试，预算耗尽后才红色展示原因且不回退 ?root=', async (status, messageKey, message) => {
+    const app = setup()
+    const fetchMock = makeFetch(() => jsonResponse({
+      ok: false, root: '/tmp/ws', message: '服务端旧中文不应显示', messageKey, failure: null,
+    }, status))
+    app.sandbox.fetch = fetchMock.fn
+    vi.useFakeTimers()
+    try {
+      let tree = await bootFake(app)
+      expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-1'])
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      expect(toneOf(tree)).toBe('muted')
+
+      // 每次失败后逐级退避，期间保持 muted 读取中，而不是立刻亮红点。
+      await vi.advanceTimersByTimeAsync(249)
+      expect(fetchMock.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(toneOf(app.render())).toBe('muted')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(fetchMock.calls).toHaveLength(3)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(fetchMock.calls).toHaveLength(4)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(fetchMock.calls).toHaveLength(5)
+      await vi.advanceTimersByTimeAsync(8200)
+
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(8)
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      expect(toneOf(tree)).toBe('danger')
+
+      // 同步打开弹层（不等待新的重试请求），诊断仍保留真实原因并已本地化。
+      pillOf(tree).props.onClick()
+      tree = app.render()
+      const dialogText = textOf(dialogOf(tree)!)
+      expect(dialogText).toContain(message)
+      expect(dialogText).not.toContain('服务端旧中文不应显示')
+      expect(fetchMock.calls).toHaveLength(9)
+      expect(fetchMock.calls.every((call) => call.url === API + '/state?sessionId=session-1')).toBe(true)
+      app.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
     [404, 'panel.invalidRoot', 'root 必须是一个存在的绝对路径'],
     [400, 'panel.invalidRoot', 'root 必须是一个存在的绝对路径'],
-  ] as const)('当前宿主 %i %s 是终态：不向 ?root= 回退，并按 messageKey 展示原因', async (status, messageKey, message) => {
+  ] as const)('当前宿主 %i %s 是终态：不重试、不向 ?root= 回退，并按 messageKey 展示原因', async (status, messageKey, message) => {
     const app = setup()
     const fetchMock = makeFetch(() => jsonResponse({
       ok: false, root: '/tmp/ws', message: '服务端旧中文不应显示', messageKey, failure: null,
@@ -896,13 +980,25 @@ describe('会话底部图谱状态胶囊', () => {
     )
     app.sandbox.fetch = fetchMock.fn
 
-    let tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('图谱 失败')
-    expect(toneOf(tree)).toBe('danger')
+    vi.useFakeTimers()
+    try {
+      let tree = await bootFake(app)
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      expect(toneOf(tree)).toBe('muted')
+      await vi.advanceTimersByTimeAsync(10_000)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(8)
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      expect(toneOf(tree)).toBe('danger')
 
-    tree = await openPanel(app, tree)
-    expect(textOf(dialogOf(tree)!)).toContain(message)
-    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
+      pillOf(tree).props.onClick()
+      tree = app.render()
+      expect(textOf(dialogOf(tree)!)).toContain(message)
+      expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
+      app.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([
@@ -914,13 +1010,25 @@ describe('会话底部图谱状态胶囊', () => {
     const fetchMock = makeFetch(() => handler())
     app.sandbox.fetch = fetchMock.fn
 
-    let tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('图谱 失败')
-    expect(toneOf(tree)).toBe('danger')
+    vi.useFakeTimers()
+    try {
+      let tree = await bootFake(app)
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      expect(toneOf(tree)).toBe('muted')
+      await vi.advanceTimersByTimeAsync(10_000)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(8)
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      expect(toneOf(tree)).toBe('danger')
 
-    tree = await openPanel(app, tree)
-    expect(textOf(dialogOf(tree)!)).toContain(message)
-    expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
+      pillOf(tree).props.onClick()
+      tree = app.render()
+      expect(textOf(dialogOf(tree)!)).toContain(message)
+      expect(buttons(dialogOf(tree)!).map(textOf)).toContain('重建索引')
+      app.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -928,7 +1036,7 @@ describe('图谱弹层', () => {
   it('点击胶囊打开 portal 到 document.body 的弹层，显示真实字段与只读工作区；再次点击收起', async () => {
     const root = '/tmp/工程 a'
     const app = setup({ cwd: root })
-    const fetchMock = makeFetch(() => jsonResponse(okBody(RICH_STATUS)))
+    const fetchMock = makeFetch(() => jsonResponse(okBody(RICH_STATUS, { root })))
     app.sandbox.fetch = fetchMock.fn
 
     let tree = await boot(app)
@@ -1556,86 +1664,98 @@ function boardStateLabel(tree: any): string | undefined {
 }
 
 describe('面板状态一致性、可访问性与自动刷新', () => {
-  it('胶囊与看板对未建图、正常、待更新、失败和会话不可用给出一致的色值及中英文标签', async () => {
-    const failure = {
-      source: 'auto', failedAt: Date.UTC(2026, 10, 3, 2, 0), message: 'disk full',
-    }
-    const failedBody = {
-      ok: false, root: '/tmp/ws', reason: 'missing', message: '工作区还没有构建图谱', failure,
-    }
-    const cases: Array<{
-      name: string
-      response: () => any
-      tone: string
-      dock: string
-      board: string
-    }> = [
-      {
-        name: 'notBuilt',
-        response: () => jsonResponse({ ok: true, root: '/tmp/ws', scope: SCOPE, indexed: false, status: null, staleFileCount: null, staleFileCountTruncated: false, failure: null }),
-        tone: 'muted', dock: '图谱 未建立', board: '未建立',
-      },
-      {
-        name: 'ready',
-        response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })),
-        tone: 'ok', dock: '图谱 34 符号', board: '已建立',
-      },
-      {
-        name: 'stale',
-        response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', staleFileCount: 3, staleFileCountTruncated: true })),
-        tone: 'warn', dock: '图谱 34 符号 · ≥3 文件待更新', board: '已建立',
-      },
-      {
-        name: 'failure',
-        response: () => jsonResponse(failedBody, 404),
-        tone: 'danger', dock: '图谱 失败', board: '异常',
-      },
-      {
-        name: 'sessionUnavailable',
-        response: () => jsonResponse({ ok: false, messageKey: 'panel.sessionUnavailable' }, 404),
-        tone: 'danger', dock: '图谱 失败', board: '异常',
-      },
-    ]
-    for (const locale of ['zh', 'en'] as const) {
-      for (const entry of cases) {
-        const app = setup({ locale })
-        app.sandbox.fetch = makeFetch(entry.response).fn
-        const dockTree = await boot(app)
-        const expectedDock = locale === 'zh' ? entry.dock : ({
-          '图谱 未建立': 'Codegraph: not built',
-          '图谱 34 符号': 'Codegraph: 34 symbols',
-          '图谱 34 符号 · ≥3 文件待更新': 'Codegraph: 34 symbols · ≥3 files stale',
-          '图谱 失败': 'Codegraph: failed',
-        } as Record<string, string>)[entry.dock]
-        const expectedBoard = locale === 'zh' ? entry.board : ({
-          '未建立': 'Not built', '已建立': 'Ready', '异常': 'Error',
-        } as Record<string, string>)[entry.board]
-        expect(toneOf(dockTree), locale + ' ' + entry.name + ' dock tone').toBe(entry.tone)
-        expect(textOf(pillOf(dockTree)), locale + ' ' + entry.name + ' dock label').toBe(expectedDock)
-        const board = await bootView(app)
-        expect(board.props['data-codegraph-state'], locale + ' ' + entry.name + ' board tone').toBe(entry.tone)
-        expect(boardStateLabel(board), locale + ' ' + entry.name + ' board label').toBe(expectedBoard)
-        app.unmount()
-        app.unmount(app.viewParams.component)
+  it('胶囊与看板对未建图、正常、待更新、失败、构建中与启动重试给出一致的色值及中英文标签', async () => {
+    vi.useFakeTimers()
+    try {
+      const failure = {
+        source: 'auto', failedAt: Date.UTC(2026, 10, 3, 2, 0), message: 'disk full',
       }
+      const failedBody = {
+        ok: false, root: '/tmp/ws', reason: 'missing', message: '工作区还没有构建图谱', failure,
+      }
+      const cases: Array<{
+        name: string
+        response: () => any
+        tone: string
+        dock: string
+        board: string
+      }> = [
+        {
+          name: 'notBuilt',
+          response: () => jsonResponse({ ok: true, root: '/tmp/ws', scope: SCOPE, indexed: false, status: null, staleFileCount: null, staleFileCountTruncated: false, failure: null }),
+          tone: 'muted', dock: '图谱 未建立', board: '未建立',
+        },
+        {
+          name: 'ready',
+          response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })),
+          tone: 'ok', dock: '图谱 34 符号', board: '已建立',
+        },
+        {
+          name: 'stale',
+          response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', staleFileCount: 3, staleFileCountTruncated: true })),
+          tone: 'warn', dock: '图谱 34 符号 · ≥3 文件待更新', board: '已建立',
+        },
+        {
+          name: 'building',
+          response: () => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', building: true })),
+          tone: 'muted', dock: '图谱 构建中…', board: '构建中',
+        },
+        {
+          name: 'failure',
+          response: () => jsonResponse(failedBody, 404),
+          tone: 'danger', dock: '图谱 失败', board: '异常',
+        },
+        {
+          name: 'sessionUnavailable',
+          response: () => jsonResponse({ ok: false, messageKey: 'panel.sessionUnavailable' }, 404),
+          tone: 'muted', dock: '图谱 读取中…', board: '读取中',
+        },
+      ]
+      for (const locale of ['zh', 'en'] as const) {
+        for (const entry of cases) {
+          const app = setup({ locale })
+          app.sandbox.fetch = makeFetch(entry.response).fn
+          const dockTree = await bootFake(app)
+          const expectedDock = locale === 'zh' ? entry.dock : ({
+            '图谱 未建立': 'Codegraph: not built',
+            '图谱 34 符号': 'Codegraph: 34 symbols',
+            '图谱 34 符号 · ≥3 文件待更新': 'Codegraph: 34 symbols · ≥3 files stale',
+            '图谱 构建中…': 'Codegraph: building…',
+            '图谱 读取中…': 'Codegraph: loading…',
+            '图谱 失败': 'Codegraph: failed',
+          } as Record<string, string>)[entry.dock]
+          const expectedBoard = locale === 'zh' ? entry.board : ({
+            '未建立': 'Not built', '已建立': 'Ready', '异常': 'Error', '构建中': 'Building', '读取中': 'Loading',
+          } as Record<string, string>)[entry.board]
+          expect(toneOf(dockTree), locale + ' ' + entry.name + ' dock tone').toBe(entry.tone)
+          expect(textOf(pillOf(dockTree)), locale + ' ' + entry.name + ' dock label').toBe(expectedDock)
+          const board = await bootFake(app, true)
+          expect(board.props['data-codegraph-state'], locale + ' ' + entry.name + ' board tone').toBe(entry.tone)
+          expect(boardStateLabel(board), locale + ' ' + entry.name + ' board label').toBe(expectedBoard)
+          app.unmount()
+          app.unmount(app.viewComponent)
+        }
 
-      const noWorkspace = setup({ locale, cwd: null })
-      const idleFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
-      noWorkspace.sandbox.fetch = idleFetch.fn
-      const noWorkspaceTree = await boot(noWorkspace)
-      expect(toneOf(noWorkspaceTree)).toBe('muted')
-      expect(textOf(pillOf(noWorkspaceTree))).toBe(locale === 'zh' ? '图谱 未建立' : 'Codegraph: not built')
-      expect(idleFetch.calls).toHaveLength(0)
-      noWorkspace.unmount()
+        const noWorkspace = setup({ locale, cwd: null })
+        const idleFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+        noWorkspace.sandbox.fetch = idleFetch.fn
+        const noWorkspaceTree = await bootFake(noWorkspace)
+        expect(toneOf(noWorkspaceTree)).toBe('muted')
+        expect(textOf(pillOf(noWorkspaceTree))).toBe(locale === 'zh' ? '图谱 未建立' : 'Codegraph: not built')
+        expect(idleFetch.calls).toHaveLength(0)
+        noWorkspace.unmount()
 
-      const noSession = setup({ locale, sessionId: '' })
-      const sessionFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
-      noSession.sandbox.fetch = sessionFetch.fn
-      const noSessionTree = await bootView(noSession)
-      expect(noSessionTree.props['data-codegraph-state']).toBe('muted')
-      expect(boardStateLabel(noSessionTree)).toBe(locale === 'zh' ? '当前会话不可用' : 'Current session is unavailable')
-      expect(sessionFetch.calls).toHaveLength(0)
-      noSession.unmount(noSession.viewComponent)
+        const noSession = setup({ locale, sessionId: '' })
+        const sessionFetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+        noSession.sandbox.fetch = sessionFetch.fn
+        const noSessionTree = await bootFake(noSession, true)
+        expect(noSessionTree.props['data-codegraph-state']).toBe('muted')
+        expect(boardStateLabel(noSessionTree)).toBe(locale === 'zh' ? '当前会话不可用' : 'Current session is unavailable')
+        expect(sessionFetch.calls).toHaveLength(0)
+        noSession.unmount(noSession.viewComponent)
+      }
+    } finally {
+      vi.useRealTimers()
     }
   })
 
@@ -1960,32 +2080,57 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
   })
 
   it('胶囊首次读取失败不产生数据截至时间', async () => {
-    const app = setup()
-    const fetchMock = makeFetch(() => jsonResponse({
-      ok: false, root: '/tmp/ws', reason: 'unreadable',
-      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
-    }, 500))
-    app.sandbox.fetch = fetchMock.fn
-    let tree = await boot(app)
-    expect(textOf(pillOf(tree))).toBe('图谱 失败')
-    tree = await openPanel(app, tree)
-    const dialog = textOf(dialogOf(tree)!)
-    expect(dialog).toContain('索引状态文件无法解析')
-    expect(dialog).not.toContain('数据截至')
-    expect(fetchMock.calls.length).toBeGreaterThanOrEqual(1)
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const fetchMock = makeFetch(() => jsonResponse({
+        ok: false, root: '/tmp/ws', reason: 'unreadable',
+        message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
+      }, 500))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app)
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      tree = await exhaustFake(app)
+      expect(fetchMock.calls).toHaveLength(8)
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      // 预算耗尽后的失败仍可手动重试；点击后同步渲染保留真实错误，不显示伪造的数据时间。
+      pillOf(tree).props.onClick()
+      tree = app.render()
+      expect(dialogOf(tree)).not.toBeNull()
+      const dialog = textOf(dialogOf(tree)!)
+      expect(dialog).toContain('索引状态文件无法解析')
+      expect(dialog).not.toContain('数据截至')
+      expect(fetchMock.calls.length).toBeGreaterThanOrEqual(8)
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('看板首次读取失败不产生数据截至时间', async () => {
-    const app = setup()
-    app.sandbox.fetch = makeFetch(() => jsonResponse({
-      ok: false, root: '/tmp/ws', reason: 'unreadable',
-      message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
-    }, 500)).fn
-    const tree = await bootView(app)
-    const text = textOf(tree)
-    expect(boardStateLabel(tree)).toBe('异常')
-    expect(text).toContain('索引状态文件无法解析')
-    expect(text).not.toContain('数据截至')
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const fetchMock = makeFetch(() => jsonResponse({
+        ok: false, root: '/tmp/ws', reason: 'unreadable',
+        message: '索引状态文件无法解析，先跑一次 codegraph_index 重建', failure: null,
+      }, 500))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app, true)
+      expect(boardStateLabel(tree)).toBe('读取中')
+      expect(textOf(tree)).not.toContain('索引状态文件无法解析')
+      tree = await exhaustFake(app, 10_000, true)
+      expect(fetchMock.calls).toHaveLength(8)
+      const text = textOf(tree)
+      expect(boardStateLabel(tree)).toBe('异常')
+      expect(text).toContain('索引状态文件无法解析')
+      expect(text).not.toContain('数据截至')
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('胶囊仅成功读取更新数据截至，成功后的失败轮询保留上次成功时间', async () => {
@@ -2016,7 +2161,20 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
       fail = true
       await vi.advanceTimersByTimeAsync(30000)
       tree = app.render()
+      // 首次后台刷新失败进入退避，仍展示上次成功数据，不亮红点
       expect(fetchMock.calls).toHaveLength(3)
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
+      expect(textOf(dialogOf(tree)!)).not.toContain('数据截至 21:46')
+
+      // 短指数退避耗尽（共 8 次尝试）后才显示真实失败，仍保留上次成功截至时间
+      await vi.advanceTimersByTimeAsync(9749)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(9)
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(10)
       expect(textOf(pillOf(tree))).toBe('图谱 失败')
       expect(textOf(dialogOf(tree)!)).toContain('索引状态文件无法解析')
       expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
@@ -2025,11 +2183,11 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
       fail = false
       app.window.dispatch('focus', {})
       await vi.advanceTimersByTimeAsync(4999)
-      expect(fetchMock.calls).toHaveLength(3)
+      expect(fetchMock.calls).toHaveLength(10)
       expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:45')
       await vi.advanceTimersByTimeAsync(1)
       tree = app.render()
-      expect(fetchMock.calls).toHaveLength(4)
+      expect(fetchMock.calls).toHaveLength(11)
       expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
       expect(textOf(dialogOf(tree)!)).toContain('数据截至 21:46')
       expect(textOf(dialogOf(tree)!)).not.toContain('数据截至 21:45')
@@ -2064,7 +2222,21 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
       fail = true
       await vi.advanceTimersByTimeAsync(30000)
       tree = app.renderView()
+      // 后台 revalidate 失败先静默退避，继续显示上次成功数据
       expect(fetchMock.calls).toHaveLength(2)
+      expect(boardStateLabel(tree)).toBe('已建立')
+      expect(textOf(tree)).toContain('数据截至 21:45')
+      expect(textOf(tree)).not.toContain('数据截至 21:46')
+      expect(textOf(tree)).not.toContain('索引状态文件无法解析')
+
+      // 预算耗尽后才切到真实失败，并保留上次成功的数据时间
+      await vi.advanceTimersByTimeAsync(9749)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(8)
+      expect(boardStateLabel(tree)).toBe('已建立')
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.renderView()
+      expect(fetchMock.calls).toHaveLength(9)
       expect(boardStateLabel(tree)).toBe('异常')
       expect(textOf(tree)).toContain('索引状态文件无法解析')
       expect(textOf(tree)).toContain('数据截至 21:45')
@@ -2073,12 +2245,12 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
       fail = false
       app.window.dispatch('focus', {})
       await vi.advanceTimersByTimeAsync(4999)
-      expect(fetchMock.calls).toHaveLength(2)
+      expect(fetchMock.calls).toHaveLength(9)
       tree = app.renderView()
       expect(textOf(tree)).toContain('数据截至 21:45')
       await vi.advanceTimersByTimeAsync(1)
       tree = app.renderView()
-      expect(fetchMock.calls).toHaveLength(3)
+      expect(fetchMock.calls).toHaveLength(10)
       expect(boardStateLabel(tree)).toBe('已建立')
       expect(textOf(tree)).toContain('数据截至 21:46')
       expect(textOf(tree)).not.toContain('数据截至 21:45')
@@ -2087,6 +2259,1271 @@ describe('面板状态一致性、可访问性与自动刷新', () => {
       expect(vi.getTimerCount()).toBe(0)
       expect(app.document.listenerCount('visibilitychange')).toBe(0)
       expect(app.window.listenerCount('focus')).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('面板客户端状态修复：构建态、可重试退避、失败边界与请求生命周期', () => {
+  it('indexed:true 但 status 缺失时保持 muted 读取中，并在 250ms 后自动重试恢复', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      let calls = 0
+      app.sandbox.fetch = makeFetch(() => {
+        calls += 1
+        if (calls === 1) return jsonResponse({ ok: true, root: '/tmp/ws', indexed: true, scope: SCOPE })
+        return jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' }))
+      }).fn
+      let tree = await bootFake(app)
+      expect(calls).toBe(1)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      await vi.advanceTimersByTimeAsync(249)
+      tree = app.render()
+      expect(calls).toBe(1)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      await vi.advanceTimersByTimeAsync(1)
+      tree = app.render()
+      expect(calls).toBe(2)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('building=true 时胶囊与看板保持 muted 构建中并隐藏旧失败，每 2s 刷新后在建成时转绿', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const failure = { failedAt: STATUS.indexedAt + 60_000, message: 'old failure during build', source: 'auto' }
+      let calls = 0
+      let phase = 'building'
+      app.sandbox.fetch = makeFetch(() => {
+        calls += 1
+        if (phase === 'building') return jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', building: true, failure }))
+        return jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' }))
+      }).fn
+      let dock = await bootFake(app)
+      expect(calls).toBe(1)
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 构建中…')
+      expect(textOf(pillOf(dock))).not.toContain('失败')
+      let board = await bootFake(app, true)
+      expect(calls).toBe(2)
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('构建中')
+      expect(boardStateLabel(board)).not.toBe('异常')
+      pillOf(dock).props.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(calls).toBe(3)
+      const dialog = dialogOf(dock)!
+      expect(textOf(dialog)).toContain('正在构建图谱…')
+      expect(textOf(dialog)).not.toContain('最近失败原因')
+      expect(textOf(dialog)).not.toContain('old failure during build')
+      phase = 'ready'
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(calls).toBe(3)
+      await vi.advanceTimersByTimeAsync(1)
+      dock = app.render()
+      board = app.renderView()
+      expect(calls).toBe(5)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 34 符号')
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(textOf(dialogOf(dock)!)).not.toContain('old failure during build')
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('成功一次后重置启动退避预算，后续轮询失败重新获得完整重试窗口', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      let calls = 0
+      app.sandbox.fetch = makeFetch(() => {
+        calls += 1
+        if (calls === 1) return jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unavailable', message: 'temporarily unavailable' }, 503)
+        if (calls === 2) return jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' }))
+        return jsonResponse({ ok: false, root: '/tmp/ws', reason: 'unavailable', message: 'temporarily unavailable' }, 503)
+      }).fn
+      let tree = await bootFake(app)
+      expect(calls).toBe(1)
+      expect(toneOf(tree)).toBe('muted')
+      await vi.advanceTimersByTimeAsync(250)
+      tree = app.render()
+      expect(calls).toBe(2)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      await vi.advanceTimersByTimeAsync(29_750)
+      tree = app.render()
+      expect(calls).toBe(3)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      await vi.advanceTimersByTimeAsync(249)
+      expect(calls).toBe(3)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls).toBe(4)
+      await vi.advanceTimersByTimeAsync(9_500)
+      tree = app.render()
+      expect(calls).toBe(10)
+      expect(toneOf(tree)).toBe('danger')
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      pillOf(tree).props.onClick()
+      tree = app.render()
+      expect(textOf(dialogOf(tree)!)).toContain('temporarily unavailable')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('failedAt 等于 indexedAt 的旧失败被隐藏；晚 1ms 的持久失败仍显示红色与原因', async () => {
+    vi.useFakeTimers()
+    try {
+      const sameMs = setup()
+      const sameFailure = { failedAt: STATUS.indexedAt, message: 'same-ms failure', source: 'auto' }
+      sameMs.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', failure: sameFailure }))).fn
+      let dock = await bootFake(sameMs)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 34 符号')
+      let board = await bootFake(sameMs, true)
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      pillOf(dock).props.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = sameMs.render()
+      expect(textOf(dialogOf(dock)!)).not.toContain('same-ms failure')
+      expect(textOf(dialogOf(dock)!)).not.toContain('最近失败原因')
+      sameMs.unmount()
+      sameMs.unmount(sameMs.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+
+      const later = setup()
+      const laterFailure = { failedAt: STATUS.indexedAt + 1, message: 'persistent later failure', source: 'tool' }
+      later.sandbox.fetch = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', failure: laterFailure }))).fn
+      let red = await bootFake(later)
+      expect(toneOf(red)).toBe('danger')
+      expect(textOf(pillOf(red))).toBe('图谱 失败')
+      let redBoard = await bootFake(later, true)
+      expect(redBoard.props['data-codegraph-state']).toBe('danger')
+      expect(boardStateLabel(redBoard)).toBe('异常')
+      pillOf(red).props.onClick()
+      red = later.render()
+      expect(textOf(dialogOf(red)!)).toContain('persistent later failure')
+      later.unmount()
+      later.unmount(later.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['dock', 'dashboard'])('%s：fetch 永久挂起 10s 后中止并保持读取中，250ms 后重试成功且自动轮询继续', async (surface) => {
+    vi.useFakeTimers()
+    try {
+      const view = surface === 'dashboard'
+      const app = setup()
+      const signals: any[] = []
+      let calls = 0
+      app.sandbox.fetch = (_url: any, init: any) => {
+        calls += 1
+        signals.push(init && init.signal)
+        if (calls === 1) return new Promise(() => {})
+        const nodeCount = calls === 2 ? 34 : 77
+        return Promise.resolve(jsonResponse(okBody({ ...STATUS, nodeCount }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      }
+      let tree = await bootFake(app, view)
+      expect(calls).toBe(1)
+      expect(signals[0].aborted).toBe(false)
+      if (view) {
+        expect(tree.props['data-codegraph-state']).toBe('muted')
+        expect(boardStateLabel(tree)).toBe('读取中')
+      } else {
+        expect(toneOf(tree)).toBe('muted')
+        expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      }
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(calls).toBe(1)
+      expect(signals[0].aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls).toBe(1)
+      expect(signals[0].aborted).toBe(true)
+      tree = view ? app.renderView() : app.render()
+      expect(view ? tree.props['data-codegraph-state'] : toneOf(tree)).toBe('muted')
+      await vi.advanceTimersByTimeAsync(249)
+      expect(calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
+      tree = view ? app.renderView() : app.render()
+      expect(calls).toBe(2)
+      if (view) {
+        expect(tree.props['data-codegraph-state']).toBe('ok')
+        expect(boardStateLabel(tree)).toBe('已建立')
+        expect(statValue(tree, '符号')).toBe('34')
+      } else {
+        expect(toneOf(tree)).toBe('ok')
+        expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      }
+      await vi.advanceTimersByTimeAsync(30_000)
+      tree = view ? app.renderView() : app.render()
+      expect(calls).toBe(3)
+      if (view) {
+        expect(tree.props['data-codegraph-state']).toBe('ok')
+        expect(statValue(tree, '符号')).toBe('77')
+      } else {
+        expect(toneOf(tree)).toBe('ok')
+        expect(textOf(pillOf(tree))).toBe('图谱 77 符号')
+      }
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cwd 的 trim、尾部分隔符、重复分隔符及反斜杠等价变化不重置加载；大小写变化视为新 cwd 并中止旧请求', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ cwd: '/tmp/ws' })
+      const requests: Array<{ deferred: ReturnType<typeof deferred>; signal: any }> = []
+      app.sandbox.fetch = (_url: any, init: any) => {
+        const pending = deferred()
+        requests.push({ deferred: pending, signal: init && init.signal })
+        return pending.promise
+      }
+      let tree = await bootFake(app)
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.signal.aborted).toBe(false)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      const backslash = String.fromCharCode(92)
+      const equivalent = ['  /tmp/ws  ', '/tmp//ws', '/tmp/ws/', '/tmp///ws//', '/tmp' + backslash + 'ws/']
+      for (const variant of equivalent) {
+        app.setCwd(variant)
+        tree = app.render()
+        app.flushEffects()
+        tree = app.render()
+        expect(requests, variant).toHaveLength(1)
+        expect(requests[0]!.signal.aborted, variant).toBe(false)
+        expect(toneOf(tree), variant).toBe('muted')
+        expect(textOf(pillOf(tree)), variant).toBe('图谱 读取中…')
+      }
+      app.setCwd('/TMP/ws')
+      tree = app.render()
+      app.flushEffects()
+      tree = app.render()
+      expect(requests).toHaveLength(2)
+      expect(requests[0]!.signal.aborted).toBe(true)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      requests[1]!.deferred.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/TMP/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      requests[0]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 99 }, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('工作区 cwd 被清空时中止旧请求并忽略迟到响应，恢复 cwd 后可继续加载', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ cwd: '/tmp/ws' })
+      const requests: Array<{ deferred: ReturnType<typeof deferred>; signal: any }> = []
+      app.sandbox.fetch = (_url: any, init: any) => {
+        const pending = deferred()
+        requests.push({ deferred: pending, signal: init && init.signal })
+        return pending.promise
+      }
+      let tree = await bootFake(app)
+      expect(requests).toHaveLength(1)
+      app.setCwd(null)
+      tree = app.render()
+      app.flushEffects()
+      tree = app.render()
+      expect(requests[0]!.signal.aborted).toBe(true)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+      requests[0]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 99 }, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 未建立')
+      expect(requests).toHaveLength(1)
+      app.setCwd('/tmp/ws')
+      tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.signal.aborted).toBe(false)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      requests[1]!.deferred.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('看板 sessionId 变空时中止旧请求并显示当前会话不可用，迟到响应不覆盖，恢复会话后可继续加载', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-1' })
+      const requests: Array<{ deferred: ReturnType<typeof deferred>; signal: any }> = []
+      app.sandbox.fetch = (_url: any, init: any) => {
+        const pending = deferred()
+        requests.push({ deferred: pending, signal: init && init.signal })
+        return pending.promise
+      }
+      let board = await bootFake(app, true)
+      expect(requests).toHaveLength(1)
+      expect(boardStateLabel(board)).toBe('读取中')
+      app.setSessionId('')
+      board = app.renderView()
+      app.flushEffects()
+      board = app.renderView()
+      expect(requests[0]!.signal.aborted).toBe(true)
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('当前会话不可用')
+      requests[0]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 99 }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('当前会话不可用')
+      expect(requests).toHaveLength(1)
+      app.setSessionId('session-1')
+      board = app.renderView()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.signal.aborted).toBe(false)
+      expect(boardStateLabel(board)).toBe('读取中')
+      requests[1]!.deferred.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('面板客户端 SWR 缓存、请求合并与会话隔离', () => {
+  it('同一会话的胶囊与看板合并 in-flight 请求；看板刷新先保留缓存并静默 revalidate', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const pending: Array<ReturnType<typeof deferred>> = []
+      app.sandbox.fetch = () => {
+        const request = deferred()
+        pending.push(request)
+        return request.promise
+      }
+      let dock = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(pending).toHaveLength(1)
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      let board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      dock = app.render()
+      expect(pending).toHaveLength(1)
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('读取中')
+      pending[0]!.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      board = app.renderView()
+      expect(pending).toHaveLength(1)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 34 符号')
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      const refreshing = buttonByText(board, '刷新状态').props.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(pending).toHaveLength(2)
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      expect(buttonByText(board, '刷新状态').props.disabled).toBe(true)
+      expect(buttonByText(board, '刷新状态').props['aria-busy']).toBe(true)
+      pending[1]!.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 77 }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await refreshing
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(statValue(board, '符号')).toBe('77')
+      expect(buttonByText(board, '刷新状态').props.disabled).toBe(false)
+      expect(buttonByText(board, '刷新状态').props['aria-busy']).toBe(false)
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('新挂载的看板直接复用同一会话已缓存的成功状态并静默 revalidate', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const pending: Array<ReturnType<typeof deferred>> = []
+      app.sandbox.fetch = () => {
+        const request = deferred()
+        pending.push(request)
+        return request.promise
+      }
+      let dock = await bootFake(app)
+      expect(toneOf(dock)).toBe('muted')
+      pending[0]!.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 34 符号')
+      let board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      expect(pending).toHaveLength(1)
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(pending).toHaveLength(2)
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      pending[1]!.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 77 }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY })))
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(statValue(board, '符号')).toBe('77')
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('不同 sessionId 的缓存数据与失败互相隔离；切回会话先显示各自缓存再静默 revalidate', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-A', cwd: '/tmp/ws' })
+      const requests: Array<{ url: string; deferred: ReturnType<typeof deferred>; signal: any }> = []
+      app.sandbox.fetch = (url: any, init: any) => {
+        const pending = deferred()
+        requests.push({ url: String(url), deferred: pending, signal: init && init.signal })
+        return pending.promise
+      }
+      let tree = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.url).toContain('sessionId=session-A')
+      requests[0]!.deferred.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+
+      app.setSessionId('session-B', '/tmp/other')
+      tree = app.render()
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.url).toContain('sessionId=session-B')
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      const scopeB = { ...SCOPE, roots: [{ ...SCOPE.roots[0], path: '/tmp/other' }] }
+      requests[1]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 77 }, { scope: scopeB, root: '/tmp/other' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 77 符号')
+
+      app.setSessionId('session-A')
+      tree = app.render()
+      expect(requests).toHaveLength(2)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(3)
+      expect(requests[2]!.url).toContain('sessionId=session-A')
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      requests[2]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 35 }, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 35 符号')
+
+      app.setSessionId('session-C', '/tmp/third')
+      tree = app.render()
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(4)
+      expect(requests[3]!.url).toContain('sessionId=session-C')
+      expect(toneOf(tree)).toBe('muted')
+      requests[3]!.deferred.resolve(jsonResponse({ ok: false, root: '/tmp/third', reason: 'unreadable', message: 'third workspace broken', failure: null }, 400))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('danger')
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+
+      app.setSessionId('session-B')
+      tree = app.render()
+      expect(requests).toHaveLength(4)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 77 符号')
+      app.setSessionId('session-A')
+      tree = app.render()
+      expect(requests).toHaveLength(4)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 35 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('重置钩子清空 SWR 缓存并中止在途请求，被取消的旧响应不回填缓存', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup()
+      const requests: Array<{ deferred: ReturnType<typeof deferred>; signal: any }> = []
+      app.sandbox.fetch = (_url: any, init: any) => {
+        const pending = deferred()
+        requests.push({ deferred: pending, signal: init && init.signal })
+        return pending.promise
+      }
+      let tree = await bootFake(app)
+      expect(requests).toHaveLength(1)
+      requests[0]!.deferred.resolve(jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 34 符号')
+      pillOf(tree).props.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.signal.aborted).toBe(false)
+      expect(typeof app.module.__resetPanelStateCache).toBe('function')
+      expect(app.module.__resetPanelCache).toBe(app.module.__resetPanelStateCache)
+      app.module.__resetPanelStateCache()
+      expect(requests[1]!.signal.aborted).toBe(true)
+      let board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('读取中')
+      expect(statValue(board, '符号')).toBeUndefined()
+      requests[1]!.deferred.resolve(jsonResponse(okBody({ ...STATUS, nodeCount: 99 }, { scope: SCOPE, root: '/tmp/ws' })))
+      await vi.advanceTimersByTimeAsync(0)
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('面板客户端可见性、预算冻结、首帧一致性与有界 SWR（t5）', () => {
+  it('胶囊切换 cwd 或 sessionId 后、effect 运行前不显示旧 root 状态或数据截至时间，随后静默刷新', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup({ sessionId: 'session-A', cwd: '/tmp/ws' })
+      const otherScope = { ...SCOPE, roots: [{ ...SCOPE.roots[0], path: '/tmp/other' }] }
+      let serverRoot = '/tmp/ws'
+      let serverScope: any = SCOPE
+      let serverCount = 34
+      const fetchMock = makeFetch(() => jsonResponse(okBody(
+        { ...STATUS, nodeCount: serverCount },
+        { scope: serverScope, root: serverRoot },
+      )))
+      app.sandbox.fetch = fetchMock.fn
+      let dock = await bootFake(app)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 34 符号')
+      pillOf(dock).props.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(textOf(dialogOf(dock)!)).toContain('/tmp/ws')
+      expect(textOf(dialogOf(dock)!)).toContain('数据截至 21:45')
+
+      // 同一 session 的 cwd 改变：effect 还没跑，首帧只能是中性的读取中，路径用新 root，旧指标/截至时间一律消失。
+      serverRoot = '/tmp/other'
+      serverScope = otherScope
+      serverCount = 55
+      app.setCwd('/tmp/other')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      let dialog = dialogOf(dock)!
+      expect(dialog).toBeTruthy()
+      expect(textOf(dialog)).toContain('/tmp/other')
+      expect(textOf(dialog)).not.toContain('/tmp/ws')
+      expect(textOf(dialog)).not.toContain('数据截至')
+      expect(statValue(dialog, '符号')).toBeUndefined()
+      expect(fetchMock.calls).toHaveLength(2)
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 55 符号')
+      expect(textOf(dialogOf(dock)!)).toContain('/tmp/other')
+      expect(textOf(dialogOf(dock)!)).not.toContain('/tmp/ws')
+
+      // 切换到另一个 session：即使旧弹层还开着，也不能把上一个会话的 root/统计画给新会话。
+      serverRoot = '/tmp/ws'
+      serverScope = SCOPE
+      serverCount = 77
+      app.setSessionId('session-B', '/tmp/ws')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      dialog = dialogOf(dock)!
+      expect(dialog).toBeTruthy()
+      expect(textOf(dialog)).toContain('/tmp/ws')
+      expect(textOf(dialog)).not.toContain('/tmp/other')
+      expect(textOf(dialog)).not.toContain('数据截至')
+      expect(statValue(dialog, '符号')).toBeUndefined()
+      expect(fetchMock.calls).toHaveLength(3)
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(fetchMock.calls).toHaveLength(4)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 77 符号')
+      expect(textOf(dialogOf(dock)!)).toContain('/tmp/ws')
+      expect(textOf(dialogOf(dock)!)).not.toContain('/tmp/other')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('看板切到无缓存的新会话时，effect 运行前的首帧为 muted 读取中且不含旧会话的 root、统计或截至时间', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup({ sessionId: 'session-A', cwd: '/tmp/ws' })
+      const otherScope = { ...SCOPE, roots: [{ ...SCOPE.roots[0], path: '/tmp/other' }] }
+      let serverRoot = '/tmp/ws'
+      let serverScope: any = SCOPE
+      let serverCount = 34
+      const fetchMock = makeFetch(() => jsonResponse(okBody(
+        { ...STATUS, nodeCount: serverCount },
+        { scope: serverScope, root: serverRoot, activity: ACTIVITY },
+      )))
+      app.sandbox.fetch = fetchMock.fn
+      let board = await bootFake(app, true)
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('34')
+      expect(textOf(board)).toContain('/tmp/ws')
+      expect(textOf(board)).toContain('数据截至 21:45')
+      expect(fetchMock.calls).toHaveLength(1)
+
+      serverRoot = '/tmp/other'
+      serverScope = otherScope
+      serverCount = 77
+      app.setSessionId('session-B', '/tmp/other')
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('读取中')
+      expect(textOf(board)).not.toContain('/tmp/ws')
+      expect(textOf(board)).not.toContain('数据截至')
+      expect(statValue(board, '符号')).toBeUndefined()
+      expect(fetchMock.calls).toHaveLength(1)
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('77')
+      expect(textOf(board)).toContain('/tmp/other')
+      // 成功响应里最近调用记录命中的 /tmp/ws 是服务端 activity 的事实，不再代表旧图谱状态；只需确认新 root 已呈现。
+      expect(textOf(board)).toContain('数据截至 21:45')
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { name: '胶囊', view: false },
+    { name: '看板', view: true },
+  ])('$name：隐藏会清掉构建刷新 2 秒定时器与轮询，隐藏期间不发请求，恢复可见立即重读并继续自动刷新', async ({ view }) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      const fetchMock = makeFetch(() => jsonResponse(okBody(STATUS, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY, building: true })))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app, view)
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(view ? tree.props['data-codegraph-state'] : toneOf(tree)).toBe('muted')
+      expect(view ? boardStateLabel(tree) : textOf(pillOf(tree))).toBe(view ? '构建中' : '图谱 构建中…')
+      expect(vi.getTimerCount()).toBe(2) // 30 秒轮询 + 2 秒构建刷新
+      app.setVisibility('hidden')
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(300)
+      await vi.advanceTimersByTimeAsync(2000)
+      await vi.advanceTimersByTimeAsync(12000)
+      expect(fetchMock.calls).toHaveLength(1)
+      tree = view ? app.renderView() : app.render()
+      expect(view ? tree.props['data-codegraph-state'] : toneOf(tree)).toBe('muted')
+      expect(view ? boardStateLabel(tree) : textOf(pillOf(tree))).toBe(view ? '构建中' : '图谱 构建中…')
+      app.setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock.calls).toHaveLength(2)
+      tree = view ? app.renderView() : app.render()
+      expect(view ? tree.props['data-codegraph-state'] : toneOf(tree)).toBe('muted')
+      expect(view ? boardStateLabel(tree) : textOf(pillOf(tree))).toBe(view ? '构建中' : '图谱 构建中…')
+      expect(vi.getTimerCount()).toBe(2)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(fetchMock.calls).toHaveLength(3)
+      if (view) app.unmount(app.viewComponent)
+      else app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { name: '胶囊', view: false },
+    { name: '看板', view: true },
+  ])('$name：隐藏超过 12 秒不消耗退避预算、不转红；恢复可见立即重读，失败仍自动退避后恢复', async ({ view }) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup()
+      let healthy = false
+      const fetchMock = makeFetch(() => healthy
+        ? jsonResponse(okBody({ ...STATUS, nodeCount: 77 }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY }))
+        : jsonResponse({ ok: false, messageKey: 'panel.requestFailed', reason: 'unreadable', message: 'upstream unavailable', failure: null }, 500))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app, view)
+      expect(fetchMock.calls).toHaveLength(1)
+      const tone = (t: any) => view ? t.props['data-codegraph-state'] : toneOf(t)
+      const label = (t: any) => view ? boardStateLabel(t) : textOf(pillOf(t))
+      const loadingLabel = view ? '读取中' : '图谱 读取中…'
+      expect(tone(tree)).toBe('muted')
+      expect(label(tree)).toBe(loadingLabel)
+      await vi.advanceTimersByTimeAsync(249)
+      expect(fetchMock.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock.calls).toHaveLength(2)
+      tree = view ? app.renderView() : app.render()
+      expect(tone(tree)).toBe('muted')
+      expect(label(tree)).toBe(loadingLabel)
+      expect(vi.getTimerCount()).toBe(2) // 30 秒轮询 + 下一次 500ms 重试
+      app.setVisibility('hidden')
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(120000)
+      expect(fetchMock.calls).toHaveLength(2)
+      tree = view ? app.renderView() : app.render()
+      expect(tone(tree)).toBe('muted')
+      expect(label(tree)).toBe(loadingLabel)
+
+      // 恢复：先立即重读（第 3 次仍 500）。若隐藏的 120 秒算进预算，这里会立刻耗尽并变红；冻结后仍应退避并保持 muted。
+      app.setVisibility('visible')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchMock.calls).toHaveLength(3)
+      tree = view ? app.renderView() : app.render()
+      expect(tone(tree)).toBe('muted')
+      expect(label(tree)).toBe(loadingLabel)
+      expect(vi.getTimerCount()).toBe(2) // 30 秒轮询 + 下一次 1000ms 重试
+      await vi.advanceTimersByTimeAsync(999)
+      expect(fetchMock.calls).toHaveLength(3)
+      healthy = true
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchMock.calls).toHaveLength(4)
+      tree = view ? app.renderView() : app.render()
+      expect(tone(tree)).toBe('ok')
+      if (view) {
+        expect(boardStateLabel(tree)).toBe('已建立')
+        expect(statValue(tree, '符号')).toBe('77')
+        app.unmount(app.viewComponent)
+      } else {
+        expect(textOf(pillOf(tree))).toBe('图谱 77 符号')
+        app.unmount()
+      }
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('SWR 缓存有界为最近 32 个会话：读缓存会提升其为最新，最冷会话被逐出后重新显示读取中', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 31, 21, 45, 50))
+    try {
+      const app = setup({ sessionId: 'session-1', cwd: '/tmp/ws' })
+      const fetchMock = makeFetch((url: string) => {
+        const match = /sessionId=session-(\d+)/.exec(decodeURIComponent(String(url)))
+        const count = match ? Number(match[1]) : 0
+        return jsonResponse(okBody({ ...STATUS, nodeCount: count }, { scope: SCOPE, root: '/tmp/ws', activity: ACTIVITY }))
+      })
+      app.sandbox.fetch = fetchMock.fn
+      for (let n = 1; n <= 34; n += 1) {
+        app.setSessionId('session-' + n, '/tmp/ws')
+        app.renderView()
+        app.flushEffects()
+        await vi.advanceTimersByTimeAsync(0)
+        const board = app.renderView()
+        expect(board.props['data-codegraph-state']).toBe('ok')
+        expect(statValue(board, '符号')).toBe(String(n))
+      }
+      expect(fetchMock.calls).toHaveLength(34)
+
+      // 只保留最近 32 个：session-1、session-2 已被逐出；当前挂在 session-34 上。
+      app.setSessionId('session-1', '/tmp/ws')
+      let board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('读取中')
+      expect(statValue(board, '符号')).toBeUndefined()
+      expect(fetchMock.calls).toHaveLength(34)
+
+      // session-20 仍在缓存里，读取它立即得到成功视图，同时把它提升为最新。
+      app.setSessionId('session-20', '/tmp/ws')
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(boardStateLabel(board)).toBe('已建立')
+      expect(statValue(board, '符号')).toBe('20')
+      expect(fetchMock.calls).toHaveLength(34)
+
+      // 插入 session-35 后应逐出现在最冷的 session-3，而不是刚被提升的 session-20。
+      app.setSessionId('session-35', '/tmp/ws')
+      board = app.renderView()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(statValue(board, '符号')).toBe('35')
+      expect(fetchMock.calls).toHaveLength(35)
+
+      app.setSessionId('session-3', '/tmp/ws')
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      expect(boardStateLabel(board)).toBe('读取中')
+      expect(statValue(board, '符号')).toBeUndefined()
+      expect(fetchMock.calls).toHaveLength(35)
+
+      app.setSessionId('session-20', '/tmp/ws')
+      board = app.renderView()
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(statValue(board, '符号')).toBe('20')
+      expect(fetchMock.calls).toHaveLength(35)
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('面板客户端按目标 root 隔离 SWR 与旧宿主回退（t9）', () => {
+  const stateOk = (root: string, nodeCount: number) => okBody(
+    { ...STATUS, nodeCount },
+    { scope: { ...SCOPE, roots: [{ ...SCOPE.roots[0], path: root }] }, root },
+  )
+
+  it('同一会话切换 cwd：缓存按具名 root 隔离，旧 root 的迟到成功响应不会覆盖新 root，切回旧 root 先复用它的缓存', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-root', cwd: '/tmp/one' })
+      const pending: Array<ReturnType<typeof deferred>> = []
+      app.sandbox.fetch = () => {
+        const request = deferred()
+        pending.push(request)
+        return request.promise
+      }
+      let dock = await bootFake(app)
+      expect(pending).toHaveLength(1)
+      pending[0]!.resolve(jsonResponse(stateOk('/tmp/one', 1111)))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 1111 符号')
+
+      // cwd 换成另一个 root：旧 root 的缓存不能被改写成新 root 的首屏。
+      app.setCwd('/tmp/two')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(pending).toHaveLength(2)
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).not.toContain('1111')
+      pending[1]!.resolve(jsonResponse(stateOk('/tmp/two', 2222)))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(textOf(pillOf(dock))).toBe('图谱 2222 符号')
+
+      // 切回旧 root：先显示它自己的成功缓存；effect 静默重读期间保留缓存，最终更新。
+      app.setCwd('/tmp/one')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 1111 符号')
+      expect(pending).toHaveLength(2)
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(pending).toHaveLength(3)
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 1111 符号')
+      pending[2]!.resolve(jsonResponse(stateOk('/tmp/one', 3333)))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(textOf(pillOf(dock))).toBe('图谱 3333 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('无 root 看板与具名 root 胶囊共享在途请求；cwd 改变后胶囊拒绝旧 root 响应并自行读取新 root，旧缓存仍归旧 root', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-shared', cwd: '/tmp/one' })
+      const pending: Array<ReturnType<typeof deferred>> = []
+      app.sandbox.fetch = () => {
+        const request = deferred()
+        pending.push(request)
+        return request.promise
+      }
+      let board = await bootFake(app, true)
+      expect(pending).toHaveLength(1)
+      expect(board.props['data-codegraph-state']).toBe('muted')
+      let dock = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      // 看板先发起的 rootless 会话请求与同会话、目标为当前 cwd 的胶囊合并。
+      expect(pending).toHaveLength(1)
+      expect(toneOf(dock)).toBe('muted')
+
+      // 胶囊切到新 cwd；在途请求仍是旧目标，其完成结果之后才会暴露 root 不匹配。
+      app.setCwd('/tmp/two')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).toBe('图谱 读取中…')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).not.toContain('1111')
+
+      pending[0]!.resolve(jsonResponse(stateOk('/tmp/one', 1111)))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      board = app.renderView()
+      // 旧响应属于 /tmp/one，只能喂给看板和旧 root；/tmp/two 的胶囊必须另发精确读取并保持 muted。
+      expect(pending).toHaveLength(2)
+      expect(toneOf(dock)).toBe('muted')
+      expect(textOf(pillOf(dock))).not.toContain('1111')
+      expect(board.props['data-codegraph-state']).toBe('ok')
+      expect(statValue(board, '符号')).toBe('1111')
+
+      pending[1]!.resolve(jsonResponse(stateOk('/tmp/two', 2222)))
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 2222 符号')
+
+      // /tmp/one 的结果按真实 root 归档，切回后仍是可复用的旧 root 缓存。
+      app.setCwd('/tmp/one')
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 1111 符号')
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('旧宿主：无 root 看板的会话 404 不会阻断同会话具名 root 胶囊回退 ?root= 成功', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-legacy', cwd: '/tmp/one' })
+      const fetchMock = makeFetch((url) => {
+        if (String(url).indexOf('root=') >= 0) return jsonResponse(stateOk('/tmp/one', 2222))
+        return jsonResponse({}, 404)
+      })
+      app.sandbox.fetch = fetchMock.fn
+
+      // 看板先挂载：rootless 会话请求在旧宿主收到 404，看板按自己的契约显示失败。
+      let board = await bootFake(app, true)
+      expect(board.props['data-codegraph-state']).toBe('danger')
+      expect(fetchMock.calls.map((call) => call.url)).toEqual([API + '/state?sessionId=session-legacy'])
+
+      // 同会话胶囊随后挂载：即使短暂加入/观察到无 root 请求的终态失败，也必须自行带 root 回退。
+      let dock = app.render()
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      dock = app.render()
+      expect(toneOf(dock)).toBe('ok')
+      expect(textOf(pillOf(dock))).toBe('图谱 2222 符号')
+      expect(fetchMock.calls.some((call) => call.url === API + '/state?root=' + encodeURIComponent('/tmp/one'))).toBe(true)
+      expect(fetchMock.calls.length).toBeGreaterThanOrEqual(2)
+      app.unmount()
+      app.unmount(app.viewComponent)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('面板客户端显式 root 响应校验（t11）', () => {
+  const stateOk = (root: string, nodeCount: number) => okBody({ ...STATUS, nodeCount }, { root })
+
+  it('冷态 own 响应错配（A 未缓存）被拒绝且不回填 A：切换 A/B 都不显示 1111，拿到 B 的正确响应后才转绿', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-cold-own', cwd: '/tmp/two' })
+      let served = 0
+      const fetchMock = makeFetch((url) => {
+        served += 1
+        expect(String(url)).toContain('sessionId=session-cold-own')
+        return jsonResponse(served === 1 ? stateOk('/tmp/one', 1111) : stateOk('/tmp/two', 2222))
+      })
+      app.sandbox.fetch = fetchMock.fn
+
+      let tree = await bootFake(app)
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+
+      // 250ms 退避重试拿到属于 B 的正确响应后才转绿。
+      await vi.advanceTimersByTimeAsync(250)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 2222 符号')
+
+      // A 没有被这次错配归档：切到 A 的首帧仍是中性 loading，而不是显示 1111。
+      app.setCwd('/tmp/one')
+      tree = app.render()
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+      expect(fetchMock.calls).toHaveLength(2)
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('A 已缓存时 B 的错配响应按退避保持 muted，预算耗尽才失败；A 缓存不被覆盖，切回仍立即可用', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-cached-own', cwd: '/tmp/one' })
+      const fetchMock = makeFetch(() => jsonResponse(stateOk('/tmp/one', 1111)))
+      app.sandbox.fetch = fetchMock.fn
+
+      let tree = await bootFake(app)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 1111 符号')
+      expect(fetchMock.calls).toHaveLength(1)
+
+      app.setCwd('/tmp/two')
+      tree = app.render()
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+
+      await vi.advanceTimersByTimeAsync(250)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(3)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+
+      // 错配是可重试失败：整个 10 秒窗口内保持读取中，窗口耗尽后才显示失败，而不是无限重试。
+      await vi.advanceTimersByTimeAsync(9_750)
+      tree = app.render()
+      // 1 次成功的 A 读取 + B 在 10 秒窗口内的 8 次尝试（含 t=0 的首轮）。
+      expect(fetchMock.calls).toHaveLength(9)
+      expect(toneOf(tree)).toBe('danger')
+      expect(textOf(pillOf(tree))).toBe('图谱 失败')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+
+      // 切回 A 时即使 effect 尚未运行，也直接复用没有被错配覆盖的旧缓存。
+      app.setCwd('/tmp/one')
+      tree = app.render()
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 1111 符号')
+      app.flushEffects()
+      await vi.advanceTimersByTimeAsync(0)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(10)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 1111 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('响应 root 归一化后与显式目标等价（/tmp//one/ 与 /tmp/one）时接受且不额外请求或重试', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-equiv', cwd: '/tmp/one' })
+      const fetchMock = makeFetch((url) => {
+        expect(String(url)).toContain('sessionId=session-equiv')
+        return jsonResponse(stateOk('/tmp//one/', 3333))
+      })
+      app.sandbox.fetch = fetchMock.fn
+
+      let tree = await bootFake(app)
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 3333 符号')
+      await vi.advanceTimersByTimeAsync(1_000)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(toneOf(tree)).toBe('ok')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('root-only 请求同样校验响应 root：错配保持 muted 且不显示不缓存 A，250ms 后拿到 B 才恢复', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: '', cwd: '/tmp/two' })
+      let served = 0
+      const fetchMock = makeFetch((url) => {
+        served += 1
+        expect(String(url)).toContain('?root=' + encodeURIComponent('/tmp/two'))
+        expect(String(url)).not.toContain('sessionId=')
+        return jsonResponse(served === 1 ? stateOk('/tmp/one', 1111) : stateOk('/tmp/two', 2222))
+      })
+      app.sandbox.fetch = fetchMock.fn
+
+      let tree = await bootFake(app)
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).toBe('图谱 读取中…')
+      expect(textOf(pillOf(tree))).not.toContain('1111')
+
+      await vi.advanceTimersByTimeAsync(250)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 2222 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Windows 盘符路径：宿主回显小写规范 root 与 cwd 指向同一目录时接受并缓存；POSIX 大小写不同仍拒绝', async () => {
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-win', cwd: 'C:\\Work\\Repo\\' })
+      const fetchMock = makeFetch((url) => {
+        expect(String(url)).toContain('?sessionId=session-win')
+        return jsonResponse(stateOk('c:/work/repo', 3333))
+      })
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app)
+      expect(fetchMock.calls).toHaveLength(1)
+      expect(toneOf(tree)).toBe('ok')
+      expect(textOf(pillOf(tree))).toBe('图谱 3333 符号')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    vi.useFakeTimers()
+    try {
+      const app = setup({ sessionId: 'session-posix-case', cwd: '/tmp/One' })
+      const fetchMock = makeFetch(() => jsonResponse(stateOk('/tmp/one', 4444)))
+      app.sandbox.fetch = fetchMock.fn
+      let tree = await bootFake(app)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).not.toContain('4444')
+      await vi.advanceTimersByTimeAsync(250)
+      tree = app.render()
+      expect(fetchMock.calls).toHaveLength(2)
+      expect(toneOf(tree)).toBe('muted')
+      expect(textOf(pillOf(tree))).not.toContain('4444')
+      app.unmount()
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
     }

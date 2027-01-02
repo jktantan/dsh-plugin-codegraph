@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -66,10 +66,11 @@ async function invoke(route: PanelRoute | undefined, req: PanelRequest): Promise
 async function tick(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 10)) }
 
 describe('multi-root command and panel surfaces', () => {
-  async function setup(options: { index?: boolean; maxWorkspaceRoots?: number } = {}) {
+  async function setup(options: { index?: boolean; maxWorkspaceRoots?: number; rootNames?: [string, string] } = {}) {
     const base = await tempDir()
-    const a = join(base, 'alpha')
-    const b = join(base, 'beta')
+    const [alphaName, betaName] = options.rootNames ?? ['alpha', 'beta']
+    const a = join(base, alphaName)
+    const b = join(base, betaName)
     const store = join(base, 'store')
     await writeFiles(a, {
       'src/shared.ts': 'export function shared() { return 1 }\nexport function helper() { return 2 }\n',
@@ -147,6 +148,87 @@ describe('multi-root command and panel surfaces', () => {
     expect(typeof body.staleFileCount).toBe('number')
   })
 
+  it('synthesizes a valid minimal status when the database is published but status.json is missing', async () => {
+    const t = await setup()
+    const paths = workspaceGraphPaths(t.store, t.graphId)
+    await rm(paths.status, { force: true })
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body).toMatchObject({
+      ok: true,
+      root: normalizeRootPath(t.a),
+      indexed: true,
+      building: false,
+      failure: null,
+      status: {
+        indexedAt: expect.any(Number),
+        filesIndexed: 4,
+        filesMinified: 0,
+        nodeCount: expect.any(Number),
+        edgeCount: expect.any(Number),
+        unresolvedCount: 0,
+        unresolvedLikelyInternalCount: 0,
+      },
+    })
+    expect(body.indexed && body.status === null).toBe(false)
+    expect(body.status.indexedAt).toBeGreaterThan(0)
+    expect(body.status.nodeCount).toBeGreaterThan(0)
+    expect(body.status.edgeCount).toBeGreaterThan(0)
+    expect(body.status.languages.length).toBeGreaterThan(0)
+    expect(body.scope.roots.map((root: any) => [root.label, root.coverage, root.filesIndexed])).toEqual([['alpha', 'indexed', 2], ['beta', 'indexed', 2]])
+    expect(typeof body.staleFileCount).toBe('number')
+  })
+
+  it('hides failures superseded by the published status and suppresses terminal failures while building', async () => {
+    const t = await setup()
+    const paths = workspaceGraphPaths(t.store, t.graphId)
+    const status = JSON.parse(await readFile(paths.status, 'utf8')) as { indexedAt: number }
+    const stateUrl = `${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`
+    await writeFile(paths.failure, JSON.stringify({ failedAt: status.indexedAt - 1, message: 'old failure', source: 'auto' }))
+    const superseded = JSON.parse((await invoke(t.route(), fakeRequest(stateUrl))).body) as Record<string, any>
+    expect(superseded).toMatchObject({ ok: true, indexed: true, building: false, failure: null })
+    await writeFile(paths.failure, JSON.stringify({ failedAt: status.indexedAt + 1, message: 'current failure', source: 'tool' }))
+    const failed = JSON.parse((await invoke(t.route(), fakeRequest(stateUrl))).body) as Record<string, any>
+    expect(failed).toMatchObject({ ok: true, indexed: true, building: false, failure: { message: 'current failure', source: 'tool' } })
+    t.ctx.codegraph.registerIndexer({
+      id: 'test-building-signal' as never,
+      canIndex: async () => false,
+      index: async () => { throw new Error('unused test indexer') },
+      isBuilding: (graphId: string) => graphId === t.graphId,
+    })
+    const building = JSON.parse((await invoke(t.route(), fakeRequest(stateUrl))).body) as Record<string, any>
+    expect(building).toMatchObject({ ok: true, indexed: true, building: true, failure: null, status: { filesIndexed: 4 } })
+    expect(building.status).not.toBeNull()
+  })
+
+  it('hides a failure stamped at the same time as the published status but still shows a later timeout failure', async () => {
+    const t = await setup()
+    const paths = workspaceGraphPaths(t.store, t.graphId)
+    const status = JSON.parse(await readFile(paths.status, 'utf8')) as { indexedAt: number }
+    const stateUrl = `${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`
+    await writeFile(paths.failure, JSON.stringify({ failedAt: status.indexedAt, message: 'same instant', source: 'auto' }))
+    const same = JSON.parse((await invoke(t.route(), fakeRequest(stateUrl))).body) as Record<string, any>
+    expect(same).toMatchObject({ ok: true, indexed: true, building: false, failure: null })
+    await writeFile(paths.failure, JSON.stringify({ failedAt: status.indexedAt + 1, message: 'automatic index timed out after 25ms', source: 'auto' }))
+    const timedOut = JSON.parse((await invoke(t.route(), fakeRequest(stateUrl))).body) as Record<string, any>
+    expect(timedOut).toMatchObject({
+      ok: true,
+      indexed: true,
+      building: false,
+      failure: { failedAt: status.indexedAt + 1, message: 'automatic index timed out after 25ms', source: 'auto' },
+      status: { indexedAt: status.indexedAt, filesIndexed: 4 },
+    })
+  })
+
+  it('keeps CJK workspace roots readable in /state', async () => {
+    const t = await setup({ rootNames: ['中文工作区', '模块二'] })
+    const answer = await invoke(t.route(), fakeRequest(`${PANEL_ROUTE_PREFIX}/state?sessionId=${t.sessionId}`))
+    expect(answer.statusCode).toBe(200)
+    const body = JSON.parse(answer.body) as Record<string, any>
+    expect(body).toMatchObject({ ok: true, indexed: true, building: false, status: { filesIndexed: 4 } })
+    expect(body.scope.roots.map((root: any) => [root.label, root.coverage, root.filesIndexed])).toEqual([['中文工作区', 'indexed', 2], ['模块二', 'indexed', 2]])
+  })
   it('answers unindexed workspace state without inventing counts and carries the failure record', async () => {
     const t = await setup({ index: false })
     const paths = workspaceGraphPaths(t.store, t.graphId)

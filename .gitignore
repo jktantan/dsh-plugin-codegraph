@@ -1,4 +1,5 @@
 node_modules/
+.pnpm-store/
 %SystemDrive%/
 .scratch/
 # Compiled TypeScript output. `packages/panel/lib` holds hand-written client source,

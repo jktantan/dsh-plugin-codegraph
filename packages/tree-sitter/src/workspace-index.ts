@@ -416,6 +416,10 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
   }
   input.signal?.throwIfAborted()
   await writeJsonAtomically(paths.status, status)
+  // The status just written supersedes every earlier failure. Clear the failure record before
+  // optional parse-cache work (and before honoring a late abort) so neither a cache-write failure
+  // nor an aborted run can leave a previous failure visible next to the new published status.
+  await rm(paths.failure, { force: true })
   input.signal?.throwIfAborted()
   if (input.config.reuseParsedCache) {
     const totalFiles = walks.reduce((count, { walked }) => count + walked.files.length, 0)
@@ -454,7 +458,6 @@ export async function indexWorkspace(input: WorkspaceIndexInput): Promise<Codegr
     }
   }
   input.signal?.throwIfAborted()
-  await rm(paths.failure, { force: true })
   return {
     projectRoot: input.roots[0]?.path ?? '',
     filesIndexed: files.length,

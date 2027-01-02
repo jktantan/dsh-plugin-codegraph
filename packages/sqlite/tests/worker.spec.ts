@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Codegraph, { rootGate, CodegraphError } from '@jktantan/dsh-plugin-codegraph-service'
 import type { CodegraphRequest } from '@jktantan/dsh-plugin-codegraph-service'
 import * as CodegraphSqlite from '../src/index.ts'
-import { databasePath, gateKeyForRequest } from '../src/database.ts'
+import { GraphPool, databasePath, gateKeyForRequest } from '../src/database.ts'
 import {
   attachQueryWorker,
   installQueryWorkerConstructorForTests,
@@ -14,6 +14,7 @@ import {
   shouldOffloadQuery,
 } from '../src/worker.ts'
 import type { QueryWorkerPort } from '../src/worker.ts'
+import { runStoreQuery } from '../src/run.ts'
 import { seedProject } from './fixture.ts'
 
 type Listener = (...args: unknown[]) => void
@@ -70,6 +71,8 @@ let context: Context | undefined
 afterEach(async () => {
   await context?.fiber.dispose()
   context = undefined
+  for (const bridge of workerBridges.values()) await bridge.drain().catch(() => {})
+  workerBridges.clear()
   FakePort.onPost = undefined
   FakeWorker.instances = []
   FakeWorker.lastCode = ''
@@ -105,9 +108,90 @@ const SEARCH_REQUEST = { operation: 'search', projectRoot: '/repo', query: 'main
 /** Wait for microtasks (root-gate grants and worker dispatch) without depending on timers. */
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
+/**
+ * The worker side of a fake worker port, running attachQueryWorker in-process. Responses go back to
+ * the parent asynchronously and through structuredClone, matching real postMessage semantics.
+ */
+class WorkerSidePort extends FakePort {
+  constructor(
+    private readonly parent: FakePort,
+    private readonly onMessage: (message: unknown) => void,
+    private readonly onDrained: () => void,
+  ) {
+    super()
+  }
+
+  override postMessage(message: unknown): void {
+    this.posted.push(message)
+    this.onMessage(message)
+    if ((message as { type?: unknown }).type === 'drained') this.onDrained()
+    else queueMicrotask(() => this.parent.emit('message', structuredClone(message)))
+  }
+}
+
+interface InProcessBridge {
+  readonly side: WorkerSidePort
+  drain(): Promise<void>
+}
+
+const workerBridges = new Map<FakePort, InProcessBridge>()
+
+/** Route a fake worker's requests to a real query-worker loop, tracking the pool it opens. */
+function attachInProcessBridge(parent: FakePort): InProcessBridge {
+  const gateKeys = new Set<string>()
+  let drainedCount = 0
+  const side = new WorkerSidePort(parent, message => {
+    const keys = (message as { gateKeys?: unknown }).gateKeys
+    if (Array.isArray(keys)) {
+      for (const key of keys) if (typeof key === 'string') gateKeys.add(key)
+    }
+  }, () => { drainedCount += 1 })
+  attachQueryWorker(side)
+  return {
+    side,
+    async drain() {
+      const expected = gateKeys.size
+      if (expected === 0) return
+      for (const [index, gateKey] of [...gateKeys].entries()) {
+        side.emit('message', { type: 'drain', id: 10_000 + index, gateKey })
+      }
+      await waitFor(() => drainedCount >= expected)
+    },
+  }
+}
+
+/** Install a FakePort.onPost handler that actually answers requests via the in-process loop. */
+function useInProcessWorkers(dispatched: string[] = []): string[] {
+  FakePort.onPost = (port, message) => {
+    const request = (message as { request?: { operation?: string } }).request
+    if (typeof request?.operation === 'string') dispatched.push(request.operation)
+    let bridge = workerBridges.get(port)
+    if (bridge === undefined) {
+      bridge = attachInProcessBridge(port)
+      workerBridges.set(port, bridge)
+    }
+    bridge.side.emit('message', structuredClone(message))
+  }
+  return dispatched
+}
+
+/** The pre-offload inline status path, used as the equality oracle for worker answers. */
+async function inlineStatus(root: string): Promise<unknown> {
+  const pool = new GraphPool(CONFIG.maxOpenDatabases)
+  try {
+    return await runStoreQuery(pool, CONFIG, { operation: 'status', projectRoot: root })
+  } finally {
+    pool.close()
+  }
+}
+
 describe('query worker selection', () => {
-  it('offloads only non-status queries above the size threshold', () => {
-    expect(shouldOffloadQuery({ operation: 'status', projectRoot: '/repo' }, 100 * 1024 * 1024)).toBe(false)
+  it('offloads queries, status included, once the database reaches the size threshold', () => {
+    const status = { operation: 'status', projectRoot: '/repo' } as const
+    expect(shouldOffloadQuery(status, 1024)).toBe(false)
+    expect(shouldOffloadQuery(status, 4 * 1024 * 1024 - 1)).toBe(false)
+    expect(shouldOffloadQuery(status, 4 * 1024 * 1024)).toBe(true)
+    expect(shouldOffloadQuery(status, 10, 10)).toBe(true)
     expect(shouldOffloadQuery(SEARCH_REQUEST, 1024)).toBe(false)
     expect(shouldOffloadQuery(SEARCH_REQUEST, 4 * 1024 * 1024)).toBe(true)
     expect(shouldOffloadQuery(SEARCH_REQUEST, 10, 10)).toBe(true)
@@ -391,20 +475,97 @@ describe('the store with large graphs', () => {
     return root
   }
 
-  it('offloads a large non-status query and keeps status inline', async () => {
-    const root = await largeProject()
-    FakePort.onPost = (port, message) => {
-      const { id } = message as { id: number }
-      queueMicrotask(() => port.emit('message', { id, ok: true, result: { kind: 'search', nodes: [], total: 0, truncated: false } }))
+  async function largeStatusProject(): Promise<string> {
+    const root = await project({
+      nodes: [
+        { id: 'fn:main', kind: 'function', name: 'main', filePath: 'src/app.ts', startLine: 1, endLine: 2 },
+        { id: 'fn:old', kind: 'function', name: 'old', filePath: 'src/old.ts', startLine: 1, endLine: 2 },
+      ],
+      files: [
+        { path: 'src/app.ts', text: 'export function main() {}\n' },
+        { path: 'src/old.ts', text: 'export function old() {}\n', modifiedAt: 1 },
+        { path: 'src/missing.ts' },
+      ],
+      issues: [{ path: 'src/skip.bin', reason: 'binary' }],
+    })
+    const db = new DatabaseSync(databasePath(root))
+    db.prepare('UPDATE nodes SET docstring = ? WHERE id = ?').run('x'.repeat(5 * 1024 * 1024), 'fn:main')
+    db.close()
+    expect((await stat(databasePath(root))).size).toBeGreaterThan(4 * 1024 * 1024)
+    return root
+  }
+
+  it('offloads large queries, including status, and matches the inline status answer', async () => {
+    const root = await largeStatusProject()
+    const baseline = await inlineStatus(root)
+    expect(baseline).toMatchObject({
+      kind: 'status',
+      indexed: true,
+      staleFileCount: 2,
+      staleFileCountTruncated: false,
+      fileIssueCount: 1,
+      fileIssueCounts: { binary: 1 },
+    })
+    const dispatched = useInProcessWorkers()
+    installQueryWorkerConstructorForTests(FakeWorker)
+    const ctx = await mount()
+    const search = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
+    expect(search).toMatchObject({ kind: 'search' })
+    expect(search.nodes.map(node => node.name)).toContain('main')
+    const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
+    expect(summary).toEqual(baseline)
+    expect(dispatched).toEqual(['search', 'status'])
+    expect(FakeWorker.instances).toHaveLength(1)
+  })
+
+  it('falls back inline with the identical status answer when the worker crashes', async () => {
+    const root = await largeStatusProject()
+    const baseline = await inlineStatus(root)
+    FakePort.onPost = (port) => {
+      queueMicrotask(() => port.emit('error', new Error('worker crashed')))
     }
     installQueryWorkerConstructorForTests(FakeWorker)
     const ctx = await mount()
-    const result = await ctx.codegraph.query({ operation: 'search', projectRoot: root, query: 'main', limit: 5 })
-    expect(result).toMatchObject({ kind: 'search', nodes: [], total: 0, truncated: false })
-    expect(FakeWorker.instances).toHaveLength(1)
     const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
-    expect(summary).toMatchObject({ kind: 'status' })
+    expect(summary).toEqual(baseline)
     expect(FakeWorker.instances).toHaveLength(1)
+  })
+
+  it('falls back inline for status when no worker can spawn', async () => {
+    const root = await largeStatusProject()
+    const baseline = await inlineStatus(root)
+    class UnavailableWorker implements QueryWorkerPort {
+      constructor(_code: string, _options: unknown) {
+        throw new Error('spawn failed')
+      }
+      on(): unknown { return this }
+      postMessage(): void {}
+      terminate(): void {}
+    }
+    installQueryWorkerConstructorForTests(UnavailableWorker)
+    const ctx = await mount()
+    const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
+    expect(summary).toEqual(baseline)
+  })
+
+  it('keeps a small graph status inline without spawning a worker', async () => {
+    const root = await project({
+      nodes: [{ id: 'fn:main', kind: 'function', name: 'main', filePath: 'src/app.ts', startLine: 1, endLine: 2 }],
+      files: [{ path: 'src/app.ts', text: 'export function main() {}\n' }],
+    })
+    FakePort.onPost = () => {
+      throw new Error('a small graph must not offload')
+    }
+    installQueryWorkerConstructorForTests(FakeWorker)
+    const ctx = await mount()
+    const summary = await ctx.codegraph.query({ operation: 'status', projectRoot: root })
+    expect(summary).toMatchObject({
+      kind: 'status',
+      indexed: true,
+      staleFileCount: 0,
+      staleFileCountTruncated: false,
+    })
+    expect(FakeWorker.instances).toHaveLength(0)
   })
 
   it('retries inline when the query worker cannot answer', async () => {

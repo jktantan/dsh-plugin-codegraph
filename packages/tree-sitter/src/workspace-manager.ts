@@ -18,6 +18,8 @@ export interface WorkspaceRuntimeOptions {
   readonly autoIndexMaxFiles: number
   readonly autoIndexTimeoutMs: number
   readonly autoIndexOnSession: boolean
+  /** Automatic builds allowed to run at once (default 1); remaining graphs wait in FIFO order. */
+  readonly autoIndexConcurrency?: number
   readonly exclude: readonly string[]
   readonly respectGitignore: boolean
   readonly watchDebounceMs: number
@@ -74,6 +76,8 @@ interface InFlightBuild {
   readonly source: 'auto' | 'tool' | 'watch'
   readonly controller: AbortController
   promise: Promise<CodegraphIndexReport>
+  /** Set when the automatic deadline expired; the retained entry no longer counts as building. */
+  timedOut: boolean
 }
 
 class AutoIndexSkipError extends Error {}
@@ -130,8 +134,13 @@ export class WorkspaceRuntimeManager {
   private readonly refs = new Map<string, GraphRefs>()
   private readonly sessionGraphs = new Map<string, string>()
   private readonly inFlight = new Map<string, InFlightBuild>()
+  /** Automatic builds waiting for a slot, keyed by graphId in insertion (FIFO) order. */
+  private readonly queuedAuto = new Map<string, CodegraphScope>()
   private readonly watchers = new Map<string, { readonly scope: CodegraphScope; readonly watcher: Watcher }>()
   private readonly lastAutoRun = new Map<string, number>()
+  /** The failedAt stamp of the last repair build scheduled for a stale failure, so one record repairs once. */
+  private readonly lastRepairFailure = new Map<string, number>()
+  private activeAutoBuilds = 0
   private readonly controllers = new Set<AbortController>()
   private readonly gcQueue: { tail: Promise<void> } = { tail: Promise.resolve() }
   private stopped = false
@@ -162,6 +171,17 @@ export class WorkspaceRuntimeManager {
       if (typeof parsed !== 'object' || parsed === null) return undefined
       const indexedAt = (parsed as { indexedAt?: unknown }).indexedAt
       return typeof indexedAt === 'number' && Number.isFinite(indexedAt) ? indexedAt : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private readFailureFailedAt(scope: CodegraphScope): number | undefined {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(workspaceGraphPaths(scope.storeDir, scope.graphId).failure, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null) return undefined
+      const failedAt = (parsed as { failedAt?: unknown }).failedAt
+      return typeof failedAt === 'number' && Number.isFinite(failedAt) ? failedAt : undefined
     } catch {
       return undefined
     }
@@ -202,6 +222,8 @@ export class WorkspaceRuntimeManager {
     entry.sessions.delete(sessionId)
     if (entry.sessions.size > 0) return
     this.refs.delete(graphId)
+    this.queuedAuto.delete(graphId)
+    this.lastRepairFailure.delete(graphId)
     const watcher = this.watchers.get(graphId)
     if (watcher !== undefined) {
       watcher.watcher.stop()
@@ -211,31 +233,102 @@ export class WorkspaceRuntimeManager {
 
   private scheduleAutoIndex(scope: CodegraphScope): void {
     if (this.stopped || !this.options.autoIndexOnSession) return
-    if (this.inFlight.has(scope.graphId)) return
+    if (this.isBuilding(scope.graphId)) return
     const now = this.now()
     // Fresh-looking status.json is not enough: a legacy .codegraph directory or a damaged/old
     // unified database must force cleanup and a rebuild, otherwise every query keeps failing to load.
     // Stale data also bypasses the recent-auto-run throttle so two old-graph detections a few
     // minutes apart are not left unrepaired until the freshness window expires.
     const staleData = (this.ports.probeStaleData ?? probeStaleWorkspaceData)(scope)
+    let staleFailure: number | undefined
     if (!hasStaleWorkspaceData(staleData)) {
-      const previous = this.lastAutoRun.get(scope.graphId)
-      if (previous !== undefined && now - previous < this.options.autoRefreshAfterMs) return
       const indexedAt = this.readIndexedAt(scope)
-      if (indexedAt !== undefined && now - indexedAt < this.options.autoRefreshAfterMs) {
-        this.ensureWatcher(scope)
-        return
+      const failedAt = this.readFailureFailedAt(scope)
+      const failureIsNewer = failedAt !== undefined && (indexedAt === undefined || failedAt >= indexedAt)
+      if (failureIsNewer) {
+        staleFailure = failedAt
+        // A failure recorded at or after the published status is not hidden by a fresh status.json.
+        // Schedule one repair for that exact failure, bypassing both freshness throttles; otherwise
+        // the red failure state would survive until the refresh window even though status is new.
+        if (this.lastRepairFailure.get(scope.graphId) === failedAt) return
+      } else {
+        this.lastRepairFailure.delete(scope.graphId)
+        const previous = this.lastAutoRun.get(scope.graphId)
+        if (previous !== undefined && now - previous < this.options.autoRefreshAfterMs) return
+        if (indexedAt !== undefined && now - indexedAt < this.options.autoRefreshAfterMs) {
+          this.ensureWatcher(scope)
+          return
+        }
       }
     }
+    if (staleFailure !== undefined) this.lastRepairFailure.set(scope.graphId, staleFailure)
     this.lastAutoRun.set(scope.graphId, now)
-    const entry = this.startBuild(scope, 'auto', { timeoutMs: this.options.autoIndexTimeoutMs })
-    void entry.promise.catch(() => undefined)
+    this.enqueueAutoBuild(scope)
+  }
+
+  private autoConcurrencyLimit(): number {
+    const configured = this.options.autoIndexConcurrency
+    return configured !== undefined && Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 1
+  }
+
+  /** Queue one automatic build for a graph; at most the configured number run at once. */
+  private enqueueAutoBuild(scope: CodegraphScope): void {
+    if (this.stopped) return
+    const graphId = scope.graphId
+    if (this.inFlight.has(graphId) || this.queuedAuto.has(graphId)) return
+    this.queuedAuto.set(graphId, scope)
+    this.pumpAutoQueue()
+  }
+
+  private pumpAutoQueue(): void {
+    if (this.stopped) return
+    const limit = this.autoConcurrencyLimit()
+    while (this.activeAutoBuilds < limit && this.queuedAuto.size > 0) {
+      const next = this.queuedAuto.values().next().value as CodegraphScope | undefined
+      if (next === undefined) return
+      this.queuedAuto.delete(next.graphId)
+      if (this.stopped) return
+      if (this.inFlight.has(next.graphId)) continue
+      if (!this.refs.has(next.graphId)) continue
+      this.startAutoBuild(next)
+    }
+  }
+
+  private startAutoBuild(scope: CodegraphScope): void {
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      this.activeAutoBuilds -= 1
+      this.pumpAutoQueue()
+    }
+    this.activeAutoBuilds += 1
+    let entry: InFlightBuild
+    try {
+      entry = this.startBuild(scope, 'auto', {
+        timeoutMs: this.options.autoIndexTimeoutMs,
+        onTimeout: release,
+      })
+    } catch (error) {
+      released = true
+      this.activeAutoBuilds -= 1
+      throw error
+    }
+    // A timed-out automatic build releases its concurrency slot at the deadline through onTimeout,
+    // even while its aborted entry stays tracked until settlement. The guarded release is shared
+    // with that settlement, so a late success or failure cannot decrement the slot a second time.
+    void entry.promise.then(release, release)
   }
 
   private startBuild(
     scope: CodegraphScope,
     source: 'auto' | 'tool' | 'watch',
-    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+      /** Called once when the deadline expires, before the aborted build settles. */
+      readonly onTimeout?: () => void
+    } = {},
   ): InFlightBuild {
     const controller = new AbortController()
     let timedOut = false
@@ -252,6 +345,7 @@ export class WorkspaceRuntimeManager {
       source,
       controller,
       promise: Promise.resolve({} as CodegraphIndexReport),
+      timedOut: false,
     }
     this.controllers.add(controller)
     const cleanup = (): void => {
@@ -264,13 +358,18 @@ export class WorkspaceRuntimeManager {
       const timeoutMs = options.timeoutMs
       timer = setTimeout(() => {
         timedOut = true
+        entry.timedOut = true
+        // Free the automatic concurrency slot immediately so queued graphs can run, and stop
+        // reporting building while the caller can already show the timeout failure. The retained
+        // in-flight entry still prevents duplicate same-graph work until it really settles.
+        options.onTimeout?.()
         const message = `automatic index timed out after ${String(timeoutMs)}ms`
         void writeWorkspaceFailure(scope.storeDir, scope.graphId, 'auto', message)
         this.log(`codegraph-tree-sitter: ${message}`, { event: 'build-timed-out', level: 'error', graphId: scope.graphId, source: 'auto', error: message })
-        // Keep the in-flight entry until the build really settles. Releasing it here would let a
-        // later request start a second build for the same graph while this one is still parsing,
-        // and a late success could publish over the newer graph. The signal asks the build to stop;
-        // only its settlement closes cleanup().
+        // Keep the in-flight entry until the build really settles so a later request cannot start
+        // a second build for the same graph while this one is still parsing, and a late success
+        // cannot publish over the newer graph. Only its settlement closes cleanup(); the deadline
+        // merely hides it from isBuilding() and releases the automatic slot above.
         controller.abort()
       }, timeoutMs)
       timer.unref()
@@ -351,15 +450,19 @@ export class WorkspaceRuntimeManager {
     }
     const latest = this.inFlight.get(scope.graphId)
     if (latest !== undefined) return latest.promise
+    // Explicit rebuilds never wait behind the automatic queue and take over a queued graph at once.
+    this.queuedAuto.delete(scope.graphId)
     const entry = this.startBuild(scope, 'tool', signal === undefined ? {} : { signal })
     return entry.promise
   }
 
   private onBuildSuccess(scope: CodegraphScope): void {
+    this.lastRepairFailure.delete(scope.graphId)
     if (this.refs.has(scope.graphId)) this.ensureWatcher(scope)
     const protectedIds = new Set<string>([scope.graphId])
     for (const graphId of this.refs.keys()) protectedIds.add(graphId)
     for (const graphId of this.inFlight.keys()) protectedIds.add(graphId)
+    for (const graphId of this.queuedAuto.keys()) protectedIds.add(graphId)
     for (const graphId of this.watchers.keys()) protectedIds.add(graphId)
     const gc = this.ports.gc
     if (gc === undefined) return
@@ -413,6 +516,7 @@ export class WorkspaceRuntimeManager {
     // this sync's success, and its rejection is a real failed rebuild for every waiter (including
     // the watcher), classified once per sync round with the original error preserved as the cause.
     const existing = this.inFlight.get(scope.graphId)
+    if (existing === undefined) this.queuedAuto.delete(scope.graphId)
     const entry = existing ?? this.startBuild(scope, 'watch')
     const report = await entry.promise
     return { filesChanged: report.filesIndexed, durationMs: this.now() - started }
@@ -423,9 +527,10 @@ export class WorkspaceRuntimeManager {
     return this.watchers.has(graphId)
   }
 
-  /** Whether a build is currently in flight for a graph (test/diagnostic surface). */
+  /** Whether a build is running (not merely awaiting settlement after a timeout) or waiting for an automatic slot for a graph (test/diagnostic surface). */
   isBuilding(graphId: string): boolean {
-    return this.inFlight.has(graphId)
+    const active = this.inFlight.get(graphId)
+    return (active !== undefined && !active.timedOut) || this.queuedAuto.has(graphId)
   }
 
   /** Unload: abort every build, stop every watcher and drop all references. */
@@ -437,6 +542,8 @@ export class WorkspaceRuntimeManager {
     this.watchers.clear()
     this.refs.clear()
     this.sessionGraphs.clear()
+    this.queuedAuto.clear()
+    this.lastRepairFailure.clear()
     this.inFlight.clear()
   }
 }

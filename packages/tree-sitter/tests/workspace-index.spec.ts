@@ -357,6 +357,56 @@ describe('indexWorkspace (schema v5)', () => {
     await expect(readTextFile(blockedPaths.directory, 'utf8')).resolves.toBe('occupied')
   })
 
+  it('removes the previous failure record as soon as the new status is published, before the optional cache write', async () => {
+    const root = await writeProject({ 'src/app.ts': 'export function app() { return 1 }\n' })
+    const store = await storeDir()
+    const roots = workspaceRoots([root])
+    const graphId = workspaceGraphId(roots.map(entry => entry.rootId))
+    const paths = workspaceGraphPaths(store, graphId)
+    await writeWorkspaceFailure(store, graphId, 'auto', new Error('previous build failed'))
+    expect(existsSync(paths.failure)).toBe(true)
+    let statusPresentAtCacheWrite: boolean | undefined
+    let failurePresentAtCacheWrite: boolean | undefined
+    const cacheFs: ParseCacheFileSystem = {
+      resolve: (path, options) => fs.resolve(path, options),
+      stat: target => fs.stat(target),
+      readText: target => fs.readText(target),
+      writeText: async () => {
+        statusPresentAtCacheWrite = existsSync(paths.status)
+        failurePresentAtCacheWrite = existsSync(paths.failure)
+        throw new Error('parse cache storage unavailable')
+      },
+    }
+    const indexedAt = 1_700_000_000_000
+    const report = await indexWorkspace({ graphId, storeDir: store, roots, config: { ...WALK, engine: 'js' }, fs: cacheFs, indexedAt })
+    expect(report.partial).toBe(false)
+    expect(statusPresentAtCacheWrite).toBe(true)
+    expect(failurePresentAtCacheWrite).toBe(false)
+    expect(existsSync(paths.status)).toBe(true)
+    expect(existsSync(paths.failure)).toBe(false)
+    const status = JSON.parse(await readTextFile(paths.status, 'utf8')) as IndexStatusFile
+    expect(status).toMatchObject({ indexedAt, filesIndexed: 1 })
+    expect(status.nodeCount).toBeGreaterThan(0)
+    expect(status.edgeCount).toBeGreaterThan(0)
+  })
+
+  it('indexes CJK roots, directories, file names and symbols into a valid status', async () => {
+    const base = await storeDir()
+    const root = join(base, '中文工作区')
+    await mkdir(join(root, '源码'), { recursive: true })
+    await writeTextFile(join(root, '源码', '模块.ts'), 'export function 中文函数() { return 1 }\n')
+    const { report, paths } = await run([root], { config: { ...WALK, engine: 'js' } })
+    expect(report.partial).toBe(false)
+    expect(report.filesIndexed).toBe(1)
+    const status = JSON.parse(await readTextFile(paths.status, 'utf8')) as IndexStatusFile
+    expect(status).toMatchObject({ indexedAt: 1_700_000_000_000, filesIndexed: 1, filesMinified: 0 })
+    const files = queryDatabase<{ path: string }>(paths.database, 'SELECT path FROM files')
+    expect(files.map(file => file.path)).toEqual(['源码/模块.ts'])
+    const nodes = queryDatabase<{ name: string }>(paths.database, "SELECT name FROM nodes WHERE kind = 'function'")
+    expect(nodes.map(node => node.name)).toContain('中文函数')
+    expect(existsSync(paths.failure)).toBe(false)
+  })
+
   it('commits SQL and Spring facts when a live signal is never aborted', async () => {
     const root = await writeProject({
       'src/app.ts': 'export function app() { return 1 }\n',
