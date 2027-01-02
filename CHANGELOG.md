@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2027-01-02
+
+### Added
+
+- **Panel building state and status snapshot fallback:** the panel `/state` routes now report `building: true` while a graph build or queued automatic build is pending, and synthesize a complete status snapshot from the graph query when the database is readable but `status.json` is missing or unreadable. This removes the transient `noStatusResponse` failure window after publishing a new graph. A newly written status now clears the previous failure before optional cache work, and an equal-timestamp stale failure is repaired once even inside the freshness window.
+- **Bounded automatic indexing:** `WorkspaceRuntimeManager` queues automatic session-start builds in FIFO order per graph with `autoIndexConcurrency` (default `1`, validated as a positive integer). Explicit tool builds and watcher refreshes bypass the automatic queue, queued graphs are protected from garbage collection, and waiting graphs report `building`.
+- **`status` queries in SQLite workers:** SQLite `status` requests now leave the main thread once the database reaches the existing size threshold, matching other queries. Small graphs stay inline; the root read gate, fair per-graph scheduling, warm-worker reuse, and inline fallback on worker failure are unchanged.
+
+### Changed
+
+- **Panel request lifecycle and failure handling:** `/state` requests have a 10-second timeout and abort on timeout, cwd/session changes, unmount, or when no subscribers remain. Startup and publication transients (`panel.sessionUnavailable`, `panel.requestFailed`, HTTP 5xx, network and parse errors) retry with 250/500/1000/2000 ms backoff and then every 2 seconds within an approximately 10-second budget, preserving the previous successful view until the budget is exhausted. `building: true` refreshes every 2 seconds while visible. Deterministic errors (`panel.stateMissing`, `panel.stateLegacy`, `panel.invalidRoot`, `panel.sessionTooLarge`) do not retry.
+- **Cross-workspace and lifecycle isolation in the panel:** the module-level SWR cache (bounded LRU of 32 entries) and in-flight request table are keyed by `(sessionId, normalized target root)`. Equivalent cwd spellings are normalized; the first render after a session or cwd switch is gated to a neutral loading state; responses are checked against the requested root; and a rootless dashboard's legacy-session 404 no longer prevents a root-aware pill from falling back to `?root=`. Hidden pages clear polling, building-refresh, and retry timers and pause the retry budget until visible again.
+- **Failure visibility boundary:** both host and client hide a recorded failure when `failedAt <= indexedAt` (including the same millisecond) or while the graph is building. Failures strictly newer than the indexed status remain visible and actionable.
+
+### Fixed
+
+- **Transient red panel pill during indexing:** a status read can no longer turn red while the index is being published or automatically refreshed, and a hung automatic build that reaches its deadline immediately stops reporting `building`, releases its automatic concurrency slot and surfaces the timeout failure; the underlying in-flight run is retained only to prevent duplicate builds and late publication.
+- **Stale cross-workspace loading or old panel data:** bounded, target-scoped caching and request coalescing stop concurrent capsule/dashboard readers from duplicating `/state` calls or showing another session/root's statistics while a refresh is in flight.
+- **Main-thread stalls from status polling:** large-graph status reads no longer run synchronous SQLite snapshot and freshness checks on the host event loop, so one workspace's polling cannot serialize every other workspace's `/state` response.
+
 ## [0.10.0] - 2027-01-01
 
 Changes since `v0.9.0`: P0 remediation and batches B, C and D (commits `a1d68ca`, `0e6548f`, `410b51b`, `7c0498f`). R28 remains a decision record only (see `benchmarks/r28-decision.md`): no worker-thread build, path-level incremental rebuild, or Rust language expansion is implemented here.
