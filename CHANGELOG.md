@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. Every release m
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.11.1] - 2027-01-02
+
+### Fixed
+
+- **Release workflow startup on the Node 24 action line:** the `build-native` jobs now set `package-manager-cache: false` on `actions/setup-node@v5`. Those jobs do not install pnpm, and setup-node v5 otherwise aborts while trying to auto-detect the package manager. `v0.11.0`'s publish workflow failed at this step before building native addons or publishing anything to npm; this release contains the same runtime changes listed under `0.11.0` plus the workflow fix.
+
 ## [0.11.0] - 2027-01-02
 
 ### Added

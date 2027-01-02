@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-tool",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Model-facing codegraph tools for DeepSeek Harness — a read-only codegraph tool with twenty operations over structural, SQL mapping and Spring configuration facts, plus a codegraph_index tool that builds or refreshes the index on its own timeout budget",
   "keywords": [
     "dsh",

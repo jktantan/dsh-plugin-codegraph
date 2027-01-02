@@ -1,6 +1,6 @@
 {
   "name": "@jktantan/dsh-plugin-codegraph-sqlite",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Read-only SQLite store for the DeepSeek Harness code-graph seam — serves structural, SQL mapping and Spring configuration queries from unified schema-v5 workspace graphs under $DSH_HOME/codegraph/workspaces, plus legacy schema-v4 graphs in .codegraph/ or pre-rename .structgraph/ workspaces (single-root, read-only)",
   "keywords": [
     "dsh",
