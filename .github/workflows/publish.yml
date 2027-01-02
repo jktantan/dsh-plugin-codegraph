@@ -73,6 +73,9 @@ jobs:
         with:
           node-version: 22
           architecture: ${{ matrix.node_arch }}
+          # These jobs build native addons and do not install pnpm (which is not on PATH here).
+          # setup-node v5 enables package-manager caching by default; disable it explicitly.
+          package-manager-cache: false
 
       # `-p @napi-rs/cli@3.13.0` is load-bearing: the package's binary is named `napi`, and npm cannot
       # infer it from the bare package name (`could not determine executable to run`).
